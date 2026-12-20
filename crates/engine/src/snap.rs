@@ -257,6 +257,7 @@ impl crate::Engine {
         if moved {
             page.snapping = true;
             self.apply_scroll_offset(page, node, to);
+            if self.scripting { page.script.queue_element_scroll(&page.doc, node); }
             page.snapping = false;
         }
         let layout = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
@@ -322,7 +323,10 @@ impl crate::Engine {
                     page.script.scroll_event_pending = true;
                     page.incr.dl_dirty = true;
                 }
-                Some(n) => self.apply_scroll_offset(page, n, pos),
+                Some(n) => {
+                    self.apply_scroll_offset(page, n, pos);
+                    if self.scripting { page.script.queue_element_scroll(&page.doc, n); }
+                }
             }
         }
         seen.sort_unstable_by_key(|s| s.node);

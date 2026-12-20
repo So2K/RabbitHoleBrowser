@@ -1446,6 +1446,9 @@ pub struct LayoutTree {
     /// frames of reference (viewport versus document), so the page scroll
     /// position changes where the box goes.
     pub viewport_anchored: bool,
+    /// A requested scroll offset was out of range during layout. The
+    /// final positions can differ again once all descendants are placed.
+    pub clamped_scroll: bool,
     pub root: LayoutBox,
     /// Total document width/height (max of viewport and content).
     pub width: f32,
@@ -1476,6 +1479,7 @@ impl LayoutTree {
             uses_counters: true,
             resolved_anchor_styles: Default::default(),
             viewport_anchored: false,
+            clamped_scroll: false,
             fragmented: Default::default(),
         }
     }

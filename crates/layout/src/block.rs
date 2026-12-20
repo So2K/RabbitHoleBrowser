@@ -78,6 +78,7 @@ impl ClampState {
 
 pub(crate) struct Layouter<'a> {
     pub ctx: &'a LayoutContext<'a>,
+    clamped_scroll: bool,
     pub measurer: Measurer<'a>,
     /// grid/flex hook: when set, the next `layout_block` call uses this
     /// content-box height as the box's definite height (stretched flex
@@ -600,6 +601,7 @@ impl<'a> Layouter<'a> {
     pub fn new(ctx: &'a LayoutContext<'a>) -> Self {
         Layouter {
             ctx,
+            clamped_scroll: false,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
             stretch_ignores_margins: (false, false),
@@ -832,6 +834,7 @@ impl<'a> Layouter<'a> {
             uses_counters,
             resolved_anchor_styles: Default::default(),
             viewport_anchored: false,
+            clamped_scroll: self.clamped_scroll,
             fragmented: Default::default(),
         }
     }
@@ -1709,7 +1712,9 @@ impl<'a> Layouter<'a> {
         // (as `LayoutTree::set_scroll_offset` does) instead of clamping it
         // by a different measure on the next layout.
         extend_to_scrolling_area(b, (ox, oy));
-        let (ox, oy) = b.clamp_scroll_offset((ox, oy));
+        let to = b.clamp_scroll_offset((ox, oy));
+        self.clamped_scroll |= to != (ox, oy);
+        let (ox, oy) = to;
         b.scroll_offset = (ox, oy);
         if ox != 0.0 || oy != 0.0 {
             scroll_contents(b, -ox, -oy);
@@ -3391,6 +3396,7 @@ impl<'a> Layouter<'a> {
         scroll_contents(b, now.0, now.1);
         extend_to_scrolling_area(b, want);
         let to = b.clamp_scroll_offset(want);
+        self.clamped_scroll |= to != want;
         b.scroll_offset = to;
         if to != (0.0, 0.0) {
             scroll_contents(b, -to.0, -to.1);

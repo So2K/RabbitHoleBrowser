@@ -986,7 +986,7 @@ impl Engine {
     }
 
     pub(super) fn flush_layout_after_scroll(&self, page: &mut Page, motion: Option<(NodeId, (f32, f32))>) {
-        self.flush_layout_containers(page, motion);
+        let mut clamped = self.flush_layout_containers(page, motion);
         // Scroll-driven animations follow the geometry just laid out (a
         // patched style needs one more layout; a few rounds at most).
         for _ in 0..3 {
@@ -1007,22 +1007,69 @@ impl Engine {
             if !self.sample_timelines_now(page) {
                 break;
             }
-            self.flush_layout_containers(page, None);
+            clamped |= self.flush_layout_containers(page, None);
+        }
+        if clamped {
+            self.commit_scroll_clamps(page);
         }
     }
 
-    fn flush_layout_containers(&self, page: &mut Page, motion: Option<(NodeId, (f32, f32))>) {
-        for _ in 0..4 {
-            self.flush_layout_once(page);
-            if !page.incr.has_containers {
+    /// Shrinking the scrolling area updates the persistent position as
+    /// well as the box. Reconcile only the final geometry, never a
+    /// temporary size used for measurement or a container query pass.
+    fn commit_scroll_clamps(&self, page: &mut Page) {
+        use rabbithole_layout::LayoutBox;
+
+        let Page { layout, doc, scroll_offsets, incr, script, .. } = page;
+        let only = (scroll_offsets.len() == 1).then(|| *scroll_offsets.keys().next().unwrap());
+        let mut changed = false;
+        let mut update = |b: &LayoutBox| {
+            if !b.scroll_container || b.pseudo.is_some() {
                 return;
+            }
+            let Some(node) = b.node else { return };
+            let Some(offset) = scroll_offsets.get_mut(&node) else { return };
+            if *offset != b.scroll_offset {
+                *offset = b.scroll_offset;
+                incr.scroll_seen.insert(node, *offset);
+                changed = true;
+                if self.scripting {
+                    script.queue_element_scroll(doc, node);
+                }
+            }
+        };
+        // One scroller needs only its ancestor path. For a batch, visit
+        // boxes in layout order, independent of the map's iteration order.
+        if let Some(node) = only {
+            if let Some(b) = layout.box_of(doc, node) { update(b); }
+        } else {
+            fn walk(b: &LayoutBox, update: &mut impl FnMut(&LayoutBox)) {
+                update(b);
+                for child in &b.children {
+                    walk(child, update);
+                }
+            }
+            walk(&layout.root, &mut update);
+        }
+        if changed {
+            page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
+            page.anim.tl_pending |= page.anim.has_timelines();
+        }
+    }
+
+    fn flush_layout_containers(&self, page: &mut Page, motion: Option<(NodeId, (f32, f32))>) -> bool {
+        let mut clamped = false;
+        for _ in 0..4 {
+            clamped |= self.flush_layout_once(page);
+            if !page.incr.has_containers {
+                break;
             }
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let html = page.doc.html_element();
             let root_style = html.and_then(|h| page.styles.get(h).cloned());
             let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion);
             if *page.state.containers == found {
-                return;
+                break;
             }
             // Changed containers restyle their subtrees (also pseudo-elements
             // such as ::first-letter, whose changes are not listed): lay
@@ -1037,9 +1084,10 @@ impl Engine {
             }
             page.state.containers = Arc::new(found);
         }
+        clamped
     }
 
-    fn flush_layout_once(&self, page: &mut Page) {
+    fn flush_layout_once(&self, page: &mut Page) -> bool {
         self.flush_style(page);
         self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
@@ -1121,7 +1169,7 @@ impl Engine {
             incr.layout_dirty = true;
         }
         if !incr.layout_dirty && !incr.layout_full {
-            return;
+            return false;
         }
         let ctx = LayoutContext {
             doc,
@@ -1161,6 +1209,7 @@ impl Engine {
         incr.dl_dirty = true;
         incr.scroll_dep = None;
         incr.clear_rects();
+        layout.clamped_scroll
     }
 
     /// CSS Scroll Anchoring at the end of a suppression window (layout is

@@ -480,3 +480,78 @@ fn element_scroll_events_reach_a_detached_scroller_but_not_its_former_ancestors(
     e.tick(&mut page);
     assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'a:scroll,a:scrollend'");
 }
+
+#[test]
+fn layout_clamping_keeps_the_new_offset_and_queues_one_event_pair() {
+    for overflow in ["auto", "hidden"] {
+        let (e, mut page) = load(true, EVENT_PORTS);
+        e.eval_in_page(&mut page, &format!("a.style.overflow='{overflow}'; a.scrollTop=100; b.scrollTop=120"));
+        e.tick(&mut page);
+        // Changing both before a single layout makes them move in
+        // layout order, independent of the order of the mutations.
+        let now = e.eval_in_page(&mut page, r#"
+          log=[]; b.firstChild.style.height='80px'; a.firstChild.style.height='140px';
+          [a.scrollTop,b.scrollTop,log.length].join()
+        "#);
+        assert_eq!(now, "'60,0,0'");
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'ca,a:scroll,cb,b:scroll,ca,a:scrollend,cb,b:scrollend'");
+        e.eval_in_page(&mut page, "log=[]; a.firstChild.style.height=b.firstChild.style.height='500px'");
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,b.scrollTop,log.length].join()"), "'60,0,0'");
+    }
+}
+
+#[test]
+fn only_a_real_layout_clamp_changes_the_requested_offset() {
+    for (change, expected, events) in [
+        ("a.style.display='none'", 100, 0),
+        ("a.style.overflow='visible'", 100, 0),
+        ("a.style.overflow='clip'", 100, 0),
+        ("a.firstChild.style.height='80px';a.firstChild.style.height='500px'", 100, 0),
+        ("a.firstChild.style.height='80px';a.scrollTop;a.firstChild.style.height='500px'", 0, 4),
+    ] {
+        let (e, mut page) = load(true, EVENT_PORTS);
+        e.eval_in_page(&mut page, "a.scrollTop=100");
+        e.tick(&mut page);
+        e.eval_in_page(&mut page, &format!("log=[]; {change}"));
+        e.tick(&mut page);
+        e.eval_in_page(&mut page, "a.style.display='block';a.style.overflow='auto'");
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.length].join()"), format!("'{expected},{events}'"), "{change}");
+    }
+}
+
+#[test]
+fn layout_clamping_tracks_the_negative_inline_axis() {
+    let (e, mut page) = load(true, EVENT_PORTS);
+    e.eval_in_page(&mut page, "a.style.direction='rtl';a.firstChild.style.width='500px';a.scrollTo(-100,100)");
+    e.tick(&mut page);
+    e.eval_in_page(&mut page, "log=[];a.firstChild.style.width='150px'");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "[a.scrollLeft,a.scrollTop,log.join()].join('/')"), "'-30/100/ca,a:scroll,ca,a:scrollend'");
+    e.eval_in_page(&mut page, "log=[];a.firstChild.style.width='500px'");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "[a.scrollLeft,a.scrollTop,log.length].join()"), "'-30,100,0'");
+}
+
+#[test]
+fn snap_after_layout_notifies_on_a_forced_read_or_a_normal_update() {
+    for read in [false, true] {
+        let (e, mut page) = load(true, EVENT_PORTS);
+        e.eval_in_page(&mut page, "a.style.display='none';a.style.scrollSnapType='y mandatory';a.firstChild.style='margin-top:40px;height:500px;scroll-snap-align:start'");
+        e.tick(&mut page);
+        e.eval_in_page(&mut page, "log=[];a.style.display='block'");
+        if read {
+            assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.length].join()"), "'40,0'");
+        }
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.join()].join('/')"), "'40/ca,a:scroll,ca,a:scrollend'", "read={read}");
+        e.eval_in_page(&mut page, "log=[];a.firstChild.style.marginTop='110px'");
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.join()].join('/')"), "'110/ca,a:scroll,ca,a:scrollend'");
+        e.eval_in_page(&mut page, "log=[];a.firstChild.style.width='95px'");
+        e.tick(&mut page);
+        assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.length].join()"), "'110,0'");
+    }
+}

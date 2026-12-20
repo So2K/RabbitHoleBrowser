@@ -135,7 +135,7 @@ impl ElementScrolls {
 }
 
 impl ScriptState {
-    fn queue_element_scroll(&mut self, doc: &Document, node: NodeId) {
+    pub(crate) fn queue_element_scroll(&mut self, doc: &Document, node: NodeId) {
         if self.element_scrolls.as_ref().is_some_and(|s| !s.document.is_for(doc)) {
             self.element_scrolls = None;
         }
