@@ -2106,6 +2106,12 @@ impl Hit {
                                 return Some(n);
                             }
                         }
+                        FragmentKind::InlineBox { style, left_edge, right_edge } => {
+                            let radii = crate::background::inline_radii(style, f.rect, *left_edge, *right_edge);
+                            if f.node.is_some() && !transparent && crate::background::inside_corners(f.rect, radii, x, y) {
+                                return f.node;
+                            }
+                        }
                         _ => {
                             if f.node.is_some() && !transparent {
                                 return f.node;
