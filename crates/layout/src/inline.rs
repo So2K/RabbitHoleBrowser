@@ -2643,9 +2643,20 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 PFKind::Box(_) => vec![base],
             })
             .collect();
+        // X9 removes embedding controls, but preserves isolate initiators
+        // and PDI. They have no painted fragment. Keep the lowest level
+        // of any such controls between two fragments as a boundary for L2.
+        let mut boundaries = Vec::new();
+        let mut between = u8::MAX;
         for (i, o) in origin.iter().enumerate() {
             if let Some((fi, k)) = o {
+                if between != u8::MAX {
+                    if *fi != 0 { boundaries.push((*fi, between)); }
+                    between = u8::MAX;
+                }
                 frag_levels[*fi][*k] = levels[i];
+            } else if matches!(chars[i], LRI_CH | RLI_CH | FSI_CH | PDI_CH) {
+                between = between.min(levels[i]);
             }
         }
         // An overflow marker isolated in the paragraph's own direction sits
@@ -2663,7 +2674,14 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // shaper orders on its own).
         let frags = std::mem::take(&mut self.cur.frags);
         let mut units: Vec<(PF, u8)> = Vec::new();
+        let mut boundary = 0;
         for (fi, f) in frags.into_iter().enumerate() {
+            // Convert each boundary from a fragment index to the index
+            // of its first directional run.
+            if boundaries.get(boundary).is_some_and(|v| v.0 == fi) {
+                boundaries[boundary].0 = units.len();
+                boundary += 1;
+            }
             let lv = &frag_levels[fi];
             let (text, item) = match &f.kind {
                 PFKind::Text { text, item } => (text.clone(), *item),
@@ -2747,16 +2765,20 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             empty.sort_unstable_by(|&a, &b| self.cur.bg[a].x.total_cmp(&self.cur.bg[b].x));
             let mut idx: Vec<_> = (0..units.len()).collect();
             for k in (base + 1..=max).rev() {
-                idx.sort_by(|&a, &b| units[a].0.x.total_cmp(&units[b].0.x));
                 let mut i = 0;
                 let mut next_empty = 0;
+                // A control below k cannot have moved in any of the
+                // preceding (higher-level) reversals.
+                let mut stops = boundaries.iter().filter_map(|&(at, level)| (level < k).then_some(at)).peekable();
                 while i < idx.len() {
                     if units[idx[i]].1 < k {
                         i += 1;
                         continue;
                     }
+                    while stops.peek().is_some_and(|&at| at <= i) { stops.next(); }
+                    let end = stops.peek().copied().unwrap_or(idx.len());
                     let mut j = i + 1;
-                    while j < idx.len() && units[idx[j]].1 >= k {
+                    while j < end && units[idx[j]].1 >= k {
                         j += 1;
                     }
                     let s = units[idx[i]].0.x;
@@ -2772,9 +2794,16 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         next_empty += 1;
                     }
                     empty[first..next_empty].reverse();
-                    for &u in &idx[i..j] {
-                        let f = &mut units[u].0;
-                        f.x = s + e - (f.x + f.w);
+                    // A singleton stays put. Recomputing its coordinate
+                    // as (left + right) - right can lose a subpixel.
+                    if j > i + 1 {
+                        for &u in &idx[i..j] {
+                            let f = &mut units[u].0;
+                            f.x = s + e - (f.x + f.w);
+                        }
+                        // Follow L2 order explicitly. Sorting by x loses
+                        // it for overlapping or zero-width runs.
+                        idx[i..j].reverse();
                     }
                     i = j;
                 }

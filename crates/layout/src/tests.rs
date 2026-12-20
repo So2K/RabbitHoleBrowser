@@ -165,6 +165,44 @@ fn unchanged_text_is_shared_but_layout_transforms_keep_distinct_bytes() {
 }
 
 #[test]
+fn bidi_isolates_separate_adjacent_higher_levels_but_embeddings_do_not() {
+    // All the letters run opposite to the paragraph. An isolate keeps
+    // them on its side of the boundary. An embedding lets the reversal
+    // cross the boundary, as in the unstyled case.
+    for (dir, left, right) in [("rtl", "abc", "def"), ("ltr", "אב", "גד")] {
+        for which in ["a", "b", "both"] {
+            for mode in ["isolate", "normal", "embed"] {
+                let selector = if which == "both" { "span".to_owned() } else { format!("#{which}") };
+                let fx = Fixture::new(&format!("<div dir={dir}><span id=a>{left}</span><span id=b>{right}</span></div>"),
+                    &format!("div{{font:20px/24px monospace}}{selector}{{direction:{dir};unicode-bidi:{mode}}}"));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                let pos = |name| {
+                    let node = fx.doc.element_by_id(name);
+                    b.lines[0].fragments.iter().find(|f| f.node == node && matches!(f.kind, FragmentKind::Text { .. })).unwrap().rect
+                };
+                let (a, b) = (pos("a"), pos("b"));
+                let a_before_b = (dir == "ltr") == (mode == "isolate");
+                let (l, r) = if a_before_b { (a, b) } else { (b, a) };
+                assert!((l.right() - r.x).abs() < 0.01, "{dir}/{which}/{mode}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bidi_reversal_of_one_run_preserves_its_fractional_origin() {
+    for start in ["0.1px", "4.2px", "128px", "425.3px"] {
+        let fx = Fixture::new("<div>שלום</div>",
+            &format!("body{{margin:0}}div{{font:13px/20px sans-serif;padding-left:{start}}}"));
+        let tree = fx.layout();
+        let line = &fx.find(&tree, "div")[0].lines[0];
+        let f = &line.fragments[0];
+        assert_eq!(f.rect.x, line.rect.x, "singleton at {start}");
+    }
+}
+
+#[test]
 fn negative_leading_keeps_the_baseline_above_the_next_row() {
     // DejaVu Sans Mono at 15px has rounded ascent/descent 14 and 4.
     // 15px line height leaves -3px leading, with -2px above the baseline.
