@@ -4109,9 +4109,9 @@ impl Engine {
             if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
-                if a.finished && a.tl.is_none() && !a.clock.api {
-                    // A finished animation a script still holds picks up
-                    // the new timing and plays on if it is no longer over.
+                if a.tl.is_none() && !a.clock.api {
+                    // CSS Animations 1 §3: a change of the timing
+                    // properties updates the animation, running or not.
                     a.delay = spec.delay as f64 * 1000.0;
                     a.duration = spec.duration as f64 * 1000.0;
                     a.iterations = spec.iterations.map(|n| n as f64);
@@ -4119,6 +4119,10 @@ impl Engine {
                     a.fill = spec.fill_mode.clone();
                     a.timing = spec.timing.clone();
                     a.easing = parse_easing(&spec.timing);
+                }
+                if a.finished && a.tl.is_none() && !a.clock.api {
+                    // A finished animation a script still holds plays on
+                    // if the new timing no longer ends it.
                     if a.phase_at(now) != Phase::After {
                         if let Some(h) = a.clock.hold.take() {
                             a.clock.start = Some(now - h / a.clock.rate);

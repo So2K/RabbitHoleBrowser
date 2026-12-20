@@ -2573,6 +2573,25 @@ fn css_registered_animation_replaces_a_discrete_invalid_value_when_stacking_an_a
 }
 
 #[test]
+fn css_registered_animation_neutral_keyframe_is_discrete_after_the_midpoint_of_a_css_animation() {
+    let (e, mut page) = load(r#"<style>
+        @keyframes test {to {--x:to}}
+        div {--x:underlying}
+        </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        CSS.registerProperty({name:'--x',syntax:'*',inherits:false});
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        d.style.animation='test 10s'; d.style.animationDelay='-2.5s';
+        const early=c.getPropertyValue('--x').trim();
+        d.style.animationDelay='-7.5s';
+        const late=c.getPropertyValue('--x').trim();
+        d.style.animation='none';
+        return [early,late,c.getPropertyValue('--x').trim()].join('|');
+    })()"#);
+    assert_eq!(out, "underlying|to|underlying");
+}
+
+#[test]
 fn css_registered_animation_resolves_var_keyframes_against_other_animated_registered_properties() {
     let (e, mut page) = load("<div style='--static:100'></div>");
     let out = eval(&e, &mut page, r#"(() => {
@@ -2589,4 +2608,24 @@ fn css_registered_animation_resolves_var_keyframes_against_other_animated_regist
         return out.join('|');
     })()"#);
     assert_eq!(out, "131.25|193.75|143.75|231.25");
+}
+
+#[test]
+fn css_animation_applies_a_changed_delay_to_the_running_animation() {
+    let (e, mut page) = load(r#"<style>
+        @keyframes fade {to {opacity:0.2}}
+        div {opacity:1}
+        </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        d.style.animation='fade 100s'; d.style.animationDelay='-25s';
+        const early=+c.opacity;
+        d.style.animationDelay='-75s';
+        const late=+c.opacity;
+        d.style.animationDuration='200s';
+        const longer=+c.opacity;
+        // A 50s shift on a 100s animation moves the opacity by 0.4.
+        return [early-late>0.3,longer>late+0.2,[early,late,longer].join(' ')].join('|');
+    })()"#);
+    assert!(out.starts_with("true|true|"), "{out}");
 }
