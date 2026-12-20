@@ -497,6 +497,64 @@ fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration(
 }
 
 #[test]
+fn typed_lists_reject_whole_declarations_without_mutating_the_map() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sheet = new CSSStyleSheet(); sheet.replaceSync('div{}');
+        const el = document.querySelector('div'), rule = sheet.cssRules[0];
+        const key = 'transition-duration';
+        for (const [style, map] of [[el.style, el.attributeStyleMap], [rule.style, rule.styleMap]]) {
+            const reject = (method, property, ...values) => {
+                const before = style.cssText;
+                try { map[method](property, ...values); return false; }
+                catch (err) { return err instanceof TypeError && style.cssText === before; }
+            };
+            map.set(key, '5s');
+            for (const value of ['inherit', 'revert-layer', 'in\\68 erit', 'var(--time)', 'v\\61 r(--t)',
+                    'calc(1s + var(--t))', 'env(time, 1s)', 'attr(data-t type(<time>))',
+                    new CSSKeywordValue('initial'), new CSSUnparsedValue([]), new CSSUnparsedValue(['1s'])]) {
+                if (!reject('append', key, value)) return 'append ' + value;
+                if (!reject('set', key, CSS.s(1), value)) return 'set ' + value;
+            }
+            if (!reject('append', 'transition', 'opacity 1s') || !reject('append', 'animation', 'spin 2s') ||
+                !reject('set', 'transition', 'opacity 1s', 'color 1s') || !reject('set', 'animation', 'foo 1s', 'bar 2s'))
+                return 'shorthand';
+            for (const current of ['transition:var(--t)', key + ':var(--t)', key + ':inherit',
+                    key + ':2s;transition:var(--t)', 'transition:var(--t)!important;' + key + ':3s']) {
+                style.cssText = current;
+                const prev = style.cssText;
+                map.append(key);
+                if (prev !== style.cssText || !reject('append', key, '4s')) return 'existing ' + current;
+            }
+            style.cssText = 'transition:var(--t);' + key + ':3s';
+            map.append(key, '4s, 5s', CSS.s(6));
+            if (map.getAll(key).map(String).join(',') !== '3s,4s,5s,6s') return 'override ' + style.cssText;
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_lists_distinguish_strings_and_escaped_names_from_substitution() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const el = document.querySelector('div'), map = el.attributeStyleMap;
+        map.append('animation-name', '"inherit"', new CSSKeywordValue('a,b'), new CSSKeywordValue('var(--d)'));
+        const names = map.getAll('animation-name');
+        if (names.length !== 3 || names[1].value !== 'a,b' || names[2].value !== 'var(--d)') return el.style.cssText;
+        map.append('transition-duration', '1s /* var(--d) */', '2s');
+        if (map.getAll('transition-duration').map(String).join(',') !== '1s,2s') return el.style.cssText;
+        map.append('background-image', 'url("var(--picture)")', 'url(inherit)');
+        const images = map.getAll('background-image');
+        if (images.length !== 2 || images.some(image => !(image instanceof CSSImageValue)))
+            return 'URL ' + el.style.backgroundImage;
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
 fn typed_compound_values_round_trip_as_property_bound_values() {
     let (e, mut page) = load("<!doctype html><div id=t></div>");
     let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;

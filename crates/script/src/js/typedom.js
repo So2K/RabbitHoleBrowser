@@ -509,6 +509,11 @@
     };
     while (i < n) {
       const c = src[i];
+      if (c === '/' && src[i + 1] === '*') {
+        const end = src.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
       if (/\s/.test(c)) {
         while (i < n && /\s/.test(src[i])) i++;
         out.push({ type: 'ws', text: ' ' });
@@ -1166,11 +1171,17 @@
     return out.map((s) => s.trim());
   };
 
+  // A quoted URL or a comment can contain the same characters as
+  // a variable reference without deferring the surrounding value list.
+  function hasVariable(text) {
+    return (/var\(/i.test(text) || text.includes('\\')) &&
+      tokenize(text).some((t) => t.type === 'func' && t.name === 'var');
+  }
   // One value of `property` as a typed value.
   function reifyOne(property, text, source) {
     text = text.trim();
     if (property.startsWith('--')) return reifyCustom(property, text);
-    if (/var\(/i.test(text)) return unparsedFrom(text);
+    if (hasVariable(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
     // A paint sequence can serialize as just its first operation.
     // Only normal and an explicitly assigned keyword are identifiers.
@@ -1198,7 +1209,7 @@
   // is a single type, else unparsed.
   function reifyCustom(property, text) {
     const syntax = N.cssomRegisteredSyntax(property);
-    if (!syntax || /var\(/i.test(text)) return unparsedFrom(text);
+    if (!syntax || hasVariable(text)) return unparsedFrom(text);
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
     switch (syntax) {
       case '<length>': case '<number>': case '<percentage>': case '<length-percentage>': case '<angle>':
@@ -1223,7 +1234,7 @@
   }
 
   function reify(property, text, source) {
-    if (LIST_VALUED.has(property) && !/var\(/i.test(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
+    if (LIST_VALUED.has(property) && !hasVariable(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
     return [reifyOne(property, text, source)];
   }
 
@@ -1280,11 +1291,57 @@
   }
   tag(StylePropertyMapReadOnly, 'StylePropertyMapReadOnly');
 
+  // Substitutions and CSS-wide keywords describe the whole declaration,
+  // never one item in a list. A quoted or escaped name is not a function.
+  function wholeDeclaration(text) {
+    if (!text) return false;
+    if (!/[\\/(,]/.test(text)) return WIDE.has(text.trim().toLowerCase());
+    let depth = 0;
+    for (const token of tokenize(text)) {
+      if (token.type === 'func') {
+        if (['var', 'env', 'attr', 'if'].includes(token.name) || token.name.startsWith('--')) return true;
+        depth++;
+      } else if (token.type === '(') depth++;
+      else if (token.type === ')') depth--;
+      else if (!depth && token.type === 'ident' && WIDE.has(token.name.toLowerCase())) return true;
+    }
+    return false;
+  }
+  function appendBase(decl, property) {
+    const current = decl.getPropertyValue(property);
+    if (wholeDeclaration(current)) throw new TypeError('Cannot append to a whole declaration');
+    // An unresolved shorthand has no longhand serialization. A separate
+    // declaration of the longhand can still override it in the block.
+    const group = property.substring(0, property.indexOf('-'));
+    if (['transition', 'animation', 'background', 'mask', 'font'].includes(group) &&
+        wholeDeclaration(decl.getPropertyValue(group))) {
+      if (current) {
+        const priority = decl.getPropertyPriority(property);
+        if (priority !== decl.getPropertyPriority(group)) {
+          if (priority) return current;
+        } else {
+          for (let i = decl.length - 1; i >= 0; i--) {
+            const name = decl.item(i);
+            if (name === property) return current;
+            if (name === group) break;
+          }
+        }
+      }
+      throw new TypeError('Cannot append to a pending shorthand');
+    }
+    return current;
+  }
+
+  const acceptsListItems = (property) =>
+    LIST_VALUED.has(property) && property !== 'transition' && property !== 'animation';
+
   // CSS text of the values to set; throws TypeError when invalid.
-  function valuesText(property, values) {
+  function valuesText(property, values, append = false) {
     if (!values.length) throw new TypeError('No value to set');
-    if (values.length > 1 && !LIST_VALUED.has(property) && !property.startsWith('--')) throw new TypeError(`'${property}' is not list-valued`);
+    if (values.length > 1 && !acceptsListItems(property) && !property.startsWith('--')) throw new TypeError(`'${property}' is not list-valued`);
+    const list = append || (values.length > 1 && !property.startsWith('--'));
     const texts = values.map((v) => {
+      if (list && v instanceof CSSUnparsedValue) throw new TypeError('An unparsed value cannot be a list item');
       if (typeof v === 'string') {
         if (property.startsWith('--')) return v;
         return parseValue(property, v, true).map(String).join(', ');
@@ -1322,7 +1379,9 @@
       }
       return text;
     });
-    return texts.join(', ');
+    const text = texts.join(', ');
+    if (list && wholeDeclaration(text)) throw new TypeError('Expected list items');
+    return text;
   }
 
   class StylePropertyMap extends StylePropertyMapReadOnly {
@@ -1340,10 +1399,11 @@
     append(property, ...values) {
       property = normalizeProperty(property);
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
-      if (!LIST_VALUED.has(property)) throw new TypeError(`'${property}' is not list-valued`);
+      if (!acceptsListItems(property))
+        throw new TypeError('Expected a list-valued longhand');
       if (!values.length) return;
-      const current = this[S].read(property);
-      const text = valuesText(property, values);
+      const current = this[S].read(property, true);
+      const text = valuesText(property, values, true);
       this[S].write(property, current ? `${current}, ${text}` : text);
     }
     delete(property) {
@@ -1359,7 +1419,7 @@
   function declarationMap(getDecl) {
     const map = new StylePropertyMap(INTERNAL);
     map[S] = {
-      read: (p) => getDecl().getPropertyValue(p),
+      read: (p, append) => append ? appendBase(getDecl(), p) : getDecl().getPropertyValue(p),
       paintKeyword: () => N.hasPaintKeyword(getDecl()),
       write: (p, text, typed) => {
         const d = getDecl();
