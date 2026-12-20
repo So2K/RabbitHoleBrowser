@@ -45,6 +45,9 @@ impl Drop for Mapping {
 #[derive(Clone)]
 enum Data {
     Heap(Arc<Vec<u8>>),
+    /// Data compiled into the binary (bundled fonts): shared by every
+    /// context and process, never copied to the heap.
+    Static(&'static [u8]),
     #[cfg(unix)]
     Mapped(Arc<Mapping>),
 }
@@ -62,6 +65,10 @@ impl FaceBytes {
         FaceBytes { data: Data::Heap(data), index: 0 }
     }
 
+    pub(crate) fn from_static(data: &'static [u8]) -> FaceBytes {
+        FaceBytes { data: Data::Static(data), index: 0 }
+    }
+
     #[cfg(unix)]
     pub(crate) fn mapped(map: Arc<Mapping>, index: u32) -> FaceBytes {
         FaceBytes { data: Data::Mapped(map), index }
@@ -70,6 +77,7 @@ impl FaceBytes {
     pub(crate) fn as_slice(&self) -> &[u8] {
         match &self.data {
             Data::Heap(v) => v.as_slice(),
+            Data::Static(s) => s,
             #[cfg(unix)]
             // SAFETY: valid for `len` bytes until the mapping is dropped.
             Data::Mapped(m) => unsafe { std::slice::from_raw_parts(m.ptr, m.len) },
@@ -80,6 +88,7 @@ impl FaceBytes {
     pub(crate) fn identity(&self) -> (bool, usize, usize) {
         match &self.data {
             Data::Heap(v) => (false, Arc::as_ptr(v) as usize, v.len()),
+            Data::Static(s) => (false, s.as_ptr() as usize, s.len()),
             #[cfg(unix)]
             Data::Mapped(m) => (true, m.ptr as usize, m.len),
         }

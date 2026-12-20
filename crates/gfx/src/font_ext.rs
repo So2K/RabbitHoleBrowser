@@ -214,11 +214,16 @@ impl FontContext {
             let candidates = self.byte_faces.borrow();
             for &idx in candidates.get(&Self::bytes_key(sfnt.as_ref())).into_iter().flatten() {
                 let slot = &faces[idx];
-                let FaceSource::Bytes(bytes) = &slot.source else { continue };
-                if bytes.as_slice() != sfnt.as_ref() {
+                let Some(shared) = slot.source.share_bytes() else { continue };
+                let same = match &shared {
+                    FaceSource::Bytes(b) => b.as_slice() == sfnt.as_ref(),
+                    FaceSource::Static(b) => *b == sfnt.as_ref(),
+                    FaceSource::Path(..) => false,
+                };
+                if !same {
                     continue;
                 }
-                data = Some((bytes.clone(), slot.font.borrow().clone()));
+                data = Some((shared, slot.font.borrow().clone()));
                 if slot.generic.is_none()
                     && slot.family_lower == family_lower
                     && slot.weight == weight
@@ -244,10 +249,17 @@ impl FontContext {
         if self.web_bindings.get() >= self.limits.max_web_bindings || retained_bytes > self.limits.max_sfnt_bytes {
             return None;
         }
-        let (bytes, parsed) = existing_data.unwrap_or_else(|| (Arc::new(sfnt.into_owned()), None));
+        let (bytes, parsed) = existing_data.unwrap_or_else(|| (FaceSource::Bytes(Arc::new(sfnt.into_owned())), None));
         let font = match parsed {
             Some(font) => font,
-            None => crate::font::ParsedFace::new(crate::facebytes::FaceBytes::heap(bytes.clone()))?,
+            None => {
+                let face_bytes = match &bytes {
+                    FaceSource::Bytes(b) => crate::facebytes::FaceBytes::heap(b.clone()),
+                    FaceSource::Static(b) => crate::facebytes::FaceBytes::from_static(b),
+                    FaceSource::Path(..) => return None,
+                };
+                crate::font::ParsedFace::new(face_bytes)?
+            }
         };
         if !metric_overrides.is_empty() {
             self.shaping.any_metric_overrides.set(true);
@@ -263,7 +275,7 @@ impl FontContext {
             generic: None,
             unicode_range,
             metric_overrides,
-            source: FaceSource::Bytes(bytes),
+            source: bytes,
             font: RefCell::new(Some(font)),
             failed: Cell::new(false),
         });
@@ -335,7 +347,7 @@ impl FontContext {
             // fallback covers) makes the chain worth a face variant.
             // (Host fonts keep the generic fallback: a variant per system
             // font would cost more than it gives.)
-            let (primary_family, web) = self.faces.borrow().get(id.0).map(|s| (s.family_lower.clone(), matches!(s.source, FaceSource::Bytes(_)))).unwrap_or_default();
+            let (primary_family, web) = self.faces.borrow().get(id.0).map(|s| (s.family_lower.clone(), matches!(s.source, FaceSource::Bytes(_) | FaceSource::Static(_)))).unwrap_or_default();
             let later: Vec<usize> = families[i + 1..].iter().filter_map(|f| self.select_one_family(f, generic, weight, italic, stretch)).map(|f| f.0).collect();
             let names_other_family = web && later.iter().any(|&f| self.faces.borrow().get(f).is_some_and(|s| s.generic.is_none() && s.family_lower != primary_family));
             if self.has_range_limits(id) || names_other_family {

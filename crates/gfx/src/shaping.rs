@@ -593,6 +593,7 @@ impl FontContext {
                 metric_overrides: slot.metric_overrides,
                 source: match &slot.source {
                     crate::font::FaceSource::Bytes(b) => crate::font::FaceSource::Bytes(Arc::clone(b)),
+                    crate::font::FaceSource::Static(b) => crate::font::FaceSource::Static(b),
                     crate::font::FaceSource::Path(p, i) => crate::font::FaceSource::Path(p.clone(), *i),
                 },
                 font: RefCell::new(slot.font.borrow().clone()),
@@ -619,6 +620,7 @@ impl FontContext {
             let faces = self.faces.borrow();
             faces.get(idx).and_then(|slot| match &slot.source {
                 crate::font::FaceSource::Bytes(b) => Some(FaceBytes::heap(Arc::clone(b))),
+                crate::font::FaceSource::Static(b) => Some(FaceBytes::from_static(b)),
                 crate::font::FaceSource::Path(p, index) => {
                     shared_face_bytes(p, *index)
                 }

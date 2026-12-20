@@ -121,9 +121,22 @@ const FALLBACK_ORDER: [usize; 7] = [SANS, SERIF, MONO, SANS_BOLD, SANS_ITALIC, S
 pub(crate) enum FaceSource {
     /// In-memory SFNT data (bundled or web font, already decoded).
     Bytes(Arc<Vec<u8>>),
+    /// Bundled SFNT data living in the binary's read-only data: no heap copy.
+    Static(&'static [u8]),
     /// A system font file (parsed on first use); `index` selects a face in
     /// a collection.
     Path(PathBuf, u32),
+}
+
+impl FaceSource {
+    /// A handle to the same in-memory data (None for a system font path).
+    pub(crate) fn share_bytes(&self) -> Option<FaceSource> {
+        match self {
+            FaceSource::Bytes(b) => Some(FaceSource::Bytes(Arc::clone(b))),
+            FaceSource::Static(b) => Some(FaceSource::Static(b)),
+            FaceSource::Path(..) => None,
+        }
+    }
 }
 
 /// fontdue builds outlines for the entire face when parsing a font. Layout
@@ -551,9 +564,16 @@ impl FontContext {
                 &mut m.web
             };
             kind.faces += 1;
-            if let FaceSource::Bytes(b) = &slot.source {
-                std_hash(&mut std_buffers, &mut mapped, &FaceBytes::heap(Arc::clone(b)));
-                kind.sfnt_bytes += b.len();
+            match &slot.source {
+                FaceSource::Bytes(b) => {
+                    std_hash(&mut std_buffers, &mut mapped, &FaceBytes::heap(Arc::clone(b)));
+                    kind.sfnt_bytes += b.len();
+                }
+                FaceSource::Static(b) => {
+                    std_hash(&mut std_buffers, &mut mapped, &FaceBytes::from_static(b));
+                    kind.sfnt_bytes += b.len();
+                }
+                FaceSource::Path(..) => {}
             }
             if let Some(p) = slot.font.borrow().as_ref() {
                 kind.parsed += 1;
@@ -682,12 +702,18 @@ impl FontContext {
                 generic,
                 unicode_range: None,
                 metric_overrides: Default::default(),
-                source: FaceSource::Bytes(Arc::new(bytes.to_vec())),
+                source: FaceSource::Static(bytes),
                 font: RefCell::new(None),
                 failed: Cell::new(false),
             });
         }
         ctx
+    }
+
+    /// Address of the SFNT bytes the face holds (tests).
+    #[cfg(test)]
+    pub(crate) fn shaping_data_ptr_for_test(&self, idx: usize) -> usize {
+        self.face_bytes(idx).map(|b| b.as_slice().as_ptr() as usize).unwrap_or(0)
     }
 
     /// Bundled fonts plus every font installed on the system.
@@ -801,6 +827,7 @@ impl FontContext {
     pub(crate) fn register(&self, slot: FaceSlot) -> FontId {
         let bytes_key = match &slot.source {
             FaceSource::Bytes(bytes) => Some(Self::bytes_key(bytes)),
+            FaceSource::Static(bytes) => Some(Self::bytes_key(bytes)),
             FaceSource::Path(..) => None,
         };
         let idx = {
@@ -1092,7 +1119,7 @@ impl FontContext {
             // the character.
             let path_source = self.faces.borrow().get(idx).and_then(|s| match &s.source {
                 FaceSource::Path(p, i) => Some((p.clone(), *i)),
-                FaceSource::Bytes(_) => None,
+                FaceSource::Bytes(_) | FaceSource::Static(_) => None,
             });
             if let Some((p, i)) = path_source {
                 if crate::shaping::system_face_maps(&p, i, ch) == Some(false) {
@@ -1354,6 +1381,7 @@ impl FontContext {
             let faces = self.faces.borrow();
             match faces.get(face_idx).map(|s| &s.source) {
                 Some(FaceSource::Bytes(b)) => Some(FaceBytes::heap(Arc::clone(b))),
+                Some(FaceSource::Static(b)) => Some(FaceBytes::from_static(b)),
                 Some(FaceSource::Path(..)) => None,
                 None => None,
             }
@@ -1665,11 +1693,27 @@ mod tests {
             }
         }
         assert!(fc.fallback_for_char('Ж', FontId(UI_DISPLAY_BOLD)).is_some_and(|f| f.0 < 7));
-        // The extra heap per context is the bundled bytes (copied per context).
+        // The extra heap per context is the bundled bytes (none: they are shared from the binary).
         let extra = include_bytes!("../../../assets/fonts/Inter-Regular.subset.ttf").len()
             + include_bytes!("../../../assets/fonts/Inter-Bold.subset.ttf").len()
             + include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.subset.ttf").len();
         assert!(extra < 450_000, "brand font bytes grew to {extra}");
+    }
+
+    /// Every context shares the bundled font bytes baked into the binary
+    /// instead of copying them to the heap.
+    #[test]
+    fn contexts_share_bundled_font_bytes() {
+        let a = FontContext::new();
+        let b = FontContext::new();
+        for i in 0..BUNDLED_COUNT {
+            let pa = a.shaping_data_ptr_for_test(i);
+            let pb = b.shaping_data_ptr_for_test(i);
+            assert_eq!(pa, pb, "bundled face {i} bytes are copied per context");
+        }
+        // And they live in the binary, not on the heap: same address as the
+        // include_bytes! constant.
+        assert!(a.faces.borrow()[..BUNDLED_COUNT].iter().all(|s| matches!(s.source, FaceSource::Static(_))));
     }
 
     /// Bundled faces load on first use, and every one of them is valid.
