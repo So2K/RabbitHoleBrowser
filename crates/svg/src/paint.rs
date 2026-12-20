@@ -544,15 +544,7 @@ impl<'a> Painter<'a> {
         };
         let do_stroke = |p: &mut Self| {
             if let Some(paint) = &stroke {
-                let style = props.stroke_style(p.diag());
-                if props.non_scaling_stroke {
-                    let Some(inv) = crate::units::invert(&p.host) else { return };
-                    let to_host = multiply(&inv, &p.canvas.surface_transform());
-                    if crate::units::invert(&to_host).is_none() { return; }
-                    p.canvas.stroke_path_in_space(path, &style, paint, &to_host, &p.host);
-                } else {
-                    p.canvas.stroke_path(path, &style, paint);
-                }
+                p.paint_stroke(path, props, paint);
             }
         };
         if props.paint_order_stroke_first {
@@ -561,6 +553,18 @@ impl<'a> Painter<'a> {
         } else {
             do_fill(self);
             do_stroke(self);
+        }
+    }
+
+    fn paint_stroke(&mut self, path: &[PathSeg], props: &Props, paint: &Paint) {
+        let style = props.stroke_style(self.diag());
+        if props.non_scaling_stroke {
+            let Some(inv) = crate::units::invert(&self.host) else { return };
+            let to_host = multiply(&inv, &self.canvas.surface_transform());
+            if crate::units::invert(&to_host).is_none() { return; }
+            self.canvas.stroke_path_in_space(path, &style, paint, &to_host, &self.host);
+        } else {
+            self.canvas.stroke_path(path, &style, paint);
         }
     }
 
@@ -689,21 +693,56 @@ impl<'a> Painter<'a> {
         for run in layout_text(self.fonts, text, base, self.diag()) {
             let c = &text.chunks[run.chunk];
             let p = &run.props;
-            if p.visible && !c.text.is_empty() {
-                let color = self.text_color(p);
-                if let Some(color) = color {
-                    self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, color, 0.0, false, false);
+            if !p.visible || c.text.is_empty() { continue; }
+            let fill = |painter: &mut Self| {
+                if let Some(color) = painter.text_color(p) {
+                    painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &c.text, run.x, run.y, color, 0.0, false, false);
                 }
-                if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, Rect::new(run.x, run.y - p.font_size, run.width, p.font_size)) {
-                    // Stroked text: approximate with a slightly offset second draw.
-                    if let Paint::Solid(sc) = stroke {
-                        if color.is_none() {
-                            self.canvas.draw_text_ext(self.fonts, run.font, p.font_size, &c.text, run.x, run.y, sc, 0.0, false, false);
-                        }
-                    }
+            };
+            if !p.paint_order_stroke_first { fill(self); }
+            if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
+                let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
+                if let Some(stroke) = self.make_paint(&p.stroke, p.stroke_opacity, p, bbox) {
+                    self.stroke_text(&run, &c.text, &stroke);
                 }
             }
+            if p.paint_order_stroke_first { fill(self); }
         }
+    }
+
+    /// Only stroked text needs outlines. Batch whole glyphs so the
+    /// temporary path and its expanded stroke stay bounded on long runs.
+    fn stroke_text(&mut self, run: &TextRun, text: &str, stroke: &Paint) {
+        const MAX_SEGMENTS: usize = 8192;
+        let size = run.props.font_size;
+        let origin = Point::new(run.x, run.y);
+        // A complete glyph outline outside an expanded clip need never
+        // be flattened or stroked. Allow for AA, caps and miter joins.
+        let clip = if run.props.non_scaling_stroke {
+            None
+        } else {
+            crate::units::invert(&self.canvas.transform()).map(|inv| {
+                let r = crate::units::transform_rect_bounds(&inv, self.canvas.clip().inset(-1.0, -1.0, -1.0, -1.0));
+                let pad = run.props.stroke_width.max(0.1) * run.props.stroke_miterlimit.max(2.0) / 2.0;
+                r.inset(-pad, -pad, -pad, -pad)
+            })
+        };
+        let mut path = Vec::new();
+        for glyph in self.fonts.shape(run.font, size, text, 0.0) {
+            let mut start = path.len();
+            if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, MAX_SEGMENTS) {
+                if start == 0 { continue; }
+                self.paint_stroke(&path, &run.props, stroke);
+                path.clear();
+                start = 0;
+                // A glyph larger than the entire budget omits its stroke.
+                self.fonts.append_glyph_path(&mut path, &glyph, size, origin, MAX_SEGMENTS);
+            }
+            if clip.is_some_and(|r| outside_clip(&path[start..], r)) {
+                path.truncate(start);
+            }
+        }
+        if !path.is_empty() { self.paint_stroke(&path, &run.props, stroke); }
     }
 
     fn text_color(&self, p: &Props) -> Option<Color> {
@@ -723,6 +762,27 @@ impl<'a> Painter<'a> {
             }
         }
     }
+}
+
+/// Bézier segments stay within the convex hull of their control points.
+/// Reject only when every point is outside the same side of the clip.
+fn outside_clip(path: &[PathSeg], r: Rect) -> bool {
+    let sides = |p: Point| {
+        (p.x < r.x) as u8 | ((p.x > r.right()) as u8) << 1 |
+            ((p.y < r.y) as u8) << 2 | ((p.y > r.bottom()) as u8) << 3
+    };
+    let mut common = 15;
+    for segment in path {
+        common &= match *segment {
+            PathSeg::MoveTo(p) | PathSeg::LineTo(p) => sides(p),
+            PathSeg::QuadTo(a, b) => sides(a) & sides(b),
+            PathSeg::CubicTo(a, b, c) => sides(a) & sides(b) & sides(c),
+            PathSeg::Close => continue,
+            PathSeg::ArcTo { .. } => return false,
+        };
+        if common == 0 { return false; }
+    }
+    true
 }
 
 fn reflect_stops(stops: &[ColorStop]) -> Vec<ColorStop> {
