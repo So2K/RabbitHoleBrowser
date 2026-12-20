@@ -3389,3 +3389,69 @@ fn clipping_the_inline_axis_does_not_make_an_item_margin_scrollable() {
         }
     }
 }
+
+#[test]
+fn transformed_overflow_uses_the_physical_axes_of_a_vertical_scroller() {
+    for (mode, direction, expected) in [
+        ("horizontal-tb", "ltr", (102., 204.)),
+        ("vertical-lr", "ltr", (102., 204.)),
+        ("vertical-rl", "ltr", (108., 204.)),
+        ("vertical-rl", "rtl", (108., 216.)),
+    ] {
+        let fx = Fixture::new("<div id=s><div id=i></div></div>", &format!(
+            "html,body{{margin:0}} #s{{width:100px;height:200px;overflow:scroll;writing-mode:{mode};direction:{direction}}}
+             #i{{width:100px;height:200px;transform:translate(-3px,-6px) scale(1.1)}}"
+        ));
+        let tree = fx.layout();
+        let id = fx.doc.element_by_id("s").unwrap();
+        let b = tree.box_of(&fx.doc, id).unwrap();
+        let (w, h) = crate::scrolling_area(b);
+        let physical = if tree.box_turned(&fx.doc, id) { (h, w) } else { (w, h) };
+        assert_eq!((physical.0.round(), physical.1.round()), expected, "{mode} {direction}\n{}", tree.dump());
+    }
+}
+
+#[test]
+fn a_turned_transform_resolves_physical_percentages_and_origin_for_paint_and_hits() {
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr"] {
+        for transform in ["translate(50%, 100%) scale(.5)", "translate3d(50%, 100%, 3px) scale(.5)"] {
+            let fx = Fixture::new("<div id=outer><div id=child></div></div>", &format!(
+                "html,body{{margin:0}} #outer{{width:40px;height:20px;writing-mode:{mode}}}
+                 #child{{width:40px;height:20px;transform-origin:0 0;transform:{transform};background:green}}"
+            ));
+            let tree = fx.layout();
+            let id = fx.doc.element_by_id("child").unwrap();
+            let (child, axes) = tree.box_and_coordinates(&fx.doc, id).unwrap();
+            let physical = crate::tree::physical_rect(axes, child.transformed_bounds(child.rect));
+            assert_eq!(physical, Rect::new(20., 20., 20., 10.), "{mode} {transform}\n{}", tree.dump());
+            let list = fx.display_list();
+            let mut canvas = Canvas::new(64, 64);
+            paint(&list, &mut canvas, &fx.fonts, 0., 0.);
+            for (x, y, inside) in [(25, 25, true), (15, 25, false), (25, 15, false), (25, 35, false)] {
+                assert_eq!(canvas.data[y * 64 + x] != 0xffffff, inside, "paint {mode} {transform} ({x},{y})");
+                assert_eq!(list.hits.hit_test(x as f32, y as f32, (0., 0.)) == Some(id), inside, "hit {mode} {transform} ({x},{y})");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_perspective_origin_in_a_turned_subtree_is_a_physical_position() {
+    use rabbithole_gfx::mat4;
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl", "sideways-lr"] {
+        let fx = Fixture::new("<div id=outer></div>", &format!(
+            "html,body{{margin:0}} #outer{{width:40px;height:20px;writing-mode:{mode};
+             perspective:100px;perspective-origin:25% 75%}}"
+        ));
+        let tree = fx.layout();
+        let id = fx.doc.element_by_id("outer").unwrap();
+        let (outer, axes) = tree.box_and_coordinates(&fx.doc, id).unwrap();
+        let projection = mat4::mul(&outer.child_perspective().unwrap(), &mat4::translate(0., 0., 50.));
+        let m = axes.map_or(projection, |a| mat4::mul(&mat4::from_2d(&a), &projection));
+        // Halfway to the eye doubles the displacement of the center
+        // (20, 10) from the physical perspective origin (10, 15).
+        let r = outer.rect;
+        let [x, y, _, w] = mat4::map_homogeneous(&m, (r.x + r.w * 0.5) as f64, (r.y + r.h * 0.5) as f64);
+        assert!((x / w - 30.).abs() < 0.001 && (y / w - 5.).abs() < 0.001, "{mode}: {x} {y} {w}");
+    }
+}

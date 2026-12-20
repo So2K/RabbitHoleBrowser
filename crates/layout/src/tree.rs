@@ -825,6 +825,25 @@ impl LayoutBox {
         ops
     }
 
+    /// CSS transforms and their origins use physical axes, including
+    /// inside a vertical writing-mode wrapper. Resolve percentages in
+    /// the physical reference box and carry the resulting transform
+    /// back to the logical coordinates used for layout, paint and hits.
+    fn transform_space(&self, r: Rect) -> (Rect, Option<Matrix>) {
+        use rabbithole_style::WritingMode;
+        if !self.style.layout_transposed || self.style.has_motion_path() {
+            return (r, None);
+        }
+        // Map the logical reference rectangle to (0, 0, height, width).
+        let axes = match self.style.writing_mode {
+            WritingMode::VerticalRl => [0., 1., -1., 0., r.bottom(), -r.x],
+            WritingMode::VerticalLr => [0., 1., 1., 0., -r.y, -r.x],
+            WritingMode::SidewaysLr => [0., -1., 1., 0., -r.y, r.right()],
+            _ => return (r, None),
+        };
+        (Rect::new(0., 0., r.h, r.w), Some(axes))
+    }
+
     /// Transform matrix of this box (document coordinates), if any.
     pub fn transform_matrix(&self) -> Option<Matrix> {
         if let Some(m) = self.wm_transform {
@@ -848,14 +867,19 @@ impl LayoutBox {
         if !ops.iter().all(rabbithole_style::TransformOp::is_2d) || self.style.transform3d.as_ref().is_some_and(|t| t.origin_z != 0.0) {
             return self.transform_matrix_3d().map(|m| rabbithole_gfx::mat4::flatten_2d(&m));
         }
-        let r = self.transform_reference_box();
+        let (r, axes) = self.transform_space(self.transform_reference_box());
         let m = transform_matrix(&ops, r.w, r.h, self.style.font_size);
         let ox = r.x + self.style.transform_origin.0.resolve_or_zero(r.w);
         let oy = r.y + self.style.transform_origin.1.resolve_or_zero(r.h);
         // T(origin) × M × T(-origin)
         let t1 = [1.0, 0.0, 0.0, 1.0, ox, oy];
         let t2 = [1.0, 0.0, 0.0, 1.0, -ox, -oy];
-        Some(rabbithole_style::multiply_matrix(rabbithole_style::multiply_matrix(t1, m), t2))
+        use rabbithole_style::multiply_matrix as mul;
+        let m = mul(mul(t1, m), t2);
+        Some(match axes {
+            Some(a) => mul(invert_matrix(a)?, mul(m, a)),
+            None => m,
+        })
     }
 
     /// The transform reference box (`transform-box`; CSS boxes map
@@ -876,12 +900,20 @@ impl LayoutBox {
         if self.wm_transform.is_some() || !self.style.has_transform() {
             return None;
         }
-        let r = self.transform_reference_box();
+        let (r, axes) = self.transform_space(self.transform_reference_box());
         let m = rabbithole_style::transform_matrix_3d(&self.used_transform_ops(), r.w, r.h);
         let ox = r.x + self.style.transform_origin.0.resolve_or_zero(r.w);
         let oy = r.y + self.style.transform_origin.1.resolve_or_zero(r.h);
         let oz = self.style.transform3d.as_ref().map_or(0.0, |t| t.origin_z);
-        Some(mat4::mul(&mat4::mul(&mat4::translate(ox, oy, oz), &m), &mat4::translate(-ox, -oy, -oz)))
+        let m = mat4::mul(&mat4::mul(&mat4::translate(ox, oy, oz), &m), &mat4::translate(-ox, -oy, -oz));
+        Self::logical_transform_3d(m, axes)
+    }
+
+    fn logical_transform_3d(m: rabbithole_gfx::mat4::Mat4, axes: Option<Matrix>) -> Option<rabbithole_gfx::mat4::Mat4> {
+        use rabbithole_gfx::mat4;
+        let Some(a) = axes else { return Some(m) };
+        let inverse = mat4::from_2d(&invert_matrix(a)?);
+        Some(mat4::mul(&inverse, &mat4::mul(&m, &mat4::from_2d(&a))))
     }
 
     /// The perspective this box applies to its children (`perspective`,
@@ -890,10 +922,11 @@ impl LayoutBox {
         use rabbithole_gfx::mat4;
         let t = self.style.transform3d.as_deref()?;
         let d = t.perspective?;
-        let r = self.rect;
+        let (r, axes) = self.transform_space(self.rect);
         let ox = r.x + t.perspective_origin.0.resolve_or_zero(r.w);
         let oy = r.y + t.perspective_origin.1.resolve_or_zero(r.h);
-        Some(mat4::mul(&mat4::mul(&mat4::translate(ox, oy, 0.0), &mat4::perspective(Some(d))), &mat4::translate(-ox, -oy, 0.0)))
+        let m = mat4::mul(&mat4::mul(&mat4::translate(ox, oy, 0.0), &mat4::perspective(Some(d))), &mat4::translate(-ox, -oy, 0.0));
+        Self::logical_transform_3d(m, axes)
     }
 
     /// `position: sticky` offset for the box given the nearest scrollport
