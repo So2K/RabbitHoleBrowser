@@ -419,6 +419,65 @@ fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving
 }
 
 #[test]
+fn typed_numeric_conversions_reduce_the_live_tree_with_canonical_units() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const product = (...xs) => new CSSMathProduct(...xs);
+        const inverse = x => new CSSMathInvert(x);
+        const length = CSS.in(1);
+        const low = new CSSMathMin(length, CSS.px(72));
+        const high = new CSSMathMax(length, CSS.px(72));
+        const limit = new CSSMathClamp(high, CSS.px(48), low);
+        if (low.to('pt').value !== 54 || high.to('pt').value !== 72 ||
+            limit.to('px').value !== 96) return 'comparison';
+        const area = product(length, CSS.em(2));
+        const ratio = product(area, inverse(product(CSS.em(3), CSS.px(16))));
+        const time = product(new CSSMathMax(area, product(CSS.px(60), CSS.em(3))),
+            inverse(area), CSS.s(2));
+        if (ratio.to('number').value !== 4 || time.to('ms').value !== 2000) return 'powers';
+        length.value = .25;
+        if (ratio.to('number').value !== 1 || time.to('ms').value !== 7500) return 'mutation';
+        const lengths = new CSSMathSum(length, CSS.em(2));
+        const scaled = product(lengths, inverse(CSS.px(12)), CSS.px(6));
+        const terms = scaled.toSum().values;
+        if (terms.length !== 2 || !terms[0].equals(CSS.em(1)) || !terms[1].equals(CSS.px(12)))
+            return 'sum';
+        const doubled = new CSSMathSum(scaled, scaled).toSum('pt', 'em').values;
+        return doubled[0].equals(CSS.pt(18)) && doubled[1].equals(CSS.em(2)) ? 'ok' : 'alias';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_numeric_conversions_reject_unresolved_units_and_empty_lists() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        for (const C of [CSSMathMin, CSSMathMax, CSSMathSum, CSSMathProduct]) {
+            try { new C(); return 'empty ' + C.name; }
+            catch (e) { if (!(e instanceof DOMException) || e.name !== 'SyntaxError') return C.name; }
+        }
+        for (const unit of ['constructor', '__proto__']) {
+            try { CSS.px(1).to(unit); return unit; }
+            catch (e) { if (!(e instanceof DOMException) || e.name !== 'SyntaxError') return unit; }
+        }
+        const lengths = new CSSMathSum(CSS.em(1), CSS.px(2));
+        for (const v of [
+            new CSSMathMin(CSS.px(4), CSS.em(1)),
+            new CSSMathClamp(CSS.px(1), CSS.percent(10), CSS.px(4)),
+            new CSSMathProduct(CSS.px(1), CSS.px(3)),
+            new CSSMathProduct(CSS.em(1), new CSSMathInvert(CSS.px(1))),
+            new CSSMathInvert(lengths), new CSSMathInvert(CSS.px(1))
+        ]) {
+            for (const f of [() => v.toSum(), () => v.to('px'), () => v.to('number')]) {
+                try { f(); return 'accepted ' + v; } catch (e) { if (!(e instanceof TypeError)) return e.name; }
+            }
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
 fn typed_arithmetic_reduces_like_terms_of_the_receiver() {
     let (e, mut page) = load("<!doctype html>");
     let got = eval(&e, &mut page, r#"(() => {

@@ -12,7 +12,7 @@
 // installed eagerly and call into __hooks.
 (function (bindings, exports) {
   'use strict';
-  const { g, N, defineProperty, Symbol, Set, WeakMap } = bindings;
+  const { g, N, defineProperty, Symbol, Map, Set, WeakMap } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
@@ -23,7 +23,7 @@
   // ------------------------------------------------------------ units
 
   const BASE = ['length', 'angle', 'time', 'frequency', 'resolution', 'flex', 'percent'];
-  const UNITS = {};
+  const UNITS = Object.create(null);
   const addUnits = (type, list) => { for (const u of list) UNITS[u] = type; };
   addUnits('length', ['em', 'rem', 'ex', 'rex', 'cap', 'rcap', 'ch', 'rch', 'ic', 'ric', 'lh', 'rlh',
     'vw', 'svw', 'lvw', 'dvw', 'vh', 'svh', 'lvh', 'dvh', 'vi', 'svi', 'lvi', 'dvi', 'vb', 'svb', 'lvb', 'dvb',
@@ -207,57 +207,108 @@
     return value * a[1] / b[1];
   }
 
-  // The value as a list of {value, unit} terms (a "sum value"), or null.
-  function sumValue(v) {
-    if (v instanceof CSSUnitValue) {
-      const c = CANONICAL[v.unit];
-      return [{ value: c ? v.value * c[1] : v.value, unit: c ? c[0] : v.unit, units: { [c ? c[0] : v.unit]: v.unit === 'number' ? 0 : 1 } }];
+  // Conversion works on sums of terms. Track powers of canonical *units*,
+  // not base types: em and px need context to convert, even though both
+  // are lengths. Products and inverses may cancel units several levels up.
+  function term(value, powers) {
+    const key = Object.keys(powers).sort().map((u) => u + ':' + powers[u]).join(',');
+    return { value, powers, key };
+  }
+  function multiply(a, b, invert) {
+    const powers = { ...a.powers };
+    for (const [unit, exponent] of Object.entries(b.powers)) {
+      const n = (powers[unit] || 0) + (invert ? -exponent : exponent);
+      if (n) powers[unit] = n;
+      else delete powers[unit];
     }
-    if (v instanceof CSSMathSum) {
-      const out = [];
-      for (const item of v.values) {
-        const s = sumValue(item);
-        if (!s) return null;
-        for (const e of s) {
-          const same = out.find((o) => o.unit === e.unit);
-          if (same) same.value += e.value; else out.push({ ...e });
-        }
+    return term(invert ? a.value / b.value : a.value * b.value, powers);
+  }
+  // Keep even zero coefficients. Neither union nor multiplication by
+  // a non-empty sum can decrease the number of distinct powers. Beyond
+  // the available units no result can be expressed by to() or toSum().
+  const maxTerms = Object.keys(UNITS).length;
+  function collect(out, item) {
+    const old = out.get(item.key);
+    if (old) old.value += item.value;
+    else out.set(item.key, { ...item });
+    return out.size <= maxTerms;
+  }
+  function sumValue(root) {
+    // Subtrees can be shared. Only memoize during this conversion: a
+    // CSSUnitValue in the tree can change before the next call.
+    const memo = new WeakMap();
+    function visit(v) {
+      if (v instanceof CSSUnitValue) {
+        const c = CANONICAL[v.unit];
+        const unit = c ? c[0] : v.unit;
+        return [term(c ? v.value * c[1] : v.value, unit === 'number' ? {} : { [unit]: 1 })];
       }
-      return out;
+      if (memo.has(v)) return memo.get(v);
+      memo.set(v, null);
+      const result = reduce(v);
+      memo.set(v, result);
+      return result;
     }
-    if (v instanceof CSSMathNegate) {
-      const s = sumValue(v.value);
-      return s && s.map((e) => ({ ...e, value: -e.value }));
+    function compare(a, b, select) {
+      if (!a || !b || a.length !== 1 || b.length !== 1 || a[0].key !== b[0].key) return null;
+      return [{ ...a[0], value: select(a[0].value, b[0].value) }];
     }
-    if (v instanceof CSSMathProduct) {
-      let acc = [{ value: 1, unit: 'number' }];
-      for (const item of v.values) {
-        const s = sumValue(item);
-        if (!s) return null;
-        const next = [];
-        for (const a of acc) {
-          for (const b of s) {
-            const units = [a.unit, b.unit].filter((u) => u !== 'number');
-            if (units.length > 1) return null;
-            next.push({ value: a.value * b.value, unit: units[0] || 'number' });
+    function reduce(v) {
+      if (v instanceof CSSMathSum) {
+        const out = new Map();
+        for (const item of v.values) {
+          const s = visit(item);
+          if (!s) return null;
+          for (const e of s) if (!collect(out, e)) return null;
+        }
+        return [...out.values()];
+      }
+      if (v instanceof CSSMathNegate) {
+        const s = visit(v.value);
+        return s && s.map((e) => ({ ...e, value: -e.value }));
+      }
+      if (v instanceof CSSMathProduct) {
+        let acc = [term(1, {})];
+        for (const item of v.values) {
+          const s = visit(item);
+          if (!s) return null;
+          const out = new Map();
+          for (const a of acc) {
+            for (const b of s) if (!collect(out, multiply(a, b, false))) return null;
           }
+          acc = [...out.values()];
         }
-        acc = next;
+        return acc;
       }
-      return acc;
+      if (v instanceof CSSMathInvert) {
+        const s = visit(v.value);
+        return s && s.length === 1 ? [multiply(term(1, {}), s[0], true)] : null;
+      }
+      if (v instanceof CSSMathClamp) {
+        const capped = compare(visit(v.value), visit(v.upper), Math.min);
+        return compare(visit(v.lower), capped, Math.max);
+      }
+      if (v instanceof CSSMathMin || v instanceof CSSMathMax) {
+        const select = v instanceof CSSMathMin ? Math.min : Math.max;
+        let result;
+        for (const item of v.values) {
+          const s = visit(item);
+          result = result ? compare(result, s, select) : s;
+          if (!result || result.length !== 1) return null;
+        }
+        return result;
+      }
+      return null;
     }
-    if (v instanceof CSSMathInvert) {
-      const s = sumValue(v.value);
-      if (!s || s.length !== 1 || s[0].unit !== 'number') return null;
-      return [{ value: 1 / s[0].value, unit: 'number' }];
+    const sums = visit(root);
+    if (!sums) return null;
+    const out = [];
+    for (const e of sums) {
+      const units = Object.keys(e.powers);
+      if (units.length > 1 || (units.length === 1 && e.powers[units[0]] !== 1)) return null;
+      out.push({ value: e.value, unit: units[0] || 'number' });
     }
-    if (v instanceof CSSMathMin || v instanceof CSSMathMax) {
-      const sums = v.values.map(sumValue);
-      if (sums.some((s) => !s || s.length !== 1) || sums.some((s) => s[0].unit !== sums[0][0].unit)) return null;
-      const vals = sums.map((s) => s[0].value);
-      return [{ value: v instanceof CSSMathMin ? Math.min(...vals) : Math.max(...vals), unit: sums[0][0].unit }];
-    }
-    return null;
+    return out;
   }
 
   function negate(v) {
@@ -364,7 +415,7 @@
   tag(CSSNumericArray, 'CSSNumericArray');
 
   function variadic(C, operator, args, combine) {
-    if (!args.length) throw new SyntaxError(`${operator} needs at least one argument`);
+    if (!args.length) throw syntaxError(`${operator} needs at least one argument`);
     const values = args.map(rectify);
     let type = values[0][S].type;
     for (const v of values.slice(1)) {
