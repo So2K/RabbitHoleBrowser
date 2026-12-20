@@ -92,7 +92,9 @@ impl TextFlow {
             _ => Space::Collapse,
         };
         self.height = style.line_height_number.map(|v| Length::Percent(v * 100.0))
-            .or_else(|| style.line_height.map(Length::Px));
+            .or_else(|| style.line_height.map(|h| Length::Px(
+                if style.effective_zoom > 0.0 { h / style.effective_zoom } else { h }
+            )));
     }
 
     /// Runs rendered sideways retain horizontal shaping. Upright
