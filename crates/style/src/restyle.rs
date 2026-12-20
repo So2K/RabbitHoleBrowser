@@ -1342,6 +1342,9 @@ impl StyleEngine {
                 let mut next = at + 1;
                 while matches!(value.get(next), Some(Token::Whitespace)) { next += 1; }
                 if let Some(Token::Ident(name)) = value.get(next) {
+                    // Attribute data keeps its provenance only through the
+                    // cascade: leave such a reference for it to resolve.
+                    if base.from_attr(name) { return None; }
                     if let Some(v) = lookup(name) { vars.insert(name, v); }
                 }
             }

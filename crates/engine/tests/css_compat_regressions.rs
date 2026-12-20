@@ -2263,6 +2263,25 @@ fn css_registered_animation_keeps_attribute_data_text_only_while_a_registered_va
 
 
 #[test]
+fn css_registered_animation_script_keyframe_var_keeps_attribute_provenance() {
+    let (e, mut page) = load(r##"<style>
+        @property --label {syntax:"<string>";inherits:false;initial-value:"initial"}
+        div{--a:attr(data-a type(*));background-image:image-set(var(--label) 1x)}
+        </style><div data-a='"#a"'></div>"##);
+    let out = eval(&e, &mut page, r##"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const a=d.animate({'--label':['var(--a)','var(--a)']},{duration:100000});
+        a.pause();a.currentTime=50000;
+        const during=[c.getPropertyValue('--label').trim(),c.backgroundImage==='none'].join('/');
+        a.cancel();
+        return ['v',during,c.getPropertyValue('--label').trim(),'end'].join('|');
+    })()"##);
+    // A keyframe that reads attribute data through var() stays text only.
+    assert_eq!(out, r##"v|"#a"/true|"initial"|end"##);
+}
+
+
+#[test]
 fn css_registered_animation_samples_numbers_from_keyframes_and_restores_the_underlying_value() {
     let (e, mut page) = load("<div style='--Steps:6;--steps:2'></div>");
     let out = eval(&e, &mut page, r#"(() => {
