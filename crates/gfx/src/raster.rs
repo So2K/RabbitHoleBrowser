@@ -614,62 +614,127 @@ pub fn span(p: f32, a: f32, b: f32) -> f32 {
 /// Separable box blur of an 8-bit mask, applied `passes` times (3 passes ≈
 /// gaussian). `radius` is the half-width of the box in pixels.
 pub fn box_blur(data: &mut [u8], width: usize, height: usize, radius: usize, passes: usize) {
-    if radius == 0 || width == 0 || height == 0 {
+    if radius == 0 || width == 0 || height == 0 || passes == 0 {
+        return;
+    }
+    let win = (radius as u64).saturating_mul(2).saturating_add(1);
+    // With transparent edges, even a solid white row (or column) of
+    // this length cannot contribute one unit to the first pass.
+    if win > (width.min(height) as u64).saturating_mul(255) {
+        data[..width * height].fill(0);
         return;
     }
     let mut tmp = vec![0u8; width * height];
-    for _ in 0..passes {
-        blur_horizontal(data, &mut tmp, width, height, radius);
-        blur_vertical(&tmp, data, width, height, radius);
-    }
-}
-
-fn blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    let win = 2 * radius + 1;
-    for y in 0..height {
-        let row = &src[y * width..(y + 1) * width];
-        let out = &mut dst[y * width..(y + 1) * width];
-        let mut sum: u32 = 0;
-        for x in 0..radius.min(width) {
-            sum += row[x] as u32;
+    let mut sums = vec![0u64; width];
+    if win <= 4095 {
+        // For sum <= 255*win the rounded-up reciprocal adds strictly
+        // less than 1/win to the quotient (255*win² < 2³²). Its integer
+        // part therefore matches floor(sum/win), including exact multiples.
+        let inv = (1u64 << 32).div_ceil(win);
+        let avg = |s: u64| ((s * inv) >> 32) as u8;
+        for _ in 0..passes {
+            blur_horizontal(data, &mut tmp, width, radius, avg);
+            blur_vertical(&tmp, data, &mut sums, height, radius, avg);
         }
-        for x in 0..width {
-            let add = x + radius;
-            if add < width {
-                sum += row[add] as u32;
-            }
-            out[x] = (sum / win as u32) as u8;
-            if x >= radius {
-                sum -= row[x - radius] as u32;
-            }
+    } else {
+        let avg = |s: u64| (s / win) as u8;
+        for _ in 0..passes {
+            blur_horizontal(data, &mut tmp, width, radius, avg);
+            blur_vertical(&tmp, data, &mut sums, height, radius, avg);
         }
     }
 }
 
-fn blur_vertical(src: &[u8], dst: &mut [u8], width: usize, height: usize, radius: usize) {
-    let win = 2 * radius + 1;
-    let mut sums = vec![0u32; width];
+fn blur_horizontal(src: &[u8], dst: &mut [u8], width: usize, radius: usize, avg: impl Fn(u64) -> u8) {
+    // Split off the clipped ends so the rolling window in the middle
+    // does not test its bounds for every pixel.
+    let start = radius.min(width);
+    let end = width - start;
+    let head = start.min(end);
+    let tail = start.max(end);
+    for (row, out) in src.chunks_exact(width).zip(dst.chunks_exact_mut(width)) {
+        let mut sum = row[..start].iter().map(|&v| v as u64).sum::<u64>();
+        for (pixel, &add) in out[..head].iter_mut().zip(&row[start..]) {
+            sum += add as u64;
+            *pixel = avg(sum);
+        }
+        if start < end {
+            for ((pixel, &add), &remove) in out[start..end].iter_mut().zip(&row[2 * start..]).zip(row) {
+                sum += add as u64;
+                *pixel = avg(sum);
+                sum -= remove as u64;
+            }
+        } else {
+            // The window covers the entire row here.
+            out[end..start].fill(avg(sum));
+        }
+        for (pixel, &remove) in out[tail..].iter_mut().zip(&row[tail - start..]) {
+            *pixel = avg(sum);
+            sum -= remove as u64;
+        }
+    }
+}
+
+fn blur_vertical(src: &[u8], dst: &mut [u8], sums: &mut [u64], height: usize, radius: usize, avg: impl Fn(u64) -> u8) {
+    let width = sums.len();
+    let row = |y: usize| &src[y * width..(y + 1) * width];
+    sums.fill(0);
     for y in 0..radius.min(height) {
-        for x in 0..width {
-            sums[x] += src[y * width + x] as u32;
+        for (sum, &v) in sums.iter_mut().zip(row(y)) {
+            *sum += v as u64;
         }
     }
-    for y in 0..height {
-        let add = y + radius;
-        if add < height {
-            for x in 0..width {
-                sums[x] += src[add * width + x] as u32;
+    for (y, out) in dst.chunks_exact_mut(width).take(height).enumerate() {
+        if y < height.saturating_sub(radius) {
+            for (sum, &v) in sums.iter_mut().zip(row(y + radius)) {
+                *sum += v as u64;
             }
         }
-        for x in 0..width {
-            dst[y * width + x] = (sums[x] / win as u32) as u8;
+        for (pixel, &sum) in out.iter_mut().zip(sums.iter()) {
+            *pixel = avg(sum);
         }
         if y >= radius {
-            for x in 0..width {
-                sums[x] -= src[(y - radius) * width + x] as u32;
+            for (sum, &v) in sums.iter_mut().zip(row(y - radius)) {
+                *sum -= v as u64;
             }
         }
     }
+}
+
+#[test]
+fn box_blur_preserves_floor_and_transparent_edges() {
+    fn reference(p: &[u8], w: usize, h: usize, r: usize, step: usize) -> Vec<u8> {
+        (0..w*h).map(|i| {
+            let at = if step == 1 { i % w } else { i / w };
+            let n = if step == 1 { w } else { h };
+            let end = (at + r + 1).min(n);
+            let sum: u64 = (at.saturating_sub(r)..end).map(|k| p[i - at * step + k * step] as u64).sum();
+            (sum / (2 * r + 1) as u64) as u8
+        }).collect()
+    }
+    for (w, h) in [(1, 1), (2, 9), (8, 2), (7, 11), (12, 12), (47, 31)] {
+        for r in [0, 1, 2, 3, 5, 6, 8, 13, 30, 2047, 2048] {
+            let mut got: Vec<u8> = (0..w*h).map(|i| ((i * 73 + i / 3) & 255) as u8).collect();
+            let mut want = got.clone();
+            for _ in 0..3 {
+                want = reference(&reference(&want, w, h, r, 1), w, h, r, w);
+            }
+            box_blur(&mut got, w, h, r, 3);
+            assert_eq!(got, want, "{w}×{h} r={r}");
+        }
+    }
+    // Cross the reciprocal cutoff with a nonzero result and no
+    // unblurred interior. Each pass still rounds down independently.
+    for r in [2047, 2048] {
+        let mut pixels = vec![255; 400 * 350];
+        let win = 2 * r + 1;
+        let expected = ((255 * 400 / win) * 350 / win) as u8;
+        box_blur(&mut pixels, 400, 350, r, 1);
+        assert!(pixels.iter().all(|&v| v == expected));
+    }
+    let mut extreme = [255; 8];
+    box_blur(&mut extreme, 4, 2, usize::MAX, 1);
+    assert_eq!(extreme, [0; 8]);
 }
 
 /// Box radius for 3-pass blur approximating a gaussian with `sigma`.
