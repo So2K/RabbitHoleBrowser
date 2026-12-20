@@ -110,6 +110,26 @@ fn text_of(b: &LayoutBox) -> String {
 }
 
 #[test]
+fn nested_scrollers_index_only_their_nonempty_paint_phases() {
+    let fx = Fixture::new("<main id=outer><div id=inner><p>scroll</p></div></main>",
+        "body{margin:0}main,div{height:40px;overflow:hidden}main{width:80px}div{width:160px}p{width:320px;margin:0}");
+    let tree = fx.layout();
+    let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+    let spans = &list.scrollers;
+    for s in spans {
+        assert!(s.item + 1 < s.end);
+        assert!(matches!(list.items[s.item], DisplayItem::PushClip(r) if r == s.clip));
+        assert!(matches!(list.items[s.end], DisplayItem::PopClip));
+    }
+    let text = list.items.iter().position(|it| matches!(it, DisplayItem::Text { text, .. } if text == "scroll")).unwrap();
+    let covering: Vec<_> = spans.iter().filter(|s| s.item < text && text < s.end).collect();
+    assert_eq!(covering.len(), 2);
+    let (outer, inner) = (covering[0], covering[1]);
+    assert!(outer.item < inner.item && inner.end < outer.end);
+    assert_eq!((outer.clip.w, inner.clip.w), (80., 160.));
+}
+
+#[test]
 fn negative_leading_keeps_the_baseline_above_the_next_row() {
     // DejaVu Sans Mono at 15px has rounded ascent/descent 14 and 4.
     // 15px line height leaves -3px leading, with -2px above the baseline.
