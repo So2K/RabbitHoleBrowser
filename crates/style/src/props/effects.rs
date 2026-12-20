@@ -232,7 +232,7 @@ fn num_or_pct(c: &[Token]) -> Option<f32> {
     }.map(|v| v.clamp(f32::MIN, f32::MAX))
 }
 
-fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Option<Vec<TransformOp>> {
+pub fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Option<Vec<TransformOp>> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Some(Vec::new());
     }

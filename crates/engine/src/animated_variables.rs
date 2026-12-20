@@ -1,0 +1,274 @@
+//! Typed custom properties share the timing, composition and cancellation
+//! paths of other longhands. CSS Properties and Values 1 §2.5 matches
+//! repeated values item by item, without repeating a shorter list.
+use super::{add_lp, interpolate_colors, lerp_lp, Color, ComputedStyle, Length, Page, Prop, TransformOp, Val};
+use rabbithole_css::{Declaration, Token, Tokenizer};
+use rabbithole_style::{registered::{self, Registration}, values::{self, ColorValue, LengthContext}};
+use std::{hash::{Hash, Hasher}, rc::Rc};
+
+#[derive(Debug)]
+pub(super) struct Property {
+    pub(super) name: Rc<str>,
+    registration: Registration,
+}
+
+// A changed registration does not change the identity of the property.
+impl PartialEq for Property {
+    fn eq(&self, other: &Self) -> bool { self.name == other.name }
+}
+impl Eq for Property {}
+impl Hash for Property {
+    fn hash<H: Hasher>(&self, state: &mut H) { self.name.hash(state); }
+}
+
+pub(super) fn key(name: &str, registration: &Registration) -> Prop {
+    Prop::Custom(Rc::new(Property { name: name.into(), registration: registration.clone() }))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Unit {
+    Number,
+    Integer,
+    Percentage,
+    Deg,
+    Seconds,
+    Dppx,
+    Px,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Item {
+    Scalar(f64, Unit),
+    Position(Length),
+    Color(Color),
+}
+
+/// A single transform function must still be a single function after
+/// composition. A space-separated list uses transform's list addition. A
+/// comma-separated list first pairs its items without padding that list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Form { Function, List, Comma }
+
+#[derive(Debug, PartialEq)]
+pub(super) struct TransformSequence {
+    ops: Vec<TransformOp>,
+    names: Vec<String>,
+}
+
+impl TransformSequence {
+    fn parse(tokens: &[Token], ctx: &LengthContext) -> Option<Self> {
+        let parts = values::components(tokens);
+        let ops = rabbithole_style::props::effects::parse_transform(&parts, ctx, false)?;
+        let names = parts.iter().map(|p| match p.first()? {
+            Token::Function(n) => Some(n.to_ascii_lowercase()),
+            _ => None,
+        }).collect::<Option<_>>()?;
+        Some(Self { ops, names })
+    }
+
+    fn compose(&self, other: &Self, form: Form, t: Option<f32>, accumulate: bool) -> Option<Self> {
+        if t.is_none() && form == Form::List && !accumulate {
+            let ops = self.ops.iter().chain(&other.ops).cloned().collect();
+            let names = self.names.iter().chain(&other.names).cloned().collect();
+            return Some(Self { ops, names });
+        }
+        let ops = if let Some(t) = t {
+            super::lerp_transforms(&self.ops, &other.ops, t)?
+        } else {
+            let (a, b) = (Val::T(self.ops.clone()), Val::T(other.ops.clone()));
+            let Val::T(ops) = super::accumulate_values(&a, &b) else { return None };
+            if form != Form::List && ops.len() != 1 { return None; }
+            ops
+        };
+        // Keep authored axes when both functions agree or one side was
+        // padded by its identity. A matrix result has no axis hint.
+        let names = (0..ops.len()).map(|i| match (self.names.get(i), other.names.get(i)) {
+            (Some(a), Some(b)) if a == b => a.clone(),
+            (Some(a), None) | (None, Some(a)) => a.clone(),
+            _ => String::new(),
+        }).collect();
+        Some(Self { ops, names })
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) enum Value {
+    Transforms(Form, Vec<TransformSequence>),
+    List(Option<char>, Vec<Item>),
+    Discrete(Rc<[Token]>),
+}
+
+fn item(name: &str, value: &[Token], ctx: &LengthContext, current: Color) -> Option<Item> {
+    let dimension = |unit| match value {
+        [Token::Dimension(n, _)] => Some(Item::Scalar(f64::from(*n), unit)),
+        _ => None,
+    };
+    match (name, value) {
+        ("number", [Token::Number(n, _)]) => Some(Item::Scalar(*n, Unit::Number)),
+        ("integer", [Token::Number(n, _)]) => Some(Item::Scalar(*n, Unit::Integer)),
+        ("angle", _) => dimension(Unit::Deg),
+        ("time", _) => dimension(Unit::Seconds),
+        ("resolution", _) => dimension(Unit::Dppx),
+        ("length", _) => dimension(Unit::Px),
+        ("length-percentage", _) => match values::parse_length(value)?.resolve(ctx) {
+            l @ (Length::Px(_) | Length::Percent(_) | Length::Calc(_, _)) => Some(Item::Position(l)),
+            _ => None,
+        },
+        ("percentage", [Token::Percentage(n)]) => Some(Item::Scalar(f64::from(*n), Unit::Percentage)),
+        ("color", _) => Some(Item::Color(match values::parse_color(value)? {
+            ColorValue::Color(c) => c,
+            ColorValue::CurrentColor => current,
+        })),
+        _ => None,
+    }
+}
+
+fn typed(reg: &Registration, tokens: &[Token], ctx: &LengthContext, current: Color) -> Val {
+    let list = registered::animation_items(&reg.syntax, tokens).and_then(|(name, separator, parts)| {
+        if name == "transform-list" || name == "transform-function" {
+            let form = match separator {
+                Some('#') => Form::Comma,
+                None if name == "transform-function" => Form::Function,
+                _ => Form::List,
+            };
+            let groups = if form == Form::Comma {
+                parts.into_iter().map(|t| TransformSequence::parse(t, ctx)).collect::<Option<_>>()?
+            } else {
+                vec![TransformSequence::parse(tokens, ctx)?]
+            };
+            return Some(Value::Transforms(form, groups));
+        }
+        let items = parts.into_iter().map(|t| item(name, t, ctx, current)).collect::<Option<Vec<_>>>()?;
+        Some(Value::List(separator, items))
+    });
+    Val::Custom(Rc::new(list.unwrap_or_else(|| Value::Discrete(Rc::from(tokens)))))
+}
+
+pub(super) fn get(style: &ComputedStyle, key: &Property) -> Val {
+    let reg = &key.registration;
+    let tokens = style.registered_value(&key.name).or(reg.initial.as_deref()).unwrap_or_default();
+    typed(reg, tokens, &registered::context(style, style.unzoomed_font_size(), (0.0, 0.0)), style.color)
+}
+
+fn emit(out: &mut Vec<Token>, item: Item) {
+    match item {
+        Item::Scalar(n, u) => out.push(match u {
+            Unit::Number => Token::computed_number(n),
+            Unit::Integer => Token::computed_number((n + 0.5).floor()),
+            Unit::Percentage => Token::Percentage(n as f32),
+            Unit::Deg => Token::Dimension(n as f32, "deg".into()),
+            Unit::Seconds => Token::Dimension(n as f32, "s".into()),
+            Unit::Dppx => Token::Dimension(n as f32, "dppx".into()),
+            Unit::Px => Token::Dimension(n as f32, "px".into()),
+        }),
+        Item::Position(Length::Px(v)) => out.push(Token::Dimension(v, "px".into())),
+        Item::Position(Length::Percent(p)) => out.push(Token::Percentage(p)),
+        Item::Position(Length::Calc(v, p)) => {
+            let sign = if v < 0.0 { "-" } else { "+" };
+            out.extend(Tokenizer::tokenize(&format!("calc({p}% {sign} {}px)", v.abs())));
+        }
+        Item::Position(_) => {}
+        Item::Color(c) => {
+            let css = if c.a == 255 {
+                format!("rgb({}, {}, {})", c.r, c.g, c.b)
+            } else {
+                let alpha = (f32::from(c.a) / 255.0 * 1000.0).round() / 1000.0;
+                format!("rgba({}, {}, {}, {alpha})", c.r, c.g, c.b)
+            };
+            out.extend(Tokenizer::tokenize(&css));
+        }
+    }
+}
+
+fn tokens(value: &Value) -> Rc<[Token]> {
+    match value {
+        Value::Discrete(tokens) => tokens.clone(),
+        Value::Transforms(_, groups) => {
+            let css = groups.iter().map(|g| rabbithole_script::transform_functions(&g.ops, &g.names, 1.0))
+                .collect::<Vec<_>>().join(", ");
+            Tokenizer::tokenize(&css).into()
+        }
+        Value::List(separator, items) => {
+            let mut out = Vec::new();
+            for (i, &item) in items.iter().enumerate() {
+                if i != 0 {
+                    if *separator == Some('#') { out.push(Token::Comma); }
+                    out.push(Token::Whitespace);
+                }
+                emit(&mut out, item);
+            }
+            Rc::from(out)
+        }
+    }
+}
+
+pub(super) fn set(style: &mut ComputedStyle, key: &Property, value: &Value) {
+    style.set_registered_value(key.name.clone(), tokens(value));
+}
+
+pub(super) fn serialize(value: &Value) -> String {
+    rabbithole_script::tokens_text(&tokens(value))
+}
+
+pub(super) fn underlying_css(style: &ComputedStyle, key: &Property) -> String {
+    let tokens = style.registered_value(&key.name).or(key.registration.initial.as_deref()).unwrap_or_default();
+    rabbithole_script::tokens_text(tokens)
+}
+
+fn combine(a: &Value, b: &Value, t: Option<f32>, accumulate: bool) -> Option<Val> {
+    if let (Value::Transforms(form, a), Value::Transforms(other, b)) = (a, b) {
+        if form != other || a.len() != b.len() { return None; }
+        let groups = a.iter().zip(b).map(|(x, y)| x.compose(y, *form, t, accumulate)).collect::<Option<_>>()?;
+        return Some(Val::Custom(Rc::new(Value::Transforms(*form, groups))));
+    }
+    let (Value::List(sep, x), Value::List(other, y)) = (a, b) else { return None };
+    if sep != other || x.len() != y.len() { return None; }
+    let mut out = Vec::with_capacity(x.len());
+    for (&a, &b) in x.iter().zip(y) {
+        out.push(match (a, b) {
+            (Item::Scalar(a, u), Item::Scalar(b, v)) if u == v =>
+                Item::Scalar(t.map_or(a + b, |t| a + (b - a) * f64::from(t)), u),
+            (Item::Position(a), Item::Position(b)) => Item::Position(match t {
+                Some(t) => lerp_lp(&a, &b, t)?,
+                None => add_lp(a, b)?,
+            }),
+            (Item::Color(a), Item::Color(b)) => {
+                let value = match t {
+                    Some(t) => interpolate_colors(&Val::C(a), &Val::C(b), t),
+                    None => super::resolve_sum(super::add_values(&Val::C(a), &Val::C(b))),
+                };
+                match value {
+                    Val::C(c) => Item::Color(c),
+                    Val::Cw(c) => Item::Color(c.to_gfx()),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        });
+    }
+    Some(Val::Custom(Rc::new(Value::List(*sep, out))))
+}
+
+pub(super) fn interpolate(a: &Value, b: &Value, t: f32) -> Option<Val> {
+    combine(a, b, Some(t), false)
+}
+
+pub(super) fn add(a: &Value, b: &Value, accumulate: bool) -> Option<Val> {
+    combine(a, b, None, accumulate)
+}
+
+pub(super) fn append_frames(
+    page: &Page, style: &ComputedStyle, decls: &[Declaration],
+    root_fs: f32, viewport: (f32, f32), out: &mut Vec<(Prop, Val)>,
+) {
+    let Some(engine) = page.incr.style_engine() else { return };
+    for d in decls.iter().rev().filter(|d| d.name.starts_with("--") && !d.important) {
+        let Some(reg) = engine.registrations().get(&d.name) else { continue };
+        if out.iter().any(|(p, _)| p.name() == d.name) { continue; }
+        let ctx = registered::context(style, root_fs, viewport);
+        let computed = registered::compute(&reg.syntax, &d.value, &ctx);
+        if let Some(tokens) = computed.as_deref().or(reg.initial.as_deref()) {
+            out.push((key(&d.name, reg), typed(reg, tokens, &ctx, style.color)));
+        }
+    }
+}

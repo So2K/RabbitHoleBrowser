@@ -230,6 +230,10 @@ impl IncrementalState {
         self.style.as_ref()
     }
 
+    pub(crate) fn style_engine_mut(&mut self) -> Option<&mut StyleEngine> {
+        self.style.as_mut()
+    }
+
     pub(crate) fn fonts_changed(&self, fonts: &rabbithole_gfx::FontContext) -> bool {
         self.fonts_seen != Some(fonts.selection_generation())
     }

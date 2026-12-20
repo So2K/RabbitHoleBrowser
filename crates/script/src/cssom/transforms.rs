@@ -432,10 +432,15 @@ fn common_functions(effect: &crate::webanim::WebAnimEffect) -> Option<Vec<String
 /// Each matrix has unitless px translations, so undo zoom on each
 /// function separately. getComputedStyle resolves a single matrix instead.
 pub(crate) fn computed(s: &rabbithole_style::ComputedStyle, effect: Option<&crate::webanim::WebAnimEffect>) -> String {
-    use rabbithole_style::{Length, TransformOp::*};
-    use super::{effects::degrees, mnum, position_css, unzoom_css};
     if s.transform.is_empty() { return "none".into(); }
     let names = effect.and_then(common_functions).unwrap_or_default();
+    transform_functions(&s.transform, &names, s.effective_zoom)
+}
+
+/// Serialize a computed list without resolving percentages against a box.
+pub fn transform_functions(ops: &[rabbithole_style::TransformOp], names: &[String], zoom: f32) -> String {
+    use rabbithole_style::{Length, TransformOp::*};
+    use super::{effects::degrees, mnum, position_css, unzoom_css};
     let number_list = |m: &[f32]| m.iter().map(|x| mnum(*x)).collect::<Vec<_>>().join(", ");
     let length = |l: &Length| match l {
         Length::Calc(v, p) if *p == 0.0 => format!("{}px", mnum(*v)),
@@ -443,7 +448,7 @@ pub(crate) fn computed(s: &rabbithole_style::ComputedStyle, effect: Option<&crat
         Length::Px(v) => format!("{}px", mnum(*v)),
         _ => position_css(l),
     };
-    s.transform.iter().enumerate().map(|(i, op)| {
+    ops.iter().enumerate().map(|(i, op)| {
         let hint = names.get(i).map_or("", String::as_str);
         let text = match op {
             Translate(x, y) => {
@@ -483,6 +488,6 @@ pub(crate) fn computed(s: &rabbithole_style::ComputedStyle, effect: Option<&crat
             Matrix(m) => format!("matrix({})", number_list(m)),
             Matrix3d(m) => format!("matrix3d({})", number_list(&**m)),
         };
-        unzoom_css(&text, s.effective_zoom)
+        unzoom_css(&text, zoom)
     }).collect::<Vec<_>>().join(" ")
 }

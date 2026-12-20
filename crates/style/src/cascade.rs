@@ -839,6 +839,9 @@ pub(crate) struct ElementOut {
 /// text (many elements share the same few strings).
 #[derive(Default)]
 pub(crate) struct DeclCache {
+    /// Consumed by the first element in a sampled subtree. Kept out of
+    /// the cache of parsed author declarations.
+    pub(crate) samples: Vec<Declaration>,
     map: HashMap<String, Rc<Vec<Declaration>>>,
     empty: Option<Rc<Vec<Declaration>>>,
 }
@@ -1154,11 +1157,14 @@ pub(crate) fn compute_element<'a>(
         None => decls.none(),
     };
     // Style attribute: beats every selector.
-    let style_attr = match doc.attr(node, "style") {
+    let mut style_attr = match doc.attr(node, "style") {
         Some(_) if !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&node) => decls.none(),
         Some(v) => decls.parse(v),
         None => decls.none(),
     };
+    if !decls.samples.is_empty() {
+        Rc::make_mut(&mut style_attr).append(&mut decls.samples);
+    }
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
     let function_budget = std::cell::Cell::new(65_536);
@@ -1396,8 +1402,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
 /// against its own units.
 fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle, root_font_size: f32, env: &MediaEnv) -> Rc<Vars> {
     let registry = crate::registered::active();
-    let (ch, ex, ic) = crate::values::font_units(style);
-    let ctx = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: env.width, viewport_h: env.height, ch, ex, ic, lh: style.line_height_px() };
+    let ctx = crate::registered::context(style, root_font_size, (env.width, env.height));
     crate::values::set_calc_context(ctx);
     let previous_color = crate::values::current_color();
     crate::values::set_current_color(Some(style.color));
@@ -1623,12 +1628,26 @@ fn cascade_matched(
     let mut replacements = Vec::new();
     let vars = font_cycles::resolve(doc, node, is_root, &mut local, &mut pending, vars, parent_vars, &mut replacements);
 
-    let style = Rc::new(apply_declarations(doc, node, &local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
+    let mut style = Rc::new(apply_declarations(doc, node, &local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
     let vars = if pending.is_empty() {
         vars
     } else {
         compute_registered(vars, &pending, &style, if is_root { style.unzoomed_font_size() } else { root_font_size }, env)
     };
+
+    // A changed registered value matters for transitions even if no
+    // longhand currently reads it. Avoid per-element copies of the registry.
+    let registry = crate::registered::active();
+    if !registry.is_empty() {
+        for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+            let name = m.decl.name.as_str();
+            if registry.contains_key(name) && style.registered_value(name).is_none() {
+                if let Some(value) = vars.get(name) {
+                    Rc::make_mut(&mut style).set_registered_value(Rc::from(name), Rc::from(value));
+                }
+            }
+        }
+    }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
     let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
@@ -2308,7 +2327,7 @@ fn apply_declarations(
     }
     // Properties declared `!important` win over animations (CSS Cascade 4
     // §6.1): remembered for the animation overlay of animated elements.
-    if !style.animations.is_empty() && local.iter().any(|m| m.rank >= Rank::PartImportant) {
+    if local.iter().any(|m| m.rank >= Rank::PartImportant && (!style.animations.is_empty() || m.decl.name.starts_with("--"))) {
         let names: Vec<String> = local.iter().filter(|m| m.rank >= Rank::PartImportant).map(|m| m.decl.name.clone()).collect();
         style.important = Some(Rc::new(names));
     }

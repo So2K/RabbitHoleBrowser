@@ -691,6 +691,11 @@ impl EngineEnv<'_> {
         pseudo: Option<rabbithole_css::PseudoElement>,
         name: &str,
     ) -> Option<Vec<rabbithole_css::Token>> {
+        if pseudo.is_none() {
+            if let Some(tokens) = page.styles.get(node).and_then(|s| s.registered_value(name)) {
+                return Some(tokens.to_vec());
+            }
+        }
         let style = page.incr.style_engine()?;
         match pseudo {
             Some(pseudo) => style.pseudo_custom_property(node, pseudo, name),
@@ -1112,6 +1117,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn computed_custom_property(&mut self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         self.engine.flush_computed_style(self.page);
+        if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
+            self.page.script.dom_dirty = true;
+        }
         Self::custom_property(self.page, node, pseudo, name)
     }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {

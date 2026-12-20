@@ -1389,6 +1389,10 @@ impl StyleEngine {
         &self.state
     }
 
+    pub fn registrations(&self) -> &crate::registered::Registry {
+        &self.index.registrations
+    }
+
     /// Resolve CSS calls in a keyframe using its defining stylesheet's
     /// scope and the element's own computed custom properties.
     pub fn resolve_keyframe_functions<'a>(
@@ -1437,7 +1441,7 @@ impl StyleEngine {
         self.defined_seen = doc.defined_custom.clone();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
-        self.walk(doc, &mut tree, opts, true, &mut Vec::new());
+        self.walk(doc, &mut tree, opts, true, &mut Vec::new(), None);
         tree
     }
 
@@ -1637,7 +1641,7 @@ impl StyleEngine {
         let mut changes = Vec::new();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
-        let recomputed = self.walk(doc, tree, opts, false, &mut changes);
+        let recomputed = self.walk(doc, tree, opts, false, &mut changes, None);
         RestyleOutcome { full: false, changes, recomputed, flat_changed, previous: Vec::new() }
     }
 
@@ -2066,9 +2070,30 @@ impl StyleEngine {
         global
     }
 
+    /// Replay the cascade at an animation target and follow inherited
+    /// changes down its flat subtree. Use the ordinary custom property
+    /// maps, so var(), pseudo-elements and script reads see the same value.
+    /// An empty sample restores the underlying declarations after cancel.
+    pub fn sample_properties(
+        &mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions,
+        node: NodeId, values: Vec<rabbithole_css::Declaration>,
+    ) -> Vec<StyleChange> {
+        if self.need.len() < doc.nodes.len() || tree.get(node).is_none() || doc.element(node).is_none() {
+            return Vec::new();
+        }
+        crate::props::text::set_feature_values(self.feature_values.clone());
+        crate::color_profile::set_names(self.color_profiles.clone());
+        let mut changes = Vec::new();
+        self.walk(doc, tree, opts, false, &mut changes, Some((node, values)));
+        changes
+    }
+
     /// Walk from the root, (re)computing marked elements (all when `all`).
     /// Returns how many elements were recomputed.
-    fn walk(&mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions, all: bool, changes: &mut Vec<StyleChange>) -> usize {
+    fn walk(
+        &mut self, doc: &Document, tree: &mut StyledTree, opts: &StyleOptions, all: bool, changes: &mut Vec<StyleChange>,
+        sample: Option<(NodeId, Vec<rabbithole_css::Declaration>)>,
+    ) -> usize {
         let Some(html) = doc.html_element().or_else(|| doc.svg_root()) else { return 0 };
         enum Step {
             Enter { node: NodeId, parent: Rc<ComputedStyle>, pvars: Rc<Vars>, root_fs: f32, force: bool, pchange: u8 },
@@ -2079,10 +2104,22 @@ impl StyleEngine {
         let mut candidates = Vec::new();
         let mut matched: Vec<Matched> = Vec::new();
         let mut decls = std::mem::take(&mut self.decls);
-        self.reuse_share(opts);
-        let mut share = std::mem::take(&mut self.share);
-        let root_parent = Rc::new(ComputedStyle::initial());
-        let mut stack = vec![Step::Enter { node: html, parent: root_parent, pvars: Vars::empty(), root_fs: 16.0, force: all, pchange: 0 }];
+        let sampling = sample.is_some();
+        let start = if let Some((node, values)) = sample {
+            decls.samples = values;
+            node
+        } else {
+            self.reuse_share(opts);
+            html
+        };
+        // Sharing between siblings is still useful, but retaining a new
+        // cache key for every sampled frame would pin old style trees.
+        let mut share = if sampling { ShareCache::default() } else { std::mem::take(&mut self.share) };
+        let parent = doc.flat_parent(start);
+        let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
+        let root_fs = if start == html { 16.0 } else { tree.root_font_size };
+        let mut stack = vec![Step::Enter { node: start, parent: root_parent, pvars, root_fs, force: all, pchange: 0 }];
         let mut recomputed = 0;
         while let Some(step) = stack.pop() {
             let (node, parent, pvars, root_fs, force, pchange) = match step {
@@ -2095,7 +2132,7 @@ impl StyleEngine {
             if doc.element(node).is_none() {
                 continue;
             }
-            let flags = self.need[node];
+            let flags = if sampling && node == start { N_SELF } else { self.need[node] };
             let mut force = force || flags & N_SUBTREE != 0;
             let old = tree.styles[node].clone();
             let old_hidden = old.as_ref().map(|s| s.display.is_none()).unwrap_or(true);
@@ -2110,7 +2147,7 @@ impl StyleEngine {
                 recomputed += 1;
                 let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
                 crate::registered::activate(&self.index.registrations);
-                let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: Some(&bloom), style_source: Some(&so_far) };
+                let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: (!sampling).then_some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
                 self.inherit_dep[node] = out.inherit_dep;
                 if node == html {
@@ -2249,8 +2286,10 @@ impl StyleEngine {
             }
         }
         self.decls = decls;
-        self.share = share;
-        self.need.iter_mut().for_each(|f| *f = 0);
+        if !sampling {
+            self.share = share;
+            self.need.fill(0);
+        }
         recomputed
     }
 

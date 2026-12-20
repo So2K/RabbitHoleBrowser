@@ -193,9 +193,6 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
 }
 
 fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {
-    if comps.len() == 1 && values::is_ident(comps[0], "none") {
-        return Vec::new();
-    }
     let mut out = Vec::new();
     for item in values::split_commas(comps) {
         let mut t = Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() };
@@ -675,9 +672,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 _ => None,
             };
             if let Some(v) = single_list(comps, name) {
-                if v.len() == 1 && v[0] == "none" {
-                    style.transitions.clear();
-                } else if v.iter().any(|n| n == "none") {
+                // Empty storage means the initial value "all 0s". An explicit
+                // none must survive a later change to transition-duration.
+                if v.len() > 1 && v.iter().any(|n| n == "none") {
                     // (`none` cannot be listed with other properties.)
                 } else {
                     each_transition(style, v, |t, p| t.property = p);

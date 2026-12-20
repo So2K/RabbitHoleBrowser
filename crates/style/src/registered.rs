@@ -10,6 +10,18 @@ use rabbithole_css::{Declaration, Token};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// Registered lengths are substituted as CSS pixels. The longhand that
+/// consumes them applies its own zoom, including across inheritance.
+pub fn context(style: &crate::ComputedStyle, root_fs: f32, viewport: (f32, f32)) -> LengthContext {
+    let (ch, ex, ic) = values::font_units(style);
+    let lh = style.line_height_px();
+    LengthContext {
+        zoom: 1.0, font_size: style.unzoomed_font_size(), root_font_size: root_fs,
+        viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic,
+        lh: if style.effective_zoom > 0.0 { lh / style.effective_zoom } else { lh },
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Registration {
     pub syntax: Syntax,
@@ -244,6 +256,13 @@ fn component_for<'s>(syntax: &'s Syntax, value: &[Token]) -> Option<(&'s str, bo
     })
 }
 
+/// The syntax alternative an animation value matched and its list
+/// separator. Matching is performed on computed tokens.
+pub fn animation_items<'v, 's>(syntax: &'s Syntax, value: &'v [Token]) -> Option<(&'s str, Option<char>, Vec<&'v [Token]>)> {
+    let (name, typed, repeat) = component_for(syntax, value)?;
+    typed.then_some((name, repeat, items(repeat, value)?))
+}
+
 fn color_text(c: rabbithole_gfx::Color) -> String {
     if c.a == 255 {
         format!("rgb({}, {}, {})", c.r, c.g, c.b)
@@ -330,7 +349,15 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
             let n = values::number_f64(c)?;
             vec![Token::computed_number(if name == "integer" { (n + 0.5).floor() } else { n })]
         }
-        "angle" => vec![Token::Dimension(crate::props::angle(c)?.to_degrees(), "deg".into())],
+        "angle" => {
+            // A composed value can be substituted and computed more than
+            // once. Preserve degrees without a round trip through f32 radians.
+            let deg = match c {
+                [Token::Dimension(n, u)] if u.eq_ignore_ascii_case("deg") => *n,
+                _ => crate::props::angle(c)?.to_degrees(),
+            };
+            vec![Token::Dimension(deg, "deg".into())]
+        }
         "time" => vec![Token::Dimension(crate::props::seconds(c)?, "s".into())],
         "resolution" => match c {
             [Token::Dimension(v, u)] => {

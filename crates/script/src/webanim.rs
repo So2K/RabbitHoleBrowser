@@ -390,7 +390,10 @@ fn anim_commit(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let Some(style) = with_env(|env| env.web_animation_style(node, order)) else { return Ok(Value::Null) };
     let mut out = Vec::new();
     for p in props {
-        let v = if p == "transform" {
+        let v = if p.starts_with("--") {
+            let Some(tokens) = style.registered_value(&p) else { continue };
+            crate::cssom::computed_custom_css(&p, tokens)
+        } else if p == "transform" {
             let reg = registry();
             let effects = reg.borrow();
             let effect = effects.effects_of(node).find(|e| e.order == order && e.composite == "replace");

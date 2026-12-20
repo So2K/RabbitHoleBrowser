@@ -11,6 +11,7 @@ pub use agent::Agent;
 mod aria;
 mod compression;
 mod cssom;
+pub use cssom::transforms::transform_functions;
 mod deferred;
 pub const DEFERRED_TOP_LEVEL_QUOTA: usize = deferred::TOP_LEVEL_QUOTA;
 pub const DEFERRED_MINIMAL_QUOTA: usize = deferred::MINIMAL_QUOTA;

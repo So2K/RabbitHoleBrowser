@@ -1708,7 +1708,7 @@
       if (!rendered) throw domError("Failed to execute 'commitStyles' on 'Animation': Target element is not rendered.", 'InvalidStateError');
       // Logical properties commit as their physical counterparts; a
       // shorthand the style system cannot serialize commits as longhands.
-      const props = Array.from(new Set(Array.from(effectProps(e)).filter((p) => !p.startsWith('--')).map((p) => physicalProp(p, target))));
+      const props = Array.from(new Set(Array.from(effectProps(e)).map((p) => physicalProp(p, target))));
       if (!props.length) return;
       syncEffect(this, true);
       const first = N.animCommit(target, st.seq, props);

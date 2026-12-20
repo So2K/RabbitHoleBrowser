@@ -2232,3 +2232,277 @@ fn css_attribute_data_inherited_through_variables_remains_text_only() {
     })()"##);
     assert_eq!(out, r##"true/true/true/false|"#label"|false/false/true/false"##);
 }
+
+
+#[test]
+fn css_registered_animation_samples_numbers_from_keyframes_and_restores_the_underlying_value() {
+    let (e, mut page) = load("<div style='--Steps:6;--steps:2'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        CSS.registerProperty({name:'--Steps',syntax:'<number>',inherits:false,initialValue:'4'});
+        CSS.registerProperty({name:'--steps',syntax:'<integer>',inherits:false,initialValue:'0'});
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const sample=()=>['--Steps','--steps'].map(k=>c.getPropertyValue(k).trim()).join('/');
+        const a=d.animate({'--Steps':['2','9'],'--steps':['-3','0']},{duration:1000,fill:'both'});
+        a.pause();
+        a.currentTime=500; const atHalf=sample();
+        a.currentTime=1000; const atEnd=sample();
+        a.cancel();
+        return [atHalf,atEnd,sample(),d.style.getPropertyValue('--Steps')].join('|');
+    })()"#);
+    assert_eq!(out, "5.5/-1|9/0|6/2|6");
+}
+
+#[test]
+fn css_registered_animation_recomputes_dependent_widths_and_inheritance_across_cancellation() {
+    let (e, mut page) = load(r#"<style>
+        @property --basis {syntax:"<length>";inherits:true;initial-value:2px}
+        @property --local {syntax:"<length>";inherits:false;initial-value:4px}
+        main { --basis:11px; --local:7px; width:var(--basis) }
+        div { width:calc(var(--basis) + var(--local)) }
+        </style><main><div></div></main>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('main'), child=d.firstElementChild, c=getComputedStyle(child);
+        let sample=()=>[d.offsetWidth,child.offsetWidth,c.getPropertyValue('--basis'),c.getPropertyValue('--local')].join('/');
+        const before=sample();
+        const a=d.animate([{'--basis':'20px','--local':'10px'},{'--basis':'60px','--local':'30px'}],{duration:1000,fill:'both'});
+        a.pause();
+        a.currentTime=500; const half=sample();
+        a.currentTime=250; const quarter=sample();
+        a.cancel();
+        return [before,half,quarter,sample()].join('|');
+    })()"#);
+    assert_eq!(out, "11/15/11px/4px|40/44/40px/4px|30/34/30px/4px|11/15/11px/4px");
+}
+
+#[test]
+fn css_registered_animation_transitions_a_case_sensitive_property_with_a_negative_delay() {
+    let (e, mut page) = load(r#"<style>
+        @property --Data {syntax:"<number>";inherits:false;initial-value:10}
+        @property --data {syntax:"<number>";inherits:false;initial-value:8}
+        div {width:calc(var(--Data) * 1px)}
+        </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const sample=()=>[c.getPropertyValue('--Data'),c.getPropertyValue('--data'),d.offsetWidth].join('/');
+        const first=sample();
+        d.style.transition='--Data 100s -50s linear';
+        d.style.setProperty('--Data','30');
+        d.style.setProperty('--data','50');
+        const a=d.getAnimations();
+        if (a.length!==1) return 'animations '+a.length+' '+sample();
+        const t=a[0];t.pause();t.currentTime=0;
+        const middle=sample();
+        t.currentTime=25000;
+        const later=sample(); t.finish();
+        return [first,t.transitionProperty,middle,later,sample()].join('|');
+    })()"#);
+    assert_eq!(out, "10/8/10|--Data|20/50/20|25/50/25|30/50/30");
+}
+
+#[test]
+fn css_registered_animation_css_keyframes_sample_typed_values_with_important_precedence() {
+    let (e, mut page) = load(r#"<style>
+        @property --a {syntax:"<angle>";inherits:false;initial-value:1deg}
+        @property --b {syntax:"<percentage>";inherits:false;initial-value:5%}
+        @property --c {syntax:"<time>";inherits:false;initial-value:1s}
+        @keyframes turn {
+            from {--a:0deg;--b:5%;--c:2s}
+            to {--a:0.5turn;--b:45%;--c:6000ms}
+        }
+        div {animation:turn 10s -5s linear both paused}
+        div.special {--a:12deg !important}
+        </style><div></div><div class=special></div>"#);
+    let out = eval(&e, &mut page, r#"(() => Array.from(document.querySelectorAll('div'),d=>{
+        const s=getComputedStyle(d);
+        return ['--a','--b','--c'].map(n=>s.getPropertyValue(n).trim()).join('/');
+    }).join('|'))()"#);
+    assert_eq!(out, "90deg/25%/4s|12deg/25%/4s");
+}
+
+#[test]
+fn css_registered_animation_requires_a_typed_before_value_to_transition() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        d.style.cssText='--x:20px;transition:--x 100s -50s linear';
+        const take=()=>c.getPropertyValue('--x')+'/'+d.getAnimations().length;
+        const before=take();
+        CSS.registerProperty({name:'--x',syntax:'<length>',inherits:false,initialValue:'0px'});
+        const after=take();
+        d.style.setProperty('--x','60px');
+        const a=d.getAnimations()[0]; a.pause(); a.currentTime=0;
+        return [before,after,take()].join('|');
+    })()"#);
+    assert_eq!(out, "20px/0|20px/0|40px/1");
+}
+
+#[test]
+fn css_registered_animation_commits_its_interpolated_value() {
+    let (e, mut page) = load(r#"<style>
+        @property --Test {syntax:"<length>";inherits:false;initial-value:0px}
+        div { width:var(--Test) }
+    </style><div style="--Test:1px"></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div');
+        const a=d.animate([{'--Test':'15px'},{'--Test':'35px'}], {duration:100,fill:'both'});
+        a.pause();a.currentTime=50;
+        a.commitStyles(); a.cancel();
+        return [d.style.getPropertyValue('--Test'),getComputedStyle(d).getPropertyValue('--Test'),d.offsetWidth].join('/');
+    })()"#);
+    assert_eq!(out, "25px/25px/25");
+}
+
+#[test]
+fn css_registered_animation_exposes_css_keyframes_including_implicit_endpoints() {
+    let (e, mut page) = load(r#"<style>
+        @property --amount {syntax:"<number>";inherits:false;initial-value:2}
+        @keyframes grow {50% {--amount:6}}
+        div { animation:grow 2s linear paused }
+    </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),a=d.getAnimations()[0];
+        return a.effect.getKeyframes().map(f=>f.computedOffset+':'+f['--amount']).join('|')
+    })()"#);
+    assert_eq!(out, "0:2|0.5:6|1:2");
+}
+
+#[test]
+fn css_registered_animation_retires_a_paused_transition_only_when_unmatched() {
+    let (e, mut page) = load(r#"<style>
+        @property --a {syntax:"<number>";inherits:false;initial-value:0}
+        @property --b {syntax:"<angle>+";inherits:false;initial-value:0deg 10deg}
+        div {--a:10}
+    </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const info=()=>d.getAnimations().map(a=>a.transitionProperty).join(',');
+        let before=c.getPropertyValue('--a');
+        d.style.transition='--a 40s -20s linear';
+        d.style.setProperty('--a','50');
+        let a=d.getAnimations()[0];a.pause();a.currentTime=0;
+        const first=info();
+        d.style.transitionDuration='0s';
+        const second=info();
+        d.style.transition='--b 40s -20s linear allow-discrete';
+        d.style.setProperty('--b','30deg');
+        const third=info();
+        return [before,first,second,third,c.getPropertyValue('--a'),c.getPropertyValue('--b')].join('|');
+    })()"#);
+    assert_eq!(out, "10|--a|--a|--b|50|30deg");
+}
+
+#[test]
+fn css_registered_animation_holds_css_units_across_zoom_and_dependent_layout() {
+    let (e, mut page) = load(r#"<style>
+        @property --px {syntax:"<length>";inherits:true;initial-value:0px}
+        @property --em {syntax:"<length>";inherits:false;initial-value:0px}
+        div {zoom:1.5;font-size:20px;--px:10px;--em:2em;width:var(--px)}
+        b {zoom:2;display:block;width:var(--px)}
+    </style><div><b></b></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'), child=d.firstElementChild, c=getComputedStyle(d);
+        function sample() {
+            return [c.getPropertyValue('--px'),c.getPropertyValue('--em'),d.offsetWidth,child.offsetWidth,
+                    d.getBoundingClientRect().width,child.getBoundingClientRect().width].join('/');
+        }
+        let first=sample();
+        const a=d.animate([{'--px':'100px','--em':'3em'},{'--px':'200px','--em':'5em'}],1000);
+        a.pause();a.currentTime=500;
+        const middle=sample();
+        a.cancel();
+        return [first,middle,sample()].join('|');
+    })()"#);
+    assert_eq!(out, "10px/40px/10/10/15/30|150px/80px/150/150/225/450|10px/40px/10/10/15/30");
+}
+
+#[test]
+fn css_registered_animation_distinguishes_none_from_the_initial_transition_property() {
+    let (e, mut page) = load("<div style='height: 0px; transition: height 100s -50s linear'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const info=()=>[c.transitionProperty,d.getAnimations().length,c.height].join('/');
+        const initial=info();
+        d.style.height='100px';
+        const tr=d.getAnimations()[0];tr.pause();tr.currentTime=0;
+        const running=info();
+        d.style.transition='';
+        const reset=info();
+        d.style.transitionProperty='none';
+        const cancel=info();
+        d.style.transitionDuration='20s';
+        d.style.height='120px';
+        const none=info();
+        d.style.transition='none';
+        return [initial,running,reset,cancel,none,info()].join('|');
+    })()"#);
+    assert_eq!(out, "height/0/0px|height/1/50px|all/1/50px|none/0/100px|none/0/120px|none/0/120px");
+}
+
+#[test]
+fn css_registered_animation_transform_lists_interpolate_and_compose_as_functions() {
+    let (e, mut page) = load(r#"<style>
+        @property --move {syntax:"<transform-list>";inherits:false;initial-value:translateX(10px) scale(2)}
+        @property --step {syntax:"<transform-function>";inherits:false;initial-value:translateY(15px)}
+        div {transform:var(--move); transform-origin:0 0}
+    </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d),sample=()=>[c.getPropertyValue('--move'),c.getPropertyValue('--step'),c.transform].join('/');
+        const values={'--move':['translateX(20px) scale(3)','translateX(40px) scale(5)'],
+                      '--step':['translateY(10px)','translateY(30px)']};
+        const run=(mode,repeat='replace')=>{
+            const a=d.animate(values,{duration:1000,iterations:3,composite:mode,iterationComposite:repeat});
+            a.pause();a.currentTime=2500;
+            const result=sample();
+            a.cancel();
+            return result;
+        };
+        return [run('replace'),run('add'),run('replace','accumulate'),sample()].join('|');
+    })()"#);
+    assert_eq!(out, concat!(
+        "translateX(30px) scale(4)/translateY(20px)/matrix(4, 0, 0, 4, 30, 0)|",
+        "translateX(10px) scale(2) translateX(30px) scale(4)/translateY(35px)/matrix(8, 0, 0, 8, 70, 0)|",
+        "translateX(110px) scale(12)/translateY(80px)/matrix(12, 0, 0, 12, 110, 0)|",
+        "translateX(10px) scale(2)/translateY(15px)/matrix(2, 0, 0, 2, 10, 0)"
+    ));
+}
+
+#[test]
+fn css_registered_animation_transform_multipliers_pad_only_a_transform_list() {
+    let (e, mut page) = load(r#"<style>
+        @property --group {syntax:"<transform-function>+";inherits:false;initial-value:translateX(20px)}
+        @property --each {syntax:"<transform-function>#";inherits:false;initial-value:translateX(10px), scale(2)}
+    </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const a=d.animate({'--group':['translateX(10px)','translateX(30px) scale(3)'],
+                           '--each':['translateX(25%), scale(2)','translateX(75%), scale(4)']},1000);
+        a.pause();a.currentTime=500;
+        const first=[c.getPropertyValue('--group'),c.getPropertyValue('--each')];
+        a.cancel();
+        const b=d.animate({'--each':['translateX(10px)','translateX(30px), scale(3)']},1000);
+        b.pause();b.currentTime=250;
+        first.push(c.getPropertyValue('--each'));b.currentTime=750;
+        first.push(c.getPropertyValue('--each'));
+        return first.join('|');
+    })()"#);
+    assert_eq!(out, "translateX(20px) scale(2)|translateX(50%), scale(3)|translateX(10px)|translateX(30px), scale(3)");
+}
+
+#[test]
+fn css_registered_animation_transform_commits_css_units_and_recomputes_a_changed_base() {
+    let (e, mut page) = load(r#"<style>
+        @property --t {syntax:"<transform-list> | none";inherits:false;initial-value:none}
+        div {font-size:10px;zoom:2}
+    </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const a=d.animate({'--t':['translateX(2em)','translateX(4em)']},{duration:1000,composite:'add'});
+        a.pause();a.currentTime=500;
+        const first=c.getPropertyValue('--t');
+        d.style.setProperty('--t','scale(2)');
+        const second=c.getPropertyValue('--t');
+        a.commitStyles();a.cancel();
+        return [first,second,c.getPropertyValue('--t')].join('|');
+    })()"#);
+    assert_eq!(out, "translateX(30px)|scale(2) translateX(30px)|scale(2) translateX(30px)");
+}

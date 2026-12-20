@@ -1644,6 +1644,10 @@ impl Default for RareMore {
 /// The rare properties that are not inherited.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RareOwn {
+    /// The local registered values that can start a transition, or a
+    /// sampled value from a running animation. Unregistered declarations
+    /// remain in the cascade's shared variable map.
+    pub(crate) registered: Option<std::rc::Rc<Vec<RegisteredValue>>>,
     /// The full computed value when it differs from the visible items
     /// (non-replacing content on an element, or alternative text).
     pub generated: Option<std::rc::Rc<crate::props::content::ContentValue>>,
@@ -1828,6 +1832,39 @@ impl RareProps {
         if **own == RareOwn::default() {
             self.own = None;
         }
+    }
+}
+
+type RegisteredValue = (std::rc::Rc<str>, std::rc::Rc<[rabbithole_css::Token]>);
+
+impl ComputedStyle {
+    /// Only changed registered properties need a second cascade. Most
+    /// animations carry none and never allocate this list.
+    pub fn sampled_declarations(&self, base: &Self) -> Vec<rabbithole_css::Declaration> {
+        let Some(registered) = self.rare.as_ref().and_then(|r| r.own.as_ref()).and_then(|o| o.registered.as_ref()) else {
+            return Vec::new();
+        };
+        registered.iter().filter(|(name, value)| base.registered_value(name) != Some(value.as_ref()))
+            .map(|(name, value)| rabbithole_css::Declaration {
+                name: name.to_string(), value: value.to_vec(), important: true,
+            }).collect()
+    }
+
+    /// A sparse, copy-on-write record for before/after-change styles.
+    pub fn registered_value(&self, name: &str) -> Option<&[rabbithole_css::Token]> {
+        self.rare.as_ref()?.own.as_ref()?.registered.as_ref()?.iter()
+            .find_map(|(n, v)| (&**n == name).then_some(&**v))
+    }
+
+    pub fn set_registered_value(&mut self, name: std::rc::Rc<str>, value: std::rc::Rc<[rabbithole_css::Token]>) {
+        if self.registered_value(&name) == Some(&*value) { return; }
+        self.rare_mut().set_own(|own| {
+            let entries = std::rc::Rc::make_mut(own.registered.get_or_insert_with(Default::default));
+            match entries.binary_search_by(|(n, _)| n.cmp(&name)) {
+                Ok(i) => entries[i].1 = value,
+                Err(i) => entries.insert(i, (name, value)),
+            }
+        });
     }
 }
 

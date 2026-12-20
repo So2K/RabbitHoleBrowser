@@ -63,7 +63,7 @@ pub(crate) fn custom_tokens_to_css(tokens: &[Token]) -> String {
 
 /// Registered <number> values follow CSS numeric serialization. Keep
 /// full precision in the computed tokens used for var() substitution.
-fn computed_custom_css(name: &str, tokens: &[Token]) -> String {
+pub(crate) fn computed_custom_css(name: &str, tokens: &[Token]) -> String {
     if !tokens.iter().all(|t| matches!(t, Token::Number(..) | Token::Whitespace | Token::Comma))
         || !rabbithole_style::registered::lookup(name)
             .is_some_and(|r| r.syntax.components().any(|(n, typed, _)| typed && n == "number"))

@@ -30,9 +30,13 @@ use crate::timelines;
 use rabbithole_style::props::timeline::{RangeEdge, TimelineSpec};
 use crate::{Engine, Page};
 
-/// Animatable properties.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[path = "animated_variables.rs"]
+mod custom;
+
+/// Animatable properties. Only custom property keys own their names.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Prop {
+    Custom(Rc<custom::Property>),
     Opacity,
     Color,
     BackgroundColor,
@@ -471,9 +475,9 @@ const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-varia
 /// The properties a declaration of `name` animates.
 fn props_declared(name: &str, out: &mut Vec<Prop>) {
     let before = out.len();
-    for &p in ALL {
-        if !out.contains(&p) && p.covered_by(name) {
-            out.push(p);
+    for p in ALL {
+        if !out.contains(p) && p.covered_by(name) {
+            out.push(p.clone());
         }
     }
     const VARIANT: &[&str] = &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates"];
@@ -703,8 +707,9 @@ const ALL: &[Prop] = &[
 ];
 
 impl Prop {
-    fn name(self) -> &'static str {
-        match self {
+    fn name(&self) -> &str {
+        match *self {
+            Prop::Custom(ref key) => &key.name,
             Prop::Opacity => "opacity",
             Prop::Color => "color",
             Prop::BackgroundColor => "background-color",
@@ -869,8 +874,11 @@ impl Prop {
     }
 
     /// Does the `transition-property` value `name` cover this property?
-    fn covered_by(self, name: &str) -> bool {
+    fn covered_by(&self, name: &str) -> bool {
         let name = name.trim();
+        if let Prop::Custom(key) = self {
+            return name == &*key.name || name.eq_ignore_ascii_case("all");
+        }
         if name.eq_ignore_ascii_case("all") || name.eq_ignore_ascii_case(self.name()) {
             return true;
         }
@@ -878,7 +886,7 @@ impl Prop {
     }
 
     /// [`Prop::covered_by`] for a trimmed, lowercase name.
-    fn covered_by_lower(self, n: &str) -> bool {
+    fn covered_by_lower(&self, n: &str) -> bool {
         if n == "all" || n == self.name() {
             return true;
         }
@@ -913,58 +921,58 @@ impl Prop {
             "corner-left-shape" => matches!(self, Corner(0 | 3)),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
-            "text-decoration" => self == TextDecorationColor,
-            "text-emphasis" => self == TextEmphasisColor,
-            "-moz-tab-size" => self == TabSize,
+            "text-decoration" => *self == TextDecorationColor,
+            "text-emphasis" => *self == TextEmphasisColor,
+            "-moz-tab-size" => *self == TabSize,
             "flex" => matches!(self, FlexGrow | FlexShrink | FlexBasis),
-            "-webkit-flex-basis" => self == FlexBasis,
+            "-webkit-flex-basis" => *self == FlexBasis,
             "mask" => matches!(self, MaskPosition | MaskImage),
-            "mask-position-x" | "mask-position-y" => self == MaskPosition,
+            "mask-position-x" | "mask-position-y" => *self == MaskPosition,
             "border-image" | "-webkit-border-image" => matches!(self, BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset | Discrete("border-image-repeat")),
             "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | Discrete("mask-border-repeat" | "mask-border-mode")),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => matches!(self, BackgroundColor | BackgroundPosition | BackgroundSize),
-            "background-position-x" | "background-position-y" => self == BackgroundPosition,
+            "background-position-x" | "background-position-y" => *self == BackgroundPosition,
             "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings | FontStyle)
-                || matches!(self, Discrete(name) if FONT_DISCRETE.contains(&name)),
-            "font-width" => self == FontStretch,
+                || matches!(self, Discrete(name) if FONT_DISCRETE.contains(name)),
+            "font-width" => *self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
             "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
-            "grid-column-gap" => self == ColumnGap,
-            "grid-row-gap" => self == RowGap,
+            "grid-column-gap" => *self == ColumnGap,
+            "grid-row-gap" => *self == RowGap,
             "contain-intrinsic-size" => matches!(self, ContainIntrinsicWidth | ContainIntrinsicHeight),
-            "contain-intrinsic-inline-size" => self == ContainIntrinsicWidth,
-            "contain-intrinsic-block-size" => self == ContainIntrinsicHeight,
-            "page-break-before" => self == BreakBefore,
-            "page-break-after" => self == BreakAfter,
-            "page-break-inside" => self == BreakInside,
+            "contain-intrinsic-inline-size" => *self == ContainIntrinsicWidth,
+            "contain-intrinsic-block-size" => *self == ContainIntrinsicHeight,
+            "page-break-before" => *self == BreakBefore,
+            "page-break-after" => *self == BreakAfter,
+            "page-break-inside" => *self == BreakInside,
             "column-rule" => matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle),
             n if matches!(self, ColumnRuleWidth | ColumnRuleColor | ColumnRuleStyle | RowRuleWidth | RowRuleColor | RuleInset(..)) && rabbithole_style::props::gaps::property(n).is_some() => {
                 rabbithole_style::props::gaps::longhands(n).is_some_and(|l| l.contains(&self.name()))
             }
             // Flow-relative properties, as in horizontal-tb, ltr text.
-            "inline-size" => self == Width,
-            "block-size" => self == Height,
-            "min-inline-size" => self == MinWidth,
-            "min-block-size" => self == MinHeight,
-            "max-inline-size" => self == MaxWidth,
-            "max-block-size" => self == MaxHeight,
-            "margin-block-start" => self == MarginTop,
-            "margin-block-end" => self == MarginBottom,
-            "margin-inline-start" => self == MarginLeft,
-            "margin-inline-end" => self == MarginRight,
+            "inline-size" => *self == Width,
+            "block-size" => *self == Height,
+            "min-inline-size" => *self == MinWidth,
+            "min-block-size" => *self == MinHeight,
+            "max-inline-size" => *self == MaxWidth,
+            "max-block-size" => *self == MaxHeight,
+            "margin-block-start" => *self == MarginTop,
+            "margin-block-end" => *self == MarginBottom,
+            "margin-inline-start" => *self == MarginLeft,
+            "margin-inline-end" => *self == MarginRight,
             "margin-block" => matches!(self, MarginTop | MarginBottom),
             "margin-inline" => matches!(self, MarginLeft | MarginRight),
-            "padding-block-start" => self == PaddingTop,
-            "padding-block-end" => self == PaddingBottom,
-            "padding-inline-start" => self == PaddingLeft,
-            "padding-inline-end" => self == PaddingRight,
+            "padding-block-start" => *self == PaddingTop,
+            "padding-block-end" => *self == PaddingBottom,
+            "padding-inline-start" => *self == PaddingLeft,
+            "padding-inline-end" => *self == PaddingRight,
             "padding-block" => matches!(self, PaddingTop | PaddingBottom),
             "padding-inline" => matches!(self, PaddingLeft | PaddingRight),
-            "inset-block-start" => self == Top,
-            "inset-block-end" => self == Bottom,
-            "inset-inline-start" => self == Left,
-            "inset-inline-end" => self == Right,
+            "inset-block-start" => *self == Top,
+            "inset-block-end" => *self == Bottom,
+            "inset-inline-start" => *self == Left,
+            "inset-inline-end" => *self == Right,
             "inset-block" => matches!(self, Top | Bottom),
             "inset-inline" => matches!(self, Left | Right),
             _ => false,
@@ -974,6 +982,7 @@ impl Prop {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Val {
+    Custom(Rc<custom::Value>),
     MotionPosition(MotionPosition),
     MotionRotation(MotionRotation),
     AnchorName(Option<Rc<[String]>>),
@@ -1293,6 +1302,7 @@ fn get(s: &ComputedStyle, p: Prop) -> Val {
 fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
     use Prop::*;
     match p {
+        Custom(key) => custom::get(s, &key),
         Opacity => Val::F(s.opacity),
         Color => s.color_components.as_ref().filter(|c| !c.0.legacy).map_or(Val::C(s.color), |c| Val::Cw(c.0)),
         BackgroundColor => s.background_color_components.as_ref().filter(|c| !c.0.legacy).map_or(Val::C(s.background_color), |c| Val::Cw(c.0)),
@@ -1496,7 +1506,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
     if let Val::Csum(c) = v {
         return set(s, p, &Val::C(clamp_sum(*c)));
     }
-    match (p, v) {
+    match (p.clone(), v) {
+        (Custom(key), Val::Custom(value)) => custom::set(s, &key, value),
         (AnchorName, Val::AnchorName(value)) => s.anchor_names.clone_from(value),
         (PositionAnchor, Val::PositionAnchor(value)) => s.position_anchor.clone_from(value),
         (PositionArea, Val::PositionArea(value)) => s.position_area.clone_from(value),
@@ -3056,6 +3067,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             lerp_pair(&(*x,*y),&(*u,*v),t).map(|(x,y)| Val::MotionPosition(MotionPosition::Coordinates(x,y))).unwrap_or_else(discrete),
         (Val::MotionRotation(a), Val::MotionRotation(b)) if a.follows_path == b.follows_path =>
             Val::MotionRotation(MotionRotation { follows_path: a.follows_path, degrees: lerp(a.degrees,b.degrees,t) }),
+        (Val::Custom(x), Val::Custom(y)) => custom::interpolate(x, y, t).unwrap_or_else(discrete),
         (Val::F(x), Val::F(y)) => Val::F(lerp(*x, *y, t)),
         // Integers round to the nearest, halves towards positive infinity.
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some(lerp_integer(*x, *y, t))),
@@ -3397,7 +3409,7 @@ impl Transition {
         self.clock.local(now).map_or(0.0, |t| (t - self.delay).clamp(0.0, self.duration.max(0.0)))
     }
 
-    fn event_name(&self) -> &'static str {
+    fn event_name(&self) -> &str {
         self.longhand.unwrap_or_else(|| self.prop.name())
     }
 
@@ -3589,6 +3601,11 @@ pub struct AnimationState {
     animations: Vec<Animation>,
     /// Base (un-animated) style of elements with effects.
     base: HashMap<NodeId, Rc<ComputedStyle>>,
+    /// Only properties already registered at the previous style change
+    /// can transition between typed values. The registry is shared.
+    registrations: Option<rabbithole_style::registered::Registry>,
+    /// Targets with registered values installed in the style engine.
+    sampled: std::collections::HashSet<NodeId>,
     events: Vec<QueuedEvent>,
     /// Engine time (ms) of the next frame needed.
     next_due: Option<f64>,
@@ -3891,8 +3908,10 @@ impl Engine {
                 touched.push(node);
             } else {
                 page.anim.base.remove(&node);
+                page.anim.sampled.remove(&node);
             }
         }
+        page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
         for n in touched {
             self.apply_overlay(page, n, now);
         }
@@ -3917,7 +3936,7 @@ impl Engine {
             }
         }
         // Discrete properties transition only with `allow-discrete`.
-        let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_))).map(|t| t.prop).collect();
+        let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
         // (`font-palette` interpolates, so it transitions without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
@@ -3934,12 +3953,24 @@ impl Engine {
                 discrete.extend(declared.into_iter().filter(|p| matches!(p, Prop::Discrete(_))));
             }
         }
+        if let Some(engine) = page.incr.style_engine() {
+            for (name, registration) in engine.registrations().iter() {
+                if !page.anim.registrations.as_ref().is_some_and(|r| r.contains_key(name)) { continue; }
+                if before.registered_value(name) == after.registered_value(name) { continue; }
+                if after.transitions.iter().any(|t| t.property == *name || t.property.eq_ignore_ascii_case("all")) {
+                    discrete.push(custom::key(name, registration));
+                }
+            }
+        }
         let mut seen = Vec::with_capacity(discrete.len());
-        discrete.retain(|p| if seen.contains(p) { false } else { seen.push(*p); true });
+        discrete.retain(|p| if seen.contains(p) { false } else { seen.push(p.clone()); true });
         // (`transition-property` names lowercased once, and only when a discrete
         // property needs them.)
-        let names: Vec<String> = if discrete.is_empty() { Vec::new() } else { after.transitions.iter().map(|t| t.property.trim().to_ascii_lowercase()).collect() };
-        let candidates = ALL.iter().copied().enumerate().filter(|(i, _)| wanted[*i]).map(|(i, p)| (Some(i), p)).chain(discrete.into_iter().map(|p| (None, p)));
+        let names: Vec<String> = if discrete.is_empty() { Vec::new() } else { after.transitions.iter().map(|t| {
+            let name = t.property.trim();
+            if name.starts_with("--") { name.to_owned() } else { name.to_ascii_lowercase() }
+        }).collect() };
+        let candidates = ALL.iter().cloned().enumerate().filter(|(i, _)| wanted[*i]).map(|(i, p)| (Some(i), p)).chain(discrete.into_iter().map(|p| (None, p)));
         for (pi, p) in candidates {
             // A script animation overrides both the before- and the
             // after-change value: no transition.
@@ -3950,11 +3981,11 @@ impl Engine {
             // property changes again.
             page.anim.transitions.retain(|t| !(t.finished && t.node == node && t.prop == p));
             let running = page.anim.transitions.iter().position(|t| t.node == node && t.prop == p);
-            let spec = match pi {
+            let matching = match pi {
                 Some(pi) => transition_for(after, pi),
                 None => names.iter().rposition(|n| p.covered_by_lower(n)).map(|i| &after.transitions[i]),
-            }
-            .filter(|t| t.duration.max(0.0) + t.delay > 0.0);
+            };
+            let spec = matching.filter(|t| t.duration.max(0.0) + t.delay > 0.0);
             if running.is_none() && spec.is_none() { continue; }
             // transition: all must not start a second transition for
             // the same color. Keep ordinary SVG fill and stroke transitions
@@ -3968,13 +3999,15 @@ impl Engine {
                     if longhand != explicit { continue; }
                 }
             }
-            let to = get(after, p);
+            let to = get(after, p.clone());
             let from = match running {
                 Some(i) if !page.anim.transitions[i].clock.idle() => page.anim.transitions[i].value_at(now),
-                _ => get_as(before, p, after.interpolate_size_keywords),
+                _ => get_as(before, p.clone(), after.interpolate_size_keywords),
             };
             if let Some(i) = running {
-                if page.anim.transitions[i].to == to {
+                // Changing the duration alone does not interrupt an existing
+                // transition. Removing the property from the matching list does.
+                if (after.transitions.is_empty() || matching.is_some()) && page.anim.transitions[i].to == to {
                     continue; // still heading to the same value
                 }
             }
@@ -3996,7 +4029,7 @@ impl Engine {
             }
             // `currentcolor` computes to itself: a border color that stays
             // `currentcolor` does not change when `color` does.
-            if running.is_none() && is_current_color(before, p) && is_current_color(after, p) {
+            if running.is_none() && is_current_color(before, p.clone()) && is_current_color(after, p.clone()) {
                 continue;
             }
             // A value that only changes because it is inherited from a parent
@@ -4132,7 +4165,8 @@ impl Engine {
                     props_declared(&d.name, &mut declared);
                 }
                 animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
-                let values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, after.interpolate_size_keywords))).collect();
+                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
+                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
                 for &o in offsets {
                     let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
                         .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
@@ -4230,6 +4264,7 @@ impl Engine {
             }
         });
         a.base.remove(&node);
+        a.sampled.remove(&node);
         a.has_tl = a.animations.iter().any(|x| x.tl.is_some());
         if events {
             a.events.extend(ev);
@@ -4247,7 +4282,7 @@ impl Engine {
                 &t.clock
             };
             if !clock.idle() {
-                set(&mut style, t.prop, &t.value_with(clock, now));
+                set(&mut style, t.prop.clone(), &t.value_with(clock, now));
             }
         }
         // Composite order: position in `animation-name`.
@@ -4268,12 +4303,65 @@ impl Engine {
         style
     }
 
-    /// Write base + animated values into `page.styles` for `node`.
+    /// A sampled custom property can change other properties, pseudo
+    /// elements and descendants. Reuse the normal cascade only for such
+    /// samples, then layer the element's remaining effects over the result.
     fn apply_overlay(&self, page: &mut Page, node: NodeId, now: f64) -> bool {
+        let mut pending = Vec::new();
+        let mut changed = self.apply_node_overlay(page, node, now, &mut pending);
+        // A recascaded child can have independent effects. Process them
+        // in tree order without growing the native stack for nested targets.
+        while let Some(child) = pending.pop() {
+            changed |= self.apply_node_overlay(page, child, now, &mut pending);
+        }
+        changed
+    }
+
+    fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
+        }
+        let samples = style.sampled_declarations(&base);
+        let restore = samples.is_empty() && page.anim.sampled.remove(&node);
+        let mut recascaded = false;
+        if !samples.is_empty() || restore {
+            if !restore { page.anim.sampled.insert(node); }
+            let _units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let base_url = page.base_url.to_string();
+            let opts = rabbithole_style::StyleOptions {
+                state: &page.state,
+                resolve_url: &crate::resolve_url,
+                document_base: &base_url,
+            };
+            if let Some(engine) = page.incr.style_engine_mut() {
+                let updates = engine.sample_properties(&page.doc, &mut page.styles, &opts, node, samples);
+                recascaded = !updates.is_empty();
+                for change in updates.into_iter().rev() {
+                    page.incr.style_patched(change.node);
+                    crate::incremental::redraw_inline_svg(page, change.node);
+                    if change.node != node && page.anim.has_effects(change.node) {
+                        if let Some(new) = change.new {
+                            page.anim.base.insert(change.node, new);
+                            if !pending.contains(&change.node) {
+                                pending.push(change.node);
+                            }
+                        }
+                    }
+                }
+                if !restore {
+                    if let Some(sampled) = page.styles.get(node).cloned() {
+                        // Custom properties already won their cascade.
+                        // Their temporary important priority prevents a
+                        // second addition of a composite keyframe value.
+                        style = self.css_animation_style(page, node, &sampled, now);
+                        if page.anim.script_nodes.contains(&node) {
+                            self.apply_script_effects(page, node, &sampled, &mut style, None);
+                        }
+                    }
+                }
+            }
         }
         let changed = page.styles.get(node).map(|s| **s != style).unwrap_or(true);
         if changed {
@@ -4301,7 +4389,7 @@ impl Engine {
                 }
             }
         }
-        changed
+        changed || recascaded
     }
 
     /// Apply the script effects in effect on `node` (composite order up to
@@ -4351,7 +4439,7 @@ impl Engine {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
-                set(style, p, &v);
+                set(style, p.clone(), &v);
                 // (Later effects composite onto the unclamped value.)
                 match raw.iter_mut().find(|(q, _)| *q == p) {
                     Some(slot) => slot.1 = v,
@@ -4371,7 +4459,7 @@ impl Engine {
         frames
             .iter()
             .map(|f| {
-                let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
+                let text: String = f.decls.iter().map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
                 // Script keyframes have no originating stylesheet. Resolve
                 // element-dependent functions in the target's tree scope.
@@ -4385,7 +4473,8 @@ impl Engine {
                 for d in decls.iter() {
                     props_declared(&d.name, &mut declared);
                 }
-                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p, get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, base.interpolate_size_keywords))).collect();
+                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
                 // Keyframes composite before any clamping: an opacity
                 // outside 0..1 keeps its value (the style clamps it).
                 for (name, text) in &f.decls {
@@ -4439,6 +4528,9 @@ impl Engine {
         let now = now_ms(self);
         for n in all {
             if !page.anim.has_effects(n) {
+                if page.anim.sampled.contains(&n) {
+                    self.apply_overlay(page, n, now);
+                }
                 if let Some(base) = page.anim.base.remove(&n) {
                     if let Some(slot) = page.styles.styles.get_mut(n) {
                         *slot = Some(base);
@@ -4490,7 +4582,13 @@ impl Engine {
         for e in reg.effects_of(node) {
             for f in e.frames.iter() {
                 for (name, _) in &f.decls {
-                    props_declared(name, &mut out);
+                    if name.starts_with("--") {
+                        if let Some(reg) = page.incr.style_engine().and_then(|s| s.registrations().get(name)) {
+                            out.push(custom::key(name, reg));
+                        }
+                    } else {
+                        props_declared(name, &mut out);
+                    }
                 }
             }
         }
@@ -4542,17 +4640,31 @@ impl Engine {
             for d in &kept {
                 props_declared(&d.name, &mut block);
             }
-            let values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
+            let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
+            let mut custom_values = Vec::new();
+            custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut custom_values);
+            for (prop, v) in custom_values {
+                if let Val::Custom(value) = v {
+                    values.push((prop.name().to_owned(), custom::serialize(&value)));
+                    block.push(prop);
+                }
+            }
             for p in &block {
                 if !animated.contains(p) {
-                    animated.push(*p);
+                    animated.push(p.clone());
                 }
             }
             for o in offsets {
                 rows.push((o.clamp(0.0, 1.0) as f64, easing.clone(), composite.clone(), values.clone()));
             }
         }
-        let base_values = animated.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&base, p.name()))).collect();
+        let base_values = animated.iter().map(|p| {
+            let value = match p {
+                Prop::Custom(key) => custom::underlying_css(&base, key),
+                _ => rabbithole_script::computed_style_value(&base, p.name()),
+            };
+            (p.name().to_owned(), value)
+        }).collect();
         (rows, base_values)
     }
 
@@ -4727,7 +4839,7 @@ impl Engine {
             let t = &page.anim.transitions[i];
             if t.hidden {
                 // A follower ends with the parent transition it mirrors.
-                let (node, prop) = (t.node, t.prop);
+                let (node, prop) = (t.node, t.prop.clone());
                 let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
                 if !alive {
                     page.anim.transitions.remove(i);
@@ -4758,8 +4870,8 @@ impl Engine {
             let old = t.phase;
             let duration = t.duration.max(0.0);
             let interval_start = (-t.delay).min(duration).max(0.0);
-            let (node, name) = (t.node, t.event_name());
-            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.into(), elapsed: (elapsed / 1000.0) as f32, transition: true });
+            let (node, name) = (t.node, t.event_name().to_owned());
+            let mut ev = |ty: &'static str, elapsed: f64| page.anim.events.push(QueuedEvent { node, ty, name: name.clone(), elapsed: (elapsed / 1000.0) as f32, transition: true });
             match (old, new) {
                 (Phase::Idle | Phase::Before, Phase::Active) => ev("transitionstart", interval_start),
                 (Phase::Idle | Phase::Before, Phase::After) => {
@@ -4795,7 +4907,7 @@ impl Engine {
         let mut j = 0;
         while j < page.anim.transitions.len() {
             let t = &page.anim.transitions[j];
-            let (node, prop) = (t.node, t.prop);
+            let (node, prop) = (t.node, t.prop.clone());
             let orphan = t.hidden && !page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
             if orphan {
                 page.anim.transitions.remove(j);
@@ -4870,6 +4982,9 @@ impl Engine {
             let previous = page.styles.get(*n).cloned();
             if !page.anim.has_effects(*n) {
                 // Last effect ended: back to the base style.
+                if page.anim.sampled.contains(n) {
+                    self.apply_overlay(page, *n, now);
+                }
                 if let Some(base) = page.anim.base.remove(n) {
                     if let Some(slot) = page.styles.styles.get_mut(*n) {
                         *slot = Some(base);
@@ -5042,6 +5157,7 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 /// their items pairwise.
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        (Val::Custom(x), Val::Custom(y)) => custom::add(x, y, true).unwrap_or_else(|| v.clone()),
         // (Pairwise, the shorter list padded with identity functions; lists
         // that do not match function by function accumulate as matrices.)
         (Val::T(a), Val::T(b)) if !a.is_empty() && !b.is_empty() => {
@@ -5145,7 +5261,7 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
 /// (CSS Transforms 2 §6: translations add, scales multiply, rotations
 /// compose).
 fn compose_values(p: Prop, under: &Val, v: &Val, accumulate: bool) -> Val {
-    if let (Prop::Translate | Prop::Rotate | Prop::Scale, Val::T(a), Val::T(b)) = (p, under, v) {
+    if let (Prop::Translate | Prop::Rotate | Prop::Scale, Val::T(a), Val::T(b)) = (p.clone(), under, v) {
         if let Some(op) = compose_individual(p, a.first(), b.first(), accumulate) {
             return Val::T(op.into_iter().collect());
         }
@@ -5250,6 +5366,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
         // A ratio is interpolable but not additive (CSS Values 4
         // §5.7). The underlying value wins for addition.
         (Val::Ratio(..), Val::Ratio(..)) => under.clone(),
+        (Val::Custom(x), Val::Custom(y)) => custom::add(x, y, false).unwrap_or_else(|| v.clone()),
         // A position keyword does not add to a coordinate pair. If one
         // component cannot be combined, replace the whole value.
         (Val::MotionPosition(MotionPosition::Coordinates(x, y)), Val::MotionPosition(MotionPosition::Coordinates(u, w))) =>
@@ -5461,13 +5578,13 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
     for f in frames {
         for (pr, _) in &f.values {
             if !props.contains(pr) {
-                props.push(*pr);
+                props.push(pr.clone());
             }
         }
     }
     let mut out = Vec::with_capacity(props.len());
     for pr in props {
-        let underlying = raw.iter().find(|(q, _)| *q == pr).map(|(_, v)| v.clone()).unwrap_or_else(|| get(under, pr));
+        let underlying = raw.iter().find(|(q, _)| *q == pr).map(|(_, v)| v.clone()).unwrap_or_else(|| get(under, pr.clone()));
         // Property-specific keyframes, composited with the underlying value;
         // neutral keyframes at 0 / 1 where missing.
         let mut ks: Vec<(f32, &Easing, Val)> = Vec::new();
@@ -5489,8 +5606,8 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
             };
             let v = match f.composite.unwrap_or(composite) {
                 Composite::Replace => v.clone(),
-                Composite::Add => compose_values(pr, &underlying, v, false),
-                Composite::Accumulate => compose_values(pr, &underlying, v, true),
+                Composite::Add => compose_values(pr.clone(), &underlying, v, false),
+                Composite::Accumulate => compose_values(pr.clone(), &underlying, v, true),
             };
             ks.push((f.offset, &f.easing, v));
         }
@@ -5562,6 +5679,7 @@ fn is_current_color(s: &ComputedStyle, p: Prop) -> bool {
 
 fn interpolable(a: &Val, b: &Val) -> bool {
     match (a, b) {
+        (Val::Custom(x), Val::Custom(y)) => custom::interpolate(x, y, 0.5).is_some(),
         // (`visibility` interpolates when one end is visible; `hidden` and
         // `collapse` are discrete.)
         (Val::V(x, _), Val::V(y, _)) => *x == rabbithole_style::Visibility::Visible || *y == rabbithole_style::Visibility::Visible,
@@ -5656,7 +5774,7 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
     for f in &a.frames {
         for (pr, _) in &f.values {
             if !props.contains(pr) {
-                props.push(*pr);
+                props.push(pr.clone());
             }
         }
     }
@@ -5665,13 +5783,13 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
         // Keyframes declaring pr, with implicit 0% / 100% from the base.
         let ops = base.animation_composition.as_deref().unwrap_or_default();
         let default = if ops.is_empty() { Composite::Replace } else { ops[a.index % ops.len()] };
-        let underlying = get(base, pr);
+        let underlying = get(base, pr.clone());
         let mut ks: Vec<(f32, Val)> = a.frames.iter().filter_map(|f| {
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
-                Composite::Add => compose_values(pr, &underlying, value, false),
-                Composite::Accumulate => compose_values(pr, &underlying, value, true),
+                Composite::Add => compose_values(pr.clone(), &underlying, value, false),
+                Composite::Accumulate => compose_values(pr.clone(), &underlying, value, true),
             };
             Some((f.offset, composed))
         }).collect();
