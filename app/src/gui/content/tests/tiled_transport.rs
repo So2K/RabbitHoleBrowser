@@ -266,6 +266,35 @@ fn margin_tiles_rastered_in_the_background_reach_the_tile_store_in_a_follow_up_f
     }
 }
 
+/// A page whose header is sticky and blurs what scrolls under it (and a fixed button): the base
+/// travels as tiles, the header as a small layer. Same pixels as the canvas frames.
+fn blurred_header_page() -> String {
+    let mut body = String::new();
+    for i in 0..120 {
+        let (r, g, b) = ((i * 37) % 200 + 30, (i * 71) % 200 + 30, (i * 11) % 200 + 30);
+        body.push_str(&format!(
+            "<div style='width:300px;height:70px;margin:0 0 6px;padding:4px 10px;background:linear-gradient(rgb({r},{g},{b}),rgb({b},{r},{g}))'>row {i} lorem ipsum dolor</div>"));
+    }
+    format!("<!doctype html><html><body style='margin:0;font:16px sans-serif'>\
+        <header style='position:sticky;top:0;height:56px;z-index:5;background:rgba(255,255,255,.45);backdrop-filter:blur(8px)'>site menu</header>\
+        {body}<div style='position:fixed;right:10px;bottom:10px;width:90px;height:40px;background:#0a5;color:#fff'>chat</div></body></html>")
+}
+
+#[test]
+fn a_sticky_blurred_header_travels_beside_the_tiles_not_as_a_canvas() {
+    let steps = [Step::Scroll(137.3), Step::Scroll(421.7), Step::Scroll(1000.9), Step::Scroll(1001.5), Step::Scroll(50.5), Step::Scroll(0.0)];
+    for (tab, dev) in [(1410, DEV1), (1420, DEV2)] {
+        let shots = both(tab, "blurred header", &blurred_header_page(), dev, &steps);
+        for (i, s) in shots.iter().enumerate() {
+            assert!(s.tiled && s.canvas_empty, "scale {}: step {i}: the frame carried a canvas, not tiles", dev.2);
+            assert!(!s.frame.layers.is_empty(), "scale {}: step {i}: the header layer is missing", dev.2);
+            let layer_kib: usize = s.frame.layers.iter().map(|l| l.approx_bytes()).sum::<usize>() >> 10;
+            let header_kib = (dev.0 as f32 * 72.0 * dev.2 * 4.0) as usize >> 10;
+            assert!(layer_kib <= 4 * header_kib + 256, "scale {}: step {i}: layers hold {layer_kib} KiB", dev.2);
+        }
+    }
+}
+
 fn canvas_empty(f: &Frame) -> bool {
     f.canvas.width == 0
 }

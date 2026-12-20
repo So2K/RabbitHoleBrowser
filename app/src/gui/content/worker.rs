@@ -2769,12 +2769,14 @@ impl Worker {
         let overlays_idle = self.inspect.is_none() && self.edit.is_none() && self.find.query.is_empty()
             && Self::ring_node(self.focus, None, page).is_none();
         // The base goes out as tiles, not composited into a canvas: nothing
-        // below reads those pixels (no backdrop layer) or draws over them.
+        // below draws over them, and a backdrop layer takes only its own rows from them.
         // Android merges the rows of content above sticky boxes into the base's pixels, which
         // tiles do not hold: a page with such layers as bands is sent as a canvas (layers that
         // are tiles travel in the frame and need no merge).
         let merges_into_base = cfg!(target_os = "android") && tile_layers.is_none() && plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))));
-        let transport = tiled_ok && self.tile_transport && !backdrop && (plan.is_some() || overlays_idle) && !merges_into_base;
+        // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
+        // and the layer travels beside them.)
+        let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
         if !tiled_ok {
@@ -3048,6 +3050,11 @@ impl Worker {
                 }
             }
         }
+        // With the base as tiles, the rows a backdrop layer reads come from them (no canvas exists).
+        let below_tiles = (transport && backdrop).then(|| {
+            let (updates, dev_origin) = exported.as_ref().expect("exported tiles");
+            super::tiles::TiledFrame::new(tile_tree(*dev_origin, (w, h), s, background), updates.clone())
+        });
         if let Some(plan) = plan.as_ref().filter(|_| tile_layers.is_none()) {
             let fonts = page.fonts.selection_generation();
             let viewport = (page.viewport.width, page.viewport.height);
@@ -3058,7 +3065,10 @@ impl Worker {
                     // Depends on the pixels below: painted every frame.
                     let t = Instant::now();
                     let bd_t = Instant::now();
-                    let below = viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers);
+                    let below = match &below_tiles {
+                        Some(tf) => viewport_below_tiles(tf, background, origin, (sx, sy), s, (w, self.view.height), &layers),
+                        None => viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers),
+                    };
                     let layer = PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below);
                     debug_time("fixed backdrop layer", t);
                     pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
@@ -3071,9 +3081,14 @@ impl Worker {
                     let bd_t = Instant::now();
                     let motion = LayerMotion::Sticky { patch: page.display_list.sticky[n], viewport, at: page.page_scroll };
                     let layer = PageLayer::scrolling_backdrop_rows(items, w, h, s, &page.fonts, origin, fixed_origin, motion, |top, bottom| {
-                        let from = top as usize * w as usize;
-                        let to = bottom as usize * w as usize;
-                        let mut below = Canvas::from_pixels(w, bottom - top, cv.data[from..to].to_vec());
+                        let mut below = match &below_tiles {
+                            Some(tf) => tile_rows(tf, background, w, top, bottom),
+                            None => {
+                                let from = top as usize * w as usize;
+                                let to = bottom as usize * w as usize;
+                                Canvas::from_pixels(w, bottom - top, cv.data[from..to].to_vec())
+                            }
+                        };
                         paint_layer_rows(&mut below, top, fixed_origin, s, (sx, sy), &layers);
                         below
                     });
@@ -5008,6 +5023,41 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
         let (d, src) = (y as usize * width, sy as usize * width);
         below.data[d..d + width].copy_from_slice(&cv.data[src..src + width]);
     }
+    let area = Rect::new(0.0, 0.0, w as f32, height as f32);
+    for layer in layers {
+        layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
+    }
+    below
+}
+
+/// Whether a plan with backdrop layers may travel as tiles (`RH_NO_BACKDROP_TILES=1`: as a canvas).
+fn backdrop_tiles() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RH_NO_BACKDROP_TILES").is_none())
+}
+
+/// Canvas rows `[top, bottom)` of the tiles' window (`w` wide), on the page background.
+fn tile_rows(tf: &super::tiles::TiledFrame, background: Color, w: u32, top: u32, bottom: u32) -> Canvas {
+    let mut c = Canvas::new(w, bottom - top);
+    c.clear(Color::WHITE);
+    if background.a > 0 {
+        c.fill_rect(Rect::new(0.0, 0.0, w as f32, (bottom - top) as f32), background);
+    }
+    tf.blit(0, &mut c, 0, -(top as i32), (0, top as i32, w as i32, bottom as i32));
+    c
+}
+
+/// [`viewport_below`] with the canvas' rows taken from tiles.
+fn viewport_below_tiles(tf: &super::tiles::TiledFrame, background: Color, origin: (f32, f32), scroll: (f32, f32), s: f32, size: (u32, u32), layers: &[Arc<PageLayer>]) -> Canvas {
+    let (w, height) = size;
+    let mut below = Canvas::new(w, height);
+    below.clear(Color::WHITE);
+    if background.a > 0 {
+        below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
+    }
+    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    // (The canvas is as wide as the viewport and starts at its left.)
+    tf.blit(0, &mut below, 0, at.1 as i32, (0, 0, w as i32, tf.tree.layers[0].size_dev.1 as i32));
     let area = Rect::new(0.0, 0.0, w as f32, height as f32);
     for layer in layers {
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
