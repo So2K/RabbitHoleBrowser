@@ -1913,21 +1913,10 @@ fn apply_declarations(
     crate::values::set_calc_context(parent_ctx);
     for (matched, value) in &resolved {
         match matched.decl.name.as_str() {
-            "font-size" => {
-                size_declared = true;
-                size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
-            }
-            "font" => {
-                if wide_keyword(value).is_some() {
-                    // `font: inherit` sets the size too (in order with the
-                    // other declarations of it).
+            name @ ("font-size" | "font") => {
+                if let Some(size) = declared_font_size(name, value) {
                     size_declared = true;
-                    size_keyword = apply_font_size(value, &mut style, parent, &parent_ctx);
-                } else if let Some(parsed) = parse_font_shorthand(value) {
-                    if let Some(size) = parsed.size {
-                        size_declared = true;
-                        size_keyword = apply_font_size(&size, &mut style, parent, &parent_ctx);
-                    }
+                    size_keyword = apply_font_size(&size, &mut style, parent, &parent_ctx);
                 }
             }
             "color-scheme" => {
@@ -1955,7 +1944,6 @@ fn apply_declarations(
     // The generic `monospace` alone has a 13px `medium` (as in browsers):
     // keyword sizes use it, and an inherited size scales when the family
     // switches to or from it.
-    const MONO_SCALE: f32 = 13.0 / 16.0;
     let mono = font_probe.font_monospace_only;
     if size_declared {
         style.font_size_keyword = size_keyword.is_some();
@@ -2365,21 +2353,40 @@ pub fn apply_over_resolving(
     root_font_size: f32, viewport: (f32, f32), resolve: &dyn Fn(&str) -> Option<String>,
 ) -> ComputedStyle {
     let mut style = base.clone();
-    let (ch, ex, ic) = crate::values::font_units(base);
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let len = LengthContext { zoom: base.effective_zoom, font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
+    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+    let mut font = decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-size") && active(d)).peekable();
+    if font.peek().is_some() {
+        // A size in a keyframe is relative to the parent. Other em lengths
+        // (including line-height) resolve against the winning size, even
+        // when they precede the size declaration in the same frame.
+        let (ch, ex, ic) = crate::values::font_units(parent);
+        let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
+        let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(parent) };
+        crate::values::set_calc_context(pctx);
+        for d in font {
+            if let Some(size) = declared_font_size(&d.name, &d.value) {
+                style.font_size_keyword = apply_font_size(&size, &mut style, parent, &pctx).is_some();
+            }
+        }
+        if style.font_size_keyword {
+            let mut probe = style.clone();
+            let ctx = ApplyCtx { len: pctx, pseudo: false, base: None, document_base: "", resolve: &|_, url| resolve(url) };
+            for d in decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-family") && active(d)) {
+                apply_property(&d.name, &d.value, &mut probe, parent, &ctx);
+            }
+            if probe.font_monospace_only {
+                style.font_size *= MONO_SCALE;
+            }
+        }
+    }
+    let (ch, ex, ic) = crate::values::font_units(&style);
+    let len = LengthContext { zoom: style.effective_zoom, font_size: style.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(&style) };
     let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &|_, url| resolve(url) };
     crate::values::set_calc_context(len);
-    for d in decls {
-        if d.name.starts_with("--") || d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
-            continue;
-        }
+    for d in decls.iter().filter(active) {
         if d.name == "font-size" {
-            let (pch, pex, pic) = crate::values::font_units(parent);
-            let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
-            let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch: pch, ex: pex, ic: pic, lh: line_height(parent) };
-            apply_font_size(&d.value, &mut style, parent, &pctx);
             continue;
         }
         if d.name == "zoom" {
@@ -4403,6 +4410,19 @@ pub fn zoom_number(c: &[Token]) -> Option<f32> {
         _ => crate::color_model::alpha_value(c).map(|a| a as f32).or_else(|| values::number(c))?,
     };
     (n >= 0.0 && n.is_finite()).then_some(n)
+}
+
+const MONO_SCALE: f32 = 13.0 / 16.0;
+
+/// Extract the size for the early font pass in both the cascade and
+/// animation keyframes. A CSS-wide keyword on the shorthand sets it too.
+fn declared_font_size<'a>(name: &str, value: &'a [Token]) -> Option<std::borrow::Cow<'a, [Token]>> {
+    use std::borrow::Cow;
+    if name == "font-size" || wide_keyword(value).is_some() {
+        Some(Cow::Borrowed(value))
+    } else {
+        parse_font_shorthand(value)?.size.map(Cow::Owned)
+    }
 }
 
 fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &LengthContext) -> Option<f32> {

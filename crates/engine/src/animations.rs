@@ -441,6 +441,8 @@ discrete_props![
     "view-transition-class", "view-transition-name", "view-transition-group",
 ];
 
+const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"];
+
 /// The properties a declaration of `name` animates.
 fn props_declared(name: &str, out: &mut Vec<Prop>) {
     let before = out.len();
@@ -456,7 +458,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "overflow" => &["overflow-x", "overflow-y"],
         "overscroll-behavior" => &["overscroll-behavior-x", "overscroll-behavior-y"],
         "font-variant" => VARIANT,
-        "font" => &["font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"],
+        "font" => FONT_DISCRETE,
         "flex-flow" => &["flex-direction", "flex-wrap"],
         "text-decoration" => &["text-decoration-line", "text-decoration-style"],
         "text-emphasis" => &["text-emphasis-style"],
@@ -876,7 +878,8 @@ impl Prop {
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => matches!(self, BackgroundColor | BackgroundPosition | BackgroundSize),
             "background-position-x" | "background-position-y" => self == BackgroundPosition,
-            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings | FontStyle),
+            "font" => matches!(self, FontSize | LineHeight | FontWeight | FontStretch | FontSizeAdjust | FontVariationSettings | FontStyle)
+                || matches!(self, Discrete(name) if FONT_DISCRETE.contains(&name)),
             "font-width" => self == FontStretch,
             "columns" => matches!(self, ColumnCount | ColumnWidth | ColumnHeight | ColumnWrap),
             "gap" | "grid-gap" => matches!(self, ColumnGap | RowGap),
@@ -1630,6 +1633,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (LetterSpacing, Val::F(f)) => s.letter_spacing = *f,
         (FontSize, Val::F(f)) => {
             s.font_size = f.max(0.0);
+            s.font_size_keyword = false;
             s.resolve_spacing_pct();
         }
         (BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius, Val::Radius((h, v))) => {
@@ -5639,6 +5643,8 @@ mod tests {
         assert!(!interpolable(&axes(&[(*b"wght", 1.0)]), &axes(&[(*b"wdth", 1.0)])));
         let mut declared = Vec::new();
         props_declared("font", &mut declared);
+        assert!(declared.contains(&Prop::Discrete("font-family")));
+        assert!(declared.iter().all(|p| p.covered_by("font")));
         assert!(declared.contains(&Prop::FontWeight) && declared.contains(&Prop::Discrete("font-variant-caps")));
     }
 
