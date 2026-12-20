@@ -139,7 +139,6 @@ impl SvgTree {
         let mut view_box = view.and_then(|v| doc.attr(v, "viewBox").or_else(|| doc.attr(v, "viewbox"))).and_then(units::parse_viewbox);
         let mut view_par = view.and_then(|v| doc.attr(v, "preserveAspectRatio").or_else(|| doc.attr(v, "preserveaspectratio")).map(|p| units::parse_aspect_ratio(Some(p))));
         let mut view_transform = None;
-        let mut zero_view = false;
         if let Some(params) = svg_view {
             for part in params.split(';') {
                 let part = part.trim();
@@ -147,15 +146,8 @@ impl SvgTree {
                 let arg = rest.strip_suffix(')').unwrap_or(rest).trim();
                 match name.trim() {
                     "viewBox" => {
-                        let n = units::parse_number_list(arg);
-                        // (Missing numbers or a negative size: ignored.)
-                        if let [x, y, w, h] = n[..] {
-                            if w < 0.0 || h < 0.0 {
-                            } else if w == 0.0 || h == 0.0 {
-                                zero_view = true;
-                            } else {
-                                view_box = Some(units::ViewBox { x, y, w, h });
-                            }
+                        if let Some(vb) = units::parse_viewbox(arg) {
+                            view_box = Some(vb);
                         }
                     }
                     "preserveAspectRatio" => view_par = Some(units::parse_aspect_ratio(Some(arg))),
@@ -164,14 +156,15 @@ impl SvgTree {
                 }
             }
         }
-        let mut built = parse::build_in(&doc, root, None, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))), resources)?;
+        let selected = view_box.filter(|v| !v.is_empty());
+        let mut built = parse::build_in(&doc, root, None, &|_, _| None, viewport.or(selected.map(|v| (v.w, v.h))), resources)?;
         if let Some(vb) = view_box {
-            built.viewbox = Some(vb);
+            built.zero_viewbox = vb.is_empty();
+            built.viewbox = selected;
         }
         if let Some(par) = view_par {
             built.par = par;
         }
-        built.zero_viewbox |= zero_view;
         built.view_transform = view_transform;
         if let Some(region) = xywh.and_then(|x| media_fragment(&built, x)) {
             // The image is the region: its natural size, and the part of

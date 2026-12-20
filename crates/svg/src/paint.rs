@@ -148,6 +148,8 @@ impl<'a> Painter<'a> {
             return;
         }
         match node.kind {
+            // Suppress filters and other effects along with the viewport.
+            Kind::Svg { viewbox: Some(vb), .. } if vb.is_empty() => return,
             Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => return,
             _ => {}
         }
@@ -201,13 +203,7 @@ impl<'a> Painter<'a> {
                 }
             }
             Kind::Svg { rect, viewbox, par, overflow_visible } => {
-                let rect = *rect;
-                let (viewbox, par, overflow_visible) = (*viewbox, *par, *overflow_visible);
-                if rect.w <= 0.0 || rect.h <= 0.0 {
-                    // nothing
-                } else {
-                    self.paint_viewport(rect, viewbox, par, overflow_visible, props, &node.children);
-                }
+                self.paint_viewport(*rect, *viewbox, *par, *overflow_visible, props, &node.children);
             }
             Kind::Shape { path, markable } => {
                 if props.visible {
@@ -465,6 +461,9 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_viewport(&mut self, rect: Rect, viewbox: Option<ViewBox>, par: crate::units::AspectRatio, overflow_visible: bool, props: &Props, children: &[usize]) {
+        if rect.w <= 0.0 || rect.h <= 0.0 || viewbox.is_some_and(ViewBox::is_empty) {
+            return;
+        }
         if !overflow_visible {
             self.canvas.push_clip(rect);
         }
@@ -567,7 +566,7 @@ impl<'a> Painter<'a> {
     /// with bounding box `bbox` (SVG 1.1 §13.3).
     fn paint_pattern(&mut self, idx: usize, bbox: Rect, coverage: Rect, opacity: f32) {
         let Kind::Pattern(pat) = &self.tree.nodes[idx].kind else { return };
-        if self.use_depth >= MAX_USE_DEPTH {
+        if self.use_depth >= MAX_USE_DEPTH || pat.viewbox.is_some_and(ViewBox::is_empty) {
             return;
         }
         let units_bbox = pat.units_bbox.unwrap_or(true);
@@ -598,7 +597,7 @@ impl<'a> Painter<'a> {
             return;
         }
         let content = match pat.viewbox {
-            Some(vb) if vb.w > 0.0 && vb.h > 0.0 => viewbox_transform(vb, Rect::new(0.0, 0.0, tw, th), pat.par.unwrap_or_default()),
+            Some(vb) => viewbox_transform(vb, Rect::new(0.0, 0.0, tw, th), pat.par.unwrap_or_default()),
             _ if pat.content_bbox.unwrap_or(false) => [bbox.w, 0.0, 0.0, bbox.h, 0.0, 0.0],
             _ => rabbithole_gfx::IDENTITY,
         };

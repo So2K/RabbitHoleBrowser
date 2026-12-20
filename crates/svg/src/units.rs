@@ -12,6 +12,12 @@ pub struct ViewBox {
     pub h: f32,
 }
 
+impl ViewBox {
+    /// A valid zero dimension suppresses rendering. An invalid viewBox,
+    /// including one with a negative dimension, is absent instead.
+    pub(crate) fn is_empty(self) -> bool { self.w == 0.0 || self.h == 0.0 }
+}
+
 /// Parse a plain number (SVG allows `1e3`, `.5`, `-.5`).
 pub fn parse_number(s: &str) -> Option<f32> {
     let s = s.trim();
@@ -116,8 +122,8 @@ pub fn length_or(s: Option<&str>, reference: f32, default: f32) -> f32 {
 }
 
 pub fn parse_viewbox(s: &str) -> Option<ViewBox> {
-    let n = parse_number_list(s);
-    if n.len() != 4 || n[2] <= 0.0 || n[3] <= 0.0 {
+    let n = strict_number_list(s)?;
+    if n.len() != 4 || n[2] < 0.0 || n[3] < 0.0 {
         return None;
     }
     Some(ViewBox { x: n[0], y: n[1], w: n[2], h: n[3] })
@@ -245,7 +251,7 @@ pub fn transform_rect_bounds(m: &Matrix, r: Rect) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
-/// SVG transform arguments must all be numbers separated by comma-wsp.
+/// SVG transforms and viewBox require numbers separated by comma-wsp.
 /// In particular, skipping a malformed token could turn an invalid
 /// transform into one that accidentally overrides a paint template.
 fn strict_number_list(s: &str) -> Option<Vec<f32>> {

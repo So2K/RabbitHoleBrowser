@@ -137,15 +137,10 @@ fn svg_data_image(href: &str) -> Option<SvgRef> {
 }
 
 fn parse_svg_image(text: &str, frag: Option<&str>, resources: Option<&dyn crate::FilterResources>) -> Option<SvgRef> {
-    let view_box = frag.and_then(|f| f.strip_prefix("svgView(viewBox(")).and_then(|r| r.split(')').next()).map(|v| parse_number_list(&v.replace(',', " ")));
-    let view_id = frag.filter(|f| !f.starts_with("svgView("));
-    let mut tree = crate::SvgTree::parse_view_with_resources(text, None, view_id, resources)?;
+    let mut tree = crate::SvgTree::parse_view_with_resources(text, None, frag, resources)?;
     // feImage fits SVG images like `<image>`: the root's own
     // preserveAspectRatio does not apply.
     tree.built.par = crate::units::AspectRatio { align: None, slice: false };
-    if let Some(v) = view_box.filter(|v| v.len() == 4 && v[2] > 0.0 && v[3] > 0.0) {
-        tree.built.viewbox = Some(crate::units::ViewBox { x: v[0], y: v[1], w: v[2], h: v[3] });
-    }
     Some(SvgRef(Arc::new(tree)))
 }
 

@@ -306,6 +306,59 @@ fn zero_sized_viewbox_renders_nothing() {
 }
 
 #[test]
+fn empty_viewboxes_hide_nested_viewports_and_use_instances_from_paint_and_hits() {
+    let fonts = fonts();
+    for (vb, visible) in [
+        ("0 0 0 12", false), ("0,0,12,-0", false),
+        ("0 0 12 12", true), ("0 0 -12 12", true), ("0 0 bad 0 12", true),
+    ] {
+        let rect = r#"<rect width="12" height="12" fill="lime"/>"#;
+        for content in [
+            format!(r#"<svg overflow="visible" viewBox="{vb}">{rect}</svg>"#),
+            format!(r##"<defs><svg id="a" viewBox="{vb}">{rect}</svg></defs><use href="#a"/>"##),
+            format!(r##"<symbol id="a" overflow="visible" viewBox="{vb}">{rect}</symbol><use href="#a"/>"##),
+        ] {
+            let xml = format!(r#"<svg width="12" height="12">{content}</svg>"#);
+            let tree = SvgTree::parse(&xml).unwrap();
+            assert_eq!(tree.rasterize(&fonts, 12, 12).pixel(6, 6)[3] != 0, visible, "{xml}");
+            let hits = tree.hit_test(&fonts, Rect::new(0.0, 0.0, 12.0, 12.0), false, 6.0, 6.0);
+            assert_eq!(!hits.is_empty(), visible, "{xml}");
+        }
+    }
+}
+
+#[test]
+fn empty_viewbox_on_a_pattern_overrides_its_template() {
+    for (base, own, visible) in [
+        ("0 0 12 12", "0 0 0 12", false), ("0 0 12 0", "0 0 12 12", true),
+        ("0 0 12 0", "0 0 -1 12", false), ("0 0 12 12", "0 0 -1 12", true),
+    ] {
+        let xml = format!(r##"<svg width="12" height="12"><defs>
+            <pattern id="a" width="1" height="1" viewBox="{base}"><rect width="12" height="12" fill="lime"/></pattern>
+            <pattern id="b" href="#a" viewBox="{own}"/>
+            </defs><rect width="12" height="12" fill="url(#b) red"/></svg>"##);
+        let tree = SvgTree::parse(&xml).unwrap();
+        let px = tree.rasterize(&fonts(), 12, 12).pixel(6, 6);
+        assert_eq!(px, if visible { [0, 255, 0, 255] } else { [0; 4] }, "{xml}");
+    }
+}
+
+#[test]
+fn fragment_viewbox_replaces_the_root_even_when_one_is_empty() {
+    let fonts = fonts();
+    for (root, selected, visible) in [("0 0 8 8", "0 0 0 8", false), ("0 0 8 0", "0 0 8 8", true)] {
+        let xml = format!(r#"<svg width="8" height="8" viewBox="{root}"><view id="detail" viewBox="{selected}"/>
+            <rect width="8" height="8" fill="lime"/></svg>"#);
+        for id in ["detail".into(), format!("svgView(viewBox({selected}))")] {
+            let tree = SvgTree::parse_view(&xml, None, Some(&id)).unwrap();
+            assert_eq!(tree.rasterize(&fonts, 8, 8).pixel(4, 4)[3] != 0, visible, "{xml}#{id}");
+            let Some(crate::filter::FilterImage::Svg(image)) = crate::filter::FilterImage::parse_svg(&xml, Some(&id), None) else { panic!() };
+            assert_eq!(image.0.rasterize(&fonts, 8, 8).pixel(4, 4)[3] != 0, visible, "filter {xml}#{id}");
+        }
+    }
+}
+
+#[test]
 fn hit_testing_follows_pointer_events_and_painted_areas() {
     let t = SvgTree::parse(r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 50" width="200" height="100">
         <rect x="10" y="10" width="20" height="20" stroke-width="10"/>

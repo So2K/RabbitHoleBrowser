@@ -256,17 +256,23 @@ impl Viewport {
         (px(self.width), px(self.height))
     }
 
+    // A disabled viewport supplies no intrinsic ratio. Continue building
+    // its descendants, which may be referenced independently by id.
+    fn nonempty_viewbox(self) -> Option<ViewBox> {
+        self.viewbox.filter(|v| !v.is_empty())
+    }
+
     fn root(self, layout: Option<(f32, f32)>) -> (f32, f32) {
         // With both intrinsic dimensions an image synthesizes a viewBox.
         let (w, h) = self.intrinsic();
-        self.viewbox.map(|v| (v.w, v.h)).or(w.zip(h)).or(layout)
+        self.nonempty_viewbox().map(|v| (v.w, v.h)).or(w.zip(h)).or(layout)
             .unwrap_or((w.unwrap_or(300.0), h.unwrap_or(150.0)))
     }
 
     fn nested(self, parent: (f32, f32)) -> ((f32, f32), (f32, f32)) {
         let w = self.width.map_or(parent.0, |l| l.resolve(parent.0));
         let h = self.height.map_or(parent.1, |l| l.resolve(parent.1));
-        ((w, h), self.viewbox.map_or((w, h), |v| (v.w, v.h)))
+        ((w, h), self.nonempty_viewbox().map_or((w, h), |v| (v.w, v.h)))
     }
 }
 
@@ -319,7 +325,8 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
 
     let view = Viewport::read(doc, root);
     let (width, height) = view.intrinsic();
-    let viewbox = view.viewbox;
+    let viewbox = view.nonempty_viewbox();
+    let zero_viewbox = view.viewbox.is_some_and(ViewBox::is_empty);
     let zero = |l| matches!(l, Some(Length::Px(v)) if v == 0.0);
     let zero_size = (zero(view.width), zero(view.height));
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
@@ -331,7 +338,6 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     b.resolve_gradients();
     b.resolve_patterns();
     let overflow_visible = b.nodes[root_idx].spec.overflow_visible.unwrap_or(false);
-    let zero_viewbox = attr_ci(doc, root, "viewbox").map(crate::units::parse_number_list).is_some_and(|n| n.len() == 4 && n[2] >= 0.0 && n[3] >= 0.0 && (n[2] == 0.0 || n[3] == 0.0));
     let contextual = |spec: &Specified| {
         use crate::style::PaintSpec::{ContextFill, ContextStroke};
         matches!(spec.fill, Some(ContextFill | ContextStroke)) || matches!(spec.stroke, Some(ContextFill | ContextStroke))
@@ -710,7 +716,7 @@ impl<'a> Builder<'a> {
                 let width = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw));
                 let height = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh));
                 let saved = self.viewport;
-                if let Some(v) = viewbox {
+                if let Some(v) = viewbox.filter(|v| !v.is_empty()) {
                     self.viewport = (v.w, v.h);
                 }
                 let children = self.build_children(n, depth);

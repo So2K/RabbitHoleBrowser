@@ -153,18 +153,7 @@ impl Hitter<'_> {
         match &node.kind {
             Kind::Root | Kind::Group => self.children(&node.children, &props, m, viewport, host),
             Kind::Svg { rect, viewbox, par, overflow_visible } => {
-                if rect.w <= 0.0 || rect.h <= 0.0 {
-                    return;
-                }
-                if !overflow_visible && !self.local(&m).is_some_and(|p| rect.contains(p.x, p.y)) {
-                    return;
-                }
-                let inner = match viewbox {
-                    Some(vb) => viewbox_transform(*vb, *rect, *par),
-                    None => translate(rect.x, rect.y),
-                };
-                let view = viewbox.map_or((rect.w, rect.h), |vb| (vb.w, vb.h));
-                self.children(&node.children, &props, multiply(&m, &inner), view, host);
+                self.viewport_children(*rect, *viewbox, *par, *overflow_visible, &node.children, &props, m, host);
             }
             Kind::Shape { path, .. } => {
                 let pe = props.pointer_events;
@@ -248,7 +237,7 @@ impl Hitter<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn viewport_children(&mut self, rect: Rect, viewbox: Option<crate::units::ViewBox>, par: crate::units::AspectRatio, overflow_visible: bool, children: &[usize], props: &Props, m: Matrix, host: Option<NodeId>) {
-        if rect.w <= 0.0 || rect.h <= 0.0 {
+        if rect.w <= 0.0 || rect.h <= 0.0 || viewbox.is_some_and(crate::units::ViewBox::is_empty) {
             return;
         }
         if !overflow_visible && !self.local(&m).is_some_and(|p| rect.contains(p.x, p.y)) {

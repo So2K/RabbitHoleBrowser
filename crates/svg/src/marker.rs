@@ -2,7 +2,7 @@
 //! introduced by flattening a curve for the rasterizer.
 
 use crate::style::Props;
-use crate::units::{css_angle, length_or, parse_aspect_ratio, parse_number_list, parse_viewbox, transform_point, viewbox_transform, AspectRatio, ViewBox};
+use crate::units::{css_angle, length_or, parse_aspect_ratio, parse_viewbox, transform_point, viewbox_transform, AspectRatio, ViewBox};
 use rabbithole_gfx::{Matrix, PathSeg, Point, Rect};
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::Arc;
@@ -73,9 +73,8 @@ impl Marker {
         let width = length_or(attr("markerwidth"), vw, 3.0);
         let height = length_or(attr("markerheight"), vh, 3.0);
         if !(width > 0.0 && height > 0.0) { return None; }
-        let vb = attr("viewbox");
-        let viewbox = vb.and_then(parse_viewbox);
-        if viewbox.is_none() && vb.map(parse_number_list).is_some_and(|v| v.len() == 4 && (v[2] == 0.0 || v[3] == 0.0)) {
+        let viewbox = attr("viewbox").and_then(parse_viewbox);
+        if viewbox.is_some_and(ViewBox::is_empty) {
             return None;
         }
         let par = parse_aspect_ratio(attr("preserveaspectratio"));
