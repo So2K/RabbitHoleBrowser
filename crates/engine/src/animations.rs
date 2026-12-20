@@ -132,6 +132,7 @@ enum Prop {
     FlexGrow,
     FlexShrink,
     Zoom,
+    Corner(u8),
     BorderTopLeftRadius,
     BorderTopRightRadius,
     BorderBottomRightRadius,
@@ -641,6 +642,10 @@ const ALL: &[Prop] = &[
     Prop::FlexGrow,
     Prop::FlexShrink,
     Prop::Zoom,
+    Prop::Corner(0),
+    Prop::Corner(1),
+    Prop::Corner(2),
+    Prop::Corner(3),
     Prop::BorderTopLeftRadius,
     Prop::BorderTopRightRadius,
     Prop::BorderBottomRightRadius,
@@ -789,6 +794,8 @@ impl Prop {
             Prop::FlexGrow => "flex-grow",
             Prop::Zoom => "zoom",
             Prop::FlexShrink => "flex-shrink",
+            Prop::Corner(i) => ["corner-top-left-shape", "corner-top-right-shape",
+                "corner-bottom-right-shape", "corner-bottom-left-shape"][i as usize],
             Prop::BorderTopLeftRadius => "border-top-left-radius",
             Prop::BorderTopRightRadius => "border-top-right-radius",
             Prop::BorderBottomRightRadius => "border-bottom-right-radius",
@@ -884,6 +891,11 @@ impl Prop {
             "border-right" => matches!(self, BorderRightColor | BorderRightWidth),
             "border-bottom" => matches!(self, BorderBottomColor | BorderBottomWidth),
             "border-left" => matches!(self, BorderLeftColor | BorderLeftWidth),
+            "corner-shape" => matches!(self, Corner(_)),
+            "corner-top-shape" => matches!(self, Corner(0 | 1)),
+            "corner-right-shape" => matches!(self, Corner(1 | 2)),
+            "corner-bottom-shape" => matches!(self, Corner(2 | 3)),
+            "corner-left-shape" => matches!(self, Corner(0 | 3)),
             "border-radius" => matches!(self, BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius),
             "outline" => matches!(self, OutlineWidth | OutlineColor),
             "text-decoration" => self == TextDecorationColor,
@@ -993,6 +1005,7 @@ enum Val {
     /// multiplier); lengths and numbers do not interpolate together.
     LineHeight(Option<f32>, Option<f32>),
     VerticalAlign(rabbithole_style::VerticalAlign),
+    Corner(rabbithole_style::CornerShape),
     /// A corner radius (horizontal, vertical).
     Radius((Length, Length)),
     /// `box-shadow` / `text-shadow`.
@@ -1369,6 +1382,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         FlexGrow => Val::F(s.flex_grow),
         Zoom => Val::F(s.zoom),
         FlexShrink => Val::F(s.flex_shrink),
+        Corner(i) => Val::Corner(s.corner_shape[i as usize]),
         BorderTopLeftRadius => Val::Radius(s.border_radii[0]),
         BorderTopRightRadius => Val::Radius(s.border_radii[1]),
         BorderBottomRightRadius => Val::Radius(s.border_radii[2]),
@@ -1666,6 +1680,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.font_size_keyword = false;
             s.resolve_spacing_pct();
         }
+        (Corner(i), Val::Corner(v)) => s.corner_shape[i as usize] = *v,
         (BorderTopLeftRadius | BorderTopRightRadius | BorderBottomRightRadius | BorderBottomLeftRadius, Val::Radius((h, v))) => {
             let clamp = |l: Length| match l {
                 Length::Px(x) => Length::Px(x.max(0.0)),
@@ -2991,6 +3006,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
             Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
         }
+        (Val::Corner(x), Val::Corner(y)) => Val::Corner(x.interpolate(*y, t)),
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
         (Val::Basis(x, false), Val::Basis(y, false)) => lerp_lp(x, y, t).map(|l| Val::Basis(l, false)).unwrap_or_else(discrete),
@@ -5481,6 +5497,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::Corner(_), Val::Corner(_)) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
         (Val::Ins(x, _), Val::Ins(y, _)) => lerp_pair(x, y, 0.5).is_some(),

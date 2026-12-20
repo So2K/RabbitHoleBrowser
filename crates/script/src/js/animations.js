@@ -188,6 +188,8 @@
     'row-rule-inset-junction row-rule-inset-start row-rule-inset-end row-rule-inset-cap-start row-rule-inset-cap-end ' +
     'row-rule-inset-junction-start row-rule-inset-junction-end rule rule-width rule-style rule-color rule-break rule-visibility-items ' +
     'rule-inset rule-inset-cap rule-inset-junction rule-inset-start rule-inset-end rule-overlap ' +
+    'corner-shape corner-top-left-shape corner-top-right-shape corner-bottom-left-shape corner-bottom-right-shape ' +
+    'corner-top-shape corner-bottom-shape corner-left-shape corner-right-shape ' +
     'hyphenate-limit-chars hyphenate-limit-lines ' +
     'counter-increment counter-reset counter-set cursor cx cy d display dominant-baseline empty-cells fill fill-color fill-opacity fill-rule filter flex ' +
     'flex-basis flex-direction flex-flow flex-grow flex-shrink flex-wrap float flood-color flood-opacity font font-family font-feature-settings ' +

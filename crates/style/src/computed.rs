@@ -2161,6 +2161,36 @@ pub enum CornerShape {
 }
 
 impl CornerShape {
+    pub fn from_parameter(k: f32) -> Self {
+        match k {
+            f32::INFINITY => Self::Square,
+            2.0 => Self::Squircle,
+            1.0 => Self::Round,
+            0.0 => Self::Bevel,
+            -1.0 => Self::Scoop,
+            f32::NEG_INFINITY => Self::Notch,
+            k => Self::Superellipse(k),
+        }
+    }
+
+    /// CSS Borders 4, superellipse interpolation. Center the normalized
+    /// half-corner at zero, making opposite curvatures exact mirrors.
+    pub fn interpolate(self, to: Self, t: f32) -> Self {
+        if t == 0.0 || self == to { return self; }
+        if t == 1.0 { return to; }
+        fn half_corner(c: CornerShape) -> f64 {
+            let k = c.parameter() as f64;
+            (0.5_f64.powf((-k.abs()).exp2()) - 0.5).copysign(k)
+        }
+        let a = half_corner(self);
+        let x = a + (half_corner(to) - a) * t as f64;
+        if x <= -0.5 { return Self::Notch; }
+        if x >= 0.5 { return Self::Square; }
+        if x == 0.0 { return Self::Bevel; }
+        let k = -(0.5 + x.abs()).log2();
+        Self::from_parameter(k.log2().copysign(x) as f32)
+    }
+
     /// The superellipse parameter `K` of the shape.
     pub fn parameter(self) -> f32 {
         match self {

@@ -9,6 +9,7 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
+mod corners;
 mod effects;
 mod font_props;
 mod fonts;
@@ -3647,7 +3648,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
             if parts.is_empty() { "none".into() } else { parts.join(" ") }
         }
-        "border-radius" => px(s.border_radius),
+        "border-radius" => corners::radii(s, &[0, 1, 2, 3]),
+        "corner-shape" => corners::shapes(s, &[0, 1, 2, 3]),
+        name if corner_shape_property(name) => rabbithole_style::props::effects::corner_indices(name, s)
+            .map(|indices| corners::shapes(s, &indices)).unwrap_or_default(),
         "border-top-left-radius" => radius_css(s, 0),
         "border-top-right-radius" => radius_css(s, 1),
         "border-bottom-right-radius" => radius_css(s, 2),
