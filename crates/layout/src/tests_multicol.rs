@@ -1291,3 +1291,40 @@ fn an_avoided_boundary_cannot_move_a_sibling_off_a_forced_margin() {
     assert_eq!(fx.rect(&tree, "a"), Rect::new(100., 20., 100., 15.), "{}", tree.dump());
     assert_eq!(fx.rect(&tree, "b"), Rect::new(200., 0., 100., 75.));
 }
+
+#[test]
+fn a_split_float_is_laid_out_again_even_if_its_parent_was_not_split() {
+    // The final block, if present, wraps the inline in an anonymous box.
+    for tail in ["", "<div style='height:0'></div>"] {
+        let mut fx = Fx::new(&format!(r#"<div style="columns:2;column-gap:0;width:200px;height:100px;font:10px/10px monospace">
+            <div id=pad style="height:85px"></div>
+            <div id=wrap style="height:10px"><div id=inner><div id=f style="float:right;width:20px;height:20px">X</div>Y{tail}</div></div>
+            <div style="height:100px;break-before:column"></div></div>"#));
+        let mut tree = fx.layout();
+        let split = [Rect::new(80., 85., 20., 15.), Rect::new(180., 0., 20., 5.)];
+        assert_eq!(fx.pieces(&tree, "f"), split);
+        assert!(fx.pieces(&tree, "inner").is_empty());
+        let pad = fx.doc.element_by_id("pad").unwrap();
+        let damage = crate::LayoutDamage { full: false, dirty: [pad].into_iter().collect() };
+        let (images, bgs, scrolls) = (HashMap::new(), HashMap::new(), HashMap::new());
+        for y in [20., 30., 85., 20.] {
+            std::rc::Rc::make_mut(fx.styles.styles[pad].as_mut().unwrap()).height = rabbithole_style::Length::Px(y);
+            let ctx = LayoutContext {
+                doc: &fx.doc, styles: &fx.styles, fonts: &fx.fonts,
+                images: &images, background_images: &bgs, scroll_offsets: &scrolls,
+                viewport_width: 800., viewport_height: 600., page_scroll: (0., 0.),
+            };
+            tree = crate::layout_incremental(tree, &ctx, &damage);
+            if y == 85. {
+                assert_eq!(fx.pieces(&tree, "f"), split);
+            } else {
+                assert!(fx.pieces(&tree, "f").is_empty());
+                assert_eq!(fx.rect(&tree, "f"), Rect::new(80., y, 20., 20.), "{}", tree.dump());
+            }
+            if y == 30. {
+                // Both the previous and current positions fit in one column.
+                assert!(fx.find(&tree, "wrap").reused_layout || fx.find(&tree, "inner").reused_layout);
+            }
+        }
+    }
+}
