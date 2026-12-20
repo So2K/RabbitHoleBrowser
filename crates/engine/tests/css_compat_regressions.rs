@@ -550,3 +550,42 @@ fn shorthand_radii_reject_a_negative_component_even_on_the_second_axis() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "8px 10px|9px 11px|var(--r)|0px|4px 7px");
 }
+
+#[test]
+fn computed_registration_numbers_round_at_serialization_only() {
+    let (e, mut page) = load(r#"<style>
+        @property --n { syntax: '<number>+'; inherits: false; initial-value: 0 }
+        @property --z { syntax: '<integer>'; inherits: false; initial-value: 0 }
+        @property --fraction { syntax: '<number>'; inherits: false; initial-value: 0 }
+        div { --n: calc(24 / 10) calc(1 / 7) 15; --fraction: calc(1 / 7);
+              --z: 2147483645; position: relative; z-index: var(--z);
+              --plain: 0.123456789; }
+        span { z-index: calc(var(--fraction) * 7000000); --fraction: calc(1 / 7) }
+        </style><div id=t></div><span id=u></span>"#);
+    assert_eq!(eval(&e, &mut page, r#"const s = getComputedStyle(t);
+        [s.getPropertyValue('--n'),s.zIndex,getComputedStyle(u).zIndex,s.getPropertyValue('--plain')].join('|')"#),
+        "2.4 0.142857 15|2147483645|1000000|0.123456789");
+}
+
+#[test]
+fn computed_registration_transforms_resolve_relative_lengths() {
+    let (e, mut page) = load(r#"<style>
+        @property --t { syntax: '<transform-function>'; inherits: false; initial-value: translateX(1px) }
+        @property --l { syntax: '<transform-list>'; inherits: false; initial-value: scale(1) }
+        div { font-size: 10px; --t: translateX(calc(11em + 10%));
+              --l: translate3d(2em, 20%, 3em) perspective(40em) scale(2); }
+        </style><div id=t></div>"#);
+    assert_eq!(eval(&e, &mut page, r#"const s = getComputedStyle(t);
+        [s.getPropertyValue('--t'),s.getPropertyValue('--l')].join('|')"#),
+        "translateX(calc(10% + 110px))|translate3d(20px, 20%, 30px) perspective(400px) scale(2)");
+}
+
+#[test]
+fn canvas_extreme_lightness_does_not_keep_high_chroma() {
+    let (e, mut page) = load("<canvas id=t width=3 height=1></canvas>");
+    assert_eq!(eval(&e, &mut page, r#"const ctx=t.getContext('2d');
+        ['oklch(0.999999999999 0.4 105.5)', 'oklch(0.000000000001 0.4 70)', 'rgb(200 100 50)']
+            .forEach((c,x)=>{ctx.fillStyle=c;ctx.fillRect(x,0,1,1)});
+        Array.from(ctx.getImageData(0,0,3,1).data).join(',')"#),
+        "255,255,255,255,0,0,0,255,200,100,50,255");
+}

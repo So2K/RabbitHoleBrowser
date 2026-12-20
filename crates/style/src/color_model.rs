@@ -1446,10 +1446,14 @@ pub fn gamut_map_to(c: &Abs, space: Space) -> V3 {
     }
     let lch = from_linear(Space::Oklch, c.linear());
     let lch = [lch[0], lch[1], if lch[2].is_nan() { 0.0 } else { lch[2] }];
-    if lch[0] >= 1.0 {
+    // A round trip through linear RGB can move an endpoint by a few
+    // ulps of a single-precision channel. Snap at that resolution before
+    // the local-MINDE search, which can retain chroma even at white.
+    const ENDPOINT: f64 = f32::EPSILON as f64;
+    if lch[0] >= 1.0 - ENDPOINT {
         return [1.0; 3];
     }
-    if lch[0] <= 0.0 {
+    if lch[0] <= ENDPOINT {
         return [0.0; 3];
     }
     const JND: f64 = 0.02;
