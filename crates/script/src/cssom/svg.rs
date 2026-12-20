@@ -22,6 +22,9 @@ const PROPS: &[(&str, bool, &str)] = &[
     ("stroke-dasharray", true, "none"),
     ("stroke-dashoffset", true, "0px"),
     ("text-anchor", true, "start"),
+    ("marker-start", true, "none"),
+    ("marker-mid", true, "none"),
+    ("marker-end", true, "none"),
     ("paint-order", true, "normal"),
     ("clip-rule", true, "nonzero"),
     ("color-interpolation-filters", true, "linearrgb"),
@@ -38,7 +41,7 @@ const PROPS: &[(&str, bool, &str)] = &[
 /// Whether `prop` is one of these properties.
 pub(super) fn handles(prop: &str) -> bool {
     // (Cheap rejection: every name starts with one of these letters.)
-    matches!(prop.as_bytes().first(), Some(b'f' | b's' | b't' | b'p' | b'c' | b'v' | b'l')) && PROPS.iter().any(|p| p.0 == prop)
+    matches!(prop.as_bytes().first(), Some(b'f' | b's' | b't' | b'p' | b'c' | b'v' | b'l' | b'm')) && PROPS.iter().any(|p| p.0 == prop)
 }
 
 /// The computed value of `prop` for an element whose style is `chain[0]`,
@@ -102,6 +105,15 @@ fn length(c: &[Token], s: &ComputedStyle) -> Option<String> {
     })
 }
 
+pub(super) fn marker(tokens: &[Token]) -> Option<String> {
+    let tokens = rabbithole_css::function::trim(tokens);
+    let Some(url) = rabbithole_style::cascade::svg_marker_value(tokens)? else { return Some("none".into()) };
+    if matches!(tokens.first(), Some(Token::Function(_))) {
+        return rabbithole_style::specified_math::url_css(tokens, &tokens_to_css);
+    }
+    Some(format!("url({})", tokens_to_css(&[Token::String(url.to_owned())])))
+}
+
 fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> {
     let comps = values::components(tokens);
     let one = |k: &[&str]| match comps.as_slice() {
@@ -110,8 +122,8 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
     };
     match prop {
         "fill" | "stroke" => {
-            if one(&["none"]).is_some() {
-                return Some("none".into());
+            if let Some(value) = one(&["none", "context-fill", "context-stroke"]) {
+                return Some(value);
             }
             if let Some(Token::Url(u)) = comps.first().and_then(|c| c.first()) {
                 let url = format!("url({})", tokens_to_css(&[Token::String(u.clone())]));
@@ -151,6 +163,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         "text-anchor" => one(&["start", "middle", "end"]),
         "vector-effect" => one(&["none", "non-scaling-stroke"]),
         "color-interpolation-filters" | "color-interpolation" => one(&["auto", "srgb", "linearrgb"]),
+        "marker-start" | "marker-mid" | "marker-end" => marker(tokens),
         "paint-order" => rabbithole_style::cascade::svg_paint_order(tokens).map(|(css, _)| css.to_string()),
         _ => None,
     }

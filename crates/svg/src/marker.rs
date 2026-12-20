@@ -11,13 +11,16 @@ use std::sync::Arc;
 pub type Refs = Arc<[Option<Arc<str>>; 3]>;
 
 pub fn set(refs: &mut Option<Refs>, name: &str, value: &str) {
-    let id = if value.eq_ignore_ascii_case("none") || value.eq_ignore_ascii_case("initial") {
+    let id = if value.eq_ignore_ascii_case("inherit") || value.eq_ignore_ascii_case("unset") {
+        if refs.is_none() { return; }
+        None
+    } else if value.eq_ignore_ascii_case("initial") {
         Some(Arc::from(""))
     } else {
         let tokens = rabbithole_css::Tokenizer::tokenize(value);
-        let Some(url) = rabbithole_style::cascade::svg_paint_url(&tokens) else { return };
+        let Some(url) = rabbithole_style::cascade::svg_marker_value(&tokens) else { return };
         // This tree can resolve only same-document references.
-        Some(Arc::from(url.strip_prefix('#').unwrap_or("")))
+        Some(Arc::from(url.and_then(|s| s.strip_prefix('#')).unwrap_or("")))
     };
     let slots = Arc::make_mut(refs.get_or_insert_with(Default::default));
     match name {
@@ -26,6 +29,7 @@ pub fn set(refs: &mut Option<Refs>, name: &str, value: &str) {
         "marker-end" => slots[2] = id,
         _ => slots.fill(id),
     }
+    if slots.iter().all(Option::is_none) { *refs = None; }
 }
 
 pub fn inherit(parent: &mut Option<Refs>, specified: &Refs) {
