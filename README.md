@@ -1,3 +1,11 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/RabbitHole-lockup-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/brand/RabbitHole-lockup-light.svg">
+    <img alt="RabbitHole" src="assets/brand/RabbitHole-lockup-light.svg" width="360">
+  </picture>
+</p>
+
 # RabbitHole Browser
 
 [![CI](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml)
@@ -278,7 +286,8 @@ cargo build --release
 On Linux the GUI needs an X11 or Wayland session; the headless commands and
 the MCP server do not need a display. Machines without a system C toolchain can
 use Zig as the linker: see `scripts/dev-env.sh`. Application icons are
-generated with `python3 scripts/make-icons.py`.
+packed from the per-size PNGs in `assets/icon` with `python3 scripts/make-icons.py`
+(brand files: `assets/brand`).
 
 **Windows x64.** Use the MSVC Rust target and run Cargo at the workspace
 root. The build uses the Rust toolchain's LLD linker for delayed GUI imports.
