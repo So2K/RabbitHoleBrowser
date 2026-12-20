@@ -806,23 +806,41 @@ fn degenerate_repeat(stops: &[ColorStop]) -> Option<Paint> {
     (last.offset - first <= 1e-6).then(|| Paint::Solid(last.color))
 }
 
+/// Use a uniform density along the gradient line, so splitting a segment
+/// at an intermediate stop samples the same offsets.
+fn gradient_samples(span: f32) -> usize {
+    (span * 256.0).ceil().clamp(4.0, 1024.0) as usize
+}
+
 /// Stops for a gradient interpolated in another color space, or between
 /// colors outside the sRGB gamut: each segment is sampled from the
 /// unclipped colors (the paint interpolates in sRGB between samples).
 fn expand_interpolation(stops: &[WideStop], interp: ColorInterp) -> Vec<ColorStop> {
-    // Samples at a uniform density along the gradient line, so splitting
-    // a segment at an intermediate stop samples the same offsets.
-    let mut out = Vec::with_capacity(stops.len() * 64);
+    // A long list of hard stops may need just one color per segment,
+    // while a single long segment can need hundreds of samples.
+    let count = |w: &[WideStop]| {
+        let span = w[1].offset - w[0].offset;
+        if span <= 1e-6 || w[0].wide == w[1].wide { 1 } else { gradient_samples(span) }
+    };
+    let mut out = Vec::with_capacity(stops.len());
+    let mut expanded = false;
     // Stop colors are clipped like the samples between them.
     let clip = |s: &WideStop| rabbithole_style::wide_to_color(s.wide);
     out.push(ColorStop { offset: stops[0].offset, color: clip(&stops[0]) });
-    for w in stops.windows(2) {
+    for (i, w) in stops.windows(2).enumerate() {
         let (a, b) = (w[0], w[1]);
-        if b.offset - a.offset <= 1e-6 || a.wide == b.wide {
+        let samples = count(w);
+        if samples == 1 {
             out.push(ColorStop { offset: b.offset, color: clip(&b) });
             continue;
         }
-        let samples = ((b.offset - a.offset) * 256.0).ceil().clamp(4.0, 1024.0) as usize;
+        // Count the remaining samples once, and only if a segment
+        // actually needs interpolation. Hard stops need no second pass.
+        if !expanded {
+            expanded = true;
+            let tail = stops[i + 1..].windows(2).map(count).sum::<usize>();
+            out.reserve_exact(samples + tail);
+        }
         for k in 1..=samples {
             let f = k as f32 / samples as f32;
             let color = if k == samples { clip(&b) } else { rabbithole_style::wide_to_color(rabbithole_style::interpolate_wide(a.wide, b.wide, f, interp)) };
@@ -873,12 +891,16 @@ fn stops_with_missing_components(stops: &[GradientStop], len: f32, interp: Color
     if offsets.len() != colors.len() {
         return None;
     }
-    let mut out = Vec::with_capacity(stops.len() * 64);
+    // Missing components may change color on either side of a stop.
+    // Allocate both endpoints of each segment, plus its interior samples.
+    // The paint already interpolates in sRGB.
+    let count = |span| if span <= 1e-6 || space == Space::Srgb { 1 } else { gradient_samples(span) };
+    let capacity = offsets.windows(2).map(|w| 1 + count(w[1] - w[0])).sum();
+    let mut out = Vec::with_capacity(capacity);
     for k in 0..colors.len() - 1 {
         let (a, b) = (&colors[k], &colors[k + 1]);
         let (oa, ob) = (offsets[k], offsets[k + 1]);
-        // (sRGB interpolation is the paint's own: the two ends suffice.)
-        let samples = if ob - oa <= 1e-6 || space == Space::Srgb { 1 } else { ((ob - oa) * 256.0).ceil().clamp(4.0, 1024.0) as usize };
+        let samples = count(ob - oa);
         out.push(ColorStop { offset: oa, color: interpolate(a, b, 0.0, interp.hue).to_gfx() });
         for j in 1..=samples {
             let f = j as f32 / samples as f32;
@@ -1081,6 +1103,46 @@ pub(crate) fn conic_paint(angle: f32, position: (Length, Length), stops: &[Gradi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interpolated_gradients_keep_hard_stops_without_a_large_reservation() {
+        let stop = |offset, color| WideStop { offset, color, wide: rabbithole_style::color_to_wide(color) };
+        let interp = ColorInterp { space: rabbithole_style::InterpSpace::SrgbLinear, ..Default::default() };
+        let mut stops = vec![stop(0.0, Color::BLACK)];
+        for i in 0..1024 {
+            stops.push(stop(0.5, if i % 2 == 0 { Color::WHITE } else { Color::BLACK }));
+        }
+        stops.push(stop(1.0, Color::WHITE));
+        let samples = expand_interpolation(&stops, interp);
+        // Each half of the line contains 128 intervals and each discontinuity
+        // must keep its authored stop, even with no distance to the next one.
+        assert_eq!(samples.len(), 128 + 1024 + 128);
+        assert_eq!(samples[64].color, Color::rgb(188, 188, 188));
+        for (sample, expected) in samples[128..128 + 1024].iter().zip(&stops[1..]) {
+            assert_eq!(sample.offset, 0.5);
+            assert_eq!(sample.color, expected.color);
+        }
+        assert!(samples.capacity() <= 2 * samples.len());
+        let flat = expand_interpolation(&stops[1..=1024], interp);
+        assert_eq!(flat.len(), 1024);
+        assert!(flat.capacity() <= 2 * flat.len());
+    }
+
+    #[test]
+    fn powerless_hues_keep_both_sides_of_each_hard_stop() {
+        let tokens = rabbithole_css::Tokenizer::tokenize("linear-gradient(in oklch, black 50%, white 50%, black 50%)");
+        let ctx = rabbithole_style::values::calc_context();
+        let image = rabbithole_style::props::background::parse_gradient(&tokens, Color::BLACK, &ctx).unwrap();
+        let BackgroundImage::LinearGradient { stops, interp, .. } = image else { panic!() };
+        let samples = stops_with_missing_components(&stops, 100.0, interp).unwrap();
+        assert_eq!(samples.len(), 4);
+        assert!(samples.iter().all(|sample| sample.offset == 0.5));
+        assert_eq!(samples[0].color, Color::BLACK);
+        assert_eq!(samples[1].color, Color::WHITE);
+        assert_eq!(samples[2].color, Color::WHITE);
+        assert_eq!(samples[3].color, Color::BLACK);
+        assert!(samples.capacity() <= 2 * samples.len());
+    }
 
     #[test]
     fn stops_distribute_evenly() {
