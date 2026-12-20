@@ -833,6 +833,55 @@ fn a_child_frame_composed_in_a_patch_equals_the_whole_page_on_the_cpu() {
     assert_ne!(cpu.data[(400 * target.0 + 320) as usize], MARKER);
 }
 
+/// A child under a 20% black dimmer: the owner's tiles hold `K + T * marker`
+/// (`K = 0`, `T = 204`) where the marker was, and the browser composes the
+/// child through the matte. In a patch (GPU tiles elsewhere) the pixels are the
+/// ones the whole-page CPU composition gives.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn a_matte_composed_child_in_a_patch_equals_the_whole_page_on_the_cpu() {
+    use crate::gui::frame_surface::Surface;
+    let mul = |t: u32, c: u32| (t * c + 127) / 255;
+    let dimmed = (mul(204, 0xc0) << 16) | (mul(204, 0xde) << 8) | mul(204, 0x42);
+    let t = tiled(&[base_spec((0, 0), (700, 1300))], 1.0, &|l, c, r| if l == 0 && (1..=2).contains(&c) && (1..=2).contains(&r) { (1, Tile::Solid(dimmed)) } else { plain(l, c, r) });
+    let f = frame(Some(t), page_layers(), (0.0, 0.0), 1.0, (0.0, 100.0));
+    let (area, scroll, target) = (whole_area(), (0.0, 100.0), TARGET);
+    let child = child_canvas(200, 150);
+    let at = (300, 380);
+    let clip = Rect::new(300.0, 380.0, 200.0, 150.0);
+    let matte = rabbithole_engine::RemoteMatte {
+        id: 1, offset: (0, 0), width: 200, height: 150, pixels: vec![204u32 << 24; 200 * 150].into(), tint: None, occluders: Vec::new(),
+    };
+    let compose = |win: &mut Canvas| {
+        let mut map = Surface::default();
+        assert!(map.reset(win));
+        assert!(map.put_composed(win, &child, (200, 150), (at.0 as f32, at.1 as f32), clip, MARKER, 0, 1, Some(&matte), false));
+    };
+    let mut cpu = chrome(target.0, target.1);
+    f.present(&mut cpu, area, scroll, 1.0);
+    compose(&mut cpu);
+    let patches = irects(&[clip]);
+    let mut win = chrome(target.0, target.1);
+    let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
+    f.present_patches(&mut win, area, &rects, scroll, 1.0);
+    compose(&mut win);
+    let mut inp = input(&f, area, scroll, 1.0, target);
+    inp.patch = PatchInfo { rects: &patches, video_patched: false };
+    let p = plan(&inp, &SceneConfig::default());
+    assert_eq!(p.cpu, None);
+    let got = run_soft(&p, win);
+    if let Some((x, y, g, w)) = first_diff(&got, &cpu) {
+        panic!("pixel ({x}, {y}): gpu {g:08x}, cpu {w:08x}");
+    }
+    // The child shows through the dimmer, 204 * child / 255, except where the fixed layer covers it.
+    let shown = (0..150u32).flat_map(|y| (0..200u32).map(move |x| (x, y))).filter(|&(x, y)| {
+        let c = child.data[(y * 200 + x) as usize];
+        let want = (mul(204, (c >> 16) & 255) << 16) | (mul(204, (c >> 8) & 255) << 8) | mul(204, c & 255);
+        cpu.data[((at.1 as u32 + y) * target.0 + at.0 as u32 + x) as usize] & 0xff_ffff == want
+    }).count();
+    assert!(shown > 15_000, "only {shown} of 30000 pixels show the child");
+}
+
 #[test]
 fn a_child_at_fractional_scrolls_and_the_edge_of_the_area() {
     let f = marked_frame();

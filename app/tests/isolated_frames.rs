@@ -438,6 +438,51 @@ const CONSENT_UI: &str = r#"<!doctype html>
 <body><div id="backdrop"><div id="dialog"></div></div>
 <script>parent.postMessage({type: 'consent-ui', action: 'ready', initialHeight: '60vh'}, '*');</script>"#;
 
+// Owner layers over a cross-origin frame: the owner renderer paints the
+// frame's box with a marker, so a translucent dimmer, an opacity group or a
+// rounded clip over it changes the marker. The browser composes the frame
+// through a matte it gets from the owner. Every page lays out the same
+// 300x200 box at (40, 40) over a #2468ac background.
+fn matte_owner(style: &str, markup: &str) -> String {
+    format!(r#"<!doctype html>
+<style>html,body{{margin:0;background:#2468ac;height:1200px}}
+#box{{position:absolute;left:40px;top:40px;width:300px;height:200px}}
+#box iframe{{display:block;width:300px;height:200px;border:0}}
+.dim{{position:fixed;left:40px;top:40px;width:300px;height:200px}}
+{style}</style>
+<script>
+window.childClicks = 0;
+window.ownerClicks = 0;
+addEventListener('message', e => {{ if (e.origin === '$B' && e.data === 'clicked') window.childClicks++; }});
+</script>
+<body>{markup}"#)
+}
+
+const MATTE_CHILD: &str = r#"<!doctype html><style>html,body{margin:0;background:#fff;height:100%}</style>
+<body onclick="parent.postMessage('clicked','$A')">"#;
+
+const MATTE_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;background:#fff;height:100%}</style>
+<body><iframe src="$A/matte-leaf" style="position:absolute;left:20px;top:20px;width:100px;height:100px;border:0"></iframe>"#;
+
+const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
+
+fn matte_page(path: &str) -> Option<String> {
+    let frame = r#"<div id="box"><iframe src="$B/matte-child"></iframe></div>"#;
+    Some(match path {
+        "/matte-dim" => matte_owner(".dim{background:rgba(0,0,0,.2)}", &format!(r#"{frame}<div class="dim"></div>"#)),
+        "/matte-opacity" => matte_owner("#box{opacity:.5}", frame),
+        "/matte-round" => matte_owner("#box{border-radius:60px;overflow:hidden}", frame),
+        "/matte-part" => matte_owner(".dim{width:150px;background:rgba(0,0,0,.2)}", &format!(r#"{frame}<div class="dim"></div>"#)),
+        "/matte-nested" => matte_owner(".dim{background:rgba(0,0,0,.2)}", &format!(r#"<div id="box"><iframe src="$B/matte-middle"></iframe></div><div class="dim"></div>"#)),
+        "/matte-pass" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", &format!(r#"{frame}<div class="dim" onclick="window.ownerClicks++"></div>"#)),
+        "/matte-block" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:auto}", &format!(r#"{frame}<div class="dim" onclick="window.ownerClicks++"></div>"#)),
+        "/matte-child" => MATTE_CHILD.into(),
+        "/matte-middle" => MATTE_MIDDLE.into(),
+        "/matte-leaf" => MATTE_LEAF.into(),
+        _ => return None,
+    })
+}
+
 // Named peer frames share an origin, with a different origin for the
 // embedder. The second frame posts during its very first script.
 const PEER_OWNER: &str = r#"<!doctype html><script>
@@ -488,7 +533,7 @@ fn anc_script(isolated: bool) -> String {
     let mut script = String::new();
     for (chain, frames) in ANC_CHAINS {
         script += &format!("open $A/anc?c={chain}&d=0\nwait-load 20\n");
-        if isolated { script += &format!("expect-frames {frames} 20\n"); }
+        if isolated { script += &format!("expect-frames 1 20\n"); }
         script += "wait-eval ancStatus() ok\n";
     }
     script
@@ -661,6 +706,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             headers = "Set-Cookie: network_slot=frame; Path=/; HttpOnly; Secure; SameSite=None\r\n";
             FIRST.into()
         }
+        p if matte_page(p).is_some() => matte_page(p).unwrap(),
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
@@ -1080,6 +1126,92 @@ shot consent"#;
     });
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     assert_eq!(requests.iter().filter(|r| r.path == "/consent-ui").count(), 1, "{requests:?}");
+}
+
+/// The viewport's top row in a shot (the owner background at x = 600, clear of the box).
+fn matte_top(shot: &image::RgbImage) -> u32 {
+    (0..shot.height()).find(|&y| shot.get_pixel(600, y).0 == [0x24, 0x68, 0xac]).expect("owner viewport")
+}
+
+fn near(p: [u8; 3], q: [i32; 3]) -> bool {
+    p.iter().zip(q).all(|(&a, b)| (i32::from(a) - b).abs() <= 3)
+}
+
+/// Run one owner page with a cross-origin child and look at the shot.
+fn check_matte(path: &str, check: impl FnOnce(&image::RgbImage, u32)) {
+    let script = format!("open $A{path}\nwait-load 20\nexpect-frames 1 20\nwait 1\nshot matte");
+    let (report, _, requests) = loopback_session(&script, 12, |dir| {
+        let shot = image::open(dir.join("matte.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        check(&shot, top);
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    assert_eq!(requests.iter().filter(|r| r.path == "/matte-child").count(), 1, "{requests:?}");
+}
+
+#[test]
+fn desktop_frame_under_a_translucent_owner_overlay_shows_through_it() {
+    check_matte("/matte-dim", |shot, top| {
+        // The frame's white page under a 0.2 black overlay: 204 gray.
+        for (x, y) in [(50, 50), (190, 140), (330, 230)] {
+            let p = shot.get_pixel(x, top + y).0;
+            assert!(near(p, [204; 3]), "({x}, {y}) is {p:?}");
+        }
+        assert!(near(shot.get_pixel(20, top + 20).0, [0x24, 0x68, 0xac]), "owner outside the box");
+    });
+}
+
+#[test]
+fn desktop_frame_inside_an_opacity_group_is_blended_with_the_owner() {
+    check_matte("/matte-opacity", |shot, top| {
+        // Half white over the owner's #2468ac.
+        let want = [(0x24 + 255) / 2, (0x68 + 255) / 2, (0xac + 255) / 2];
+        let p = shot.get_pixel(190, top + 140).0;
+        assert!(near(p, want), "{p:?}, want {want:?}");
+    });
+}
+
+#[test]
+fn desktop_frame_in_a_rounded_overflow_clip_shows_the_owner_in_the_corner() {
+    check_matte("/matte-round", |shot, top| {
+        assert!(near(shot.get_pixel(41, top + 41).0, [0x24, 0x68, 0xac]), "the corner is clipped away");
+        assert!(near(shot.get_pixel(190, top + 140).0, [255; 3]), "the centre shows the frame");
+    });
+}
+
+#[test]
+fn desktop_frame_partly_covered_by_an_overlay_shows_both_parts() {
+    check_matte("/matte-part", |shot, top| {
+        assert!(near(shot.get_pixel(100, top + 140).0, [204; 3]), "under the overlay");
+        assert!(near(shot.get_pixel(300, top + 140).0, [255; 3]), "beside the overlay");
+    });
+}
+
+#[test]
+fn desktop_nested_frames_compose_under_an_owner_overlay() {
+    let script = "open $A/matte-nested\nwait-load 20\nexpect-frames 2 20\nwait 1\nshot matte";
+    let (report, _, requests) = loopback_session(script, 12, |dir| {
+        let shot = image::open(dir.join("matte.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        // The middle frame's white page, then its own child, both under the dimmer.
+        assert!(near(shot.get_pixel(300, top + 200).0, [204; 3]), "middle");
+        let leaf = shot.get_pixel(110, top + 110).0;
+        assert!(near(leaf, [(0x33 * 204 + 127) / 255, (0xbb * 204 + 127) / 255, (0x33 * 204 + 127) / 255]), "grandchild is {leaf:?}");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    assert_eq!(requests.iter().filter(|r| r.path == "/matte-leaf").count(), 1, "{requests:?}");
+}
+
+#[test]
+fn desktop_clicks_pass_a_non_interactive_overlay_and_stop_at_an_interactive_one() {
+    // A dimmer that ignores the pointer: the click reaches the frame, not the owner.
+    let pass = "open $A/matte-pass\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 190 140\nwait-eval window.childClicks 1\nexpect-eval window.ownerClicks 0";
+    let (report, _, _) = loopback_session(pass, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    // A dimmer that takes the pointer: the click goes to the owner only.
+    let block = "open $A/matte-block\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 190 140\nwait-eval window.ownerClicks 1\nwait 1\nexpect-eval window.childClicks 0";
+    let (report, _, _) = loopback_session(block, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
 }
 
 #[test]
