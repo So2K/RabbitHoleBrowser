@@ -1,152 +1,50 @@
 #!/usr/bin/env python3
-"""Regenerate every application icon from assets/icon/rabbithole.png.
+"""Regenerate the application icon containers from the per-size PNGs.
+
+The per-size PNGs in assets/icon (rabbithole-16 ... rabbithole-512 and
+rabbithole.png = 1024) come from the brand kit and already use the right
+symbol variant for each size: tiny for 16 and 24, small for 32 to 64 and the
+full mesh from 128 up (see assets/brand/README.md). This script only packs
+them; it never resamples.
+
+Writes into assets/icon:
+  rabbithole.ico   16, 24, 32, 48, 64, 128, 256
+  rabbithole.res   the same images as a Windows resource (icon group id 1),
+                   linked by app/build.rs
+  rabbithole.icns  built with macOS iconutil when it is available; elsewhere
+                   the existing file is kept. The iconset is laid out as:
+                     icon_16x16=16  icon_16x16@2x=32  icon_32x32=32
+                     icon_32x32@2x=64  icon_128x128=128  icon_128x128@2x=256
+                     icon_256x256=256  icon_256x256@2x=512
+                     icon_512x512=512  icon_512x512@2x=1024
+                   and converted with: iconutil -c icns NAME.iconset
 
 Usage: python3 -B scripts/make-icons.py   (pure standard library)
 """
 import os
+import shutil
 import struct
-import zlib
+import subprocess
+import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ICON = os.path.join(ROOT, "assets", "icon")
-SRC = os.path.join(ICON, "rabbithole.png")
-FG = os.path.join(ROOT, "app-android", "android", "res", "drawable-nodpi", "ic_launcher_foreground.png")
-CENTER = 627.0
-DISC_RADIUS = 470.0
-CONTENT_RADIUS = 435.0
+ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
+ICNS_SETS = (
+    ("icon_16x16", 16), ("icon_16x16@2x", 32), ("icon_32x32", 32), ("icon_32x32@2x", 64),
+    ("icon_128x128", 128), ("icon_128x128@2x", 256), ("icon_256x256", 256),
+    ("icon_256x256@2x", 512), ("icon_512x512", 512), ("icon_512x512@2x", 1024),
+)
 
 
-def read_png(path):
+def src(size):
+    name = "rabbithole.png" if size == 1024 else "rabbithole-%d.png" % size
+    path = os.path.join(ICON, name)
     data = open(path, "rb").read()
-    assert data[:8] == b"\x89PNG\r\n\x1a\n"
-    pos, idat = 8, b""
-    while pos < len(data):
-        n, typ = struct.unpack(">I4s", data[pos:pos + 8])
-        body = data[pos + 8:pos + 8 + n]
-        pos += 12 + n
-        if typ == b"IHDR":
-            w, h, depth, ctype, _, _, inter = struct.unpack(">IIBBBBB", body)
-            assert depth == 8 and ctype == 6 and inter == 0, "need 8-bit RGBA non-interlaced"
-        elif typ == b"IDAT":
-            idat += body
-    raw = zlib.decompress(idat)
-    stride = w * 4
-    out = bytearray(h * stride)
-    prev = bytearray(stride)
-    p = 0
-    for y in range(h):
-        f = raw[p]
-        line = bytearray(raw[p + 1:p + 1 + stride])
-        p += 1 + stride
-        if f == 1:
-            for i in range(4, stride):
-                line[i] = (line[i] + line[i - 4]) & 255
-        elif f == 2:
-            for i in range(stride):
-                line[i] = (line[i] + prev[i]) & 255
-        elif f == 3:
-            for i in range(stride):
-                a = line[i - 4] if i >= 4 else 0
-                line[i] = (line[i] + ((a + prev[i]) >> 1)) & 255
-        elif f == 4:
-            for i in range(stride):
-                a = line[i - 4] if i >= 4 else 0
-                b = prev[i]
-                c = prev[i - 4] if i >= 4 else 0
-                pa, pb, pc = abs(b - c), abs(a - c), abs(a + b - 2 * c)
-                pr = a if pa <= pb and pa <= pc else (b if pb <= pc else c)
-                line[i] = (line[i] + pr) & 255
-        out[y * stride:(y + 1) * stride] = line
-        prev = line
-    return w, h, out
-
-
-def write_png(w, h, px):
-    stride = w * 4
-    raw = b"".join(b"\0" + bytes(px[y * stride:(y + 1) * stride]) for y in range(h))
-
-    def chunk(t, b):
-        c = t + b
-        return struct.pack(">I", len(b)) + c + struct.pack(">I", zlib.crc32(c))
-
-    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0))
-            + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
-
-
-def premultiply(w, h, px):
-    # Float planes R*a, G*a, B*a, a in 0..1 scale of 255.
-    n = w * h
-    planes = [[0.0] * n for _ in range(4)]
-    for i in range(n):
-        a = px[i * 4 + 3]
-        if a:
-            f = a / 255.0
-            planes[0][i] = px[i * 4] * f
-            planes[1][i] = px[i * 4 + 1] * f
-            planes[2][i] = px[i * 4 + 2] * f
-            planes[3][i] = float(a)
-    return planes
-
-
-def weights(src_lo, src_hi, n_src):
-    """Area-coverage weights of source pixels for the interval [src_lo, src_hi)."""
-    out = []
-    i0 = max(0, int(src_lo))
-    i1 = min(n_src, int(src_hi) + 1)
-    for i in range(i0, i1):
-        c = min(src_hi, i + 1) - max(src_lo, i)
-        if c > 0:
-            out.append((i, c))
-    return out
-
-
-def resample(planes, w, h, x0, y0, span, size):
-    """Area-average the square [x0,x0+span)^2 of the source into size x size.
-    Out-of-range source counts as transparent."""
-    scale = span / size
-    xw = [weights(x0 + i * scale, x0 + (i + 1) * scale, w) for i in range(size)]
-    yw = [weights(y0 + j * scale, y0 + (j + 1) * scale, h) for j in range(size)]
-    # horizontal pass over the rows needed
-    rows = {}
-    for j in range(size):
-        for (sy, _) in yw[j]:
-            if sy not in rows:
-                row = []
-                for p in planes:
-                    base = sy * w
-                    row.append([sum(p[base + sx] * c for sx, c in xw[i]) for i in range(size)])
-                rows[sy] = row
-    area = scale * scale
-    out = [[[0.0] * size for _ in range(size)] for _ in range(4)]
-    for j in range(size):
-        for k in range(4):
-            acc = [0.0] * size
-            for sy, c in yw[j]:
-                r = rows[sy][k]
-                for i in range(size):
-                    acc[i] += r[i] * c
-            out[k][j] = [v / area for v in acc]
-    return out
-
-
-def to_rgba(res, size, disc=None):
-    px = bytearray(size * size * 4)
-    for j in range(size):
-        for i in range(size):
-            a = res[3][j][i]
-            if disc is not None:
-                a *= disc(i, j)
-            o = (j * size + i) * 4
-            if a > 0.5:
-                f = 255.0 / res[3][j][i] if res[3][j][i] else 0
-                for k in range(3):
-                    px[o + k] = min(255, int(res[k][j][i] * f + 0.5))
-                px[o + 3] = min(255, int(a + 0.5))
-    return px
-
-
-def icon(planes, w, h, size):
-    return write_png(size, size, to_rgba(resample(planes, w, h, 0, 0, w, size), size))
+    assert data[:8] == b"\x89PNG\r\n\x1a\n", path
+    w, h = struct.unpack(">II", data[16:24])
+    assert (w, h) == (size, size), "%s is %dx%d, expected %d" % (path, w, h, size)
+    return data
 
 
 def make_res(images, group_entries):
@@ -182,55 +80,33 @@ def make_ico(images):
     return out + body
 
 
-def make_icns(entries):
-    body = b"".join(t + struct.pack(">I", len(d) + 8) + d for t, d in entries)
-    return b"icns" + struct.pack(">I", len(body) + 8) + body
+def make_icns():
+    tool = shutil.which("iconutil")
+    if not tool:
+        print("iconutil not found: keeping the existing rabbithole.icns "
+              "(run this script on macOS to rebuild it)")
+        return
+    with tempfile.TemporaryDirectory() as tmp:
+        iconset = os.path.join(tmp, "rabbithole.iconset")
+        os.mkdir(iconset)
+        for name, size in ICNS_SETS:
+            with open(os.path.join(iconset, name + ".png"), "wb") as f:
+                f.write(src(size))
+        out = os.path.join(ICON, "rabbithole.icns")
+        subprocess.run([tool, "-c", "icns", iconset, "-o", out], check=True)
+        print("%8d  %s" % (os.path.getsize(out), os.path.relpath(out, ROOT)))
 
 
 def main():
-    w, h, px = read_png(SRC)
-    planes = premultiply(w, h, px)
-    # Losslessly re-encode the source if that is smaller.
-    reenc = write_png(w, h, px)
-    if len(reenc) < os.path.getsize(SRC):
-        open(SRC, "wb").write(reenc)
-
-    cache = {}
-
-    def sized(s):
-        if s not in cache:
-            cache[s] = icon(planes, w, h, s)
-        return cache[s]
-
-    outputs = {}
-    outputs[os.path.join(ICON, "rabbithole-128.png")] = sized(128)
-    ico_images = [(s, sized(s)) for s in (16, 24, 32, 48, 64, 128, 256)]
-    outputs[os.path.join(ICON, "rabbithole.ico")] = make_ico(ico_images)
-    outputs[os.path.join(ICON, "rabbithole.res")] = make_res(ico_images, None)
-    outputs[os.path.join(ICON, "rabbithole.icns")] = make_icns([
-        (b"ic07", sized(128)), (b"ic08", sized(256)), (b"ic09", sized(512)), (b"ic10", sized(1024)),
-        (b"ic11", sized(32)), (b"ic12", sized(64)), (b"ic13", sized(256)), (b"ic14", sized(512)),
-    ])
-    outputs[os.path.join(ICON, "rabbithole-256.png")] = sized(256)
-
-    # Android adaptive foreground: 108dp layer at 4x, 435 source px = 33dp.
-    fg = 432
-    span = CONTENT_RADIUS * 108.0 / 33.0
-    x0 = CENTER - span / 2
-    res = resample(planes, w, h, x0, x0, span, fg)
-    scale = span / fg
-    r_out = DISC_RADIUS / scale
-    c = fg / 2.0
-
-    def disc(i, j):
-        d = ((i + 0.5 - c) ** 2 + (j + 0.5 - c) ** 2) ** 0.5
-        return max(0.0, min(1.0, r_out - d + 0.5))
-
-    outputs[FG] = write_png(fg, fg, to_rgba(res, fg, disc))
-
+    images = [(s, src(s)) for s in ICO_SIZES]
+    outputs = {
+        os.path.join(ICON, "rabbithole.ico"): make_ico(images),
+        os.path.join(ICON, "rabbithole.res"): make_res(images, None),
+    }
     for path, data in outputs.items():
         open(path, "wb").write(data)
         print("%8d  %s" % (len(data), os.path.relpath(path, ROOT)))
+    make_icns()
 
 
 if __name__ == "__main__":
