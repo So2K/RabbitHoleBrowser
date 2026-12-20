@@ -533,7 +533,7 @@ fn anc_script(isolated: bool) -> String {
     let mut script = String::new();
     for (chain, frames) in ANC_CHAINS {
         script += &format!("open $A/anc?c={chain}&d=0\nwait-load 20\n");
-        if isolated { script += &format!("expect-frames 1 20\n"); }
+        if isolated { script += &format!("expect-frames {frames} 20\n"); }
         script += "wait-eval ancStatus() ok\n";
     }
     script
