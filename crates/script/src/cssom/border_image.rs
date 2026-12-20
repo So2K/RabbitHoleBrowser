@@ -10,6 +10,11 @@ pub(super) fn handles(name: &str) -> bool {
 
 const INITIAL: [&str; 5] = ["none", "100%", "1", "0", "stretch"];
 
+/// The initial values of the five longhands, in the order of `BORDER_IMAGE`.
+pub(super) fn initial() -> [&'static str; 5] {
+    INITIAL
+}
+
 fn field(i: usize, parts: &[&[Token]]) -> Option<String> {
     if parts.is_empty() { return Some(INITIAL[i].into()); }
     if i == 0 { return images::specified_value(BORDER_IMAGE[i], parts[0]); }

@@ -125,6 +125,33 @@ pub(super) fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
 /// interpolation method follows the gradient's direction or shape, and
 /// is omitted when it is the default for its stops). None when a
 /// gradient is invalid.
+/// `cross-fade(<image> <percentage>?, ...)` (CSS Images 4 §2.6): the image
+/// before its percentage, the arguments joined by `, `.
+fn specified_cross_fade(c: &[Token]) -> Option<String> {
+    let inner = if matches!(c.last(), Some(Token::CloseParen)) { &c[1..c.len() - 1] } else { &c[1..] };
+    let parts = rabbithole_style::values::components(inner);
+    let mut args = Vec::new();
+    for arg in rabbithole_style::values::split_commas(&parts) {
+        let (mut image, mut percentage) = (None, None);
+        for comp in arg {
+            let is_percentage = matches!(comp, [Token::Percentage(_)])
+                || matches!(comp.first(), Some(Token::Function(f)) if rabbithole_style::color_calc::is_math_function(f));
+            if is_percentage {
+                percentage = Some(tokens_to_css(comp));
+            } else {
+                image = Some(specified_images(comp)?);
+            }
+        }
+        let mut text = image?;
+        if let Some(p) = percentage {
+            text.push(' ');
+            text.push_str(&p);
+        }
+        args.push(text);
+    }
+    Some(format!("cross-fade({})", args.join(", ")))
+}
+
 pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
     let parts = rabbithole_style::values::components(tokens);
     let mut out = String::new();
@@ -137,6 +164,12 @@ pub(super) fn specified_images(tokens: &[Token]) -> Option<String> {
                     out.push(' ');
                 }
                 out.push_str(&specified_image_set(c)?)
+            }
+            [Token::Function(f), ..] if f.eq_ignore_ascii_case("cross-fade") => {
+                if !out.is_empty() && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(&specified_cross_fade(c)?)
             }
             _ => {
                 if !out.is_empty() && !out.ends_with(' ') {

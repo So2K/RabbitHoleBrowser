@@ -9,6 +9,7 @@ use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_style::{ComputedStyle, Display, Length, Position};
 
 mod alignment;
+mod background;
 mod border_image;
 use rabbithole_style::props::background::BORDER_IMAGE;
 pub(crate) mod corners;
@@ -192,6 +193,11 @@ fn canonical_property_name(name: String) -> String {
         "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
         "-webkit-transform-origin" | "-moz-transform-origin" | "-ms-transform-origin" => "transform-origin".into(),
         "-webkit-perspective-origin" => "perspective-origin".into(),
+        "-webkit-border-radius" => "border-radius".into(),
+        "-webkit-border-top-left-radius" => "border-top-left-radius".into(),
+        "-webkit-border-top-right-radius" => "border-top-right-radius".into(),
+        "-webkit-border-bottom-left-radius" => "border-bottom-left-radius".into(),
+        "-webkit-border-bottom-right-radius" => "border-bottom-right-radius".into(),
         "-webkit-transform-style" => "transform-style".into(),
         "-webkit-backface-visibility" => "backface-visibility".into(),
         // Legacy grid names of the gap properties.
@@ -424,8 +430,8 @@ fn border_parts(value: &str) -> Option<[String; 3]> {
         let ident = rabbithole_style::values::ident(c);
         if let Some(k) = ident.as_deref().filter(|k| matches!(*k, "none" | "hidden" | "dotted" | "dashed" | "solid" | "double" | "groove" | "ridge" | "inset" | "outset")) {
             if style.replace(k.to_string()).is_some() { return None; }
-        } else if ident.as_deref().is_some_and(|k| matches!(k, "thin" | "medium" | "thick"))
-            || rabbithole_style::values::parse_length(c).is_some_and(|l| !l.is_auto() && !matches!(l, rabbithole_style::values::LengthValue::Percent(_))) {
+        } else if ident.as_deref().is_some_and(|k| matches!(k, "thin" | "medium" | "thick" | "hairline"))
+            || line_width_length(c) {
             if width.replace(tokens_to_css(c)).is_some() { return None; }
         } else if specified_color("color", c).is_some() {
             if color.replace(specified_color("color", c)?).is_some() { return None; }
@@ -434,6 +440,45 @@ fn border_parts(value: &str) -> Option<[String; 3]> {
         }
     }
     Some([width.unwrap_or_else(|| "medium".into()), style.unwrap_or_else(|| "none".into()), color.unwrap_or_else(|| "currentcolor".into())])
+}
+
+/// A non-negative length that is not a percentage (`<line-width>`).
+fn line_width_length(c: &[Token]) -> bool {
+    !matches!(c, [Token::Dimension(v, _)] if *v < 0.0)
+        && rabbithole_style::values::parse_length(c).is_some_and(|l| !l.is_auto() && !matches!(l, rabbithole_style::values::LengthValue::Percent(_)))
+}
+
+const BORDER_STYLES: [&str; 10] = ["none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"];
+
+/// The border shorthands and `border-width|style|color`: invalid values are
+/// dropped, colors get their canonical text. `None`: not one of them, or the
+/// value is CSS-wide or has substitutions.
+fn border_specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
+    let sides = border_sides(name).is_some();
+    if !sides && !matches!(name, "border-width" | "border-style" | "border-color") { return None; }
+    let parts = rabbithole_style::values::components(tokens);
+    let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+    let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if", "inherit"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+    if wide || substituted { return None; }
+    if sides {
+        let text = tokens_to_css(tokens);
+        return Some(border_parts(&text).map(|_| text));
+    }
+    if parts.is_empty() || parts.len() > 4 { return Some(None); }
+    let mut out = Vec::new();
+    for c in parts {
+        let ident = rabbithole_style::values::ident(c);
+        let text = match name {
+            "border-width" => (ident.as_deref().is_some_and(|k| matches!(k, "thin" | "medium" | "thick" | "hairline")) || line_width_length(c)).then(|| tokens_to_css(c)),
+            "border-style" => ident.filter(|k| BORDER_STYLES.contains(&k.as_str())),
+            _ => specified_color("color", c),
+        };
+        match text {
+            Some(t) => out.push(t),
+            None => return Some(None),
+        }
+    }
+    Some(Some(out.join(" ")))
 }
 
 /// A border side's shorthand value (initial parts omitted).
@@ -753,6 +798,24 @@ impl DeclList {
                 return;
             }
         }
+        if background::is_longhand_of_shorthand(&name) {
+            // A CSS-wide `background` becomes its longhands, so one of them
+            // can be set apart from the rest.
+            if let Some(at) = self.items.iter().position(|(n, v, _)| n == "background" && css_wide(v)) {
+                let (_, wide, imp) = self.items.remove(at);
+                for k in background::LONGHANDS {
+                    self.items.push((k.into(), wide.clone(), imp));
+                }
+            }
+        }
+        if let Some(longhands) = background::expand(&name, &value) {
+            self.items.retain(|(n, _, _)| n != &name);
+            for (k, v) in longhands {
+                self.items.retain(|(n, _, _)| n != k);
+                self.items.push((k.into(), v, important));
+            }
+            return;
+        }
         if let Some(longhands) = expand_transition(&name, &value) {
             for (k, v) in longhands {
                 self.items.retain(|(n, _, _)| n != k);
@@ -768,6 +831,14 @@ impl DeclList {
                         for (k, v) in side.iter().zip(parts.iter()) {
                             self.items.retain(|(n,_,_)| n != k);
                             self.items.push(((*k).into(), v.clone(), important));
+                        }
+                    }
+                    // `border` also resets the image of the border.
+                    if name == "border" {
+                        let initial = border_image::initial();
+                        for (k, v) in BORDER_IMAGE.into_iter().zip(initial) {
+                            self.items.retain(|(n, _, _)| n != k);
+                            self.items.push((k.into(), if css_wide(&value) { value.clone() } else { v.into() }, important));
                         }
                     }
                 }
@@ -840,6 +911,18 @@ impl DeclList {
             }
         }
         let parts = first?;
+        // `border` covers the border image too: it only serializes while that is initial.
+        if prop == "border" {
+            let initial = border_image::initial();
+            for (k, i) in BORDER_IMAGE.into_iter().zip(initial) {
+                match self.direct(k) {
+                    Some((v, _)) if css_wide(v) && parts.iter().all(|p| *p == v) => {}
+                    Some((v, _)) if v == i => {}
+                    Some(_) => return None,
+                    None => {}
+                }
+            }
+        }
         if parts.iter().any(|v| css_wide(v)) {
             return parts.iter().all(|v| *v == parts[0]).then(|| (parts[0].to_string(), important.unwrap_or(false)));
         }
@@ -854,6 +937,26 @@ impl DeclList {
         if values.iter().any(|(_,imp)| *imp != important) { return None; }
         let texts: Vec<&str> = values.iter().map(|(v,_)| *v).collect();
         combine_box(&texts).map(|v| (v,important))
+    }
+
+    /// `background` / `background-position` from their longhands, when all
+    /// are set alike.
+    fn background_shorthand(&self, prop: &str) -> Option<(String, bool)> {
+        let names: &[&str] = if prop == "background" { &background::LONGHANDS } else { &["background-position-x", "background-position-y"] };
+        let values: Vec<(&str, bool)> = names.iter().map(|l| self.direct(l)).collect::<Option<_>>()?;
+        let important = values[0].1;
+        if values.iter().any(|(_, imp)| *imp != important) {
+            return None;
+        }
+        if values.iter().any(|(v, _)| css_wide(v)) {
+            return values.iter().all(|(v, _)| *v == values[0].0).then(|| (values[0].0.to_string(), important));
+        }
+        let text = if prop == "background" {
+            background::combine(&|k| self.direct(k).map(|(v, _)| v.to_string()))
+        } else {
+            background::combine_position(values[0].0, values[1].0)
+        };
+        text.map(|v| (v, important))
     }
 
     /// The `transition` shorthand from its longhands, when all five are set
@@ -979,6 +1082,9 @@ impl DeclList {
         if prop == "transition" {
             return self.transition_shorthand().unwrap_or_default();
         }
+        if prop == "background" || prop == "background-position" {
+            return self.background_shorthand(prop).unwrap_or_default();
+        }
         if prop == "offset" {
             let important = self.direct("offset-path").map(|(_, imp)| imp);
             if let Some(imp) = important {
@@ -1051,6 +1157,7 @@ impl DeclList {
                     if !border_sides(shorthand).is_some_and(|v| v.iter().any(|s| s.contains(&property))) { continue; }
                     if let Some((v,_)) = self.border_shorthand(shorthand).filter(|(_,imp)| imp == important) {
                         for side in border_sides(shorthand).unwrap_or_default() { done.extend(side.iter().copied()); }
+                        if shorthand == "border" { done.extend(BORDER_IMAGE); }
                         if !out.is_empty() { out.push(' '); }
                         out.push_str(shorthand);
                         out.push_str(": "); out.push_str(&v);
@@ -1093,6 +1200,28 @@ impl DeclList {
                 }
             }
             if emitted { continue; }
+            if background::is_longhand_of_shorthand(property) {
+                let candidates: &[(&str, &[&str])] = &[
+                    ("background", &background::LONGHANDS),
+                    ("background-position", &["background-position-x", "background-position-y"]),
+                ];
+                let mut emitted = false;
+                for (shorthand, longhands) in candidates {
+                    if !longhands.contains(&property) { continue; }
+                    if let Some((v, _)) = self.background_shorthand(shorthand).filter(|(_, imp)| imp == important) {
+                        if v.is_empty() { continue; }
+                        done.extend(longhands.iter().copied());
+                        if !out.is_empty() { out.push(' '); }
+                        out.push_str(shorthand);
+                        out.push_str(": "); out.push_str(&v);
+                        if *important { out.push_str(" !important"); }
+                        out.push(';');
+                        emitted = true;
+                        break;
+                    }
+                }
+                if emitted { continue; }
+            }
             if TRANSITION_LONGHANDS.contains(&property) {
                 if let Some((v, _)) = self.transition_shorthand().filter(|(_, imp)| imp == important) {
                     done.extend(TRANSITION_LONGHANDS);
@@ -1169,6 +1298,11 @@ impl DeclList {
         if self.typed != 0 { self.typed &= !typed_bit(prop); }
         if let Some(group) = corner_groups::shorthand(prop) {
             self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
+            return;
+        }
+        if prop == "background" || prop == "background-position" {
+            let longhands: &[&str] = if prop == "background" { &background::LONGHANDS } else { &["background-position-x", "background-position-y"] };
+            self.items.retain(|(k, _, _)| k != prop && !longhands.contains(&k.as_str()));
             return;
         }
         if prop == "offset" {
@@ -1352,6 +1486,8 @@ fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || border_image::handles(name)
         || name == "aspect-ratio"
+        || background::handles(name)
+        || border_sides(name).is_some() || matches!(name, "border-width" | "border-style" | "border-color")
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || matches!(name, "d" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
         || rabbithole_style::cascade::svg_marker_property(name)
@@ -1535,6 +1671,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
+    if let Some(v) = background::specified(name, tokens) { return v; }
+    if let Some(v) = border_specified(name, tokens) { return v; }
     if name == "aspect-ratio" {
         if let Some(k) = rabbithole_style::values::ident(tokens).filter(|k| css_wide(k)) { return Some(k); }
         if rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
@@ -1971,7 +2109,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let [c] = parts.as_slice() else { return (!parts.is_empty() && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))).then(|| tokens_to_css(tokens)) };
         return rabbithole_style::values::ident(c).filter(|k| css_wide(k) || rabbithole_style::props::misc::appearance_keyword(k)).or_else(|| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("var")).then(|| tokens_to_css(c)));
     }
-    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient"))))
+    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if (f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient")) || f.eq_ignore_ascii_case("cross-fade"))))
         || (matches!(name, "background-image" | "border-image-source" | "mask-image" | "list-style-image") && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() >= 9 && f.as_bytes()[f.len() - 9..].eq_ignore_ascii_case(b"image-set")))))
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         return images::specified_value(name, tokens);
@@ -3557,6 +3695,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| computed_from_style(s, l, r, cb)).collect()).collect();
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
+    if let Some(value) = background::computed(s, prop) { return value; }
     if let Some(value) = gaps::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::trigger::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::timeline::computed_css(s, prop) { return value; }
@@ -3949,7 +4088,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
             mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
         }
-        "background-attachment" => if s.background_layers.first().is_some_and(|l| l.fixed) { "fixed".into() } else { "scroll".into() },
+        "background-attachment" => match s.background_layers.first() {
+            Some(l) if l.local => "local".into(),
+            Some(l) if l.fixed => "fixed".into(),
+            _ => "scroll".into(),
+        },
+        "background-repeat" => match s.background_layers.first() {
+            Some(l) => background::repeat_text(l.repeat),
+            None => "repeat".into(),
+        },
         "background-clip" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::BorderBox, |l| l.clip)).into(),
         "background-origin" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::PaddingBox, |l| l.origin)).into(),
         "background-size" => match s.background_layers.first().map(|l| &l.size) {
