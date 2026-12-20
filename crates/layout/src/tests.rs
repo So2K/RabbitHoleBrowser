@@ -3395,6 +3395,38 @@ fn rounded_hit_clips_absolute_children_inside_their_containing_block() {
 }
 
 #[test]
+fn rounded_hit_inline_slices_keep_square_edges_where_the_line_continues() {
+    let fx = Fixture::new(
+        "<div id=host><span id=s>FOO<br>BAR</span></div>",
+        "body{margin:0} #host{margin:30px;width:220px} #s{padding:20px;line-height:100px;font-size:40px;border-radius:40px;background:#0f0}",
+    );
+    let tree = fx.layout();
+    let host = fx.find(&tree, "div")[0];
+    let span = fx.doc.element_by_id("s");
+    let pieces: Vec<_> = host.lines.iter().flat_map(|l| &l.fragments)
+        .filter(|f| f.node == span && matches!(f.kind, FragmentKind::InlineBox { .. })).map(|f| f.rect).collect();
+    assert_eq!(pieces.len(), 2);
+    let list = fx.display_list();
+    let pages = [1.0, 1.5, 2.0].map(|scale| {
+        let w = (300.0 * scale) as u32;
+        (scale, w as usize, paint_text_page(&list.items, &fx.fonts, w, w, scale, 0))
+    });
+    for (i, r) in pieces.iter().enumerate() {
+        for (x, cut) in [(r.x + 4.0, i == 1), (r.right() - 4.0, i == 0)] {
+            let expected = if cut { span } else { host.node };
+            for y in [r.y + 4.0, r.bottom() - 4.0] {
+                assert_eq!(list.hits.hit_test(x, y, (0.0, 0.0)), expected, "piece {i} at ({x},{y}) in {r:?}");
+                assert_eq!(tree.node_at(x, y), expected, "piece {i} at ({x},{y}) in {r:?}");
+                for (scale, width, pixels) in &pages {
+                    let ix = (y * scale) as usize * width + (x * scale) as usize;
+                    assert_eq!(pixels[ix], if cut { 0x00ff00 } else { 0xffffff }, "piece {i} at ({x},{y}), scale {scale}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
     let fx = Fixture::new(
         "<div id=c></div>",

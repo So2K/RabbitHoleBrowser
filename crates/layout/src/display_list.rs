@@ -1143,13 +1143,24 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
-    fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox) {
+    fn record_rounded_hit(&mut self, rect: Rect, node: Option<NodeId>, radii: Radii) {
+        let index = self.hits.entries.len();
+        self.record_hit(rect, node);
+        if self.hits.entries.len() != index && background::has_radii(&radii) {
+            self.hits.rounded_boxes.record(index, rect, radii);
+        }
+    }
+
+    fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox, radii: Radii) {
         let entry = self.hits.entries.len();
-        self.record_hit(rect, b.node);
-        if b.image.is_some() && self.hits.entries.len() != entry && b.node.is_some_and(|n| self.ctx.doc.is_element(n, "svg")) {
+        self.record_rounded_hit(rect, b.node, radii);
+        if self.hits.entries.len() == entry {
+            return;
+        }
+        if b.image.is_some() && b.node.is_some_and(|n| self.ctx.doc.is_element(n, "svg")) {
             self.hits.svg_roots.push((entry, b.content_rect));
         }
-        if b.pseudo == Some(PseudoElement::DetailsSummary) && self.hits.entries.len() != entry {
+        if b.pseudo == Some(PseudoElement::DetailsSummary) {
             self.hits.details_summaries.push(entry);
         }
     }
@@ -2515,7 +2526,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     self.record_inline_shadow_hosts(piece.rect, node, &[]);
                 }
                 if b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
-                    self.record_box_hit(piece.rect, b);
+                    self.record_box_hit(piece.rect, b, [(0.0, 0.0); 4]);
                 }
                 if b.style.visibility == Visibility::Hidden || !self.visible(&piece.rect) {
                     continue;
@@ -2563,11 +2574,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if hit {
             // The border edge limits the box itself, not overflowing
             // descendants. Their padding-edge clip is recorded separately.
-            let index = self.hits.entries.len();
-            self.record_box_hit(rect, b);
-            if self.hits.entries.len() != index && style.border_shape.is_none() && background::has_radii(&radii) {
-                self.hits.rounded_boxes.record(index, rect, radii);
-            }
+            self.record_box_hit(rect, b, if style.border_shape.is_none() { radii } else { [(0.0, 0.0); 4] });
         }
         if !visible {
             return;
@@ -3491,21 +3498,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if style.visibility == Visibility::Hidden {
                             return;
                         }
+                        let radii = background::inline_radii(style, f.rect, *left_edge, *right_edge);
                         if !f.inert {
-                            self.record_hit(f.rect, f.node);
+                            self.record_rounded_hit(f.rect, f.node, radii);
                         }
                         let bw = style.border_width;
                         let widths = [bw.top, if *right_edge { bw.right } else { 0.0 }, bw.bottom, if *left_edge { bw.left } else { 0.0 }];
-                        let mut radii = style.resolved_radii(f.rect.w, f.rect.h);
-                        // A sliced fragment is cut square where the box continues.
-                        if !*left_edge {
-                            radii[0] = (0.0, 0.0);
-                            radii[3] = (0.0, 0.0);
-                        }
-                        if !*right_edge {
-                            radii[1] = (0.0, 0.0);
-                            radii[2] = (0.0, 0.0);
-                        }
                         let geom = BoxGeometry {
                             border: f.rect,
                             padding: Rect::new(f.rect.x + widths[3], f.rect.y + widths[0], (f.rect.w - widths[1] - widths[3]).max(0.0), (f.rect.h - widths[0] - widths[2]).max(0.0)),
@@ -3581,7 +3579,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                 }
                             }
                             if b.pseudo == Some(PseudoElement::DetailsSummary) {
-                                self.record_box_hit(f.rect, b);
+                                self.record_box_hit(f.rect, b, [(0.0, 0.0); 4]);
                             } else {
                                 self.record_hit(f.rect, node);
                             }

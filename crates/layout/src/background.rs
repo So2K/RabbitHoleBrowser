@@ -86,6 +86,21 @@ pub(crate) fn box_radii(b: &LayoutBox) -> Radii {
     b.style.resolved_radii(b.rect.w, b.rect.h)
 }
 
+/// A sliced inline box keeps its curved outer ends. Each edge at
+/// which the box continues onto another line is square.
+pub(crate) fn inline_radii(style: &ComputedStyle, rect: Rect, left_edge: bool, right_edge: bool) -> Radii {
+    let mut radii = style.resolved_radii(rect.w, rect.h);
+    if !left_edge {
+        radii[0] = (0.0, 0.0);
+        radii[3] = (0.0, 0.0);
+    }
+    if !right_edge {
+        radii[1] = (0.0, 0.0);
+        radii[2] = (0.0, 0.0);
+    }
+    radii
+}
+
 /// Curves drawn by the rounded background and border. Non-round
 /// corner shapes are handled separately by the shape clip.
 pub(crate) fn round_corners(style: &ComputedStyle, mut radii: Radii) -> Radii {
