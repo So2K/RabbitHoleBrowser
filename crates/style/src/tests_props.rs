@@ -2600,3 +2600,47 @@ fn inherited_background_images_keep_the_childs_other_longhands() {
     assert_eq!(initial.background_layers[0].image, BackgroundImage::None);
     assert_eq!(initial.background_layers[0].size, BackgroundSize::Explicit(Length::Px(20.0), Length::Px(10.0)));
 }
+
+#[test]
+fn background_position_edges_and_invalid_pairs() {
+    let p = |v: &str| one(&format!("background-position: {v}")).background_layers.first().map(|l| l.position);
+    assert_eq!(p("left 10px center"), Some((Length::Px(10.0), Length::Percent(50.0))));
+    assert_eq!(p("bottom 16% left"), Some((Length::Percent(0.0), Length::Percent(84.0))));
+    assert_eq!(p("center top 8px"), Some((Length::Percent(50.0), Length::Px(8.0))));
+    for bad in ["left right", "top bottom", "right 7% 50%", "50% top 8px", "1% center 2px"] {
+        assert_eq!(p(bad), None, "{bad}");
+    }
+}
+
+#[test]
+fn shadows_follow_the_shadow_grammar() {
+    assert_eq!(one("box-shadow: red 1px 2px 3px 4px inset").box_shadow.len(), 1);
+    assert_eq!(one("box-shadow: inset 1px 2px 3px red, 4px 5px").box_shadow.len(), 2);
+    for bad in ["red 1px 2px blue", "1px 2px 3px 4px 5px", "inset 4px", "4px inset 5px", "1px 1px -1px", "1% 2%", "red", "inset red 4px", "1px red 2px"] {
+        assert!(one(&format!("box-shadow: {bad}")).box_shadow.is_empty(), "{bad}");
+    }
+    assert!(one("text-shadow: 1px 2px inset").text_shadow.is_empty());
+}
+
+#[test]
+fn background_value_lists_keep_their_own_length_and_the_clip_of_a_color() {
+    // A color-only shorthand keeps no layer, but the clip box still applies to the color.
+    let s = one("background: content-box green");
+    assert!(s.background_layers.is_empty());
+    let spec = s.background_spec.as_deref().expect("lists");
+    assert_eq!(spec.clip.as_deref(), Some(&[(BoxArea::ContentBox, false, false)][..]));
+    assert_eq!(spec.origin.as_deref(), Some(&[BoxArea::ContentBox][..]));
+    let spec = one("background: border-area").background_spec.expect("lists");
+    assert_eq!(spec.origin.as_deref(), Some(&[BoxArea::BorderBox][..]));
+    assert_eq!(spec.clip.as_deref(), Some(&[(BoxArea::BorderBox, false, true)][..]));
+    // Each list keeps the number of values it was given, whatever the images.
+    let s = one("background-image: url(a.png), url(b.png), url(c.png); background-attachment: scroll, fixed; background-repeat: round");
+    assert_eq!(s.background_layers.len(), 3);
+    let spec = s.background_spec.as_deref().expect("lists");
+    assert_eq!(spec.attachment.as_deref(), Some(&[(false, false), (true, false)][..]));
+    assert_eq!(spec.repeat.as_deref().map(<[_]>::len), Some(1));
+    // The lists repeat over the layers even when they come before the image list.
+    let s = one("background-attachment: scroll, fixed; background-image: url(a.png), url(b.png), url(c.png)");
+    let fixed: Vec<bool> = s.background_layers.iter().map(|l| l.fixed).collect();
+    assert_eq!(fixed, [false, true, false]);
+}

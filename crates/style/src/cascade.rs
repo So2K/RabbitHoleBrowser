@@ -2348,6 +2348,7 @@ fn apply_declarations(
         let names: Vec<String> = local.iter().filter(|m| m.rank >= Rank::PartImportant).map(|m| m.decl.name.clone()).collect();
         style.important = Some(Rc::new(names));
     }
+    props::background::finalize(&mut style);
     style
 }
 
@@ -3874,6 +3875,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.background_color_components = from.background_color_components.clone();
             to.background_image = from.background_image.clone();
             to.background_layers = from.background_layers.clone();
+            to.background_spec = from.background_spec.clone();
         }
         "background-color" => {
             to.background_color = from.background_color;
@@ -4181,6 +4183,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         // the layers of this element keep the other properties (an image
         // set on the same element stays), values repeating over them.
         "background-size" | "background-position" | "background-repeat" | "background-attachment" | "background-origin" | "background-clip" => {
+            props::background::copy_spec(to, from, prop);
             let initial = [BackgroundLayer::default()];
             let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
             if to.background_layers.is_empty() {
@@ -4206,6 +4209,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             }
         }
         "background-position-x" | "background-position-y" => {
+            props::background::copy_spec(to, from, prop);
             let x = prop.ends_with('x');
             let initial = [BackgroundLayer::default()];
             let src: &[BackgroundLayer] = if from.background_layers.is_empty() { &initial } else { &from.background_layers };
@@ -6512,6 +6516,8 @@ const SUPPORTS_CHECKED: &[&str] = &[
     "text-transform", "font-style", "font-weight", "flex-direction", "flex-wrap", "border-top-width", "border-top-style", "border-top-color",
     "columns", "column-count", "column-width", "column-height", "column-wrap", "column-fill", "column-span", "column-rule", "column-rule-width", "column-rule-style",
     "column-rule-color", "break-before", "break-after", "break-inside", "orphans", "widows", "column-gap", "row-gap",
+    "background", "background-image", "background-position", "background-position-x", "background-position-y", "background-size",
+    "background-repeat", "background-attachment", "background-origin", "background-clip",
 ];
 
 fn probe_apply(base: &ComputedStyle, name: &str, value: &[Token]) -> ComputedStyle {
@@ -6717,6 +6723,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return Some(crate::specified_math::pending_substitution(value)
             || props::flex::valid_flex(name, &values::components(value)));
+    }
+    if matches!(name, "box-shadow" | "text-shadow") {
+        return Some(props::effects::shadow_valid(name, &values::components(value)));
     }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };

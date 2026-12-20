@@ -191,23 +191,44 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
         let mut col = None;
         let mut inset = false;
         let mut wide = false;
+        // CSS Backgrounds 3 §7.2: `<color>? && [<length>{2} <length [0,∞]>? <length>?] && inset?`.
+        // Each of the three parts appears once and the lengths are adjacent.
+        let mut prev_len = false;
+        let mut lens_done = false;
+        let mut blur_negative = false;
         for c in item {
+            let is_len = !values::is_ident(c, "inset") && color(c, current).is_none();
+            if is_len {
+                if lens_done || matches!(c, [Token::Number(n, _)] if *n != 0.0) {
+                    return None;
+                }
+                let Some(v) = super::px(c, ctx) else { return None };
+                if lens.len() == 2 && matches!(c, [Token::Dimension(d, _)] if *d < 0.0) {
+                    blur_negative = true;
+                }
+                lens.push(v);
+                prev_len = true;
+                continue;
+            }
+            if prev_len {
+                lens_done = true;
+                prev_len = false;
+            }
             if values::is_ident(c, "inset") {
-                if !allow_spread_inset {
+                if !allow_spread_inset || inset {
                     return None;
                 }
                 inset = true;
             } else if let Some(cc) = color(c, current) {
+                if col.is_some() {
+                    return None;
+                }
                 col = Some(cc);
                 wide = crate::ComputedColor::parse(c).is_some_and(|w| !w.0.legacy);
-            } else if let Some(v) = super::px(c, ctx) {
-                lens.push(v);
-            } else {
-                return None;
             }
         }
         let max = if allow_spread_inset { 4 } else { 3 };
-        if lens.len() < 2 || lens.len() > max {
+        if lens.len() < 2 || lens.len() > max || blur_negative {
             return None;
         }
         out.push(Shadow {
@@ -221,6 +242,12 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
         });
     }
     Some(out)
+}
+
+/// Whether `comps` is a whole `box-shadow` / `text-shadow` value.
+pub fn shadow_valid(name: &str, comps: &[&[Token]]) -> bool {
+    let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    parse_shadows(comps, Color::BLACK, &ctx, name == "box-shadow").is_some()
 }
 
 /// A `<number>` or `<percentage>` (as a fraction), for scales.

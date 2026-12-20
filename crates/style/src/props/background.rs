@@ -356,6 +356,18 @@ pub fn parse_image(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Backgr
     parse_image_value(c, current, ctx)
 }
 
+/// Whether `c` is a whole `<image>` value (or `none`).
+pub fn is_image(c: &[Token]) -> bool {
+    let ctx = ApplyCtx {
+        len: LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 },
+        pseudo: false,
+        base: None,
+        document_base: "",
+        resolve: &|_: &str, _: &str| None,
+    };
+    parse_image(c, Color::BLACK, &ctx).is_some()
+}
+
 // The outer image has already passed the depth check.
 fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if values::is_ident(c, "none") {
@@ -408,7 +420,12 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
                 _ => Some(BackgroundImage::Fallback(list)),
             };
         }
-        if f == "-webkit-cross-fade" {
+        // (`cross-fade(<image>, <image>, <number>)` is the older form of the same.)
+        let legacy_cross_fade = f == "cross-fade" && {
+            let args = super::fn_args(c);
+            args.len() == 3 && matches!(args[2].as_slice(), [[Token::Number(..)]] | [[Token::Percentage(_)]])
+        };
+        if f == "-webkit-cross-fade" || legacy_cross_fade {
             // The legacy syntax gives the weight of the second image as
             // either a fraction or a percentage. Reuse the standard fade.
             let args = super::fn_args(c);
@@ -808,15 +825,21 @@ fn parse_layer<'a>(layer: &[&'a [Token]], current: Color, ctx: &ApplyCtx) -> Opt
         }
         return None;
     }
+    // CSS Backgrounds 4 §2.9: one box sets origin and clip; `text` and
+    // `border-area` are clips that leave the origin to the box named with
+    // them (`border-area` implies the border box).
+    let clip_keyword = out.clip_text || out.clip_border_area;
     match boxes.len() {
+        1 if clip_keyword => out.origin = boxes[0],
         1 => {
             out.origin = boxes[0];
             out.clip = boxes[0];
         }
-        2 => {
+        2 if !clip_keyword => {
             out.origin = boxes[0];
             out.clip = boxes[1];
         }
+        0 if out.clip_border_area => out.origin = BoxArea::BorderBox,
         _ => {}
     }
     Some((out, col))
@@ -857,6 +880,92 @@ pub(crate) fn set_images(layers: &mut Vec<BackgroundLayer>, images: impl ExactSi
     for (layer, img) in layers.iter_mut().zip(images) {
         layer.image = img;
     }
+}
+
+fn spec_mut(style: &mut ComputedStyle) -> &mut BackgroundSpec {
+    style.background_spec.get_or_insert_with(Default::default)
+}
+
+/// One `<bg-clip>`: a visual box, `border-area`, `text`, or the two keywords
+/// together in either order.
+fn parse_clip(l: &[&[Token]]) -> Option<(BoxArea, bool, bool)> {
+    let keyword = |c: &[Token]| values::ident(c);
+    match l {
+        [c] => match keyword(c).as_deref() {
+            Some("text") => Some((BoxArea::BorderBox, true, false)),
+            Some("border-area") => Some((BoxArea::BorderBox, false, true)),
+            _ => parse_box(c).map(|b| (b, false, false)),
+        },
+        [a, b] => {
+            let (a, b) = (keyword(a)?, keyword(b)?);
+            matches!((a.as_str(), b.as_str()), ("text", "border-area") | ("border-area", "text")).then_some((BoxArea::BorderBox, true, true))
+        }
+        _ => None,
+    }
+}
+
+/// `inherit` / `initial` of one `background-*` longhand copies its value
+/// list (and `None` resets it).
+pub(crate) fn copy_spec(to: &mut ComputedStyle, from: &ComputedStyle, prop: &str) {
+    let src = from.background_spec.as_deref();
+    if src.is_none() && to.background_spec.is_none() {
+        return;
+    }
+    let src = src.cloned().unwrap_or_default();
+    let spec = spec_mut(to);
+    match prop {
+        "background-size" => spec.size = src.size,
+        "background-position" => {
+            spec.pos_x = src.pos_x;
+            spec.pos_y = src.pos_y;
+        }
+        "background-position-x" => spec.pos_x = src.pos_x,
+        "background-position-y" => spec.pos_y = src.pos_y,
+        "background-repeat" => spec.repeat = src.repeat,
+        "background-attachment" => spec.attachment = src.attachment,
+        "background-origin" => spec.origin = src.origin,
+        "background-clip" => spec.clip = src.clip,
+        _ => *spec = src,
+    }
+}
+
+/// Give every layer its value from the lists as written, cycling them
+/// (CSS Backgrounds 3 §2: the lists repeat to the number of images, whatever
+/// order the longhands were declared in). The clips are left as declared: a
+/// clip list set before the image list stays on the layers it names.
+pub(crate) fn finalize(style: &mut ComputedStyle) {
+    let Some(spec) = style.background_spec.as_deref() else { return };
+    for (i, layer) in style.background_layers.iter_mut().enumerate() {
+        if let Some(v) = spec.attachment.as_ref().filter(|v| !v.is_empty()) {
+            (layer.fixed, layer.local) = v[i % v.len()];
+        }
+        if let Some(v) = spec.origin.as_ref().filter(|v| !v.is_empty()) {
+            layer.origin = v[i % v.len()];
+        }
+        if let Some(v) = spec.repeat.as_ref().filter(|v| !v.is_empty()) {
+            layer.repeat = v[i % v.len()];
+        }
+        if let Some(v) = spec.size.as_ref().filter(|v| !v.is_empty()) {
+            layer.size = v[i % v.len()];
+        }
+        if let Some(v) = spec.pos_x.as_ref().filter(|v| !v.is_empty()) {
+            layer.position.0 = v[i % v.len()];
+        }
+        if let Some(v) = spec.pos_y.as_ref().filter(|v| !v.is_empty()) {
+            layer.position.1 = v[i % v.len()];
+        }
+    }
+}
+
+/// Record animated `background-size` / `-position` values as the lists.
+pub fn record_sizes(style: &mut ComputedStyle, sizes: &[BackgroundSize]) {
+    spec_mut(style).size = Some(sizes.to_vec());
+}
+
+pub fn record_positions(style: &mut ComputedStyle, positions: &[(Length, Length)]) {
+    let spec = spec_mut(style);
+    spec.pos_x = Some(positions.iter().map(|p| p.0).collect());
+    spec.pos_y = Some(positions.iter().map(|p| p.1).collect());
 }
 
 fn ensure_layers(style: &mut ComputedStyle, n: usize) {
@@ -1023,9 +1132,11 @@ fn apply_mask(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &A
         let saved_color = style.background_color;
         let saved_components = style.background_color_components.take();
         let saved_image = style.background_image.take();
+        let saved_spec = style.background_spec.take();
         std::mem::swap(&mut style.background_layers, &mut style.mask_layers);
         apply(bg_name, &kept, style, ctx);
         std::mem::swap(&mut style.background_layers, &mut style.mask_layers);
+        style.background_spec = saved_spec;
         style.background_color = saved_color;
         style.background_color_components = saved_components;
         style.background_image = saved_image;
@@ -1384,6 +1495,15 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
                 out.push(l);
             }
+            style.background_spec = Some(Box::new(BackgroundSpec {
+                attachment: Some(out.iter().map(|l| (l.fixed, l.local)).collect()),
+                clip: Some(out.iter().map(|l| (l.clip, l.clip_text, l.clip_border_area)).collect()),
+                origin: Some(out.iter().map(|l| l.origin).collect()),
+                repeat: Some(out.iter().map(|l| l.repeat).collect()),
+                size: Some(out.iter().map(|l| l.size).collect()),
+                pos_x: Some(out.iter().map(|l| l.position.0).collect()),
+                pos_y: Some(out.iter().map(|l| l.position.1).collect()),
+            }));
             // Layers without an image are not kept (but a color-only
             // `background: red` still resets the layers).
             out.retain(|l| !matches!(l.image, BackgroundImage::None));
@@ -1418,12 +1538,16 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-size" => {
             let vals: Option<Vec<BackgroundSize>> = values::split_commas(comps).iter().map(|l| parse_size(l, ctx)).collect();
             if let Some(v) = vals {
+                spec_mut(style).size = Some(v.clone());
                 set_each(style, v, |l, s| l.size = s);
             }
         }
         "background-position" => {
             let vals: Option<Vec<(Length, Length)>> = values::split_commas(comps).iter().map(|l| super::parse_position(l, ctx)).collect();
             if let Some(v) = vals {
+                let spec = spec_mut(style);
+                spec.pos_x = Some(v.iter().map(|p| p.0).collect());
+                spec.pos_y = Some(v.iter().map(|p| p.1).collect());
                 set_each(style, v, |l, p| l.position = p);
             }
         }
@@ -1463,6 +1587,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 })
                 .collect();
             if let Some(v) = vals {
+                let spec = spec_mut(style);
+                if is_x { spec.pos_x = Some(v.clone()) } else { spec.pos_y = Some(v.clone()) }
                 set_each(style, v, |l, p| {
                     if is_x {
                         l.position.0 = p;
@@ -1475,6 +1601,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-repeat" => {
             let vals: Option<Vec<(BackgroundRepeat, BackgroundRepeat)>> = values::split_commas(comps).iter().map(|l| parse_repeat(l)).collect();
             if let Some(v) = vals {
+                spec_mut(style).repeat = Some(v.clone());
                 set_each(style, v, |l, r| l.repeat = r);
             }
         }
@@ -1484,6 +1611,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 .map(|l| if l.len() == 1 && is_attachment_kw(l[0]) { Some((values::is_ident(l[0], "fixed"), values::is_ident(l[0], "local"))) } else { None })
                 .collect();
             if let Some(v) = vals {
+                spec_mut(style).attachment = Some(v.clone());
                 set_each(style, v, |l, (f, local)| {
                     l.fixed = f;
                     l.local = local;
@@ -1493,30 +1621,18 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-origin" => {
             let vals: Option<Vec<BoxArea>> = values::split_commas(comps).iter().map(|l| if l.len() == 1 { parse_box(l[0]) } else { None }).collect();
             if let Some(v) = vals {
+                spec_mut(style).origin = Some(v.clone());
                 set_each(style, v, |l, b| l.origin = b);
             }
         }
         "background-clip" => {
-            let vals: Option<Vec<(Option<BoxArea>, bool)>> = values::split_commas(comps)
-                .iter()
-                .map(|l| {
-                    if l.len() != 1 {
-                        return None;
-                    }
-                    if values::is_ident(l[0], "text") {
-                        Some((None, false))
-                    } else if values::is_ident(l[0], "border-area") {
-                        Some((None, true))
-                    } else {
-                        parse_box(l[0]).map(|b| (Some(b), false))
-                    }
-                })
-                .collect();
+            let vals: Option<Vec<(BoxArea, bool, bool)>> = values::split_commas(comps).iter().map(|l| parse_clip(l)).collect();
             if let Some(v) = vals {
-                set_each(style, v, |l, (b, border_area)| {
-                    l.clip_text = b.is_none() && !border_area;
+                spec_mut(style).clip = Some(v.clone());
+                set_each(style, v, |l, (b, text, border_area)| {
+                    l.clip_text = text;
                     l.clip_border_area = border_area;
-                    l.clip = b.unwrap_or(BoxArea::BorderBox);
+                    l.clip = b;
                 });
             }
         }

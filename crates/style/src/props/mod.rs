@@ -285,94 +285,12 @@ pub fn fn_name(c: &[Token]) -> Option<String> {
 /// Parse a CSS `<position>` (1–4 values) into (x, y) lengths/percentages.
 /// Edge offsets such as `right 10px` become `calc(100% - 10px)`.
 pub fn parse_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
-    #[derive(Clone, Copy, PartialEq)]
-    enum Kw {
-        Left,
-        Right,
-        Top,
-        Bottom,
-        Center,
+    // The logical keywords belong to the `background-position-x/y` longhands
+    // only, not to `<position>`.
+    if comps.iter().any(|c| values::ident(c).is_some_and(|k| k.starts_with("x-") || k.starts_with("y-"))) {
+        return None;
     }
-    enum V {
-        Kw(Kw),
-        Len(Length),
-    }
-    let mut vals = Vec::new();
-    for c in comps {
-        if let Some(kw) = values::ident(c) {
-            let k = match kw.as_str() {
-                "left" => Kw::Left,
-                "right" => Kw::Right,
-                "top" => Kw::Top,
-                "bottom" => Kw::Bottom,
-                "center" => Kw::Center,
-                _ => return None,
-            };
-            vals.push(V::Kw(k));
-        } else if let Some(l) = len_no_auto(c, ctx) {
-            vals.push(V::Len(l));
-        } else {
-            return None;
-        }
-    }
-    let kw_len = |k: Kw| match k {
-        Kw::Left | Kw::Top => Length::Percent(0.0),
-        Kw::Right | Kw::Bottom => Length::Percent(100.0),
-        Kw::Center => Length::Percent(50.0),
-    };
-    let is_x = |k: Kw| matches!(k, Kw::Left | Kw::Right);
-    let is_y = |k: Kw| matches!(k, Kw::Top | Kw::Bottom);
-    match vals.len() {
-        1 => Some(match vals[0] {
-            V::Kw(k) if is_y(k) => (Length::Percent(50.0), kw_len(k)),
-            V::Kw(k) => (kw_len(k), Length::Percent(50.0)),
-            V::Len(l) => (l, Length::Percent(50.0)),
-        }),
-        2 => {
-            let (a, b) = (&vals[0], &vals[1]);
-            Some(match (a, b) {
-                (V::Kw(ka), V::Kw(kb)) if is_y(*ka) || is_x(*kb) => (kw_len(*kb), kw_len(*ka)),
-                (V::Kw(ka), V::Kw(kb)) => (kw_len(*ka), kw_len(*kb)),
-                (V::Kw(ka), V::Len(l)) => (kw_len(*ka), *l),
-                (V::Len(l), V::Kw(kb)) => (*l, kw_len(*kb)),
-                (V::Len(l1), V::Len(l2)) => (*l1, *l2),
-            })
-        }
-        3 | 4 => {
-            // keyword [offset] keyword [offset]
-            let mut x = Length::Percent(50.0);
-            let mut y = Length::Percent(50.0);
-            let mut i = 0;
-            while i < vals.len() {
-                let V::Kw(k) = vals[i] else { return None };
-                let mut edge = kw_len(k);
-                if let Some(V::Len(off)) = vals.get(i + 1) {
-                    if k == Kw::Center {
-                        return None;
-                    }
-                    // `left 10px` is the offset itself; `right 10px` is
-                    // `calc(100% - 10px)`.
-                    let far = matches!(k, Kw::Right | Kw::Bottom);
-                    edge = match (*off, far) {
-                        (o, false) => o,
-                        (Length::Percent(o), true) => Length::Percent(100.0 - o),
-                        (Length::Px(o), true) => Length::Calc(-o, 100.0),
-                        (Length::Calc(px, pct), true) => Length::Calc(-px, 100.0 - pct),
-                        (_, true) => edge,
-                    };
-                    i += 1;
-                }
-                if is_y(k) {
-                    y = edge;
-                } else {
-                    x = edge;
-                }
-                i += 1;
-            }
-            Some((x, y))
-        }
-        _ => None,
-    }
+    clip_path::parse_position(comps, ctx)
 }
 
 /// Expand 1–4 values to (top-left, top-right, bottom-right, bottom-left).

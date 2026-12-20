@@ -1509,6 +1509,21 @@ pub enum BackgroundSize {
     Explicit(Length, Length),
 }
 
+/// The lists of the layered `background-*` longhands (CSS Backgrounds 3
+/// §2): each keeps the number of values it was given.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BackgroundSpec {
+    /// `background-attachment`: (fixed, local).
+    pub attachment: Option<Vec<(bool, bool)>>,
+    /// `background-clip`: the box, then `text` and `border-area`.
+    pub clip: Option<Vec<(BoxArea, bool, bool)>>,
+    pub origin: Option<Vec<BoxArea>>,
+    pub repeat: Option<Vec<(BackgroundRepeat, BackgroundRepeat)>>,
+    pub size: Option<Vec<BackgroundSize>>,
+    pub pos_x: Option<Vec<Length>>,
+    pub pos_y: Option<Vec<Length>>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackgroundRepeat {
     Repeat,
@@ -2848,6 +2863,10 @@ pub struct ComputedStyle {
     /// Background layers, first = topmost (CSS order). `background_color`
     /// is painted beneath all layers.
     pub background_layers: Vec<BackgroundLayer>,
+    /// The value lists of the `background-*` longhands as written (None: the
+    /// initial single value). Their lengths are independent of the layer
+    /// count and of each other, which getComputedStyle reports.
+    pub background_spec: Option<Box<BackgroundSpec>>,
     /// `mask-image` layers (with `mask-size`, `-position`, `-repeat`,
     /// `-origin`, `-clip`): the alpha of their images masks the box.
     pub mask_layers: Vec<BackgroundLayer>,
@@ -3366,6 +3385,7 @@ impl ComputedStyle {
             justify_items: ItemAlign::Normal,
             justify_self: ItemAlign::Auto,
             background_layers: Vec::new(),
+            background_spec: None,
             mask_layers: Vec::new(),
             border_image: None,
             mask_border: None,
@@ -4055,6 +4075,17 @@ impl ComputedStyle {
             }
             l(&mut layer.position.0);
             l(&mut layer.position.1);
+        }
+        if let Some(spec) = s.background_spec.as_mut() {
+            for size in spec.size.iter_mut().flatten() {
+                if let BackgroundSize::Explicit(a, b) = size {
+                    l(a);
+                    l(b);
+                }
+            }
+            for p in spec.pos_x.iter_mut().chain(spec.pos_y.iter_mut()).flatten() {
+                l(p);
+            }
         }
         for sh in s.box_shadow.iter_mut() {
             sh.x *= ratio;
