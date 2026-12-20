@@ -628,3 +628,24 @@ fn snap_uses_perspective_before_flattening_and_skips_a_box_behind_the_eye() {
     })()"#);
     assert_eq!(at, "250,180|45,55");
 }
+
+#[test]
+fn smaller_areas_interrupt_free_scrolling_within_a_covering_area() {
+    let (engine, mut page) = load(r#"
+        <style>
+           #p { position:relative;overflow:hidden;width:500px;height:100px;scroll-snap-type:x mandatory }
+           section { position:absolute;top:0;width:200px;height:80px;scroll-snap-align:start }
+        </style>
+        <div id=p>
+          <div style="width:4000px;height:40px"></div>
+          <section style="left:200px;width:3000px"></section>
+          <section style="left:400px"></section>
+          <section style="left:800px"></section>
+          <section style="left:1400px"></section>
+        </div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p');
+        return [450,950,1300,1650,2750].map(x => { p.scrollTo(x, 0); return p.scrollLeft }).join();
+    })()"#);
+    assert_eq!(at, "400,1000,1400,1650,2700");
+}
