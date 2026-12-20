@@ -1426,3 +1426,29 @@ fn flex_min_content_width_of_shrinking_items_is_the_sum_of_their_contributions()
     let t = fx.layout();
     assert_near!(fx.by_id(&t, "c").rect.w, 700.0);
 }
+
+#[test]
+fn abspos_static_position_falls_back_from_baseline_to_flex_start_and_last_baseline_to_flex_end() {
+    // CSS Align 3 section 9.3 fallback alignment, applied to the static
+    // position of an absolutely positioned child of a flex container.
+    let css = "body { margin: 0 } div[id] { display: flex; position: relative; width: 16px; height: 10px } div[id] > div[id] { position: absolute; width: 8px; height: 6px }
+         #r { flex-direction: column; direction: rtl } #w { flex-wrap: wrap-reverse }";
+    let fx = Fx::new("<div id=c><div id=f style='align-self: baseline'></div></div>
+         <div id=d><div id=l style='align-self: last baseline'></div></div>
+         <div id=r>
+           <div id=rf style='align-self: baseline'></div><div id=rl style='align-self: last baseline'></div></div>
+         <div id=w><div id=wf style='align-self: baseline'></div><div id=wl style='align-self: last baseline'></div></div>", css);
+    let t = fx.layout();
+    let (c, f) = (fx.by_id(&t, "c"), fx.by_id(&t, "f"));
+    assert_near!(f.rect.y - c.rect.y, 0.0);
+    let (d, l) = (fx.by_id(&t, "d"), fx.by_id(&t, "l"));
+    assert_near!(l.rect.y - d.rect.y, 4.0);
+    let (r, rf, rl) = (fx.by_id(&t, "r"), fx.by_id(&t, "rf"), fx.by_id(&t, "rl"));
+    // Right-to-left column: the cross start is the right edge.
+    assert_near!(rf.rect.x - r.rect.x, 8.0);
+    assert_near!(rl.rect.x - r.rect.x, 0.0);
+    // Wrap-reverse does not turn them: they follow the writing mode.
+    let (w, wf, wl) = (fx.by_id(&t, "w"), fx.by_id(&t, "wf"), fx.by_id(&t, "wl"));
+    assert_near!(wf.rect.y - w.rect.y, 0.0);
+    assert_near!(wl.rect.y - w.rect.y, 4.0);
+}

@@ -749,9 +749,15 @@ impl<'a> Layouter<'a> {
                 // (Baseline alignment falls back to the start; `start` /
                 // `end` follow the writing mode, the flex-relative values
                 // the cross direction, which wrap-reverse turns.)
+                // (Css Align 3 §9.3 fallback alignment: `baseline` falls back to
+                // `start` and `last baseline` to `end`, which follow the writing
+                // mode and so the direction of a column, but not wrap-reverse.)
                 let flex_relative = mods.pos == AlignPos::Flex;
                 if align == ItemAlign::Baseline {
-                    cross_factor = 0.0;
+                    cross_factor = if mods.last { 1.0 } else { 0.0 };
+                    if flip_cross {
+                        cross_factor = 1.0 - cross_factor;
+                    }
                 } else if ((wrap_reverse && flex_relative) ^ flip_cross) && cross_factor != 0.5 {
                     cross_factor = 1.0 - cross_factor;
                 }
