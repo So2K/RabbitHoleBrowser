@@ -482,6 +482,25 @@ fn wheel_routing_only_advertises_user_scrollable_axes() {
 }
 
 #[test]
+fn wheel_routing_uses_physical_axes_and_bounds_inside_a_vertical_rail() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<!doctype html><body style='margin:0'><div style='height:60px'></div>\
+        <div id=rail style='writing-mode:vertical-rl;overflow-x:auto;overflow-y:hidden;width:210px;height:80px'>\
+          <div style='width:450px;height:300px'></div>\
+        </div><div style='height:3000px'></div>");
+    let (_, FromContent::Frame(f)) = wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame") else { unreachable!() };
+    let inside = (180., 100.);
+    assert!(f.scroll_container_at_axis(inside, (0., 0.), false));
+    assert!(!f.scroll_container_at_axis(inside, (0., 0.), true));
+    assert!(!f.scroll_container_at((40., 160.), (0., 0.)));
+    assert!(f.scroll_container_at_axis((180., 20.), (0., 80.), false));
+    h.send(ToContent::TouchScroll { x: inside.0, y: inside.1, dx: -37., dy: 0. });
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollLeft"), -37.);
+    assert_eq!(eval_number(&h, &rx, "document.getElementById('rail').scrollTop"), 0.);
+}
+
+#[test]
 fn wheel_routing_finds_the_outer_scroller_on_the_requested_axis() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);

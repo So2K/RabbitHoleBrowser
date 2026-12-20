@@ -5076,20 +5076,16 @@ fn collect_scroll_containers(b: &LayoutBox, fixed: bool, out: &mut Vec<super::fr
     if out.len() >= 256 {
         return;
     }
-    let fixed = fixed || b.fixed;
-    if b.scroll_container {
-        let pr = b.padding_rect();
-        // Clipping often gives a box large scroll dimensions. Only route
-        // gestures to axes that also accept user scrolling.
-        let (x, y) = b.user_scroll_axes();
-        let (can_x, can_y) = (x && overflows(b.scroll_width, pr.w), y && overflows(b.scroll_height, pr.h));
+    b.visit_user_scroll_containers(|info, in_fixed| {
+        let (x, y) = info.user_axes;
+        let pr = info.viewport;
+        let can_x = x && overflows(info.content_width, pr.w);
+        let can_y = y && overflows(info.content_height, pr.h);
         if can_x || can_y {
-            out.push((pr, fixed, can_x, can_y));
+            out.push((pr, fixed || in_fixed, can_x, can_y));
         }
-    }
-    for c in &b.children {
-        collect_scroll_containers(c, fixed, out);
-    }
+        out.len() < 256
+    });
 }
 
 /// Scrollable regions inside child frames, in the top document's
