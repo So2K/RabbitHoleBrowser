@@ -621,3 +621,18 @@ fn orthogonal_stretch_ignores_only_margins_that_collapse_through_the_parent() {
         assert!((r.h - expected).abs() < 0.01, "{parent} {border} {child}: height {}", r.h);
     }
 }
+
+#[test]
+fn flipped_stretch_counts_the_margins_on_the_parents_bordered_sides() {
+    // A `vertical-lr` child of a `vertical-rl` parent: its `width: stretch` fills the parent's
+    // block axis, counting the margin on the side where the parent has a border.
+    for (border, expected) in [("border-top", 50.0), ("border-right", 47.0), ("border-bottom", 50.0), ("border-left", 43.0)] {
+        let fx = Fx::new(
+            "<div id=w><div id=c><div id=k></div></div></div>",
+            &format!("body{{margin:0}} #w{{writing-mode:vertical-rl}} #c{{width:50px;height:50px;{border}:5px solid}} #k{{writing-mode:vertical-lr;margin:1px 3px 5px 7px;height:20px;width:stretch}}"),
+        );
+        let t = fx.layout();
+        let r = fx.rect(&t, "k");
+        assert!((r.w - expected).abs() < 0.01, "{border}: width {}", r.w);
+    }
+}

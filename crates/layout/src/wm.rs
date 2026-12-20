@@ -669,7 +669,11 @@ impl<'a> Layouter<'a> {
         let m = |l: Length| l.resolve(cbw).unwrap_or(0.0);
         let (ml, mr, mt, mb) = (m(st.margin.left), m(st.margin.right), m(st.margin.top), m(st.margin.bottom));
         let Some(r) = w.children.first_mut() else { return };
-        let lcb = Cb { x: 0.0, width: (cbw - ml - mr).max(0.0), height: cb.height };
+        // A stretched block size counts the margins that do not collapse through the parent.
+        let stretched = [r.style.height, r.style.min_height, r.style.max_height].into_iter().any(rabbithole_style::is_stretch);
+        let (ignore_start, ignore_end) = if stretched { self.stretch_ignores_margins } else { (false, false) };
+        let lheight = if stretched && !forced_h.is_some() { cb.height.map(|h| (h - if ignore_start { 0.0 } else { mt } - if ignore_end { 0.0 } else { mb }).max(0.0)) } else { cb.height };
+        let lcb = Cb { x: 0.0, width: (cbw - ml - mr).max(0.0), height: lheight };
         let mut bfc = Bfc::new();
         self.forced_content_height = forced_h;
         self.layout_block(r, &lcb, 0.0, &mut bfc, mode);
