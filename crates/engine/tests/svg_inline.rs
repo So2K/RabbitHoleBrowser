@@ -1519,3 +1519,16 @@ fn svg_text_line_breaks_react_to_cascade_changes_in_paint_and_hit_testing() {
     assert!(image.rgba == e.snapshot(&p).rgba);
     assert_eq!(eval(&mut e, &mut p, "el.textContent.includes('\\n')"), "true");
 }
+
+#[test]
+fn svg_text_position_lists_hit_the_correct_refreshed_span() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="360" height="160"><text id="line" x="10 110 210" y="40 100 80" font-size="32">A<tspan id="span">BC</tspan></text></svg>"#));
+    let hit = "document.elementFromPoint(115, 90).id";
+    assert_eq!(eval(&mut e, &mut p, hit), "span");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(215, 72).id"), "span");
+    eval(&mut e, &mut p, "document.getElementById('line').setAttribute('x', '10 160 260')");
+    assert_ne!(eval(&mut e, &mut p, hit), "span");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(165, 90).id"), "span");
+}

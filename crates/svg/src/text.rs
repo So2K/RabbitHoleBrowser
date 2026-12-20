@@ -194,3 +194,92 @@ impl TextNode {
         bbox
     }
 }
+
+/// Only elements with a position list need an iterator. The values stay
+/// borrowed from the DOM until edge whitespace has been removed. Stop
+/// consuming a list at the end of its span, even if it has spare entries.
+pub(crate) struct Positions<'a> {
+    start: usize,
+    pub end: usize,
+    x: &'a str,
+    y: &'a str,
+}
+
+impl<'a> Positions<'a> {
+    fn take(list: &mut &'a str, basis: f32) -> Option<f32> {
+        const SEP: [char; 5] = [',', ' ', '\t', '\n', '\r'];
+        if list.is_empty() { return None; }
+        let (value, rest) = list.split_at(list.find(SEP).unwrap_or(list.len()));
+        *list = rest.trim_start_matches(SEP);
+        parse_length(value).map(|v| v.resolve(basis))
+    }
+
+    pub fn first(lists: &mut Vec<Self>, start: usize, x: Option<&'a str>, y: Option<&'a str>,
+        vw: f32, vh: f32) -> (Option<f32>, Option<f32>, Option<usize>) {
+        let x = x.unwrap_or("").trim_start();
+        let y = y.unwrap_or("").trim_start();
+        let (mut xs, mut ys) = (x, y);
+        let first = Self::take(&mut xs, vw);
+        let second = Self::take(&mut ys, vh);
+        let list = (!xs.is_empty() || !ys.is_empty()).then(|| {
+            lists.push(Self { start, end: start, x, y });
+            lists.len() - 1
+        });
+        (first, second, list)
+    }
+}
+
+impl TextNode {
+    pub fn position_lists(&mut self, positions: Vec<Positions>, shift: usize, vw: f32, vh: f32) {
+        if positions.is_empty() { return; }
+        let mut next = positions.into_iter().peekable();
+        let mut active: Vec<Positions> = Vec::new();
+        let mut offsets = Vec::with_capacity(self.chunks.len() + 1);
+        let mut out = Vec::with_capacity(self.chunks.len());
+        for (i, mut c) in self.chunks.drain(..).enumerate() {
+            offsets.push(out.len());
+            while let Some(p) = next.next_if(|p| p.start <= i + shift) { active.push(p); }
+            active.retain(|p| p.end > i + shift && (!p.x.is_empty() || !p.y.is_empty()));
+            if !active.is_empty() {
+                let text = std::mem::take(&mut c.text);
+                let mut start = 0;
+                let mut joined = false;
+                for (offset, ch) in text.char_indices() {
+                    let mut x = None;
+                    let mut y = None;
+                    for p in &mut active {
+                        x = Positions::take(&mut p.x, vw).or(x);
+                        y = Positions::take(&mut p.y, vh).or(y);
+                    }
+                    if x.is_none() && y.is_none() { break; }
+                    // A combining mark consumes its entry but stays with
+                    // its base. Do not shift that entry to the next glyph.
+                    let attached = joined || rabbithole_gfx::font::is_combining(ch) || matches!(ch, '\u{200c}' | '\u{200d}');
+                    joined = ch == '\u{200d}';
+                    if offset == 0 {
+                        c.x = c.x.or(x);
+                        c.y = c.y.or(y);
+                    } else if !attached && (x.is_some() || y != c.y) {
+                        let mut prior = c.clone();
+                        prior.text = text[start..offset].to_owned();
+                        out.push(prior);
+                        c.x = x;
+                        c.y = y;
+                        c.dx = 0.0;
+                        c.dy = 0.0;
+                        c.breaks = 0;
+                        start = offset;
+                    }
+                }
+                c.text = if start == 0 { text } else { text[start..].to_owned() };
+            }
+            out.push(c);
+        }
+        offsets.push(out.len());
+        for group in &mut self.groups {
+            group.start = offsets[group.start];
+            group.end = offsets[group.end];
+        }
+        self.chunks = out;
+    }
+}

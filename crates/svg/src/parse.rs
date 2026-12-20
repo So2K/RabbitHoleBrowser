@@ -1,7 +1,7 @@
 //! Builds the renderable tree from a DOM subtree rooted at an `<svg>`.
 
 use crate::style::{tokens_to_string, Specified, PRESENTATION_ATTRS};
-use crate::text::{Chunk, TextFlow, TextNode};
+use crate::text::{Chunk, Positions, TextFlow, TextNode};
 use crate::units::{
     length_or, multiply, parse_aspect_ratio, parse_length, parse_number, parse_transform, parse_viewbox,
     transform_rect_bounds, AspectRatio, Length, ViewBox,
@@ -1086,8 +1086,9 @@ impl<'a> Builder<'a> {
     fn build_text(&self, n: NodeId, flow: TextFlow) -> TextNode {
         let (vw, vh) = self.viewport;
         let mut pending = 0;
+        let mut positions = Vec::new();
         let mut text = TextNode::default();
-        self.collect_text(n, &Specified::default(), true, flow, &mut text, &mut pending, vw, vh, 0);
+        self.collect_text(n, &Specified::default(), true, flow, &mut text, &mut pending, &mut positions, vw, vh, 0);
         // Drop only empty edges. An internal span may have lost its
         // final space at a forced break. Its slot still anchors ranges.
         {
@@ -1108,13 +1109,14 @@ impl<'a> Builder<'a> {
                 g.end = g.end.saturating_sub(shift).min(chunks.len());
                 g.start < g.end
             });
+            text.position_lists(positions, shift, vw, vh);
         }
         text
     }
 
     #[allow(clippy::too_many_arguments)]
     fn collect_text(&self, n: NodeId, inherited: &Specified, is_text_root: bool, mut flow: TextFlow,
-        out: &mut TextNode, pending: &mut u32, vw: f32, vh: f32, depth: usize) {
+        out: &mut TextNode, pending: &mut u32, positions: &mut Vec<Positions<'a>>, vw: f32, vh: f32, depth: usize) {
         if depth > 16 {
             return;
         }
@@ -1135,13 +1137,7 @@ impl<'a> Builder<'a> {
             Some(last) if *last.spec == merged => last.spec.clone(),
             _ => std::sync::Arc::new(merged),
         };
-        let first_len = |name: &str, basis: f32| {
-            let v = self.attr(n, name)?;
-            let first = v.split([',', ' ', '\t', '\n', '\r']).find(|t| !t.is_empty())?;
-            parse_length(first).map(|l| l.resolve(basis))
-        };
-        let x = first_len("x", vw);
-        let y = first_len("y", vh);
+        let (x, y, list) = Positions::first(positions, out.chunks.len(), self.attr(n, "x"), self.attr(n, "y"), vw, vh);
         let dx = self.attr(n, "dx").and_then(|v| parse_length(v)).map(|l| l.resolve(vw)).unwrap_or(0.0);
         let dy = self.attr(n, "dy").and_then(|v| parse_length(v)).map(|l| l.resolve(vh)).unwrap_or(0.0);
         let mut first = true;
@@ -1163,7 +1159,7 @@ impl<'a> Builder<'a> {
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
                         let before = out.chunks.len();
-                        self.collect_text(c, &spec, false, flow, out, pending, vw, vh, depth + 1);
+                        self.collect_text(c, &spec, false, flow, out, pending, positions, vw, vh, depth + 1);
                         if first && out.chunks.len() > before {
                             // Apply the text element's own position to the first chunk.
                             let ch = &mut out.chunks[before];
@@ -1182,6 +1178,7 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
+        if let Some(i) = list { positions[i].end = out.chunks.len(); }
         if let Some(i) = group {
             let end = out.chunks.len();
             if out.groups[i].start == end {

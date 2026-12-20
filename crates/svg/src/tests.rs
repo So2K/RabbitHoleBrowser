@@ -995,3 +995,34 @@ fn svg_text_line_breaks_do_not_shift_opacity_groups_past_blank_spans() {
     let actual = render("A<tspan> </tspan>\n<tspan opacity=\".4\">B</tspan>");
     assert!(expected.rgba == actual.rgba);
 }
+
+#[test]
+fn svg_text_position_lists_follow_addressable_characters_and_clusters() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="300" height="150"><g font-size="32">{body}</g></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 300, 150)
+    };
+    let list = render(r#"<text x="10,60,110 205" y="40 60 100 120">a&#x301;bC</text>"#);
+    let spans = render(r#"<text><tspan x="10" y="40">a&#x301;</tspan><tspan x="110" y="100">b</tspan><tspan x="205" y="120">C</tspan></text>"#);
+    assert!(list.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(list.rgba == spans.rgba);
+    let repeated = render(r#"<text x="5" y="70 70 70 70 70">office</text>"#);
+    let single = render(r#"<text x="5" y="70">office</text>"#);
+    assert!(repeated.rgba == single.rgba);
+}
+
+#[test]
+fn svg_text_position_lists_inherit_and_do_not_change_opacity_ranges() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="300" height="130"><g font-size="40">{body}</g></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 300, 130)
+    };
+    let list = render(r#"<text x="10% 66 122 90%" y="50">A<tspan opacity=".6" x="85 95" y="90">BB</tspan>C</text>"#);
+    let spans = render(r#"<text x="30" y="50">A<tspan opacity=".6" x="85" y="90">B<tspan x="95">B</tspan></tspan><tspan x="270">C</tspan></text>"#);
+    assert!(list.rgba == spans.rgba);
+    let spaced = render(r#"<text x="30 120 195" y="65" text-anchor="middle">    ABC    </text>"#);
+    let anchored = render(r#"<text x="30" y="65" text-anchor="middle">A<tspan x="120">B</tspan><tspan x="195">C</tspan></text>"#);
+    assert!(spaced.rgba == anchored.rgba);
+}
