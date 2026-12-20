@@ -229,27 +229,49 @@ fn aligns_as_a_whole(s: &ComputedStyle) -> bool {
     matches!(s.vertical_align, VerticalAlign::Top | VerticalAlign::Bottom | VerticalAlign::TextTop | VerticalAlign::TextBottom | VerticalAlign::Middle)
 }
 
-/// Per item, the inline box (its Open item index) whose `top` /
-/// `bottom` / `text-*` / `middle` alignment moves it: the outermost such
-/// box enclosing it (`usize::MAX` for none). Empty when no inline box
-/// has such an alignment.
-fn inline_nesting(items: &[InlineItem]) -> Vec<usize> {
-    let keyword = aligns_as_a_whole;
-    let mut out = vec![usize::MAX; items.len()];
-    let mut parents: Vec<usize> = Vec::new();
-    for (i, it) in items.iter().enumerate() {
-        match it {
-            InlineItem::Open { .. } => parents.push(i),
-            InlineItem::Close => {
-                parents.pop();
+/// Placement shared by every fragment of an inline, including across
+/// line breaks. Populate each table only when that alignment is present.
+#[derive(Default)]
+struct InlineNesting {
+    /// Outermost group aligned as a whole (Open index or usize::MAX).
+    groups: Vec<usize>,
+    /// Cumulative baseline raise by item, followed by atomic child index.
+    raises: Vec<f32>,
+}
+
+fn line_raise(raise: f32, over_bottom: bool) -> f32 {
+    if over_bottom { -raise } else { raise }
+}
+
+impl InlineNesting {
+    fn new(items: &[InlineItem], children: usize) -> Self {
+        let mut out = Self::default();
+        let mut parents = Vec::new();
+        let mut current = (usize::MAX, 0.0);
+        for (i, it) in items.iter().enumerate() {
+            match it {
+                InlineItem::Open { style, .. } => {
+                    parents.push(current);
+                    if current.0 == usize::MAX && aligns_as_a_whole(style) {
+                        if out.groups.is_empty() { out.groups.resize(items.len(), usize::MAX); }
+                        current.0 = i;
+                    }
+                    current.1 += style.inline_baseline_raise();
+                    if current.1 != 0.0 && out.raises.is_empty() { out.raises.resize(items.len() + children, 0.0); }
+                }
+                InlineItem::Close => current = parents.pop().unwrap_or((usize::MAX, 0.0)),
+                InlineItem::Atomic(c) if !out.raises.is_empty() => out.raises[items.len() + *c] = current.1,
+                _ => {}
             }
-            InlineItem::Text { .. } => {
-                out[i] = parents.iter().copied().find(|&o| matches!(&items[o], InlineItem::Open { style, .. } if keyword(style))).unwrap_or(usize::MAX);
-            }
-            _ => {}
+            if !out.groups.is_empty() { out.groups[i] = current.0; }
+            if !out.raises.is_empty() { out.raises[i] = current.1; }
         }
+        out
     }
-    out
+
+    fn raise(&self, item: usize, over_bottom: bool) -> f32 {
+        line_raise(self.raises.get(item).copied().unwrap_or(0.0), over_bottom)
+    }
 }
 
 fn open_parents(items: &[InlineItem], container: &ComputedStyle) -> Vec<Option<usize>> {
@@ -572,7 +594,7 @@ impl<'a> Layouter<'a> {
                 .collect()
         };
         let pieces = self.build_pieces(&b.items, &b.style, &tcy);
-        b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if aligns_as_a_whole(style)));
+        b.aligned_inline = b.items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.vertical_align != VerticalAlign::Baseline));
         b.fallback_text = b.items.iter().any(|it| match it {
             InlineItem::Text { text, style, .. } if style.line_height.is_none() && !style.line_height_tight => {
                 let font = self.font_for(style);
@@ -931,7 +953,7 @@ impl<'a> Layouter<'a> {
         }
         let (rel, rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
         let parent_open = open_parents(&items, &cstyle);
-        let in_inline = if b.aligned_inline { inline_nesting(&items) } else { Vec::new() };
+        let in_inline = if b.aligned_inline { InlineNesting::new(&items, b.children.len()) } else { InlineNesting::default() };
         let bidi_items = items.iter().any(|it| matches!(it, InlineItem::Open { style, .. } if style.unicode_bidi != UnicodeBidi::Normal));
         // `text-wrap: balance` (CSS Text 4 §6.1.2): per group of lines
         // between forced breaks, the narrowest wrap width that keeps its
@@ -1277,8 +1299,8 @@ struct InlineLayout<'l, 'a> {
     group_stats: Vec<(usize, f32, bool)>,
     /// See [`open_parents`].
     parent_open: Vec<Option<usize>>,
-    /// Per item, the aligned inline box moving it (see `inline_nesting`).
-    in_inline: &'l [usize],
+    /// Baseline raises and groups computed once for the paragraph.
+    in_inline: &'l InlineNesting,
     /// Inline elements with decoration insets already met on a line.
     inset_seen: std::collections::HashSet<usize>,
     inset_fixups: Vec<InsetFixup>,
@@ -2440,24 +2462,6 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
     }
 
-    /// Is item `idx` inside an inline element (an unmatched Open before it)?
-    #[cold]
-    fn in_inline_element(&self, idx: usize) -> bool {
-        if idx == MARKER_ITEM || idx >= self.items.len() {
-            return false;
-        }
-        let mut depth = 0usize;
-        for j in (0..idx).rev() {
-            match &self.items[j] {
-                InlineItem::Close => depth += 1,
-                InlineItem::Open { .. } if depth == 0 => return true,
-                InlineItem::Open { .. } => depth -= 1,
-                _ => {}
-            }
-        }
-        false
-    }
-
     /// Inline elements (item indices, outermost first) enclosing item `idx`
     /// that have a `unicode-bidi` other than `normal`.
     fn bidi_chain(&self, idx: usize) -> Vec<usize> {
@@ -3029,7 +3033,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut last_item = usize::MAX;
         for f in &self.cur.frags {
             let PFKind::Text { item, .. } = &f.kind else { continue };
-            let g = self.in_inline.get(*item).copied().unwrap_or(usize::MAX);
+            let g = self.in_inline.groups.get(*item).copied().unwrap_or(usize::MAX);
             if g == usize::MAX || *item == last_item {
                 continue;
             }
@@ -3043,7 +3047,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
             };
             let tm = self.lay.text_metrics(&self.style(*item).clone());
-            let rel = central_shift(&tm) - groups[k].5;
+            let rel = central_shift(&tm) - groups[k].5 - self.in_inline.raise(*item, line_over_bottom);
             groups[k].3 = groups[k].3.max(tm.above - rel);
             groups[k].4 = groups[k].4.max(tm.below + rel);
         }
@@ -3192,7 +3196,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // move as a whole: (box, mode, raise of its alphabetic baseline or
         // its extents above / below it).
         let mut groups: Vec<(usize, u8, f32, f32, f32, f32)> = Vec::new();
-        if !self.in_inline.is_empty() {
+        if !self.in_inline.groups.is_empty() {
             groups = self.aligned_groups(central, line_over_bottom);
         }
         let mut a = self.strut.above;
@@ -3217,27 +3221,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     // strut). In vertical-lr the line's over side is the
                     // logical bottom: the raises flip.
                     let c = central_shift(&tm);
-                    let flip = |v: f32| if line_over_bottom { -v } else { v };
-                    let group = if groups.is_empty() { None } else { self.in_inline.get(*item).and_then(|g| groups.iter().find(|x| x.0 == *g)).copied() };
-                    let (mut mode, mut rel) = (0, 0.0);
-                    // `vertical-align` (not inherited) moves text inside an
-                    // inline element; text of the block itself (whose style
-                    // it shares) stays on the baseline.
-                    let va = match style.vertical_align {
-                        VerticalAlign::Baseline => VerticalAlign::Baseline,
-                        v if self.in_inline_element(*item) => v,
-                        _ => VerticalAlign::Baseline,
+                    let raise = self.in_inline.raise(*item, line_over_bottom);
+                    let group = if groups.is_empty() { None } else {
+                        self.in_inline.groups.get(*item).and_then(|g| groups.iter().find(|x| x.0 == *g)).copied()
                     };
-                    let shift = match (group, va) {
-                        (Some((_, gmode, raise, _, _, cg)), _) => {
-                            mode = gmode;
-                            rel = c - cg;
-                            raise - rel
-                        }
-                        (None, VerticalAlign::Sub) => flip(-0.25 * style.font_size) - c,
-                        (None, VerticalAlign::Super) => flip(0.35 * style.font_size) - c,
-                        (None, VerticalAlign::Length(v)) => flip(v) - c,
-                        _ => -c,
+                    let (mut mode, mut rel) = (0, 0.0);
+                    let shift = if let Some((_, gmode, group_raise, _, _, cg)) = group {
+                        mode = gmode;
+                        rel = c - cg - raise;
+                        group_raise - rel
+                    } else {
+                        raise - c
                     };
                     let (mut above, mut below) = (tm.above + shift, tm.below - shift);
                     // Emphasis marks need room beside the glyphs.
@@ -3285,7 +3279,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         .last()
                         .map(|o| self.style(o.item).font_size)
                         .unwrap_or(self.cstyle.font_size);
-                    match child.style.vertical_align {
+                    let mut fm = match child.style.vertical_align {
                         VerticalAlign::Top => FM {
                             above: 0.0,
                             below: 0.0,
@@ -3318,7 +3312,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         VerticalAlign::Super => FM { above: base + 0.35 * fs, below: h - base - 0.35 * fs, mode: 0, shift: 0.0, tm: None, rel: 0.0 },
                         VerticalAlign::Length(v) => FM { above: base + v, below: h - base - v, mode: 0, shift: 0.0, tm: None, rel: 0.0 },
                         VerticalAlign::Baseline => FM { above: base, below: h - base, mode: 0, shift: 0.0, tm: None, rel: 0.0 },
+                    };
+                    if fm.mode == 0 {
+                        let raise = self.in_inline.raise(self.items.len() + *c, line_over_bottom);
+                        fm.above += raise;
+                        fm.below -= raise;
                     }
+                    fm
                 }
             };
             if let PFKind::Text { item, .. } = &f.kind {
@@ -3366,14 +3366,14 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 continue;
             }
             let tm = self.lay.text_metrics(&style);
-            let c = central_shift(&tm);
+            let c = central_shift(&tm) - self.in_inline.raise(bg.item, line_over_bottom);
             a = a.max(tm.above - c);
             d = d.max(tm.below + c);
         }
         for &i in &self.cur.struts {
             let style = self.style(i).clone();
             let tm = self.lay.text_metrics(&style);
-            let c = central_shift(&tm);
+            let c = central_shift(&tm) - self.in_inline.raise(i, line_over_bottom);
             a = a.max(tm.above - c);
             d = d.max(tm.below + c);
         }
@@ -3446,6 +3446,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let pt = style.padding.top.resolve_or_zero(cw) + style.border_width.top;
             let pb = style.padding.bottom.resolve_or_zero(cw) + style.border_width.bottom;
             let (rx, ry) = self.rel_of(bg.item);
+            let ry = ry - self.in_inline.raise(bg.item, line_over_bottom);
             fragments.push(Fragment {
                 rect: Rect::new(bg.x + shift_x + rx, baseline + central_shift(&tm) - tm.asc - pt + ry, bg.w, tm.asc + tm.desc + pt + pb),
                 baseline: baseline + ry,
@@ -3543,7 +3544,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                                         };
                                         // (Relative to the decorating box's alphabetic
                                         // baseline, below the central one in vertical lines.)
-                                        let shift = fm.shift - d.baseline_shift + if central { (a - de) / 2.0 } else { 0.0 };
+                                        let shift = fm.shift - self.in_inline.raise(item, line_over_bottom)
+                                            + line_raise(d.baseline_shift, line_over_bottom)
+                                            + if central { (a - de) / 2.0 } else { 0.0 };
                                         crate::tree::FragmentDecoration {
                                             lines: d.lines,
                                             color: d.color,

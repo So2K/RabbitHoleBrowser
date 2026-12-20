@@ -908,8 +908,8 @@ pub struct AppliedDecoration {
     pub font_family_list: Vec<String>,
     pub font_weight: u16,
     pub font_style: FontStyle,
-    /// The decorating box's baseline shift (`vertical-align` of an inline
-    /// decorating box), in px upwards.
+    /// Raise of the current inline relative to the decorating box's
+    /// baseline, in px towards the line-over side.
     pub baseline_shift: f32,
     /// `text-decoration-inset` (start, end); percentages of the
     /// decorating box's inline size.
@@ -1829,6 +1829,18 @@ impl RareProps {
 }
 
 impl ComputedStyle {
+    /// Baseline adjustments that move an entire inline subtree by a
+    /// fixed amount, before positioning groups aligned to a line edge.
+    pub fn inline_baseline_raise(&self) -> f32 {
+        if self.display != Display::Inline { return 0.0; }
+        match self.vertical_align {
+            VerticalAlign::Sub => -0.25 * self.font_size,
+            VerticalAlign::Super => 0.35 * self.font_size,
+            VerticalAlign::Length(v) => v,
+            _ => 0.0,
+        }
+    }
+
     pub fn stroke_first(&self) -> bool {
         self.rare.as_ref().and_then(|r| r.more.as_ref()).is_some_and(|m| m.stroke_first)
     }

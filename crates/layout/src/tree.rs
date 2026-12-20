@@ -535,8 +535,8 @@ pub struct LayoutBox {
     /// A wrapper holding the contents of a table cell whose writing mode
     /// is orthogonal to its table's (the cell stays a table part).
     pub(crate) wm_cell: bool,
-    /// Its inline content has an inline box aligned by `top` / `bottom` /
-    /// `text-*` / `middle` (set with the pieces).
+    /// An inline box in this content has non-baseline vertical
+    /// alignment (set with the pieces).
     pub(crate) aligned_inline: bool,
     /// Font fallback draws some of its inline content's text with
     /// `line-height: normal` (set with the pieces): those fonts' metrics
