@@ -6280,6 +6280,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
     }
+    if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::flex::valid_flex(name, &values::components(value)));
+    }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));

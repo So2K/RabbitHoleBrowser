@@ -135,7 +135,7 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set(['flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
@@ -148,6 +148,7 @@
     'animation-trigger', 'trigger-scope',
     'animation-timeline', 'animation-range', 'animation-range-start', 'animation-range-end', 'scroll-timeline', 'scroll-timeline-name', 'scroll-timeline-axis',
     'view-timeline', 'view-timeline-name', 'view-timeline-axis', 'view-timeline-inset', 'timeline-scope']);
+  const flexLonghands = ['flex-grow', 'flex-shrink', 'flex-basis'];
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['position-try',['position-try-order','position-try-fallbacks']],
@@ -158,13 +159,15 @@
   const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name === 'font-width' ? 'font-stretch' : name;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
-    const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
-    if (pair) list.push([pair[0],pair[1],important],[pair[2],pair[3],important]);
+    const parts = (name === 'flex' || pairedLonghands.has(name)) && N.cssomExpandPlace(name,value);
+    if (parts) {
+      for (let i=0; i<parts.length; i+=2) list.push([parts[i],parts[i+1],important]);
+    }
     else list.push([name,value,important]);
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = pairedLonghands.get(name);
+    const pair = name === 'flex' ? flexLonghands : pairedLonghands.get(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function declarationValue(list,name) {
@@ -179,6 +182,13 @@
     }
     const found = direct(name);
     if (found) return found;
+    if (name === 'flex') {
+      const parts = flexLonghands.map(direct);
+      if (parts.every(p => p && p[2] === parts[0][2])) {
+        if (parts.every(p => !cssWide.has(p[1]))) return [name, parts.map(p => p[1]).join(' '), parts[0][2]];
+        if (parts.every(p => p[1] === parts[0][1])) return [name, parts[0][1], parts[0][2]];
+      }
+    }
     const pair = pairedLonghands.get(name);
     if (pair) {
       const a=direct(pair[0]), b=direct(pair[1]);
@@ -195,6 +205,10 @@
     for (let i=0; i<list.length; i++) {
       let [name,value,priority] = list[i];
       const other = list[i+1];
+      if (name === 'flex-grow' && other?.[0] === 'flex-shrink' && list[i+2]?.[0] === 'flex-basis') {
+        const flex = declarationValue(list.slice(i,i+3), 'flex');
+        if (flex[1]) { name = 'flex'; value = flex[1]; i += 2; }
+      }
       if (other && name === 'position-try-order' && other[0] === 'position-try-fallbacks' && other[2] === priority &&
           (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
         name = 'position-try';

@@ -818,3 +818,51 @@ fn list_attributes_quirks_marker_position_depends_on_list_ancestry() {
             format!("{own}|outside|outside|outside|{own}|outside|inside|inside|inside"));
     }
 }
+
+#[test]
+fn flex_declarations_expand_and_recombine_with_priorities() {
+    let (e, mut page) = load("<!doctype html><div id=t></div><style>#t { flex: 7% 8 }</style>");
+    let js = r#"
+        const s = t.style, rule = document.styleSheets[0].cssRules[0].style;
+        const show = d => [d.flex, d.flexGrow, d.flexShrink, d.flexBasis].join(',');
+        const out = [show(rule)];
+        s.flex = 'none';
+        out.push(show(s));
+        s.setProperty('flex', '2 3', 'important');
+        out.push(show(s), s.getPropertyPriority('flex-basis'));
+        s.flexShrink = '4';
+        out.push(show(s));
+        s.flexGrow = '5';
+        s.flexBasis = '10px';
+        out.push(s.flex, s.removeProperty('flex'), s.length);
+        rule.flex = '0 auto';
+        rule.flexBasis = 'content';
+        out.push(show(rule), rule.removeProperty('flex'), rule.length);
+        out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js),
+        "8 1 7%,8,1,7%|0 0 auto,0,0,auto|2 3 0%,2,3,0%|important|,2,4,0%|5 4 10px|5 4 10px|0|0 1 content,0,1,content|0 1 content|0");
+}
+
+#[test]
+fn flex_declarations_reject_invalid_factors_without_dropping_the_last_value() {
+    let (e, mut page) = load("<!doctype html><div id=t style='font-size:40px'></div>");
+    let js = r#"
+        const s = t.style;
+        s.flex = '1';
+        const out = [s.flex];
+        for (const bad of ['1 2 3', '1 2 calc(0)', 'auto none', '2 auto 1', '-1', 'none 3']) {
+          if (CSS.supports('flex', bad)) out.push('supports ' + bad);
+          s.flex = bad;
+        }
+        s.flexGrow = '-3';
+        s.flexBasis = '-2px';
+        out.push(s.flex);
+        s.flex = 'calc(-1) calc(2 + 1) 0';
+        out.push(s.flex, getComputedStyle(t).flex);
+        s.flexBasis = 'calc(10px - 0.5em)';
+        out.push(getComputedStyle(t).flexBasis);
+        out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "1 1 0%|1 1 0%|calc(-1) calc(3) 0px|0 3 0px|0px");
+}
