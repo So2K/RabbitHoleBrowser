@@ -203,3 +203,34 @@ fn signed_wheel_and_keyboard_steps_respect_hidden_axes_and_nested_limits() {
         assert_eq!(offset(&e, &page, "rail"), (-130., 24.));
     }
 }
+
+#[test]
+fn input_routes_match_wheel_hit_testing_across_writing_mode_wrappers() {
+    let (_, page) = load(false, r#"<!doctype html><body style="margin:0">
+        <div style="height:60px"></div>
+        <div id=rail style="writing-mode:vertical-rl;overflow-x:auto;overflow-y:hidden;width:210px;height:80px">
+          <div style="width:450px;height:300px"></div>
+        </div>
+        <div style="overflow:hidden;width:10px;height:10px"><div style="width:70px;height:70px"></div></div>
+        <div style="position:fixed;left:300px;top:10px;width:200px;height:80px">
+          <div id=panel style="overflow-y:auto;overflow-x:hidden;width:130px;height:50px">
+            <div style="width:50px;height:160px"></div>
+          </div>
+        </div>"#);
+    let mut routes = vec![];
+    page.layout.root.visit_user_scroll_containers(|info, fixed| {
+        routes.push((info, fixed));
+        true
+    });
+    let route = |at, axes| page.layout.scroll_container_under_axes(&page.doc, at, at, axes);
+    let rail = route((180., 100.), (true, false)).unwrap();
+    let panel = route((310., 45.), (false, true)).unwrap();
+    assert_eq!(rail.user_axes, (true, false));
+    assert_eq!(panel.user_axes, (false, true));
+    assert_eq!(routes, [(rail, false), (panel, true)]);
+    assert!(route((180., 100.), (false, true)).is_none());
+    assert!(route((40., 160.), (true, true)).is_none());
+    let mut seen = 0;
+    page.layout.root.visit_user_scroll_containers(|_, _| { seen += 1; false });
+    assert_eq!(seen, 1);
+}

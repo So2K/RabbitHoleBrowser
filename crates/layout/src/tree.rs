@@ -861,6 +861,24 @@ impl LayoutBox {
         x || y
     }
 
+    /// Visit the routes used by wheel and touch input in document
+    /// coordinates. A false result stops the walk, e.g. at the UI's cap.
+    pub fn visit_user_scroll_containers(&self, mut visit: impl FnMut(ScrollInfo, bool) -> bool) {
+        fn walk(b: &LayoutBox, parent_fixed: bool, coordinates: Option<Matrix>, visit: &mut impl FnMut(ScrollInfo, bool) -> bool) -> bool {
+            let fixed = parent_fixed || b.fixed;
+            if b.scroll_container {
+                if let Some(info) = b.node.and_then(|n| b.user_scroll_info(n, (true, true), coordinates)) {
+                    if !visit(info, fixed) {
+                        return false;
+                    }
+                }
+            }
+            let child = b.child_coordinates(coordinates);
+            b.children.iter().all(|c| walk(c, fixed, child, visit))
+        }
+        walk(self, false, None, &mut visit);
+    }
+
     fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
         if !self.scroll_container { return None; }
         let mapping = ScrollAxes::new(coordinates);
