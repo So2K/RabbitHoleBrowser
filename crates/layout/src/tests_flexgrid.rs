@@ -1515,3 +1515,38 @@ fn flex_item_checkbox_with_a_percentage_width_still_shrinks_to_make_room() {
     let t = fx.layout();
     assert!(fx.by_id(&t, "k").rect.w < 200.0 && fx.by_id(&t, "s").rect.w > 0.0);
 }
+
+#[test]
+fn column_flex_baseline_group_stays_on_the_line_left_side_in_a_vertical_rtl_container() {
+    // The cross axis of a column in a vertical writing mode is vertical; the
+    // synthesized baseline is the line-left (top) border edge and, unlike in a
+    // horizontal right-to-left column, the group is not mirrored.
+    let fx = Fx::new(
+        "<div id=c><div id=a style='height: 10px; width: 10px'></div><div id=b style='height: 10px; width: 10px; margin-top: 5px'></div></div>",
+        "body { margin: 0 } #c { display: flex; flex-direction: column; align-items: baseline; writing-mode: vertical-rl; direction: rtl; height: 40px; width: 40px }",
+    );
+    let t = fx.layout();
+    // (The subtree is laid out in its own logical space: x is the inline axis,
+    // which is the page's vertical one.)
+    assert_near!(fx.by_id(&t, "a").rect.x, 5.0);
+    assert_near!(fx.by_id(&t, "b").rect.x, 5.0);
+}
+
+#[test]
+fn column_flex_container_intrinsic_width_counts_the_baseline_alignment_of_its_items() {
+    // Baseline-aligned items of a column share their line-left border edge, so
+    // opposite margins widen the line: 20 + max(10, 10 + 20).
+    let css = "body { margin: 0 } .f { display: flex; flex-flow: column wrap; height: 100px; width: max-content; align-items: baseline; position: relative }
+         .f > div { width: 10px; min-height: 0 } #d { height: auto }";
+    let fx = Fx::new(
+        "<div class=f id=a><div style='flex: 0 0 40px; margin-left: 20px' id=a1></div><div style='flex: 0 0 40px; margin-right: 20px' id=a2></div><div style='flex: 0 0 100px' id=a3></div></div>
+         <div class=f id=d><div style='flex: 0 0 40px; margin-left: 20px'></div><div style='flex: 0 0 40px; margin-right: 20px'></div></div>",
+        css,
+    );
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "a").rect.w, 60.0);
+    assert_near!(fx.by_id(&t, "a1").rect.x, 20.0);
+    assert_near!(fx.by_id(&t, "a2").rect.x, 20.0);
+    assert_near!(fx.by_id(&t, "a3").rect.x, 50.0);
+    assert_near!(fx.by_id(&t, "d").rect.w, 50.0);
+}

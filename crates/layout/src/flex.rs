@@ -507,6 +507,7 @@ impl<'a> Layouter<'a> {
         } else {
             Vec::new()
         };
+        let mirror_baseline = axis == Axis::Column && rtl && style.writing_mode.is_vertical();
         for (li, r) in lines.iter().enumerate() {
             let line = &ids[r.clone()];
             let lc = line_metrics[li][0];
@@ -662,6 +663,11 @@ impl<'a> Layouter<'a> {
                     }
                 }
                 it.cross_pos = line_start + offset;
+                if mirror_baseline && participates_in_baseline(it, axis) {
+                    // Placed from the line-left edge: pre-mirror it, as the
+                    // final placement mirrors the cross axis of a right-to-left column.
+                    it.cross_pos = container_cross - (container_cross - line_start - lc + offset) - outer;
+                }
             }
             if in_columns && axis == Axis::Row && gap_cross + cross_spacing > 0.0
                 && (if wrap_reverse { li + 1 < n_lines } else { li > 0 })
@@ -1095,7 +1101,9 @@ impl<'a> Layouter<'a> {
             auto_free: 0.0,
             align,
             align_safe: mods.safe,
-            last_baseline: mods.last && align == ItemAlign::Baseline,
+            // (Across a column the baseline is synthesized at the same edge
+            // whichever baseline is asked for.)
+            last_baseline: mods.last && align == ItemAlign::Baseline && axis == Axis::Row,
             orthogonal: b.children[idx].wm_wrapper,
             ascent: 0.0,
             below: 0.0,
@@ -1337,7 +1345,9 @@ impl<'a> Layouter<'a> {
             // baseline is synthesized at the line-left border edge (Align 3
             // section 9.1). The offset is measured from the cross-start
             // margin edge, which is the right edge of a right-to-left column.
-            it.ascent = if b.style.direction == Direction::Rtl { it.outer_cross(axis) - it.edges.margin.left } else { it.edges.margin.left };
+            // (Only a horizontal right-to-left column mirrors this; in a
+            // vertical writing mode the group stays on the line-left side.)
+            it.ascent = if b.style.direction == Direction::Rtl && !b.style.writing_mode.is_vertical() { it.outer_cross(axis) - it.edges.margin.left } else { it.edges.margin.left };
             return;
         }
         let margin_top = child.rect.y - it.edges.margin.top;
@@ -1500,6 +1510,10 @@ impl<'a> Layouter<'a> {
         let balanced_count = style.flex_line_count.filter(|_| row && wraps && style.flex_wrap_balance);
         let mut contributions: Vec<f32> = Vec::new();
         let mut fractions: Vec<FlexFraction> = Vec::new();
+        // Across a column the baseline-aligned items share their line-left
+        // border edge: (largest leading margin, largest remainder) of the
+        // min- and max-content widths.
+        let mut shared = BaselineGroup::default();
         for idx in 0..b.children.len() {
             // (Collapsed items take no main size, nor gaps.)
             if !b.children[idx].is_in_flow() || (row && b.children[idx].style.visibility_collapse) {
@@ -1596,11 +1610,17 @@ impl<'a> Layouter<'a> {
                     min += cmin + ex;
                 }
                 max += cmax + ex;
+            } else if let Some(lead) = baseline_lead(&c.style, &style, c.wm_wrapper) {
+                shared.add(lead, cmin + ex, cmax + ex);
             } else {
                 min = min.max(cmin + ex);
                 max = max.max(cmax + ex);
             }
             count += 1;
+        }
+        if !row {
+            min = min.max(shared.extent(false));
+            max = max.max(shared.extent(true));
         }
         if row && count > 1 {
             let g = gap * (count - 1) as f32;
@@ -1643,6 +1663,8 @@ impl<'a> Layouter<'a> {
             min_w: f32,
             max_w: f32,
             ratio: Option<(f32, f32)>,
+            /// The leading margin of a baseline-aligned item.
+            lead: Option<f32>,
         }
         let mut cols: Vec<Col> = Vec::with_capacity(order.len());
         for &(_, i) in &order {
@@ -1675,7 +1697,8 @@ impl<'a> Layouter<'a> {
                 main = main.max(min);
             }
             let ratio = item_ratio(c).filter(|_| cs.width.is_auto()).map(|r| (r, crate::block::horizontal_extras(&cs, 0.0)));
-            cols.push(Col { main, extra_main, grow: cs.flex_grow.max(0.0), min_w: cmin + ex, max_w: cmax + ex, ratio });
+            let lead = baseline_lead(&cs, &style, c.wm_wrapper);
+            cols.push(Col { main, extra_main, grow: cs.flex_grow.max(0.0), min_w: cmin + ex, max_w: cmax + ex, ratio, lead });
         }
         let outers: Vec<f32> = cols.iter().map(|c| c.main + c.extra_main).collect();
         let lines = break_lines(&outers, gap_main, limit);
@@ -1685,6 +1708,7 @@ impl<'a> Layouter<'a> {
             let free = (limit - used).max(0.0);
             let grow: f32 = line.iter().map(|&k| cols[k].grow).sum();
             let (mut lmin, mut lmax) = (0.0f32, 0.0f32);
+            let mut shared = BaselineGroup::default();
             for &k in line {
                 let c = &cols[k];
                 let main = c.main + if grow > 0.0 { free * c.grow / grow } else { 0.0 };
@@ -1696,14 +1720,53 @@ impl<'a> Layouter<'a> {
                     }
                     None => (c.min_w, c.max_w),
                 };
-                lmin = lmin.max(wmin);
-                lmax = lmax.max(wmax);
+                match c.lead {
+                    Some(lead) => shared.add(lead, wmin, wmax),
+                    None => {
+                        lmin = lmin.max(wmin);
+                        lmax = lmax.max(wmax);
+                    }
+                }
             }
+            lmin = lmin.max(shared.extent(false));
+            lmax = lmax.max(shared.extent(true));
             let gap = if li > 0 { gap_cross } else { 0.0 };
             min += lmin + gap;
             max += lmax + gap;
         }
         (min, max)
+    }
+}
+
+/// The leading margin (the physical left one) of an item that is
+/// baseline-aligned across a column container, whose baselines are
+/// synthesized at the line-left border edge; None when it is not.
+fn baseline_lead(item: &ComputedStyle, container: &ComputedStyle, orthogonal: bool) -> Option<f32> {
+    let align = if item.align_self == ItemAlign::Auto { container.align_items } else { item.align_self };
+    (align == ItemAlign::Baseline && !orthogonal && !item.margin.left.is_auto() && !item.margin.right.is_auto()).then(|| px_or_zero(item.margin.left))
+}
+
+/// Baseline-aligned items of one line: they share an edge, so the line is as
+/// wide as the largest leading margin plus the largest remainder.
+#[derive(Default)]
+struct BaselineGroup {
+    lead: f32,
+    min_rest: f32,
+    max_rest: f32,
+    any: bool,
+}
+
+impl BaselineGroup {
+    /// Add an item with leading margin `lead` and outer min/max widths.
+    fn add(&mut self, lead: f32, outer_min: f32, outer_max: f32) {
+        self.any = true;
+        self.lead = self.lead.max(lead);
+        self.min_rest = self.min_rest.max(outer_min - lead);
+        self.max_rest = self.max_rest.max(outer_max - lead);
+    }
+
+    fn extent(&self, use_max: bool) -> f32 {
+        if !self.any { 0.0 } else { self.lead + if use_max { self.max_rest } else { self.min_rest } }
     }
 }
 
@@ -1923,9 +1986,8 @@ fn participates_in_baseline(it: &FlexItem, axis: Axis) -> bool {
         && match axis {
             Axis::Row => !it.edges.auto.top && !it.edges.auto.bottom,
             // Across a column the baselines of items in the container's own
-            // writing mode are synthesized (`last baseline` keeps its
-            // fallback alignment, and orthogonal items are not supported).
-            Axis::Column => !it.last_baseline && !it.orthogonal && !it.edges.auto.left && !it.edges.auto.right,
+            // writing mode are synthesized (orthogonal items are not supported).
+            Axis::Column => !it.orthogonal && !it.edges.auto.left && !it.edges.auto.right,
         }
 }
 
