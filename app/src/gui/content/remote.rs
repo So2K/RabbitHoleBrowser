@@ -67,6 +67,7 @@ impl State {
         }
         if let Some(parent) = &config.embedding {
             engine.set_remote_parent(parent.ancestors.clone(), parent.scripts_disabled, false);
+            engine.set_remote_frame_name(parent.name.clone());
             if parent.forms_disabled { engine.disable_remote_forms(); }
         }
         State { enabled: true, ..Default::default() }

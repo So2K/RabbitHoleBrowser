@@ -8,6 +8,7 @@ const CHILD: &str = "https://child.test/frame";
 
 fn frame(id: u64) -> RemoteFrame {
     RemoteFrame {
+        name: format!("context-{id}"),
         id,
         navigation: 7,
         request: Arc::new(Request::get(Url::parse_absolute(CHILD).unwrap()).with_dest(Destination::IFrame)),
@@ -53,6 +54,7 @@ fn snapshot_round_trips_geometry_policy_and_a_form() {
     assert_eq!(post.clip, frame(2).clip);
     assert!(post.interactive && post.scripts_disabled && post.forms_disabled);
     assert_eq!(post.ancestors, [PARENT, TOP]);
+    assert_eq!(post.name, "context-2");
     assert_eq!(post.frame_policy, ["'self' https://child.test"]);
     assert_eq!(post.request.dest, Destination::IFrame);
     assert_eq!(post.request.method, "POST");
@@ -304,6 +306,7 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     assert!(!valid_chain(&forged, &owner, &inherited));
 
     let mut params = Embedding {
+        name: "búsqueda".into(),
         partition: 9,
         ancestors: chain,
         scripts_disabled: false,
@@ -313,6 +316,13 @@ fn ancestry_keeps_the_browser_known_suffix_and_the_owner() {
     let data = to_bytes(&params);
     let decoded = from_bytes::<Embedding>(&data).unwrap();
     assert_eq!(decoded.partition, 9);
+    assert_eq!(decoded.name, "búsqueda");
+    let mut large = frame(3);
+    large.name = "x".repeat(MAX_NAME + 1);
+    assert_eq!(descriptor_size(&large), None);
+    assert!(from_bytes::<Snapshot>(&to_bytes(&snapshot(vec![large]))).is_err());
+    let oversized = Embedding { name: "x".repeat(MAX_NAME + 1), ..params.clone() };
+    assert!(from_bytes::<Embedding>(&to_bytes(&oversized)).is_err());
     assert_eq!(decoded.ancestors, params.ancestors);
     assert!(!decoded.scripts_disabled && decoded.forms_disabled);
     params.ancestors.push("https://one-more.test".into());
@@ -406,5 +416,30 @@ fn random_bytes_never_panic_the_message_decoder_and_valid_results_respect_the_ro
     for (hop, desc, id) in [(4u32, 0u64, 3u64), (u32::MAX, 0, 3), (0, 5, 0)] {
         let bad = RemoteMessage { id, navigation: id, hop, desc, ..Default::default() };
         assert!(from_bytes::<RemoteMessage>(&to_bytes(&bad)).is_err(), "{hop} {desc} {id}");
+    }
+}
+
+#[test]
+fn sibling_lists_and_message_routes_have_independent_bounds() {
+    use crate::gui::content::ToContent;
+    let sibling = |token| RemoteSibling { token, name: format!("peer-{token}") };
+    let list = |peers| to_bytes(&ToContent::RemoteSiblings { origin: PARENT.into(), peers });
+    let valid = list(vec![sibling(31), sibling(0)]);
+    assert!(matches!(from_bytes::<ToContent>(&valid), Ok(ToContent::RemoteSiblings { peers, .. }) if peers == [sibling(31), sibling(0)]));
+    for n in 0..valid.len() { assert!(from_bytes::<ToContent>(&valid[..n]).is_err()); }
+    for bad in [
+        vec![sibling(1)], vec![sibling(0), sibling(0)], vec![sibling(0), sibling(8), sibling(8)],
+        vec![sibling(0), RemoteSibling { name: "x".repeat(MAX_NAME + 1), token: 3 }],
+        (0..=MAX_FRAMES as u64).map(sibling).collect(),
+    ] {
+        assert!(from_bytes::<ToContent>(&list(bad)).is_err());
+    }
+    let plain = RemoteMessage { sibling: 9, ..Default::default() };
+    assert_eq!(from_bytes::<RemoteMessage>(&to_bytes(&plain)).unwrap().sibling, 9);
+    for other in [
+        RemoteMessage { frame: 1, ..plain.clone() }, RemoteMessage { hop: 1, ..plain.clone() },
+        RemoteMessage { id: 2, navigation: 1, ..plain.clone() }, RemoteMessage { desc: 1, ..plain },
+    ] {
+        assert!(from_bytes::<RemoteMessage>(&to_bytes(&other)).is_err());
     }
 }

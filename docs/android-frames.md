@@ -130,9 +130,16 @@ immediate owner of a remote frame. A local same-site subframe with a
 different origin therefore cannot host an additional cross-site frame
 without a separate browser record. The browser limits the message rate of
 each sending renderer, and the receiving engine rechecks the origin and
-navigation. The serialized data limit is 256 KiB per message. Transferred
-handles, ports, platform objects, sibling routing and `window.opener`
-messages are unsupported.
+navigation. The serialized data limit is 256 KiB per message, including
+any [channel header](message-port-frame-bridge.md#isolated-documents).
+
+The browser also supports `postMessage` between named, directly embedded
+peers of the same origin. Both documents must share a direct owner. Their
+initial names come from that owner's iframe attributes. A peer can reply
+through `event.source` or exchange `MessagePort` endpoints. The browser
+revokes the routes when either document leaves. General sibling access,
+other transferred platform handles and `window.opener` messages remain
+unsupported across processes.
 
 ## Presentation and current limits
 

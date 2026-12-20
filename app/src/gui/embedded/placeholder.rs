@@ -159,6 +159,7 @@ mod tests {
 
     fn node(stopped: Option<Stopped>) -> Node {
         let spec = RemoteFrame {
+            name: String::new(),
             id: 3, navigation: 4, request: Arc::new(request("GET")), placement_only: true,
             anchor: Default::default(), rect: Rect::new(0.0, 0.0, 10.0, 10.0), clip: Rect::new(0.0, 0.0, 10.0, 10.0),
             interactive: true, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),

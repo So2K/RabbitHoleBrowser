@@ -6,6 +6,7 @@
 mod controls;
 mod input;
 mod placeholder;
+mod ports;
 mod route;
 mod view;
 
@@ -225,6 +226,8 @@ pub(super) struct Tree {
     key: std::collections::hash_map::RandomState,
     /// Message budget per sending renderer epoch, with its last use.
     budgets: std::cell::RefCell<HashMap<u64, (route::Bucket, Instant)>>,
+    ports: ports::Table,
+    peers: HashMap<u64, Vec<Route>>,
     partition: u64,
     root_revision: u64,
     resources: HashMap<String, Resources>,
@@ -326,6 +329,8 @@ impl Tree {
         let mut pending = vec![route];
         while let Some(owner) = pending.pop() {
             self.departures.forget_owner(owner);
+            self.ports.detach(owner);
+            self.peers.remove(&owner.epoch);
             self.nodes.retain(|node| {
                 if node.owner != owner { return true; }
                 if let Some(child) = node.route() {
@@ -335,6 +340,7 @@ impl Tree {
                 false
             });
         }
+        if !self.peers.is_empty() { self.sibling_views(None); }
     }
 
     /// Stop and remember why. The tombstone semantics are unchanged.
@@ -400,6 +406,7 @@ impl Tree {
             return;
         };
         let embedding = Embedding {
+            name: spec.name.clone(),
             partition: self.partition,
             ancestors: spec.ancestors.clone(),
             scripts_disabled: spec.scripts_disabled,
@@ -441,6 +448,8 @@ impl Tree {
             frame: None, revision: 0, handoffs, retry: (request.method == "GET").then(|| request.clone()),
             touched: Default::default(), first_url: None, started: Instant::now(),
         });
+        let current = self.nodes[pos].route().unwrap();
+        self.sibling_views(Some((current, request.url.origin())));
         let handle = &self.nodes[pos].document.as_ref().unwrap().handle;
         handle.send(ToContent::SetActive(visible));
         if idx != app.active || app.in_background || self.nodes[pos].far { handle.send(ToContent::Throttle(true)); }
@@ -527,7 +536,7 @@ impl Tree {
                 let hidden = !self.nodes[pos].shown();
                 let spec = &mut self.nodes[pos].spec;
                 // A request, policy or owner change needs a fresh navigation.
-                if !frame.placement_only || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
+                if !frame.placement_only || spec.name != frame.name || spec.ancestors != frame.ancestors || spec.scripts_disabled != frame.scripts_disabled
                     || spec.forms_disabled != frame.forms_disabled || spec.request.url != frame.request.url
                     || spec.request.method != frame.request.method || spec.frame_policy != frame.frame_policy {
                     self.stop(app, idx, pos);
@@ -578,6 +587,58 @@ impl Tree {
         self.key.hash_one((2u8, owner.tab, owner.epoch))
     }
 
+    fn links(&self) -> Vec<route::Link<'_>> {
+        self.nodes.iter().map(|n| route::Link {
+            owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
+            ancestors: &n.spec.ancestors,
+            origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
+        }).collect()
+    }
+
+    /// The view carries only the names the common owner gave the frames
+    /// and handles scoped to the two document epochs. Seed the new worker
+    /// before running its first script. Other workers learn about it only
+    /// after commit. Rebuild views only on a document change, never on a
+    /// placement or paint update.
+    fn sibling_views(&mut self, starting: Option<(Route, String)>) {
+        if self.nodes.len() < 2 && self.peers.is_empty() { return; }
+        let mut views = std::mem::take(&mut self.peers);
+        let mut links = self.links();
+        if let Some((receiver, origin)) = &starting {
+            if let Some(item) = links.iter_mut().find(|l| l.route == Some(*receiver)) {
+                item.origin = Some(origin.clone());
+            }
+        }
+        for (i, link) in links.iter().enumerate() {
+            let Some(receiver) = link.route else { continue };
+            if starting.as_ref().is_some_and(|(r, _)| *r != receiver) { continue; }
+            let Some(origin) = link.origin.as_ref() else { continue };
+            let Some(document) = &self.nodes[i].document else { continue };
+            let mut members = Vec::new();
+            for (j, other) in links.iter().enumerate() {
+                if let Some(route) = other.route {
+                    if route::peers(&links, i, j) { members.push((j, route)); }
+                }
+            }
+            if members.len() < 2 || members.iter().all(|(j, _)| self.nodes[*j].spec.name.is_empty()) {
+                if views.remove(&receiver.epoch).is_none() { continue; }
+                members.clear();
+            } else {
+                let routes = members.iter().map(|(_, r)| *r).collect::<Vec<_>>();
+                if views.get(&receiver.epoch) == Some(&routes) { continue; }
+                views.insert(receiver.epoch, routes);
+            }
+            let peers = members.iter().filter_map(|&(j, r)| {
+                let token = if r == receiver { 0 } else { self.proof(receiver, r) };
+                if r != receiver && token == 0 { return None; }
+                let name = self.nodes[j].spec.name.clone();
+                Some(rabbithole_engine::RemoteSibling { token, name })
+            }).collect();
+            document.handle.send(ToContent::RemoteSiblings { origin: origin.clone(), peers });
+        }
+        self.peers = views;
+    }
+
     fn within_budget(&self, sender: Route) -> bool {
         let now = Instant::now();
         let mut buckets = self.budgets.borrow_mut();
@@ -589,7 +650,7 @@ impl Tree {
         bucket.take(now)
     }
 
-    fn message(&self, app: &App, idx: usize, sender: Route, message: RemoteMessage) {
+    fn message(&mut self, app: &App, idx: usize, sender: Route, mut message: RemoteMessage) {
         let upwards = message.id == 0 && message.navigation == 0;
         // Cheap rejections first: an unknown sender costs no tree walk.
         let known = if upwards { self.nodes.iter().any(|n| n.route() == Some(sender)) }
@@ -599,12 +660,16 @@ impl Tree {
         let exchanged = if upwards { self.nodes.iter().find(|n| n.route() == Some(sender)) }
             else { self.nodes.iter().find(|n| n.matches(sender, message.id, message.navigation)) };
         if let Some(child) = exchanged.and_then(|n| n.document.as_ref()) { child.touched.set(true); }
-        let links: Vec<route::Link> = self.nodes.iter().map(|n| route::Link {
-            owner: n.owner, route: n.route(), id: n.spec.id, navigation: n.spec.navigation,
-            ancestors: &n.spec.ancestors,
-            origin: n.document.as_ref().and_then(|d| d.url.as_ref()).map(|u| u.origin()),
-        }).collect();
-        let plan = if upwards {
+        let links = self.links();
+        let plan = if message.sibling != 0 {
+            if !upwards || message.hop != 0 || message.desc != 0 || message.proof != 0 || message.frame != 0 { return; }
+            let Some((plan, reply)) = route::sibling(&links, sender, message.sibling, &|a, b| self.proof(a, b)) else { return };
+            if !self.peers.get(&sender.epoch).is_some_and(|peers| peers.contains(&plan.dest))
+                || !self.peers.get(&plan.dest.epoch).is_some_and(|peers| peers.contains(&sender)) { return; }
+            if let Some(doc) = self.position(plan.dest).and_then(|i| self.nodes[i].document.as_ref()) { doc.touched.set(true); }
+            message.sibling = reply;
+            Some(plan)
+        } else if upwards {
             route::upwards(&links, sender, message.hop, &|owner, target| self.proof(owner, target), &|owner| self.mask(owner))
         } else {
             route::downwards(&links, sender, message.id, message.navigation, message.desc, message.proof, message.hop,
@@ -612,6 +677,7 @@ impl Tree {
         };
         let Some(plan) = plan else { return };
         if !embedding::message_allowed(&message.target_origin, &plan.from, &plan.to) { return; }
+        if self.ports.relay(sender, &plan, &mut message).is_none() { return; }
         let Some(target) = self.handle(app, idx, plan.dest) else { return };
         let message = RemoteMessage {
             id: plan.id, navigation: plan.navigation, hop: plan.hop, desc: plan.desc, proof: plan.proof, ..message
@@ -793,6 +859,7 @@ impl Tree {
                 doc.first_url = Some(url.clone());
                 doc.url = Some(url);
                 doc.handoffs = 0;
+                self.sibling_views(None);
                 #[cfg(target_os = "android")]
                 log::info!("isolation embedded committed tab={} epoch={}", sender.tab, sender.epoch);
             }
@@ -1002,6 +1069,7 @@ impl Tree {
         let url = Url::parse_absolute("https://child.test/").unwrap();
         let rect = Rect::new(0.0, 0.0, 300.0, 200.0);
         let spec = RemoteFrame {
+            name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
             rect, clip: rect, interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,
@@ -1108,6 +1176,7 @@ mod tests {
     fn node_at(owner: Route, rect: rabbithole_engine::gfx::Rect, anchor: rabbithole_engine::RemoteAnchor) -> Node {
         let url = Url::parse_absolute("https://child.test/").unwrap();
         let spec = RemoteFrame {
+            name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
             interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,

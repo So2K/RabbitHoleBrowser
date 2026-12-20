@@ -1564,6 +1564,9 @@ impl HostEnv for EngineEnv<'_> {
         }
         self.engine.frames.borrow().children(id)
     }
+    fn frame_remote_navigation(&self, id: u64) -> Option<u64> {
+        self.page.frames.children.iter().find(|c| c.id == id)?.remote_navigation()
+    }
     fn frame_exists(&self, id: u64) -> bool {
         if id == self.page.frame_id {
             return self.has_browsing_context();

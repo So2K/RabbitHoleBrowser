@@ -9,6 +9,7 @@ use crate::gui::ipc::embedding::Embedding;
 fn embedded_config() -> ContentConfig {
     let mut cfg = config(ViewSize::new(800, 600, 1.0));
     cfg.embedding = Some(Embedding {
+        name: String::new(),
         partition: 0,
         ancestors: vec!["https://parent.test".to_string()],
         scripts_disabled: false,

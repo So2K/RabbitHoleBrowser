@@ -3,7 +3,7 @@
 //! Nothing in a renderer snapshot names a process, tab or storage partition.
 
 use super::{policy, sites, wire::{Decode, Encode, Reader, WireError, Writer}};
-use rabbithole_engine::{RemoteAnchor, RemoteFrame, RemoteMessage, gfx::Rect, layout::display_list::StickyAnchor};
+use rabbithole_engine::{RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, gfx::Rect, layout::display_list::StickyAnchor};
 use rabbithole_engine::net::{Body, Destination, ReferrerPolicy, Request, Url};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -11,6 +11,7 @@ use std::sync::Arc;
 pub(crate) const MAX_DEPTH: usize = 4;
 pub(crate) const MAX_FRAMES: usize = 48;
 const MAX_MESSAGE: usize = 256 * 1024;
+const MAX_NAME: usize = 4096;
 const MAX_FORM: usize = 512 * 1024;
 const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
 
@@ -18,6 +19,7 @@ const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;
 /// have a distinct, transient storage namespace separate from normal tabs.
 #[derive(Clone, Debug)]
 pub struct Embedding {
+    pub name: String,
     pub partition: u64,
     pub ancestors: Vec<String>,
     pub scripts_disabled: bool,
@@ -64,6 +66,7 @@ impl Encode for Embedding {
     fn encode(&self, w: &mut Writer) {
         self.partition.encode(w);
         self.ancestors.encode(w);
+        self.name.encode(w);
         self.scripts_disabled.encode(w);
         self.forms_disabled.encode(w);
     }
@@ -74,7 +77,8 @@ impl Decode for Embedding {
         let partition = r.u64()?;
         if partition == 0 { return Err(WireError::Invalid("remote partition")); }
         Ok(Self {
-            partition, ancestors: read_ancestors(r)?, scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
+            partition, ancestors: read_ancestors(r)?, name: read_text(r, MAX_NAME)?,
+            scripts_disabled: bool::decode(r)?, forms_disabled: bool::decode(r)?,
             frame_policy: Vec::new(),
         })
     }
@@ -107,6 +111,27 @@ pub(crate) fn message_allowed(target: &str, from: &str, to: &str) -> bool {
     }
 }
 
+impl Encode for RemoteSibling {
+    fn encode(&self, w: &mut Writer) {
+        self.token.encode(w);
+        self.name.encode(w);
+    }
+}
+
+pub(super) fn read_siblings(r: &mut Reader) -> Result<Vec<RemoteSibling>, WireError> {
+    let count = r.len(16)?;
+    if count > MAX_FRAMES { return Err(WireError::Invalid("remote sibling count")); }
+    let mut peers = Vec::with_capacity(count);
+    let mut seen = HashSet::new();
+    for _ in 0..count {
+        let token = r.u64()?;
+        if !seen.insert(token) { return Err(WireError::Invalid("duplicate remote sibling")); }
+        peers.push(RemoteSibling { token, name: read_text(r, MAX_NAME)? });
+    }
+    if count != 0 && !seen.contains(&0) { return Err(WireError::Invalid("missing remote receiver")); }
+    Ok(peers)
+}
+
 impl Encode for RemoteMessage {
     fn encode(&self, w: &mut Writer) {
         self.id.encode(w);
@@ -115,6 +140,7 @@ impl Encode for RemoteMessage {
         self.desc.encode(w);
         self.proof.encode(w);
         self.frame.encode(w);
+        self.sibling.encode(w);
         self.data.encode(w);
         self.target_origin.encode(w);
     }
@@ -131,9 +157,13 @@ impl Decode for RemoteMessage {
         if hop as usize >= MAX_DEPTH || (id == 0 && (desc != 0 || proof != 0)) {
             return Err(WireError::Invalid("remote message route"));
         }
+        let sibling = r.u64()?;
+        if sibling != 0 && (id != 0 || hop != 0 || frame != 0) {
+            return Err(WireError::Invalid("remote sibling route"));
+        }
         let data = read_text(r, MAX_MESSAGE)?;
         let target_origin = read_text(r, policy::MAX_ORIGIN)?;
-        Ok(Self { id, navigation, data, target_origin, hop, desc, proof, frame })
+        Ok(Self { id, navigation, data, target_origin, hop, desc, proof, frame, sibling })
     }
 }
 
@@ -210,14 +240,14 @@ fn valid_descriptor_request(frame: &RemoteFrame) -> bool {
 
 pub(crate) fn descriptor_size(frame: &RemoteFrame) -> Option<usize> {
     if frame.id == 0 || frame.navigation == 0 || !rect_ok(frame.rect) || !rect_ok(frame.clip)
-        || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
+        || frame.name.len() > MAX_NAME || frame.origin_sandboxed || !(1..=MAX_DEPTH).contains(&frame.ancestors.len())
         || !frame.ancestors.iter().all(|s| origin_url(s).is_some())
         || frame.frame_policy.len() > 16 || frame.frame_policy.iter().any(|s| s.len() > 4096)
         || !valid_descriptor_request(frame) {
         return None;
     }
     // Upper bound includes all vector lengths, scalars and optional fields.
-    Some(256 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
+    Some(256 + frame.name.len() + 8 + anchor_bytes(frame.anchor)? + frame.request.url.to_string().len()
         + frame.frame_policy.iter().map(|p| p.len() + 8).sum::<usize>()
         + frame.ancestors.iter().map(|o| o.len() + 8).sum::<usize>()
         + frame.request.body.as_ref().map_or(0, |b| b.data.len() + b.content_type.len()))
@@ -274,6 +304,7 @@ impl Encode for Snapshot {
                 }
             }
             frame.ancestors.encode(w);
+            frame.name.encode(w);
             frame.scripts_disabled.encode(w);
             frame.forms_disabled.encode(w);
             frame.origin_sandboxed.encode(w);
@@ -336,6 +367,7 @@ impl Decode for Snapshot {
                 _ => return Err(WireError::Invalid("remote frame placement")),
             };
             let ancestors = read_ancestors(r)?;
+            let name = read_text(r, MAX_NAME)?;
             if referrer { request.referer = origin_url(&ancestors[0]); }
             let scripts_disabled = bool::decode(r)?;
             let forms_disabled = bool::decode(r)?;
@@ -343,7 +375,7 @@ impl Decode for Snapshot {
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

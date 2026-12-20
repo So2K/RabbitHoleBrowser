@@ -465,6 +465,12 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     let message = |data: &str| RemoteMessage {id: 0, navigation: 0, data: data.into(), target_origin: CHILD.into(), ..Default::default()};
     for packet in [
         r#"{"t":"msg","d":"42","ports":["foreign"]}"#,
+        "@s,l1:0\n42",
+        "@d,l1:0\n42",
+        "@d,r1,r1\n42",
+        "@d,r2\n{\"t\":\"port\",\"i\":1}",
+        "@d,r3\n{\"t\":\"port\",\"i\":\"0\"}",
+        "@d,r4\n{\"t\":\"pl\",\"id\":0}",
         r#"{"t":"msg","d":"{\"t\":\"pl\",\"id\":0}","ports":[]}"#,
         r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Array\",\"id\":0}","ports":[]}"#,
         r#"{"t":"msg","d":"{\"t\":\"a\",\"id\":0,\"v\":[],\"l\":999}","ports":[]}"#,
@@ -940,4 +946,46 @@ fn replies_to_a_local_subframe_sender_reach_that_subframe_and_not_the_root() {
         child.deliver_remote_message(&mut child_page, RemoteMessage { id: 0, navigation: 0, frame, ..reply.clone() }, OWNER.into());
     }
     check(&child, &mut child_page, "subGot.length===1 && rootGot.length===0");
+}
+
+#[test]
+fn remote_siblings_are_bound_to_the_announced_origin_and_document() {
+    use rabbithole_engine::RemoteSibling;
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(vec![OWNER.into()], false, false);
+    child.set_remote_frame_name("current".into());
+    let view = |token| vec![
+        RemoteSibling { token, name: "neighbor".into() },
+        RemoteSibling { token: 0, name: "current".into() },
+    ];
+    child.set_remote_siblings(CHILD.into(), view(5));
+    let mut page = child.load_html(r#"<script>
+        var first = parent.frames.neighbor, received = 0;
+        addEventListener('message', e => {
+            if (e.source === parent.frames.neighbor && e.data === 42) received++;
+        });
+    </script>"#, url(CHILD), VIEW);
+    check(&child, &mut page, "name==='current' && first===parent[0] && parent[1]===window && first.parent===parent && first!==window");
+    let send = |token| RemoteMessage {
+        sibling: token, target_origin: CHILD.into(), data: r#"{"t":"msg","d":"42","ports":[]}"#.into(),
+        ..Default::default()
+    };
+    child.deliver_remote_message(&mut page, send(5), OWNER.into());
+    child.deliver_remote_message(&mut page, send(7), CHILD.into());
+    child.deliver_remote_message(&mut page, RemoteMessage { frame: 1, ..send(5) }, CHILD.into());
+    child.deliver_remote_message(&mut page, RemoteMessage { target_origin: OWNER.into(), ..send(5) }, CHILD.into());
+    check(&child, &mut page, "received === 0");
+    child.deliver_remote_message(&mut page, send(5), CHILD.into());
+    child.set_remote_siblings(CHILD.into(), view(5));
+    check(&child, &mut page, "received===1 && first===parent.frames.neighbor && !first.closed");
+    child.set_remote_siblings(CHILD.into(), view(12));
+    check(&child, &mut page, "first.closed && first!==parent.frames.neighbor");
+    child.deliver_remote_message(&mut page, send(5), CHILD.into());
+    check(&child, &mut page, "received===1");
+    child.deliver_remote_message(&mut page, send(12), CHILD.into());
+    check(&child, &mut page, "received===2");
+    child.set_remote_siblings(OWNER.into(), view(12));
+    check(&child, &mut page, "parent.length===1 && parent[0]===window");
+    child.deliver_remote_message(&mut page, send(12), CHILD.into());
+    check(&child, &mut page, "received===2");
 }

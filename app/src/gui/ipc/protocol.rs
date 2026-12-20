@@ -1042,7 +1042,7 @@ mod tests {
             view: ViewSize::new(200, 150, 1.0), system_fonts: false, console_to_stderr: false,
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
-                partition: 3, ancestors: vec!["https://parent.test".into()],
+                name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
                 scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
             }),
         };
@@ -1266,6 +1266,7 @@ mod tests {
             data: b"item=1".to_vec(),
         };
         let navigation = RemoteFrame {
+            name: String::new(),
             id: 11,
             navigation: 17,
             request: Arc::new(Request::post(frame_url.clone(), body).with_dest(Destination::IFrame)),

@@ -176,6 +176,8 @@ pub enum ToContent {
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    RemoteSiblings { origin: String, peers: Vec<rabbithole_engine::RemoteSibling> },
     /// An embedded document far from the viewport (or in a background tab):
     /// no animation ticks, timers in one-second batches. Unlike `SetActive`,
     /// an empty clip does not throttle.

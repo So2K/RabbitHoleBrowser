@@ -352,6 +352,99 @@ if (d > 0) {
 }
 </script>"#;
 
+// A window message transfers two endpoints. The other ends already
+// have queued data. Send a channel back inside a port message as well.
+const CHANNEL_OWNER: &str = r#"<!doctype html><script>
+    window.statusText = 'waiting';
+    const log = [];
+    window.namedContext = 'waiting';
+    addEventListener('message', event => {
+        if (event.origin !== '$B' || event.source !== frames[0] || event.ports.length !== 2 ||
+                event.data.first !== event.ports[0] || event.data.second !== event.ports[1]) {
+            window.statusText = 'invalid window event';
+            return;
+        }
+        window.namedContext = event.data.name + '/' + event.data.matches;
+        const [first, second] = event.ports;
+        second.onmessage = e => {
+            if (e.source === null && e.origin === '' && e.data === 'ready') first.postMessage('continue');
+        };
+        first.onmessage = e => {
+            if (e.source !== null || e.origin !== '') return;
+            if (e.data === 'begin') log.push('begin');
+            if (e.data === 'continue') {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = m => {
+                    if (m.data === 42 && log.join() === 'begin') {
+                        window.statusText = 'ok';
+                        channel.port1.close(); first.close(); second.close();
+                    }
+                };
+                first.postMessage({reply: channel.port2, n: 41}, [channel.port2]);
+            }
+        };
+    });
+</script><iframe name="replybox" src="$B/channel-child"></iframe>"#;
+
+const CHANNEL_CHILD: &str = r#"<!doctype html><script>
+    const a = new MessageChannel(), b = new MessageChannel();
+    a.port1.onmessage = e => {
+        if (e.data === 'continue') a.port1.postMessage(e.data);
+        else if (e.ports.length === 1 && e.data.reply === e.ports[0]) {
+            e.data.reply.postMessage(e.data.n + 1);
+            e.data.reply.close();
+        }
+    };
+    a.port1.postMessage('begin');
+    let matches = false;
+    try { matches = parent.frames[window.name] === window; } catch (_) {}
+    parent.postMessage({name: window.name, matches, first:a.port2, second:b.port2}, '$A', [a.port2, b.port2]);
+    b.port1.postMessage('ready');
+</script>"#;
+
+// Named peer frames share an origin, with a different origin for the
+// embedder. The second frame posts during its very first script.
+const PEER_OWNER: &str = r#"<!doctype html><script>
+    window.peerStatus = 'pending';
+    addEventListener('message', e => {
+        if (e.origin !== '$B') return;
+        if (e.data === 'ready' && e.source === frames[0] && frames.length === 1) {
+            const f = document.createElement('iframe');
+            f.name = 'output';
+            f.src = '$B/peer-output';
+            document.body.appendChild(f);
+        } else if (e.source === frames[1] && e.data === 'done') {
+            window.peerStatus = 'ok';
+        } else window.peerStatus = String(e.data);
+    });
+</script><body><iframe name="input" src="$B/peer-input"></iframe>"#;
+
+const PEER_INPUT: &str = r#"<!doctype html><script>
+    addEventListener('message', e => {
+        if (e.origin !== '$B' || e.source !== parent.frames['output'] || e.ports.length !== 1) return;
+        const port = e.ports[0];
+        port.onmessage = m => { if (m.data === 41) port.postMessage(m.data + 1); };
+        e.source.postMessage('connected', e.origin);
+    });
+    parent.postMessage('ready', '$A');
+</script>"#;
+
+const PEER_OUTPUT: &str = r#"<!doctype html><script>
+    try {
+        const input = parent.frames['input'];
+        if (!input || input === window || input.parent !== parent) throw Error('identity');
+        const channel = new MessageChannel();
+        addEventListener('message', e => {
+            if (e.origin === '$B' && e.source === input && e.data === 'connected') channel.port1.postMessage(41);
+        });
+        channel.port1.onmessage = e => {
+            if (e.data === 42) parent.postMessage('done', '$A');
+            channel.port1.close();
+        };
+        input.postMessage('start', '$B', [channel.port2]);
+    } catch (e) { parent.postMessage(e.name, '$A'); }
+</script>"#;
+
 /// (chain, remote frames when every cross-site frame has its own process)
 const ANC_CHAINS: [(&str, usize); 6] = [("ABA", 2), ("ABC", 2), ("AAB", 1), ("ABCA", 3), ("AABA", 2), ("AABC", 2)];
 
@@ -532,6 +625,11 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             headers = "Set-Cookie: network_slot=frame; Path=/; HttpOnly; Secure; SameSite=None\r\n";
             FIRST.into()
         }
+        "/channel-owner" => CHANNEL_OWNER.into(),
+        "/channel-child" => CHANNEL_CHILD.into(),
+        "/peer-owner" => PEER_OWNER.into(),
+        "/peer-input" => PEER_INPUT.into(),
+        "/peer-output" => PEER_OUTPUT.into(),
         "/input-owner" => INPUT_OWNER.into(),
         "/input-middle" => INPUT_MIDDLE.into(),
         "/input-leaf" => INPUT_LEAF.into(),
@@ -907,6 +1005,53 @@ fn desktop_frames_isolate_processes_messages_and_per_document_storage() {
     assert_eq!(one("/verify").cookies, ["network_slot=top", "script_slot=top"]);
 }
 
+fn check_frame_channels(multiprocess: &str) {
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let frame = if multiprocess == "1" { "expect-frames 1 20\n" } else { "" };
+            let script = dir.join("script");
+            let steps = format!("open $A/channel-owner\nwait-load 20\n{frame}wait-eval window.statusText ok\nexpect-eval window.namedContext replybox/true\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+#[test]
+fn desktop_remote_frame_channels_relay_queued_messages_and_nested_ports() {
+    check_frame_channels("1");
+}
+
+#[test]
+fn desktop_local_frame_channels_relay_queued_messages_and_nested_ports() {
+    check_frame_channels("0");
+}
+
+fn check_named_frame_peers(multiprocess: &str) {
+    loopback(|port| {
+        let report = inspect_browser_with(multiprocess, 12, |cmd, dir| {
+            let frame = if multiprocess == "1" { "expect-frames 2 20\n" } else { "" };
+            let script = dir.join("script");
+            let steps = format!("open $A/peer-owner\nwait-load 20\n{frame}wait-eval window.peerStatus!=='pending' true\nexpect-eval window.peerStatus ok\n");
+            fs::write(&script, sites(&steps, port)).unwrap();
+            cmd.arg("ui-session").arg(script).arg("--shots").arg(dir);
+        }, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+        report
+    });
+}
+
+#[test]
+fn desktop_remote_named_frame_peers_exchange_messages_and_a_port() {
+    check_named_frame_peers("1");
+}
+
+#[test]
+fn desktop_local_named_frame_peers_exchange_messages_and_a_port() {
+    check_named_frame_peers("0");
+}
 
 fn check_ancestor_messages(multiprocess: &str) {
     let isolated = multiprocess == "1";

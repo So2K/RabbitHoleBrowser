@@ -716,6 +716,7 @@ fn native_info(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
             id_value(if i >= 0.0 { kids.get(i as usize).copied() } else { None })
         }
         "closed" => Value::Bool(!with_env(|env| env.frame_exists(id))),
+        "portNavigation" => id_value(with_env(|env| env.frame_remote_navigation(id))),
         "href" => Value::str(&with_env(|env| env.frame_url(id)).unwrap_or_default()),
         "document" => frame_document_value(realm, id),
         "crossOrigin" => Value::Bool(with_env(|env| env.frame_cross_origin(id))),

@@ -36,8 +36,18 @@
       if (!closed) enqueuePeer(this, packet);
     }
     start() { startPort(this); }
-    close() { const st = this[S]; st.closed = true; st.detached = true; if (st.entangled) st.entangled[S].entangled = null; st.entangled = null; }
+    close() { disconnectPort(this); }
   }
+  function disconnectPort(port) {
+    const st = port[S], peer = st.entangled;
+    st.closed = st.detached = true;
+    st.entangled = null;
+    if (peer) {
+      peer[S].entangled = null;
+      if (peer[S].onClose) flush(peer);
+    }
+  }
+  C.disconnectPort = disconnectPort;
   const startPort = (port) => { port[S].started = true; flush(port); };
   tag(MessagePort, 'MessagePort');
   N.installHandlers(MessagePort.prototype, ['message', 'messageerror']);
@@ -67,14 +77,25 @@
   // A realm bridge relays the serialized graph unchanged. Only the receiving
   // event materializes its objects; event.ports lists MessagePorts exclusively.
   C.enqueuePeer = enqueuePeer;
-  C.forwardPort = (port, forward) => {
+  C.forwardPort = (port, forward, onClose) => {
+    if (onClose) port[S].onClose = onClose;
     port[S].forward = forward;
     port[S].started = true;
     flush(port);
   };
   function flush(port) {
     const st = port[S];
-    if (st.scheduled || !st.queue.length) return;
+    if (st.scheduled) return;
+    if (!st.queue.length) {
+      // Finish forwarding messages queued before close(), even if the
+      // endpoint moved to another document before the first task ran.
+      if (!st.entangled && st.onClose) {
+        const close = st.onClose;
+        st.onClose = null;
+        task(close);
+      }
+      return;
+    }
     st.scheduled = true;
     // One task per message: microtasks queued by a handler (promise
     // reactions installing the next handler) run before the next message.
@@ -101,6 +122,7 @@
     get port1() { return this[S].a; }
     get port2() { return this[S].b; }
   }
+  C.newChannel = () => new MessageChannel();
   tag(MessageChannel, 'MessageChannel');
   define('MessagePort', MessagePort);
   define('MessageChannel', MessageChannel);

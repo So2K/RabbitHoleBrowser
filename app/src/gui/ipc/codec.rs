@@ -1384,6 +1384,8 @@ impl Encode for ToContent {
             }
             ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
             // (Test-only message: never sent between processes.)
             #[cfg(test)]
             ToContent::RepaintEveryScroll => w.tag(255),
@@ -1491,6 +1493,11 @@ impl Decode for ToContent {
             },
             44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
             45 => ToContent::Compositor(bool::decode(r)?),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            46 => ToContent::RemoteSiblings {
+                origin: super::embedding::read_origin(r)?,
+                peers: super::embedding::read_siblings(r)?,
+            },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1684,6 +1691,7 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
@@ -1691,7 +1699,7 @@ mod tests {
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 46 } else { 43 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 47 } else { 43 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1717,7 +1725,7 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
-        rabbithole_engine::RemoteMessage { id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into(), hop: 1, desc: 7, proof: 11, frame: 13 }
+        rabbithole_engine::RemoteMessage { sibling: 0, id: 8, navigation: 12, data: "payload".into(), target_origin: "https://child.test".into(), hop: 1, desc: 7, proof: 11, frame: 13 }
     }
 
     fn to_samples() -> Vec<ToContent> {
@@ -1770,6 +1778,14 @@ mod tests {
             T::Touch { seq: 7, phase: TouchPhase::Start, id: 2, x: 1.5, y: 2.5, mods: mods(), cancelable: true },
             T::TouchPointerCancel { id: 2, mods: mods() },
             T::Compositor(true),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::RemoteSiblings {
+                origin: "https://child.test".into(),
+                peers: vec![
+                    rabbithole_engine::RemoteSibling { token: 0, name: "target".into() },
+                    rabbithole_engine::RemoteSibling { token: 23, name: "other".into() },
+                ],
+            },
         ]
     }
 

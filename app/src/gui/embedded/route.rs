@@ -134,6 +134,31 @@ pub(super) fn downwards(links: &[Link], owner: Route, id: u64, navigation: u64, 
     Some(Plan { dest: links[target].route?, id: 0, navigation: 0, hop: index as u32, desc: 0, proof: 0, from, to })
 }
 
+/// Peers must have the same direct parent and the same committed origin.
+/// A renderer may also host local frames. Sharing that renderer as an owner
+/// is insufficient to identify their children as siblings.
+pub(super) fn peers(links: &[Link], a: usize, b: usize) -> bool {
+    let (x, y) = (&links[a], &links[b]);
+    x.owner == y.owner && x.ancestors == y.ancestors && x.origin.is_some() && x.origin == y.origin
+        && local_count(links, a) == Some(1) && local_count(links, b) == Some(1)
+}
+
+/// Resolve a browser-issued peer handle against the live documents again
+/// on each message. Neither end can use the other's handle as its own.
+pub(super) fn sibling(links: &[Link], sender: Route, token: u64, handle: &dyn Fn(Route, Route) -> u64) -> Option<(Plan, u64)> {
+    if token == 0 { return None; }
+    let from = links.iter().position(|l| l.route == Some(sender))?;
+    let mut matches = links.iter().enumerate().filter_map(|(i, link)| {
+        let target = link.route?;
+        (target != sender && handle(sender, target) == token && peers(links, from, i)).then_some(target)
+    });
+    let dest = matches.next()?;
+    let reply = handle(dest, sender);
+    if reply == 0 || matches.next().is_some() { return None; }
+    let origin = links[from].origin.clone()?;
+    Some((Plan { dest, id: 0, navigation: 0, hop: 0, desc: 0, proof: 0, from: origin.clone(), to: origin }, reply))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,5 +332,28 @@ mod tests {
         let mut again = 0;
         while bucket.take(t0 + std::time::Duration::from_secs(3600)) { again += 1; }
         assert_eq!(again, BURST as usize);
+    }
+
+    #[test]
+    fn peers_require_same_direct_parent_origin_and_live_document_pair() {
+        let k = Handles::new();
+        let (a, aa, ca) = (s(&[A]), s(&[A, A]), s(&[C, A]));
+        let trees = [
+            link(top(), 1, &a, B), link(top(), 2, &a, B),
+            link(top(), 3, &a, C), link(top(), 4, &aa, B),
+            link(top(), 5, &aa, B),
+            link(child(3), 6, &ca, B), link(child(3), 7, &ca, B),
+        ];
+        let route = |from, to| sibling(&trees, child(from), k.mac(child(from), child(to)), &|a,b| k.mac(a,b));
+        let (plan, ticket) = route(1, 2).unwrap();
+        assert_eq!((plan.dest, plan.to.as_str(), ticket), (child(2), B, k.mac(child(2),child(1))));
+        assert_eq!(route(6,7).unwrap().0.dest, child(7));
+        for (from, to) in [(1,1),(1,3),(1,4),(1,6),(4,5),(2,8),(8,1)] {
+            assert!(route(from,to).is_none());
+        }
+        let current = Route { epoch: 11, ..child(2) };
+        let latest = [link(top(), 1, &a, B), Link { route: Some(current), ..link(top(), 2, &a, B) }];
+        assert!(sibling(&latest, child(1), k.mac(child(1),child(2)), &|a,b| k.mac(a,b)).is_none());
+        assert!(sibling(&trees, child(1), ticket, &|a,b| k.mac(a,b)).is_none());
     }
 }

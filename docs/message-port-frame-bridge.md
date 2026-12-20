@@ -50,3 +50,39 @@ FrameId, and verifies that only the fresh endpoint reaches the new realm.
 WindowProxy source identity remains stable, while MessagePort source remains
 null. A pure allocator test covers exact values beyond 2^53 and exhaustion with
 an isolated counter. These additional candidate tests are not yet executed.
+
+## Isolated documents
+
+A cross-process [channel](https://html.spec.whatwg.org/multipage/web-messaging.html#channel-messaging)
+uses the same browser route and origin checks as a window message. The
+sending realm places endpoint names in a bounded header preceding the
+serialized data. The browser resolves the target against both current
+documents and rewrites every name for the receiver. The clone may refer
+to a port only by index into this delivery's transfer list. When a packet
+continues across another local bridge the recipient first reconstructs it
+using the restricted cross-process decoder. A window message has a
+WindowProxy source, while a port message has a null source.
+
+The browser allows 32 new endpoints per message, 256 open channels per
+creating renderer and 1,024 per frame tree. Each packet, including its
+header, fits the 256 KiB message limit. The browser rejects the whole
+transfer if a name, route, origin or limit check fails. A close follows
+previously queued messages. Detaching either document releases its
+browser links. The realm also reclaims entries for closed frames and
+replaced direct children in batches.
+
+Direct peers can find one another through the initial names supplied by
+a common owner. A peer view contains only frames with a matching origin
+and a browser-issued handle per document. The receiver checks the origin
+before installing this view and the browser checks both committed origins
+and the owner again on each send. A fresh document gets a fresh handle
+even if its name and URL are unchanged. This allows message exchange
+without exposing another renderer's DOM. The view omits other origins
+and does not mirror later changes made to a peer's window.name. Full
+frame enumeration and synchronous cross-process scripting remain open.
+
+The loopback cases in `app/tests/isolated_frames.rs` run with both local
+and isolated renderers. They check prequeued messages, two simultaneous
+channels, a channel transferred inside another channel, access by name,
+peer replies and identity of transferred endpoints. The engine and browser
+tests also cover replacement, closure, packet bounds and origin changes.

@@ -130,6 +130,8 @@ impl RemoteAnchor {
 #[derive(Clone, Debug)]
 pub struct RemoteFrame {
     pub id: u64,
+    /// Initial target name from the owner, never a routing address.
+    pub name: String,
     pub navigation: u64,
     /// Snapshots share the initial navigation payload until handoff.
     pub request: Arc<Request>,
@@ -168,6 +170,9 @@ pub struct RemoteFrame {
 ///   the sender is that child).
 #[derive(Clone, Debug, Default)]
 pub struct RemoteMessage {
+    /// Nonzero for direct, same-origin sibling messages only. This is
+    /// the receiving renderer's handle for a particular peer document.
+    pub sibling: u64,
     pub id: u64,
     pub navigation: u64,
     pub data: String,
@@ -206,7 +211,29 @@ pub(crate) struct FrameIsolation {
     descendants: RefCell<Vec<DescendantProxy>>,
 }
 
+/// Only container names supplied by the common owner, never a document's
+/// mutable window.name. The token is private to the receiving renderer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteSibling {
+    pub name: String,
+    pub token: u64,
+}
+
+struct SiblingWindow {
+    frame: u64,
+    token: u64,
+}
+
+#[derive(Default)]
+struct Siblings {
+    pending: Option<(String, Vec<RemoteSibling>)>,
+    origin: String,
+    active: Vec<SiblingWindow>,
+}
+
 struct RemoteParent {
+    siblings: RefCell<Siblings>,
+    name: String,
     ancestors: Vec<String>,
     scripts_disabled: bool,
     forms_disabled: bool,
@@ -217,6 +244,7 @@ struct RemoteParent {
 }
 
 pub(super) struct RemoteNavigation {
+    name: String,
     serial: u64,
     frame_policy: Vec<String>,
     request: Arc<Request>,
@@ -247,6 +275,10 @@ impl Sandbox {
 }
 
 impl ChildFrame {
+    pub(crate) fn remote_navigation(&self) -> Option<u64> {
+        self.remote.as_ref().map(|r| r.serial)
+    }
+
     pub(super) fn remote_policy_tightened(&self, sandbox: Sandbox) -> bool {
         self.remote.as_ref().is_some_and(|remote| {
             (sandbox.opaque && !remote.origin_sandboxed)
@@ -318,6 +350,8 @@ impl Engine {
     pub fn set_remote_parent(&mut self, ancestors: Vec<String>, scripts_disabled: bool, origin_sandboxed: bool) {
         let isolation = self.frame_isolation.get_or_insert_with(Default::default);
         isolation.parent = Some(RemoteParent {
+            siblings: RefCell::default(),
+            name: String::new(),
             ancestors, scripts_disabled, forms_disabled: false, origin_sandboxed,
             root: Cell::new(0), proxies: RefCell::default(),
         });
@@ -325,6 +359,55 @@ impl Engine {
             self.loader.load_scripts = false;
             self.scripting = false;
         }
+    }
+
+    /// Set the embedded root's initial window.name before loading its scripts.
+    pub fn set_remote_frame_name(&mut self, name: String) {
+        if let Some(parent) = self.frame_isolation.as_mut().and_then(|state| state.parent.as_mut()) {
+            parent.name = name;
+        }
+    }
+
+    /// The browser supplies a same-origin view of named peers before
+    /// navigation, then replaces it when peer documents come and go.
+    pub fn set_remote_siblings(&self, origin: String, peers: Vec<RemoteSibling>) {
+        let Some(parent) = self.frame_isolation.as_ref().and_then(|state| state.parent.as_ref()) else { return };
+        let mut siblings = parent.siblings.borrow_mut();
+        if parent.root.get() == 0 {
+            siblings.pending = Some((origin, peers));
+            return;
+        }
+        let Some(ancestor) = parent.proxies.borrow().first().copied() else { return };
+        let mut registry = self.frames.borrow_mut();
+        let mut old = std::mem::take(&mut siblings.active);
+        let mut children = Vec::new();
+        if !parent.origin_sandboxed && origin == siblings.origin && peers.len() <= 48 {
+            for peer in peers {
+                // Zero denotes the receiver itself, keeping the direct
+                // children in the order supplied by their common owner.
+                if peer.token == 0 {
+                    if !children.contains(&parent.root.get()) { children.push(parent.root.get()); }
+                    continue;
+                }
+                if siblings.active.iter().any(|p| p.token == peer.token) { continue; }
+                let index = old.iter().position(|p| p.token == peer.token);
+                let frame = index.map_or_else(new_frame_id, |i| old.swap_remove(i).frame);
+                let entry = registry.entries.entry(frame).or_default();
+                entry.parent = Some(ancestor);
+                entry.name = (!peer.name.is_empty()).then_some(peer.name);
+                entry.url = origin.clone();
+                children.push(frame);
+                siblings.active.push(SiblingWindow { frame, token: peer.token });
+            }
+        }
+        if !children.contains(&parent.root.get()) { children.push(parent.root.get()); }
+        for previous in old { registry.entries.remove(&previous.frame); }
+        if let Some(window) = registry.entries.get_mut(&ancestor) { window.children = children; }
+    }
+
+    fn sibling_handle(&self, frame: u64) -> Option<u64> {
+        let parent = self.frame_isolation.as_ref()?.parent.as_ref()?;
+        parent.siblings.borrow().active.iter().find(|p| p.frame == frame).map(|p| p.token)
     }
 
     pub(crate) fn has_remote_parent(&self) -> bool {
@@ -349,9 +432,9 @@ impl Engine {
     }
 
     /// A WindowProxy with no document in this renderer: a remote ancestor
-    /// or a remote descendant that is not a direct child.
+    /// or sibling, or a remote descendant that is not a direct child.
     pub(crate) fn is_remote_ancestor(&self, id: u64) -> bool {
-        self.remote_ancestor_index(id).is_some() || self.descendant_target(id).is_some()
+        self.remote_ancestor_index(id).is_some() || self.sibling_handle(id).is_some() || self.descendant_target(id).is_some()
     }
 
     fn remote_ancestor_index(&self, id: u64) -> Option<usize> {
@@ -437,7 +520,17 @@ impl Engine {
             // Previous documents may still be retained by history.
             registry.entries.remove(&id);
         }
+        let pending = {
+            let mut siblings = parent.siblings.borrow_mut();
+            for old in siblings.active.drain(..) { registry.entries.remove(&old.frame); }
+            siblings.origin = origin_of(page);
+            siblings.pending.take()
+        };
         parent.root.set(page.frame_id);
+        if !parent.name.is_empty() {
+            page.frame_name = Some(parent.name.clone());
+            registry.entries.entry(page.frame_id).or_default().name = page.frame_name.clone();
+        }
         let mut child = page.frame_id;
         for origin in &parent.ancestors {
             let id = new_frame_id();
@@ -446,6 +539,11 @@ impl Engine {
             });
             proxies.push(id);
             child = id;
+        }
+        drop(proxies);
+        drop(registry);
+        if let Some((origin, peers)) = pending {
+            self.set_remote_siblings(origin, peers);
         }
     }
 
@@ -487,6 +585,7 @@ impl Engine {
         let frame = &mut page.frames.children[i];
         let id = frame.id;
         frame.remote = Some(Box::new(RemoteNavigation {
+            name: page.doc.attr(node, "name").unwrap_or_default().into(),
             serial: new_frame_id(), request: Arc::new(request), placement_only: false,
             frame_policy, loaded_document: None, forms_disabled,
             scripts_disabled: sandbox.scripts_disabled,
@@ -607,6 +706,7 @@ impl Page {
             if let Some(remote) = &frame.remote {
                 if frame.pending.is_some() || frame.stale { continue; }
                 out.push(RemoteFrame {
+                    name: remote.name.clone(),
                     id: frame.id, navigation: remote.serial, request: Arc::clone(&remote.request),
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),
@@ -732,7 +832,11 @@ impl Engine {
     pub(super) fn route_remote_message(&self, page: &Page, message: &FrameMessage) -> bool {
         let Some(state) = &self.frame_isolation else { return false };
         // (id, navigation, hop, desc, proof, frame), see RemoteMessage.
-        let route = if let Some(index) = self.remote_ancestor_index(message.to) {
+        let sibling = self.sibling_handle(message.to).unwrap_or(0);
+        let route = if sibling != 0 {
+            if message.from != page.frame_id || message.from_origin != origin_of(page) { return true; }
+            (0, 0, 0, 0, 0, 0)
+        } else if let Some(index) = self.remote_ancestor_index(message.to) {
             // The root or any local frame below it. The browser, not this
             // renderer, names the origin it delivers: that of the document.
             if message.from != page.frame_id && !page.local_sender_shares_root_origin(message.from, &message.from_origin) { return true; }
@@ -767,7 +871,7 @@ impl Engine {
         if queue.len() < MAX_QUEUED_MESSAGES && queued + message.data.len() <= MAX_QUEUED_BYTES
             && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
             queue.push(RemoteMessage {
-                id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
+                sibling, id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
                 hop: route.2, desc: route.3, proof: route.4, frame: route.5,
             });
         }
@@ -786,7 +890,17 @@ impl Engine {
             return ScriptOutcome::default();
         }
         let hop = message.hop as usize;
-        let (from, to) = if message.id == 0 && message.navigation == 0 {
+        let (from, to) = if message.sibling != 0 {
+            if message.id != 0 || message.navigation != 0 || hop != 0 || message.frame != 0
+                || message.desc != 0 || message.proof != 0 || origin_of(page) != origin {
+                return ScriptOutcome::default();
+            }
+            let Some(parent) = self.frame_isolation.as_ref().and_then(|s| s.parent.as_ref()) else { return ScriptOutcome::default() };
+            if parent.root.get() != page.frame_id || parent.origin_sandboxed { return ScriptOutcome::default(); }
+            let siblings = parent.siblings.borrow();
+            let Some(peer) = siblings.active.iter().find(|p| p.token == message.sibling) else { return ScriptOutcome::default() };
+            (peer.frame, page.frame_id)
+        } else if message.id == 0 && message.navigation == 0 {
             if message.desc != 0 || message.proof != 0 { return ScriptOutcome::default(); }
             let Some(ancestor) = self.remote_ancestor_at(hop) else { return ScriptOutcome::default() };
             if page.frame_ancestor_origins.get(hop) != Some(&origin) { return ScriptOutcome::default(); }

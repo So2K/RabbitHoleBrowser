@@ -233,8 +233,12 @@ for eager descendants.
   forwarding. A local subframe posts upward only when it has the same
   origin as its renderer's root. Each sending renderer is rate limited.
   The recipient checks again before dispatch. Message data is limited to
-  256 KiB. Embedded workers have no top-level window binding or access to
-  browser actions such as clipboard commands, dialogs and downloads.
+  256 KiB. Named peers with the same direct owner and matching
+  document origins can also exchange messages. The browser binds
+  [transferred ports](message-port-frame-bridge.md#isolated-documents)
+  to both documents and revokes them on navigation. Embedded workers
+  have no top-level window binding or access to browser actions such
+  as clipboard commands, dialogs and downloads.
 - **Composition and input.** The browser matches the owner's frame revision
   to its layout snapshot and clips each child to the viewport and ancestor
   boxes. Fixed and sticky frames carry their owner's scroll constraints.

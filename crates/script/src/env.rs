@@ -488,6 +488,11 @@ pub trait HostEnv {
     fn frame_fully_active(&self, _id: u64) -> bool {
         true
     }
+    /// Navigation of a direct isolated child. Used only to discard obsolete
+    /// port forwarding state in the owning window.
+    fn frame_remote_navigation(&self, _id: u64) -> Option<u64> {
+        None
+    }
     fn frame_exists(&self, id: u64) -> bool {
         id == self.frame_id()
     }

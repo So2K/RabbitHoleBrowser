@@ -168,7 +168,8 @@
       if (x === null || typeof x !== 'object') return x;
       if (remote) {
         // A renderer can forge the clone wire format. Accept data records
-        // only, without transfer handles, platform factories, constructors
+        // and indices into the independently delivered port list. No
+        // platform factories, other transfer handles, constructors
         // selected by name or array sizes independent of the wire payload.
         switch (x.t) {
           case 'a':
@@ -179,6 +180,9 @@
             break;
           case 'o': case 'm': case 's':
             if (!Array.isArray(x.v)) throw cloneError('Collection');
+            break;
+          case 'port':
+            if (!ports || !Number.isInteger(x.i) || x.i < 0 || x.i >= ports.length) throw cloneError('MessagePort');
             break;
           case 'u': case 'n': case 'b': case 'ref': case 'd': case 'w': break;
           default: throw cloneError('Unsupported cross-process value');
@@ -261,7 +265,8 @@
     const options = targetOrigin && typeof targetOrigin === 'object' ? targetOrigin : undefined;
     const list = windowMessageTransfer(options, transfer);
     const packet = pack(message, list);
-    post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: packet.ports.map(port => bridgePort(port, id)) }), origin);
+    if (packet.ports.length) sendPacket(id, '', packet, origin);
+    else post(id, JSON.stringify({ t: 'msg', d: packet.d, ports: [] }), origin);
   }
 
   function windowFor(id) {
@@ -651,51 +656,93 @@
     writable: true, configurable: true,
   });
 
-  // ---- MessagePorts transferred to another frame: each end keeps a local
-  // port and the engine carries messages between the two realms.
+  // ---- MessagePorts transferred to another frame. An empty target denotes
+  // a Window message. The clone follows the first newline. Local messages
+  // keep their sending header; for isolated frames the browser replaces it
+  // with a delivery header and allocates receiver-local names (ports.rs).
   const bridges = new Map();
   let nextBridge = 0;
-  function forward(port, bridge, frame) {
+  // A WindowProxy survives navigation. The old port does not. Reclaim
+  // stale bridges in batches, including when a peer vanished without close().
+  // The browser revokes the underlying route immediately at detach time.
+  let sweepAt = 32;
+  function sweep(count) {
+    if (!count || (bridges.size < sweepAt && bridges.size + count <= 1024)) return;
+    for (const [key, b] of bridges) {
+      if (info(b.frame, 'closed', 0) || b.nav !== info(b.frame, 'portNavigation', 0)) {
+        bridges.delete(key);
+        codec.disconnectPort(b.port);
+      }
+    }
+    sweepAt = bridges.size + 32;
+  }
+  function sendPacket(frame, target, packet, origin) {
+    sweep(packet.ports.length);
+    let line = '@s' + target;
+    for (const port of packet.ports) {
+      const key = 'l' + bridgeNamespace + ':' + nextBridge++;
+      attach(port, key, frame);
+      line += ',' + key;
+    }
+    post(frame, line + '\n' + packet.d, origin);
+  }
+
+  function attach(port, key, frame) {
+    bridges.set(key, { port, frame, nav: info(frame, 'portNavigation', 0) });
     codec.forwardPort(port, packet => {
-      post(frame, JSON.stringify({ t: 'port', id: bridge, d: packet.d,
-        ports: packet.ports.map(p => bridgePort(p, frame)) }), '*');
-    });
-  }
-  // `port` (ours) goes to frame `frame`: messages arriving on it are sent
-  // there; messages from there are posted into it.
-  function bridgePort(port, frame) {
-    const bridge = SELF + ':' + bridgeNamespace + ':' + nextBridge++;
-    bridges.set(bridge, port);
-    forward(port, bridge, frame);
-    return bridge;
-  }
-
-  function incomingPorts(ids, source) {
-    return (ids || []).map((bridge) => {
-      const ch = new MessageChannel();
-      bridges.set(bridge, ch.port2);
-      forward(ch.port2, bridge, source);
-      return ch.port1;
+      if (bridges.has(key)) sendPacket(frame, key, packet, '*');
+    }, () => {
+      if (bridges.delete(key)) post(frame, '@s' + key + '\n', '*');
     });
   }
 
-  function deliver(text, origin, source, remote) {
-    let env;
-    try { env = JSON.parse(text); } catch (e) { return; }
-    if (remote && (!env || env.t !== 'msg' || typeof env.d !== 'string' ||
-        !Array.isArray(env.ports) || env.ports.length !== 0)) return;
-    if (env && env.t === 'port') {
-      const port = bridges.get(env.id);
-      if (port) {
-        const ports = incomingPorts(env.ports, source);
-        codec.enqueuePeer(port, { d: env.d, ports });
+  function receivePacket(text, origin, source, remote) {
+    if (!text.startsWith(remote ? '@d' : '@s')) return;
+    const end = text.indexOf('\n');
+    if (end < 2) return;
+    const keys = text.slice(2, end).split(','), target = keys.shift();
+    const bridge = target ? bridges.get(target) : null;
+    if (target && (!bridge || bridge.frame !== source)) return;
+    const d = text.slice(end + 1);
+    if (!d) {
+      if (bridge && !keys.length) {
+        bridges.delete(target);
+        codec.disconnectPort(bridge.port);
       }
       return;
     }
-    const ports = incomingPorts(env.ports, source);
+    if (!bridge && !keys.length) return;
+    if (remote && keys.length > 32) return;
+    sweep(keys.length);
+    if (remote && keys.length && bridges.size + keys.length > 1024) return;
+    if (new Set(keys).size !== keys.length) return;
+    for (const key of keys) {
+      if (bridges.has(key) || !(remote ? /^r[1-9][0-9]{0,19}$/ : /^l[1-9][0-9]{0,19}:[0-9]{1,20}$/).test(key)) return;
+    }
+    const pairs = keys.map(() => codec.newChannel());
+    const ports = pairs.map(pair => pair.port1);
+    let value, data = d;
+    try {
+      if (!bridge || remote) value = deserialize(d, ports, remote);
+      // A packet may subsequently cross a local frame or worker bridge.
+      // Rebuild the graph from the restricted decoder's result before
+      // letting any local consumer see it, including a port not yet started.
+      if (remote && bridge) data = serialize(value, new Map(ports.map((p, i) => [p, i])));
+    } catch (e) { return; }
+    for (let i = 0; i < keys.length; ++i) attach(pairs[i].port2, keys[i], source);
+    if (bridge) codec.enqueuePeer(bridge.port, { d: data, ports });
+    else g.dispatchEvent(new MessageEvent('message', { data: value, origin, source: windowFor(source), ports }));
+  }
+
+  function deliver(text, origin, source, remote) {
+    if (text.startsWith('@')) return receivePacket(text, origin, source, remote);
+    let env;
+    try { env = JSON.parse(text); } catch (e) { return; }
+    if (!env || env.t !== 'msg' || typeof env.d !== 'string' ||
+        !Array.isArray(env.ports) || env.ports.length !== 0) return;
     let value;
-    try { value = deserialize(env.d, ports, remote); } catch (e) { if (remote) return; value = null; }
-    const ev = new MessageEvent('message', { data: value, origin, source: windowFor(source), ports });
+    try { value = deserialize(env.d, [], remote); } catch (e) { if (remote) return; value = null; }
+    const ev = new MessageEvent('message', { data: value, origin, source: windowFor(source), ports: [] });
     g.dispatchEvent(ev);
   }
 

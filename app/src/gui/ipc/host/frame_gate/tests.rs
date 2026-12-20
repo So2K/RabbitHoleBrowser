@@ -13,6 +13,7 @@ fn scope() -> Scope { Scope::new(vec![SITE.into()], true) }
 
 fn tab() -> EmbeddedTab {
     EmbeddedTab::new(Embedding {
+        name: String::new(),
         partition: 13,
         ancestors: vec![SITE.into(), OUTER.into()],
         scripts_disabled: false,
