@@ -6705,3 +6705,32 @@ fn web_crypto_tasks_yield_without_nesting_web_timers() {
     }
     assert_eq!(run(&mut env, &mut host, "console.log(completed)"), ["true"]);
 }
+
+#[test]
+fn indexeddb_transactions_yield_without_nesting_web_timers() {
+    let (mut env, mut host) = setup("<body>");
+    run(&mut env, &mut host, r#"
+        window.written = 0;
+        window.finished = false;
+        const request = indexedDB.open('request-timing', 1);
+        request.onupgradeneeded = () => {
+          const rows = request.result.createObjectStore('rows');
+          for (let i = 0; i < 20; ++i) {
+            rows.put('value', i).onsuccess = () => ++written;
+          }
+        };
+        request.onsuccess = () => {
+          finished = true;
+          request.result.close();
+        };
+    "#);
+    let status = "console.log(written, finished)";
+    assert_eq!(run(&mut env, &mut host, status), ["0 false"]);
+    // Database requests run in separate tasks. None is a nested page timer,
+    // so completing a batch does not require the page's clock to advance.
+    let now = env.now;
+    for _ in 0..50 {
+        if !host.run_timers(&mut env, now) { break; }
+    }
+    assert_eq!(run(&mut env, &mut host, status), ["20 true"]);
+}
