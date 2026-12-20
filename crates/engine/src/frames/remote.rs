@@ -161,6 +161,14 @@ pub struct RemoteMatte {
     /// x, y, width, height) where an owner element that receives pointer
     /// events lies above the frame. Input there goes to the owner.
     pub occluders: Vec<(i32, i32, u32, u32)>,
+    /// Set when the frame is drawn under a rotation, scale or skew (its own
+    /// or an ancestor's): `[a, b, c, d, e, f]` maps a device pixel of the
+    /// owner's raster, relative to the placement origin above, to the pixel of
+    /// the child's raster (`x' = a*x + c*y + e`, `y' = b*x + d*y + f`, both
+    /// in device px at the frame's box size). The matte then covers the
+    /// device bounding box of the frame's transformed clip, and the browser
+    /// samples the child through this map instead of copying it by position.
+    pub xform: Option<[f32; 6]>,
 }
 
 /// Words of a matte (or of its tint plane), row-major, run-length coded: most
@@ -814,7 +822,11 @@ impl Page {
             if frame.remote.is_none() && frame.page.as_ref().is_none_or(|p| p.frames.children.is_empty()) {
                 continue;
             }
-            let (rect, clip, accepts_input, anchor) = self.remote_box(frame, compositor).unwrap_or_default();
+            let (rect, mut clip, accepts_input, anchor, warped) = self.remote_box(frame, compositor).unwrap_or_default();
+            // Only a direct child of the page that computes the mattes can be
+            // drawn warped: anything below a local child keeps its place only
+            // by translation, so a transform anywhere above hides it.
+            if warped && (frame.remote.is_none() || inherited.is_some()) { clip = Rect::default(); }
             // A fixed box in a local child ignores just that child's scroll.
             // Its host still determines how it moves with the root document.
             let offset = if inherited.is_some() && anchor != RemoteAnchor::Viewport {
@@ -844,11 +856,14 @@ impl Page {
 
     // Follow the same clips and inverse transforms as normal hit testing.
     // The browser currently composites rectangular, unscaled layers only.
-    fn remote_box(&self, frame: &ChildFrame, mut compositor: bool) -> Option<(Rect, Rect, bool, RemoteAnchor)> {
+    // The last flag: a rotation, scale or skew moved the box; `rect` then is
+    // the image of its top-left corner and `clip` the bounding box of the
+    // transformed clip (see `RemoteMatte::xform`).
+    fn remote_box(&self, frame: &ChildFrame, mut compositor: bool) -> Option<(Rect, Rect, bool, RemoteAnchor, bool)> {
         use rabbithole_layout::HitScope;
         let mut rect = self.frame_content_rect(frame.node)?;
         if frame.script_only || self.frame_hidden || rect.is_empty() {
-            return Some((rect, Rect::default(), false, RemoteAnchor::Document));
+            return Some((rect, Rect::default(), false, RemoteAnchor::Document, false));
         }
         let hits = &self.display_list.hits;
         // Opacity groups and shape clips no longer hide the frame: its matte
@@ -861,10 +876,11 @@ impl Page {
             let visible = self.styles.get(frame.node).is_some_and(|s| s.visibility == rabbithole_style::Visibility::Visible);
             let (rect, fixed) = self.client_fragment_placement(frame.node, rect);
             let anchor = if fixed { RemoteAnchor::Viewport } else { RemoteAnchor::Document };
-            return Some((rect, if visible { rect } else { Rect::default() }, false, anchor));
+            return Some((rect, if visible { rect } else { Rect::default() }, false, anchor, false));
         };
         let mut clip = rect.intersect(&entry.rect);
         let mut scope = entry.scope;
+        let mut warped = false;
         while let Some(index) = scope {
             let item = hits.scopes.get(index as usize)?;
             match item.scope {
@@ -881,7 +897,7 @@ impl Page {
                         if let Some(anchor) = self.display_list.sticky.iter()
                             .find(|p| p.scope == index).and_then(|p| p.viewport_anchor(vp))
                         {
-                            return Some((rect, clip, interactive, RemoteAnchor::Sticky(anchor)));
+                            return Some((rect, clip, interactive, RemoteAnchor::Sticky(anchor), warped));
                         }
                     }
                     compositor = false;
@@ -893,12 +909,28 @@ impl Page {
                     clip = clip.translate(-x, -y);
                 }
                 HitScope::Shape { bounds, .. } => clip = clip.intersect(&bounds),
-                HitScope::Transform(_) => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
-                HitScope::Fixed => return Some((rect, clip, interactive, RemoteAnchor::Viewport)),
+                // Another 2D affine: the corner and the clip's bounding box move
+                // with it; the matte carries the exact shape and the map.
+                HitScope::Transform(Some(inverse)) => {
+                    // A 3D group records its flattened matrix here, but it is painted
+                    // projected: such a frame cannot be placed by an affine map.
+                    if frame.image.as_ref().is_some_and(|image| under_3d(&self.display_list.items, image, false)) {
+                        return Some((rect, Rect::default(), false, RemoteAnchor::Document, false));
+                    }
+                    let Some(forward) = super::matte::invert(inverse).filter(|f| f.iter().all(|v| v.is_finite())) else {
+                        return Some((rect, Rect::default(), false, RemoteAnchor::Document, false));
+                    };
+                    let corner = rabbithole_gfx::path::transform_point(&forward, rabbithole_gfx::Point::new(rect.x, rect.y));
+                    rect = Rect::new(corner.x, corner.y, rect.w, rect.h);
+                    clip = rabbithole_gfx::path::transform_rect_bounds(&forward, clip);
+                    warped = true;
+                }
+                HitScope::Transform(None) => return Some((rect, Rect::default(), false, RemoteAnchor::Document, false)),
+                HitScope::Fixed => return Some((rect, clip, interactive, RemoteAnchor::Viewport, warped)),
             }
             scope = item.parent;
         }
-        Some((rect, clip, interactive, RemoteAnchor::Document))
+        Some((rect, clip, interactive, RemoteAnchor::Document, warped))
     }
 
     fn remote_owner(&self, id: u64) -> Option<(u64, &RemoteNavigation)> {
@@ -1083,4 +1115,15 @@ impl Engine {
         }
         out
     }
+}
+
+/// Whether `target` is painted inside a 3D transform group of `items`.
+fn under_3d(items: &[rabbithole_layout::DisplayItem], target: &Arc<Image>, inside: bool) -> bool {
+    use rabbithole_layout::DisplayItem as D;
+    items.iter().any(|item| match item {
+        D::Image { image, .. } => inside && Arc::ptr_eq(image, target),
+        D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => under_3d(items, target, inside),
+        D::Transform3d(group) => under_3d(&group.items, target, true),
+        _ => false,
+    })
 }

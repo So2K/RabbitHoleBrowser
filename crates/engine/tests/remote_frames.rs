@@ -1389,3 +1389,113 @@ fn matte_cost_on_the_dimmed_several_page() {
         }
     }
 }
+
+// ---- Frames under rotations, scales and skews ----
+
+/// Check that the matte's map sends the viewport pixel a child point lands on back to that
+/// child point: `forward` takes a point of the frame's box (CSS px) to the viewport (CSS px).
+fn assert_warped(page: &mut Page, frame: &RemoteFrame, forward: &dyn Fn(f32, f32) -> (f32, f32), scale: f32, scroll: (f32, f32), what: &str) {
+    let (w, h) = ((420. * scale) as u32, (260. * scale) as u32);
+    let layer = page.remote_frame_layers().into_iter().find(|l| l.id == frame.id).unwrap();
+    assert!(!layer.clip.is_empty(), "{what}: the frame is not hidden");
+    let found = mattes(page, scale, scroll, w, h);
+    assert_eq!(found.len(), 1, "{what}");
+    let m = &found[0];
+    let a = m.xform.unwrap_or_else(|| panic!("{what}: no map"));
+    let (ox, oy) = placement(page, m.id, scale, scroll);
+    for (cx, cy) in [(10., 10.), (100., 50.), (190., 90.), (20., 80.), (180., 15.)] {
+        let (vx, vy) = forward(cx, cy);
+        let (u, v) = ((vx - scroll.0) * scale - ox as f32, (vy - scroll.1) * scale - oy as f32);
+        let (mx, my) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
+        assert!((mx - cx * scale).abs() < 0.05 && (my - cy * scale).abs() < 0.05, "{what} scale {scale}: child ({cx},{cy}) -> ({mx},{my})");
+    }
+    // The coverage is the transformed box: pixels showing the child fully.
+    let mut before = 0;
+    let full = m.pixels.runs().iter().map(|&(end, p)| { let n = end - before; before = end; if p >> 24 >= 250 { n } else { 0 } }).sum::<u32>() as f32;
+    let det = (forward(1., 0.).0 - forward(0., 0.).0) * (forward(0., 1.).1 - forward(0., 0.).1) - (forward(0., 1.).0 - forward(0., 0.).0) * (forward(1., 0.).1 - forward(0., 0.).1);
+    let want = 200. * 100. * det.abs() * scale * scale;
+    assert!((full - want).abs() < want * 0.05, "{what} scale {scale}: {full} pixels, expected about {want}");
+    // Interior and empty pixels must be exact. The anti-aliased edge of a turned box is not
+    // exactly linear in the frame's colour (the placeholder is resampled): the browser takes
+    // 12 levels there, so only count the pixels beyond that.
+    let cv = composed(page, scale, scroll, w, h);
+    let marker = remote_frame_color(m.id);
+    let (mut interior_bad, mut edge, mut edge_bad) = (0, 0, 0);
+    for j in 0..m.height as i32 {
+        for i in 0..m.width as i32 {
+            let (x, y) = (ox + m.offset.0 + i, oy + m.offset.1 + j);
+            let d = cv.data[y as usize * w as usize + x as usize];
+            let (k, t) = matte_at(m, x - ox, y - oy);
+            let off = (0..3).any(|c| { let s = [16u32, 8, 0][c]; !near((d >> s) & 255, (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255), if t[0] > 0 && t[0] < 250 { 12 } else { 2 }) });
+            if t[0] > 0 && t[0] < 250 { edge += 1; edge_bad += off as u32; } else { interior_bad += off as u32; }
+        }
+    }
+    assert_eq!(interior_bad, 0, "{what} scale {scale}");
+    assert!(edge_bad * 20 <= edge.max(20), "{what} scale {scale}: {edge_bad} of {edge} edge pixels differ");
+}
+
+#[test]
+fn rotated_scaled_and_skewed_frames_get_a_matte_with_the_inverse_map() {
+    let (l, t) = (120f32, 90f32);
+    let o = (l + 100., t + 50.);
+    let about = move |m: [f32; 4], e: (f32, f32)| move |cx: f32, cy: f32| {
+        let (x, y) = (l + cx - o.0, t + cy - o.1);
+        (o.0 + m[0] * x + m[2] * y + e.0, o.1 + m[1] * x + m[3] * y + e.1)
+    };
+    let r = 15f32.to_radians();
+    let cases: Vec<(&str, [f32; 4], (f32, f32))> = vec![
+        ("rotate(15deg)", [r.cos(), r.sin(), -r.sin(), r.cos()], (0., 0.)),
+        ("scale(1.5)", [1.5, 0., 0., 1.5], (0., 0.)),
+        ("skewX(20deg)", [1., 0., 20f32.to_radians().tan(), 1.], (0., 0.)),
+        ("matrix(1,.2,-.3,1,15,-10)", [1., 0.2, -0.3, 1.], (15., -10.)),
+    ];
+    for (css, m, e) in cases {
+        let body = format!(r#"<main style="height:3000px"></main><iframe style="position:absolute;left:{l}px;top:{t}px;transform:{css}" src="https://child.test/a"></iframe>"#);
+        let (owner, mut page, frame) = matte_page(VIEW, &body);
+        for (scale, scroll) in [(1f32, (0f32, 0f32)), (2., (0., 0.)), (1., (0., 37.)), (1.5, (0., 20.5))] {
+            owner.set_page_scroll(&mut page, 0., scroll.1);
+            owner.flush_display_list(&mut page);
+            let f = about(m, e);
+            assert_warped(&mut page, &frame, &f, scale, scroll, css);
+        }
+    }
+}
+
+#[test]
+fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hiding_its_frames() {
+    let (owner, mut page, frame) = matte_page(VIEW, r#"<div style="position:absolute;left:60px;top:40px;width:300px;height:200px;transform:rotate(-10deg) scale(.8)">
+        <iframe style="position:absolute;left:20px;top:30px" src="https://child.test/a"></iframe></div>"#);
+    owner.flush_display_list(&mut page);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(!layer.clip.is_empty());
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].xform.is_some());
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+    // The map is the inverse of rotate(-10deg) scale(.8) about the ancestor's centre (210, 140).
+    let (c, s) = (10f32.to_radians().cos(), -10f32.to_radians().sin());
+    let fwd = |x: f32, y: f32| { let (x, y) = (x - 210., y - 140.); (210. + 0.8 * (c * x - s * y), 140. + 0.8 * (s * x + c * y)) };
+    let (ox, oy) = placement(&page, frame.id, 1., (0., 0.));
+    let a = found[0].xform.unwrap();
+    let (vx, vy) = fwd(60. + 20. + 100., 40. + 30. + 50.);
+    let (u, v) = (vx - ox as f32, vy - oy as f32);
+    let (mx, my) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
+    assert!((mx - 100.).abs() < 0.05 && (my - 50.).abs() < 0.05, "centre maps to ({mx},{my})");
+
+    // A transformed local child cannot place its own remote frames: still hidden.
+    let (owner, mut page, _) = matte_page(VIEW, r#"<iframe style="width:300px;height:200px;transform:rotate(10deg)"
+        srcdoc="<style>*{margin:0}</style><iframe src='https://child.test/a' style='width:100px;height:50px'></iframe>"></iframe>"#);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()));
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+}
+
+#[test]
+fn a_non_invertible_or_three_dimensional_transform_still_hides_the_frame() {
+    for css in ["scale(0)", "perspective(400px) rotateY(40deg)"] {
+        let body = format!(r#"<iframe style="position:absolute;left:100px;top:60px;transform:{css}" src="https://child.test/a"></iframe>"#);
+        let (_owner, mut page, _) = matte_page(VIEW, &body);
+        assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()), "{css}");
+        assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{css}");
+    }
+}

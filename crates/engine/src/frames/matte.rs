@@ -75,6 +75,10 @@ struct Walk {
     /// Per candidate: the device bounds of everything but plain rects drawn before its
     /// placeholder, near its clip (anywhere: unbounded).
     under: Vec<Vec<Rect>>,
+    /// Per candidate: the map from the child's raster (device px) to the
+    /// viewport (device px) when the placeholder is drawn under a rotation,
+    /// scale or skew.
+    warp: Vec<Option<Matrix>>,
 }
 
 impl Walk {
@@ -85,6 +89,16 @@ impl Walk {
         if m.iter().any(|v| !v.is_finite()) { return Rect::new(f32::MIN / 4.0, f32::MIN / 4.0, f32::MAX / 2.0, f32::MAX / 2.0); }
         let b = rabbithole_gfx::path::transform_rect_bounds(&m, r);
         Rect::new(b.x * self.scale, b.y * self.scale, b.w * self.scale, b.h * self.scale)
+    }
+
+    /// Child raster px (device scale, origin at the corner of `rect`) to viewport device px
+    /// for an image of `rect` drawn now: the CSS transform's linear part and the corner's image.
+    fn child_map(&self, rect: Rect) -> Option<Matrix> {
+        let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for t in &self.transforms { m = multiply_matrix(m, *t); }
+        if !self.fixed { m = multiply_matrix([1.0, 0.0, 0.0, 1.0, -self.scroll.0, -self.scroll.1], m); }
+        let f = [m[0], m[1], m[2], m[3], self.scale * (m[0] * rect.x + m[2] * rect.y + m[4]), self.scale * (m[1] * rect.x + m[3] * rect.y + m[5])];
+        f.iter().all(|v| v.is_finite() && v.abs() < 1e7).then_some(f)
     }
 
     /// Something is drawn in `bounds` (None: anywhere) after the frames seen so far.
@@ -203,6 +217,7 @@ impl Walk {
                             Rect::new(x0, y0, x1 - x0, y1 - y0)
                         } else { r }
                     });
+                    self.warp[c] = (self.unknown == 0 && self.skewed > 0).then(|| self.child_map(*rect)).flatten();
                     if *opacity < 1.0 { self.altered[c] = true; }
                     self.seen.push(c);
                 }
@@ -309,7 +324,7 @@ fn uniform_interior(rects: &[(Rect, rabbithole_gfx::Color)], clip: Rect, placed:
     Some(((x0, y0, x1, y1), (over(0), over(0x00ff_ffff))))
 }
 
-fn invert(m: Matrix) -> Option<Matrix> {
+pub(super) fn invert(m: Matrix) -> Option<Matrix> {
     let det = m[0] * m[3] - m[1] * m[2];
     if det == 0.0 || !det.is_finite() { return None; }
     let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
@@ -388,7 +403,7 @@ impl Page {
         }
         if cands.is_empty() { return none; }
 
-        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], under: vec![Vec::new(); cands.len()], ..Walk::default() };
+        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], under: vec![Vec::new(); cands.len()], warp: vec![None; cands.len()], ..Walk::default() };
         walk.walk(&cands, &self.display_list.items);
 
         // Owner elements above the frame that receive pointer events.
@@ -405,7 +420,7 @@ impl Page {
             }
         }
 
-        let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| walk.found[k] && (walk.altered[k] || walk.covered[k] || !occluders[k].is_empty())).collect();
+        let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| walk.found[k] && (walk.warp[k].is_some() || walk.altered[k] || walk.covered[k] || !occluders[k].is_empty())).collect();
         needed.retain(|&k| !cands[k].clip.is_empty());
         if needed.is_empty() { return none; }
 
@@ -423,12 +438,13 @@ impl Page {
             if x1 <= x0 || y1 <= y0 { continue; }
             let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
             let region = Rect::new(x0 as f32, y0 as f32, w as f32, h as f32);
-            let uniform = if analytic && !walk.altered[k] && walk.plain[k] { uniform_matte(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev) } else { None };
+            let exact = analytic && !walk.altered[k] && walk.plain[k] && walk.warp[k].is_none();
+            let uniform = if exact { uniform_matte(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev) } else { None };
             let n = (w * h) as usize;
             let (pixels, tint): (MattePixels, Option<MattePixels>) = if let Some((black, white)) = uniform {
                 let (p, t, tinted) = matte_pixel(black, white);
                 (MattePixels::from_runs(vec![(n as u32, p)]).unwrap(), tinted.then(|| MattePixels::from_runs(vec![(n as u32, t)]).unwrap()))
-            } else if let Some(banded) = (analytic && !walk.altered[k] && walk.plain[k]).then(|| uniform_interior(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev)).flatten()
+            } else if let Some(banded) = exact.then(|| uniform_interior(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev)).flatten()
                 .filter(|(inner, _)| walk.clear_of_bands(k, (x0, y0, x1, y1), *inner))
                 .and_then(|(inner, pair)| {
                     let ix = index.get_or_insert_with(|| rabbithole_layout::ItemIndex::build(&self.display_list));
@@ -451,7 +467,13 @@ impl Page {
                 (pixels.finish(), tinted.then(|| tint.finish()))
             };
             // The frame shows exactly as painted: the plain marker rule serves it.
-            let trivial = pixels.runs().iter().all(|r| r.1 == 0xff00_0000);
+            // A warped frame always needs its map, whatever the pixels say.
+            let xform = walk.warp[k].and_then(|f| invert(f)).map(|inv| {
+                // Pixels relative to the placement origin instead of the viewport.
+                let (ox, oy) = (cand.origin.0 as f32, cand.origin.1 as f32);
+                [inv[0], inv[1], inv[2], inv[3], inv[0] * ox + inv[2] * oy + inv[4], inv[1] * ox + inv[3] * oy + inv[5]]
+            }).filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e7));
+            let trivial = xform.is_none() && pixels.runs().iter().all(|r| r.1 == 0xff00_0000);
             let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
             if trivial && occ.is_empty() { continue; }
             occ.shrink_to_fit();
@@ -462,6 +484,7 @@ impl Page {
                 pixels,
                 tint,
                 occluders: occ,
+                xform,
             });
         }
         if let Some(ix) = index { self.frames.matte_index = Some((list_key, ix)); }
