@@ -151,31 +151,12 @@
       super(INTERNAL);
     }
     type() { return typeDict(this[S].type); }
-    add(...values) {
-      values = values.map(rectify);
-      const all = [this, ...values];
-      if (all.every((v) => v instanceof CSSUnitValue) && all.every((v) => v.unit === this.unit)) {
-        return new CSSUnitValue(all.reduce((s, v) => s + v.value, 0), this.unit);
-      }
-      const items = this instanceof CSSMathSum ? [...this.values] : [this];
-      return new CSSMathSum(...items, ...values);
-    }
-    sub(...values) { return this.add(...values.map((v) => negate(rectify(v)))); }
-    mul(...values) {
-      values = values.map(rectify);
-      const all = [this, ...values];
-      if (all.every((v) => v instanceof CSSUnitValue)) {
-        const units = all.filter((v) => v.unit !== 'number');
-        if (units.length <= 1) {
-          return new CSSUnitValue(all.reduce((p, v) => p * v.value, 1), units.length ? units[0].unit : 'number');
-        }
-      }
-      const items = this instanceof CSSMathProduct ? [...this.values] : [this];
-      return new CSSMathProduct(...items, ...values);
-    }
-    div(...values) { return this.mul(...values.map((v) => invert(rectify(v)))); }
-    min(...values) { return minmax(this, values.map(rectify), false); }
-    max(...values) { return minmax(this, values.map(rectify), true); }
+    add(...values) { return combineSum(this, values, false); }
+    sub(...values) { return combineSum(this, values, true); }
+    mul(...values) { return combineProduct(this, values, false); }
+    div(...values) { return combineProduct(this, values, true); }
+    min(...values) { return minmax(this, values, false); }
+    max(...values) { return minmax(this, values, true); }
     equals(...values) { return values.map(rectify).every((v) => equalValues(this, v)); }
     to(unit) {
       brand(this, CSSNumericValue);
@@ -292,15 +273,39 @@
     if (v instanceof CSSMathInvert) return v.value;
     return new CSSMathInvert(v);
   }
-  function minmax(self, values, max) {
-    const all = [self, ...values];
-    if (all.every((v) => v instanceof CSSUnitValue && v.unit === self.unit)) {
-      const vals = all.map((v) => v.value);
-      return new CSSUnitValue(max ? Math.max(...vals) : Math.min(...vals), self.unit);
+  // The receiver contributes its operands only when its operation
+  // matches. Arguments remain nested, even for the same operation.
+  function operands(self, C, values, transform) {
+    const all = self instanceof C ? [...self.values] : [self];
+    for (const v of values) {
+      const arg = rectify(v);
+      all.push(transform ? transform(arg) : arg);
     }
+    return all;
+  }
+  const sameUnit = (all) => all.every((v) => v instanceof CSSUnitValue && v.unit === all[0].unit);
+  function combineSum(self, values, subtract) {
+    const all = operands(self, CSSMathSum, values, subtract ? negate : null);
+    if (!sameUnit(all)) return new CSSMathSum(...all);
+    return new CSSUnitValue(all.reduce((s, v) => s + v.value, 0), all[0].unit);
+  }
+  function combineProduct(self, values, divide) {
+    const all = operands(self, CSSMathProduct, values, divide ? invert : null);
+    let unit = 'number', product = 1;
+    for (const v of all) {
+      if (!(v instanceof CSSUnitValue) || (unit !== 'number' && v.unit !== 'number'))
+        return new CSSMathProduct(...all);
+      if (v.unit !== 'number') unit = v.unit;
+      product *= v.value;
+    }
+    return new CSSUnitValue(product, unit);
+  }
+  function minmax(self, values, max) {
     const C = max ? CSSMathMax : CSSMathMin;
-    const items = self instanceof C ? [...self.values] : [self];
-    return new C(...items, ...values);
+    const all = operands(self, C, values);
+    if (!sameUnit(all)) return new C(...all);
+    const select = max ? Math.max : Math.min;
+    return new CSSUnitValue(all.reduce((a, v) => select(a, v.value), all[0].value), all[0].unit);
   }
   function equalValues(a, b) {
     if (a.constructor !== b.constructor) return false;
@@ -475,14 +480,40 @@
     const out = [];
     let i = 0;
     const n = src.length;
-    const isIdentStart = (c) => /[A-Za-z_\u0080-￿]/.test(c) || c === '\\';
+    const escapeAt = (j) => src[j] === '\\' && !/[\n\r\f]/.test(src[j + 1] || '');
+    const nameStart = (j) => j < n && (/[A-Za-z_\u0080-￿]/.test(src[j]) || escapeAt(j));
+    const startsIdent = (j) => nameStart(j) || (src[j] === '-' && (nameStart(j + 1) || src[j + 1] === '-'));
     const identAt = (j) => {
-      let s = '';
-      while (j < n && /[A-Za-z0-9_\-\u0080-￿]/.test(src[j])) s += src[j++];
-      return [s, j];
+      let s = '', start = j;
+      while (j < n) {
+        if (/[A-Za-z0-9_\-\u0080-￿]/.test(src[j])) { j++; continue; }
+        if (!escapeAt(j)) break;
+        // An escaped name character may be punctuation. Decode it here
+        // without turning it into syntax or another token.
+        s += src.slice(start, j++);
+        const hex = j;
+        while (j < n && j - hex < 6 && /[0-9a-fA-F]/.test(src[j])) j++;
+        let cp;
+        if (j > hex) {
+          cp = parseInt(src.slice(hex, j), 16);
+          if (src[j] === '\r' && src[j + 1] === '\n') j += 2;
+          else if (j < n && /[ \t\r\n\f]/.test(src[j])) j++;
+        } else {
+          cp = src.codePointAt(j);
+          j += cp > 0xffff ? 2 : 1;
+        }
+        s += String.fromCodePoint(!cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) ? 0xfffd : cp);
+        start = j;
+      }
+      return [s + src.slice(start, j), j];
     };
     while (i < n) {
       const c = src[i];
+      if (c === '/' && src[i + 1] === '*') {
+        const end = src.indexOf('*/', i + 2);
+        i = end < 0 ? n : end + 2;
+        continue;
+      }
       if (/\s/.test(c)) {
         while (i < n && /\s/.test(src[i])) i++;
         out.push({ type: 'ws', text: ' ' });
@@ -493,7 +524,7 @@
         let j = i + numMatch[0].length;
         let unit = 'number';
         if (src[j] === '%') { unit = 'percent'; j++; }
-        else if (j < n && (isIdentStart(src[j]) || (src[j] === '-' && isIdentStart(src[j + 1] || '')))) {
+        else if (startsIdent(j)) {
           const [u, k] = identAt(j);
           unit = u;
           j = k;
@@ -502,7 +533,7 @@
         i = j;
         continue;
       }
-      if (isIdentStart(c) || (c === '-' && (isIdentStart(src[i + 1] || '') || src[i + 1] === '-'))) {
+      if (startsIdent(i)) {
         const [id, j] = identAt(i);
         if (src[j] === '(') { out.push({ type: 'func', name: id.toLowerCase(), text: id + '(' }); i = j + 1; continue; }
         out.push({ type: 'ident', name: id, text: id });
@@ -519,7 +550,11 @@
       if (c === '(') { out.push({ type: '(', text: c }); i++; continue; }
       if (c === ')') { out.push({ type: ')', text: c }); i++; continue; }
       if (c === ',') { out.push({ type: 'comma', text: c }); i++; continue; }
-      out.push({ type: 'delim', text: c });
+      // Binary + and - need whitespace on both sides. A space
+      // consumed by a preceding hex escape belongs to the identifier.
+      const badSign = (c === '+' || c === '-') &&
+        (out[out.length - 1]?.type !== 'ws' || !/[ \t\r\n\f]/.test(src[i + 1] || ''));
+      out.push({ type: badSign ? 'other' : 'delim', text: c });
       i++;
     }
     return out;
@@ -637,6 +672,7 @@
 
   // ------------------------------------------------------------ other values
 
+  const escapeIdentifier = g.CSS.escape;
   class CSSKeywordValue extends CSSStyleValue {
     constructor(value) {
       super(INTERNAL);
@@ -650,7 +686,7 @@
       if (!v) throw new TypeError('A keyword cannot be empty');
       this[S].value = v;
     }
-    toString() { return this[S].value; }
+    toString() { return escapeIdentifier(this[S].value); }
   }
   tag(CSSKeywordValue, 'CSSKeywordValue');
 
@@ -1124,7 +1160,8 @@
     let depth = 0, start = 0, quote = null;
     for (let i = 0; i < text.length; i++) {
       const c = text[i];
-      if (quote) { if (c === '\\') i++; else if (c === quote) quote = null; continue; }
+      if (c === '\\') { i++; continue; }
+      if (quote) { if (c === quote) quote = null; continue; }
       if (c === '"' || c === "'") quote = c;
       else if (c === '(') depth++;
       else if (c === ')') depth--;
@@ -1134,11 +1171,17 @@
     return out.map((s) => s.trim());
   };
 
+  // A quoted URL or a comment can contain the same characters as
+  // a variable reference without deferring the surrounding value list.
+  function hasVariable(text) {
+    return (/var\(/i.test(text) || text.includes('\\')) &&
+      tokenize(text).some((t) => t.type === 'func' && t.name === 'var');
+  }
   // One value of `property` as a typed value.
   function reifyOne(property, text, source) {
     text = text.trim();
     if (property.startsWith('--')) return reifyCustom(property, text);
-    if (/var\(/i.test(text)) return unparsedFrom(text);
+    if (hasVariable(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
     // A paint sequence can serialize as just its first operation.
     // Only normal and an explicitly assigned keyword are identifiers.
@@ -1166,7 +1209,7 @@
   // is a single type, else unparsed.
   function reifyCustom(property, text) {
     const syntax = N.cssomRegisteredSyntax(property);
-    if (!syntax || /var\(/i.test(text)) return unparsedFrom(text);
+    if (!syntax || hasVariable(text)) return unparsedFrom(text);
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
     switch (syntax) {
       case '<length>': case '<number>': case '<percentage>': case '<length-percentage>': case '<angle>':
@@ -1191,7 +1234,7 @@
   }
 
   function reify(property, text, source) {
-    if (LIST_VALUED.has(property) && !/var\(/i.test(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
+    if (LIST_VALUED.has(property) && !hasVariable(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
     return [reifyOne(property, text, source)];
   }
 
@@ -1248,11 +1291,57 @@
   }
   tag(StylePropertyMapReadOnly, 'StylePropertyMapReadOnly');
 
+  // Substitutions and CSS-wide keywords describe the whole declaration,
+  // never one item in a list. A quoted or escaped name is not a function.
+  function wholeDeclaration(text) {
+    if (!text) return false;
+    if (!/[\\/(,]/.test(text)) return WIDE.has(text.trim().toLowerCase());
+    let depth = 0;
+    for (const token of tokenize(text)) {
+      if (token.type === 'func') {
+        if (['var', 'env', 'attr', 'if'].includes(token.name) || token.name.startsWith('--')) return true;
+        depth++;
+      } else if (token.type === '(') depth++;
+      else if (token.type === ')') depth--;
+      else if (!depth && token.type === 'ident' && WIDE.has(token.name.toLowerCase())) return true;
+    }
+    return false;
+  }
+  function appendBase(decl, property) {
+    const current = decl.getPropertyValue(property);
+    if (wholeDeclaration(current)) throw new TypeError('Cannot append to a whole declaration');
+    // An unresolved shorthand has no longhand serialization. A separate
+    // declaration of the longhand can still override it in the block.
+    const group = property.substring(0, property.indexOf('-'));
+    if (['transition', 'animation', 'background', 'mask', 'font'].includes(group) &&
+        wholeDeclaration(decl.getPropertyValue(group))) {
+      if (current) {
+        const priority = decl.getPropertyPriority(property);
+        if (priority !== decl.getPropertyPriority(group)) {
+          if (priority) return current;
+        } else {
+          for (let i = decl.length - 1; i >= 0; i--) {
+            const name = decl.item(i);
+            if (name === property) return current;
+            if (name === group) break;
+          }
+        }
+      }
+      throw new TypeError('Cannot append to a pending shorthand');
+    }
+    return current;
+  }
+
+  const acceptsListItems = (property) =>
+    LIST_VALUED.has(property) && property !== 'transition' && property !== 'animation';
+
   // CSS text of the values to set; throws TypeError when invalid.
-  function valuesText(property, values) {
+  function valuesText(property, values, append = false) {
     if (!values.length) throw new TypeError('No value to set');
-    if (values.length > 1 && !LIST_VALUED.has(property) && !property.startsWith('--')) throw new TypeError(`'${property}' is not list-valued`);
+    if (values.length > 1 && !acceptsListItems(property) && !property.startsWith('--')) throw new TypeError(`'${property}' is not list-valued`);
+    const list = append || (values.length > 1 && !property.startsWith('--'));
     const texts = values.map((v) => {
+      if (list && v instanceof CSSUnparsedValue) throw new TypeError('An unparsed value cannot be a list item');
       if (typeof v === 'string') {
         if (property.startsWith('--')) return v;
         return parseValue(property, v, true).map(String).join(', ');
@@ -1290,7 +1379,9 @@
       }
       return text;
     });
-    return texts.join(', ');
+    const text = texts.join(', ');
+    if (list && wholeDeclaration(text)) throw new TypeError('Expected list items');
+    return text;
   }
 
   class StylePropertyMap extends StylePropertyMapReadOnly {
@@ -1308,10 +1399,11 @@
     append(property, ...values) {
       property = normalizeProperty(property);
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
-      if (!LIST_VALUED.has(property)) throw new TypeError(`'${property}' is not list-valued`);
+      if (!acceptsListItems(property))
+        throw new TypeError('Expected a list-valued longhand');
       if (!values.length) return;
-      const current = this[S].read(property);
-      const text = valuesText(property, values);
+      const current = this[S].read(property, true);
+      const text = valuesText(property, values, true);
       this[S].write(property, current ? `${current}, ${text}` : text);
     }
     delete(property) {
@@ -1327,7 +1419,7 @@
   function declarationMap(getDecl) {
     const map = new StylePropertyMap(INTERNAL);
     map[S] = {
-      read: (p) => getDecl().getPropertyValue(p),
+      read: (p, append) => append ? appendBase(getDecl(), p) : getDecl().getPropertyValue(p),
       paintKeyword: () => N.hasPaintKeyword(getDecl()),
       write: (p, text, typed) => {
         const d = getDecl();

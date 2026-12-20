@@ -419,6 +419,52 @@ fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving
 }
 
 #[test]
+fn typed_arithmetic_reduces_like_terms_of_the_receiver() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sum = new CSSMathSum(CSS.px(8), CSS.px(2));
+        const product = new CSSMathProduct(CSS.px(4), 3);
+        const low = new CSSMathMin(CSS.px(8), CSS.px(2));
+        const high = new CSSMathMax(CSS.px(8), CSS.px(2));
+        for (const [result, expected] of [
+            [sum.add(), 10], [sum.add(CSS.px(5), CSS.px(-2)), 13], [sum.sub(CSS.px(7)), 3],
+            [product.mul(2), 24], [product.div(3, 2), 2],
+            [low.min(CSS.px(1)), 1], [high.max(CSS.px(1)), 8],
+            [new CSSMathProduct(2, 4).mul(CSS.px(3)), 24]
+        ]) {
+            if (!(result instanceof CSSUnitValue) || result.unit !== 'px' || result.value !== expected)
+                return result.constructor.name + ' ' + result + ' expected ' + expected + 'px';
+        }
+        const updated = new CSSMathSum(8, 2);
+        updated.values[0].value = 10;
+        if (updated.sub(2, 3).value !== 7 || updated.values.length !== 2) return 'mutation';
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_arithmetic_keeps_nested_arguments_and_compound_dimensions() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        for (const [C, op] of [[CSSMathSum,'add'], [CSSMathProduct,'mul'], [CSSMathMin,'min'], [CSSMathMax,'max']]) {
+            const left = new C(2, 3), right = new C(4, 5);
+            const value = left[op](right);
+            if (!(value instanceof C) || value.values.length !== 3 || value.values[2] !== right ||
+                left.values.length !== 2 || right.values.length !== 2) return op;
+        }
+        const product = new CSSMathProduct(CSS.px(2), CSS.px(3)).mul(4);
+        if (!(product instanceof CSSMathProduct) || product.type().length !== 2) return 'dimensions';
+        const mixed = new CSSMathSum(CSS.px(10), CSS.percent(1)).add(CSS.px(2));
+        if (!(mixed instanceof CSSMathSum) || mixed.values.length !== 3) return 'mixed';
+        try { new CSSMathProduct(1, 2).div(0); return 'zero'; } catch (e) { if (!(e instanceof RangeError)) return e.name; }
+        try { mixed.add(CSS.deg(2)); return 'angle'; } catch (e) { if (!(e instanceof TypeError)) return e.name; }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
 fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration() {
     let (e, mut page) = load("<!doctype html><div id=t></div>");
     let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
@@ -448,6 +494,64 @@ fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration(
         out.push(m.get('transform').constructor.name, String(m.get('grid-auto-rows')));
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "CSSTransformValue|2fr");
+}
+
+#[test]
+fn typed_lists_reject_whole_declarations_without_mutating_the_map() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sheet = new CSSStyleSheet(); sheet.replaceSync('div{}');
+        const el = document.querySelector('div'), rule = sheet.cssRules[0];
+        const key = 'transition-duration';
+        for (const [style, map] of [[el.style, el.attributeStyleMap], [rule.style, rule.styleMap]]) {
+            const reject = (method, property, ...values) => {
+                const before = style.cssText;
+                try { map[method](property, ...values); return false; }
+                catch (err) { return err instanceof TypeError && style.cssText === before; }
+            };
+            map.set(key, '5s');
+            for (const value of ['inherit', 'revert-layer', 'in\\68 erit', 'var(--time)', 'v\\61 r(--t)',
+                    'calc(1s + var(--t))', 'env(time, 1s)', 'attr(data-t type(<time>))',
+                    new CSSKeywordValue('initial'), new CSSUnparsedValue([]), new CSSUnparsedValue(['1s'])]) {
+                if (!reject('append', key, value)) return 'append ' + value;
+                if (!reject('set', key, CSS.s(1), value)) return 'set ' + value;
+            }
+            if (!reject('append', 'transition', 'opacity 1s') || !reject('append', 'animation', 'spin 2s') ||
+                !reject('set', 'transition', 'opacity 1s', 'color 1s') || !reject('set', 'animation', 'foo 1s', 'bar 2s'))
+                return 'shorthand';
+            for (const current of ['transition:var(--t)', key + ':var(--t)', key + ':inherit',
+                    key + ':2s;transition:var(--t)', 'transition:var(--t)!important;' + key + ':3s']) {
+                style.cssText = current;
+                const prev = style.cssText;
+                map.append(key);
+                if (prev !== style.cssText || !reject('append', key, '4s')) return 'existing ' + current;
+            }
+            style.cssText = 'transition:var(--t);' + key + ':3s';
+            map.append(key, '4s, 5s', CSS.s(6));
+            if (map.getAll(key).map(String).join(',') !== '3s,4s,5s,6s') return 'override ' + style.cssText;
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_lists_distinguish_strings_and_escaped_names_from_substitution() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const el = document.querySelector('div'), map = el.attributeStyleMap;
+        map.append('animation-name', '"inherit"', new CSSKeywordValue('a,b'), new CSSKeywordValue('var(--d)'));
+        const names = map.getAll('animation-name');
+        if (names.length !== 3 || names[1].value !== 'a,b' || names[2].value !== 'var(--d)') return el.style.cssText;
+        map.append('transition-duration', '1s /* var(--d) */', '2s');
+        if (map.getAll('transition-duration').map(String).join(',') !== '1s,2s') return el.style.cssText;
+        map.append('background-image', 'url("var(--picture)")', 'url(inherit)');
+        const images = map.getAll('background-image');
+        if (images.length !== 2 || images.some(image => !(image instanceof CSSImageValue)))
+            return 'URL ' + el.style.backgroundImage;
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
 }
 
 #[test]
@@ -1326,6 +1430,54 @@ fn css_corners_round_trip_priority_and_keep_partial_cascade_order() {
         return [...first,s.corner,cs.corner,r.borderTopLeftRadius,r.cornerTop].join('|');
     })()"#);
     assert_eq!(out, "bevel 5px|bevel|||superellipse(-infinity) 8px|superellipse(-infinity) 3px|var(--shape)|6px|2px 11%|scoop 2px / 11%");
+}
+
+#[test]
+fn typed_identifiers_decode_css_escapes_inside_one_token() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        for (const str of ['3\\70x', '3p\\78', '3\\000070x', '3\\70\r\nx', '3\\p\\x']) {
+            const n = CSSNumericValue.parse(str);
+            if (!(n instanceof CSSUnitValue) || n.value !== 3 || n.unit !== 'px') return 'unit ' + str;
+        }
+        const calc = CSSNumericValue.parse('\\63 alc(1p\\78  + 2\\70 x)');
+        if (!(calc instanceof CSSMathSum) || calc.to('px').value !== 3) return 'math';
+        const style = CSSStyleValue.parse('display', 'bl\\6F ck');
+        if (!(style instanceof CSSKeywordValue) || style.value !== 'block') return 'keyword';
+        for (const [source, expected] of [['a\\,b','a,b'], ['a\\+b','a+b'], ['a\\31 b','a1b'],
+                ['a\\1f41d b','a🐝b'], ['a\\0 b','a�b'], ['a\\d800 b','a�b'], ['a\\110000 b','a�b']]) {
+            const name = CSSStyleValue.parse('animation-name', source);
+            if (!(name instanceof CSSKeywordValue) || name.value !== expected) return source + ' => ' + name;
+        }
+        const names = CSSStyleValue.parseAll('animation-name', 'a\\,b, c\\(d, e');
+        if (names.map(v => v.value).join('|') !== 'a,b|c(d|e') return 'list';
+        for (const str of ['1\\\npx', '2p\\\rx', '3\\\fpx', '4p\\', '5\\70  x', 'calc(1p\\78 + 2px)', 'calc(1px+ 2px)', 'calc(1px +(2px))']) {
+            try { CSSNumericValue.parse(str); return 'accepted ' + str; }
+            catch (err) { if (err.name !== 'SyntaxError') return err.name; }
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_keyword_serializes_as_one_identifier_through_cssom() {
+    let (e, mut page) = load("<!doctype html><div></div>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const el = document.querySelector('div'), map = el.attributeStyleMap;
+        const key = new CSSKeywordValue('a');
+        for (const name of ['a,b', 'a b', 'a+b', 'a(b', '-', '3', '12px', '\\', '--0', '👉']) {
+            key.value = name;
+            const escaped = CSS.escape(name);
+            if (String(key) !== escaped) return 'keyword ' + name;
+            map.set('animation-name', key);
+            const items = map.getAll('animation-name');
+            if (items.length !== 1 || items[0].value !== name) return 'map ' + name + ' => ' + items;
+            if (el.style.animationName !== escaped) return 'CSSOM ' + name + ' => ' + el.style.animationName;
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
 }
 
 #[test]

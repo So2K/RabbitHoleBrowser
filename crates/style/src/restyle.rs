@@ -2505,11 +2505,26 @@ impl StyleEngine {
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let empty_vars: Rc<Vars> = Vars::empty();
         let initial = Rc::new(ComputedStyle::initial());
-        // Raw matched styles (for inheritance of the computed values).
-        let mut raw: HashMap<NodeId, Option<Rc<(ComputedStyle, Vec<String>)>>> = HashMap::new();
+        // A highlight shared by many siblings needs only one immutable
+        // style. Try the parent and the last match without indexing or
+        // retaining an unbounded set of previous values.
+        fn shared<T: PartialEq>(value: T, parent: Option<&Rc<T>>, last: &mut Option<Rc<T>>) -> Rc<T> {
+            let item = parent.into_iter().chain(last.as_ref())
+                .find(|item| Rc::as_ref(item) == &value)
+                .cloned()
+                .unwrap_or_else(|| Rc::new(value));
+            *last = Some(item.clone());
+            item
+        }
+        // Descendants need the computed values, not the list of
+        // declarations that contributed to this element's own highlight.
+        let mut raw = HashMap::<NodeId, Rc<ComputedStyle>>::new();
+        let mut last_raw = None;
+        let mut last_resolved = None;
+        let mut chain = Vec::new();
         for &e in elements {
             // The chain from the outermost unresolved ancestor down to `e`.
-            let mut chain = Vec::new();
+            chain.clear();
             let mut cur = Some(e);
             while let Some(n) = cur {
                 if out.by_element.contains_key(&n) {
@@ -2522,20 +2537,24 @@ impl StyleEngine {
             }
             for &n in chain.iter().rev() {
                 let parent = doc.flat_parent(n).filter(|p| doc.element(*p).is_some());
-                let parent_resolved = parent.and_then(|p| out.by_element.get(&p).cloned());
-                let parent_raw = parent.and_then(|p| raw.get(&p).cloned().flatten());
-                let base = match &parent_raw {
-                    Some(r) => &r.0,
-                    None => parent.and_then(|p| tree.get(p)).map(|s| &**s).unwrap_or(&*initial),
-                };
+                let parent_resolved = parent.and_then(|p| out.by_element.get(&p));
+                let parent_raw = parent.and_then(|p| raw.get(&p));
+                let base = parent_raw.or_else(|| parent.and_then(|p| tree.get(p))).unwrap_or(&initial);
                 let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
-                let root_fs = tree.root_font_size;
-                let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, root_fs, &cx, which).map(Rc::new);
-                // Inherited computed values pass through elements without rules.
-                let own_or_inherited = own.clone().or(parent_raw);
-                let resolved = crate::highlight::resolve(own.as_deref(), parent_resolved.as_deref());
-                raw.insert(n, own_or_inherited);
-                out.by_element.insert(n, Rc::new(resolved));
+                let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which);
+                let resolved = match (own.as_ref(), parent_resolved) {
+                    // Inheritance alone requires no copying of shadow lists.
+                    (None, Some(inherited)) => inherited.clone(),
+                    (own, parent) => shared(crate::highlight::resolve(own, parent.map(Rc::as_ref)), parent, &mut last_resolved),
+                };
+                let inherited = match own {
+                    Some((style, _)) => Some(shared(style, parent_raw, &mut last_raw)),
+                    None => parent_raw.cloned(),
+                };
+                if let Some(style) = inherited {
+                    raw.insert(n, style);
+                }
+                out.by_element.insert(n, resolved);
             }
         }
         out
