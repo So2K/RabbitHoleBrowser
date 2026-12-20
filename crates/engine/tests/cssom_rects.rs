@@ -473,3 +473,72 @@ fn geometry_of_an_svg_shape_starts_at_its_own_transformed_bounds() {
     })()"#);
     assert_eq!(result, "36,41,66,55,37,43,1,2,0");
 }
+
+#[test]
+fn offsets_of_children_use_the_first_inline_edge_or_the_atomic_padding_edge() {
+    let (engine, mut page) = load(r#"
+        <style>
+          #stage { position:absolute; left:37px; top:19px; transform:scale(1.75); transform-origin:0 0 }
+          .cb { position:relative; border:7px solid; padding:4px; }
+          i { position:absolute; left:0; top:0; width:4px; height:4px; }
+        </style>
+        <div id=stage>
+          <div class=cb><i></i></div><span class=cb style="display:inline-block"><i></i></span>
+          <span class=cb>AB<i></i></span>
+          <div dir=rtl><span class=cb>AB<i></i></span></div>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"Array.from(document.querySelectorAll('i'),
+        e=>[e.offsetParent===e.parentElement,e.offsetLeft,e.offsetTop].join()).join('|')"#);
+    assert_eq!(result, "true,0,0|true,0,0|true,7,7|true,7,7");
+}
+
+#[test]
+fn offsets_follow_actual_containing_blocks_and_changes_in_effective_zoom() {
+    let (engine, mut page) = load(r#"
+        <div id=outer style="position:relative">
+          <div id=p style="perspective:100px"><div id=a></div></div>
+          <div id=c style="contain:paint"><div id=b></div></div>
+          <div id=m><div id=z style="zoom:2"></div></div>
+          <div style="display:none"><div id=n></div></div>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const ids=['a','b','z','n'];
+        const read=()=>ids.map(id=>document.getElementById(id).offsetParent?.id||'-').join();
+        const initial=read();
+        document.getElementById('p').style.perspective='none';
+        document.getElementById('c').style.contain='none';
+        document.getElementById('z').style.zoom='1';
+        document.getElementById('n').parentNode.style.display='block';
+        return initial+'|'+read();
+    })()"#);
+    assert_eq!(result, "p,c,m,-|outer,outer,outer,outer");
+}
+
+#[test]
+fn offsets_of_viewport_fixed_elements_stay_parentless_across_a_zoom_change() {
+    let (engine, mut page) = load(r#"
+        <div id=outer style="transform:translateX(20px)">
+          <div id=middle><div id=fixed style="position:fixed;zoom:2"></div></div>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const f=document.getElementById('fixed'), first=f.offsetParent.id;
+        document.getElementById('outer').style.transform='none';
+        return [first, f.offsetParent===null].join();
+    })()"#);
+    assert_eq!(result, "middle,true");
+}
+
+#[test]
+fn empty_inline_boxes_keep_an_offset_parent_even_on_an_omitted_line() {
+    let (engine, mut page) = load(r#"
+        <table><tr><td id=cell><span id=empty></span></td></tr></table>
+        <div id=holder style="position:relative">
+          <span id=ordinary></span><span id=contents style="display:contents"></span>
+          <span style="display:none"><span id=hidden></span></span>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const ids=['empty','ordinary','contents','hidden'];
+        return ids.map(id=>document.getElementById(id).offsetParent?.id||'-').join();
+    })()"#);
+    assert_eq!(result, "cell,holder,-,-");
+}

@@ -1486,6 +1486,7 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
         return None;
     }
     let positioned = me.position != Position::Static;
+    let mut fixed_zoom_parent = None;
     while let Some(p) = cur {
         let (tag, next, top_layer_boundary) = with_doc(0, |doc| {
             (doc.tag(p).map(|t| t.to_ascii_lowercase()), doc.flat_parent(p), fixed && doc.top_layer.contains(&p))
@@ -1495,13 +1496,21 @@ fn layout_offset_parent(node: NodeId) -> Option<NodeId> {
             continue;
         };
         if fixed {
-            if style(p).is_some_and(|s| s.establishes_fixed_containing_block()) {
-                return Some(p);
+            if let Some(s) = style(p).filter(|s| s.display != rabbithole_style::Display::Contents) {
+                if s.establishes_fixed_containing_block() {
+                    return Some(fixed_zoom_parent.unwrap_or(p));
+                }
+                // A fixed box with no fixed containing block still has no
+                // offset parent. Defer the zoom result until we find one.
+                if s.effective_zoom != me.effective_zoom {
+                    fixed_zoom_parent.get_or_insert(p);
+                }
             }
             if top_layer_boundary {
                 return None;
             }
-        } else if tag == "body" || style(p).is_some_and(|s| s.position != Position::Static || s.has_transform())
+        } else if tag == "body" || style(p).is_some_and(|s| s.display != rabbithole_style::Display::Contents
+            && (s.establishes_abs_containing_block() || s.effective_zoom != me.effective_zoom))
             || (!positioned && matches!(tag.as_str(), "td" | "th" | "table"))
         {
             return Some(p);
@@ -1527,6 +1536,13 @@ fn offset_origin(n: NodeRef, parent: Option<NodeId>) -> (f32, f32) {
     match style {
         Some(s) if is_body && s.position == rabbithole_style::Position::Static => (0.0, 0.0),
         Some(s) => {
+            // CSSOM View describes a padding edge. For a positioned,
+            // non-atomic inline, browsers use its first outer border edge.
+            if s.display == rabbithole_style::Display::Inline {
+                if let Some(r) = with_env(|env| env.first_inline_box(p)) {
+                    return (r.x, r.y);
+                }
+            }
             let r = node_rect(pr);
             (r.x + s.border_width.left, r.y + s.border_width.top)
         }
@@ -1569,6 +1585,10 @@ fn e_offset_left(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value>
 
 fn e_offset_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetParent")?;
+    let frame = frame_id_of(n.doc);
+    if (n.doc != 0 && frame.is_none()) || !with_env(|env| env.has_offset_box(frame, n.node)) {
+        return Ok(Value::Null);
+    }
     let p = offset_parent_of(n);
     Ok(wrap_opt(realm, n.doc, p))
 }

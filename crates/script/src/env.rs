@@ -125,6 +125,17 @@ pub trait HostEnv {
     ) -> Result<Vec<[f64; 2]>, crate::geometry::Error> {
         Err(crate::geometry::Error::NoBox)
     }
+    /// Includes generated inlines on omitted lines, which have no rectangles.
+    fn has_offset_box(&mut self, frame: Option<u64>, node: NodeId) -> bool {
+        match frame {
+            Some(id) => self.frame_node_rect(id, node).is_some(),
+            None => self.node_rect(node).is_some(),
+        }
+    }
+    /// First decorated inline box in untransformed document coordinates.
+    fn first_inline_box(&mut self, _node: NodeId) -> Option<Rect> {
+        None
+    }
     /// Corrections to the layout position for offsetLeft and offsetTop.
     fn offset_adjustment(&mut self, _frame: Option<u64>, _node: NodeId, _parent: Option<NodeId>) -> (f32, f32) {
         (0.0, 0.0)
