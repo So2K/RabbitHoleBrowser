@@ -1313,12 +1313,15 @@ fn svg_data_image(bytes: &[u8]) -> Option<Image> {
     let out = (|| {
         let tree = crate::SvgTree::parse(&String::from_utf8_lossy(bytes))?;
         let (w, h) = tree.resolve_size(None, None);
-        if w <= 0.0 || h <= 0.0 {
+        if w <= 0.0 || h <= 0.0 || !w.is_finite() || !h.is_finite() {
             return None;
         }
         let (pw, ph) = ((w * 2.0).round().clamp(1.0, 2048.0) as u32, (h * 2.0).round().clamp(1.0, 2048.0) as u32);
         let fonts = rabbithole_gfx::FontContext::new();
-        Some(tree.rasterize_viewport(&fonts, w, h, pw as f32 / w).with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32))
+        // The width can be rounded up or limited independently of
+        // height. Keep both caps when creating the raster surfaces.
+        Some(tree.rasterize_viewport_px(&fonts, w, h, pw, ph)
+            .with_natural_size(w.round().max(1.0) as u32, h.round().max(1.0) as u32))
     })();
     SVG_IMAGE_DEPTH.with(|d| d.set(depth));
     out
