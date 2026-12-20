@@ -242,3 +242,31 @@ fn grid_repeat_name_budget_accounts_for_leading_and_trailing_names() {
     assert_eq!(expanded.names[1], [name.clone(), name]);
     assert_eq!(super::auto_repeat_shape(&list), (limit, 0));
 }
+
+#[test]
+fn clipping_implicit_areas_preserves_the_visible_span_and_a_track_at_each_edge() {
+    use super::{resolve_pair, LineSpec::{Auto, Line, Span}, RepeatBudget};
+    let limit = RepeatBudget::TRACKS as i32;
+    assert_eq!(resolve_pair(Line(i32::MAX), Auto), Ok((limit - 1, limit)));
+    assert_eq!(resolve_pair(Auto, Line(i32::MIN)), Ok((-limit, 1 - limit)));
+    assert_eq!(resolve_pair(Line(12), Line(i32::MIN)), Ok((-limit, 12)));
+    assert_eq!(resolve_pair(Line(limit + 40), Line(limit + 90)), Ok((limit - 1, limit)));
+    assert_eq!(resolve_pair(Span(15), Line(limit + 10)), Ok((limit - 5, limit)));
+    assert_eq!(resolve_pair(Line(-limit - 3), Span(8)), Ok((-limit, -limit + 5)));
+    assert_eq!(resolve_pair(Auto, Span(i32::MAX)), Err(limit));
+    assert_eq!(resolve_pair(Line(2), Line(2)), Ok((2, 3)));
+}
+
+#[test]
+fn a_large_occupied_area_can_be_skipped_in_both_directions() {
+    let mut occ = super::Occupancy::default();
+    occ.mark(2, 5000, 3, 9000);
+    assert!(occ.cells.is_empty());
+    assert_eq!(occ.blocked_until(1, 3, 0, 4, true), Some(5000));
+    assert_eq!(occ.blocked_until(1, 3, 0, 4, false), Some(9000));
+    assert_eq!(occ.blocked_until(2, 3, 9000, 9001, false), None);
+    assert_eq!(occ.blocked_until(0, 2, 3, 4, true), None);
+    occ.mark(5000, 5001, 4, 5);
+    assert_eq!(occ.blocked_until(5000, 5001, 4, 5, true), Some(5001));
+    assert_eq!(occ.blocked_until(5000, 6000, 0, 15, true), Some(5001));
+}

@@ -120,3 +120,23 @@ fn grid_repeat_budget_keeps_the_unexpanded_cssom_count() {
     "#;
     assert_eq!(eval(&e, &mut p, js), "repeat(10001, 1px)|10000|repeat(10001, 1px)|1px 1px 1px");
 }
+
+#[test]
+fn implicit_track_limits_do_not_change_neighbors_or_authored_line_numbers() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"
+        <style>
+            #grid { display:inline-grid; grid-template-columns:20px 30px; grid-template-rows:10px 40px;
+                    grid-auto-rows:0px; grid-auto-columns:0px; }
+            #neighbor { grid-row:1; grid-column:2; }
+            #remote { grid-row:calc(100000 * 3); grid-column:calc(-300000); }
+        </style>
+        <div id=grid><div id=neighbor></div><div id=remote></div></div>"#, 800.);
+    let js = r#"
+        const g = document.getElementById('grid'), n = document.getElementById('neighbor');
+        const far = getComputedStyle(document.getElementById('remote'));
+        [far.gridRowStart, far.gridColumnStart, n.offsetLeft - g.offsetLeft, n.offsetWidth,
+         n.offsetHeight, getComputedStyle(g).gridTemplateRows.split(' ').length <= 10000].join(' ')
+    "#;
+    assert_eq!(eval(&e, &mut p, js), "300000 -300000 20 30 10 true");
+}
