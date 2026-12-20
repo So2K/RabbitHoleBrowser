@@ -228,7 +228,7 @@ fn inherited_clips_and_gradient_stops_follow_the_child_zoom() {
         #outer { width:240px; height:120px; clip-path:inset(10px);
             background-image:linear-gradient(to right, green 18px, red 18px);
             background-size:0 0; background-repeat:no-repeat }
-        #inner { width:80px; height:40px; zoom:3; clip-path:inherit; background-image:inherit; background-size:100% 100% }
+        #inner { width:80px; height:40px; zoom:3; clip-path:inherit; background-image:inherit }
         </style><div id=outer><div id=inner></div></div>"#);
     // The parent's clip starts at 10, the child's at 30 and its color
     // change at 54. An unscaled copy paints through the child's clip.

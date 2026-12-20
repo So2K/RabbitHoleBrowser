@@ -816,6 +816,36 @@ fn sync_compat(style: &mut ComputedStyle) {
     });
 }
 
+/// The image list sets the layer count. Other longhands come from the
+/// destination even when the images were inherited from another style.
+pub(crate) fn set_images(layers: &mut Vec<BackgroundLayer>, images: impl ExactSizeIterator<Item = BackgroundImage>) {
+    let n = images.len();
+    let old = layers.len();
+    if n == 0 {
+        // An empty computed list stands for the single initial image.
+        layers.truncate(1);
+        if let Some(first) = layers.first_mut() { first.image = BackgroundImage::None; }
+        return;
+    }
+    layers.truncate(n);
+    if old == 0 {
+        layers.resize(n, BackgroundLayer::default());
+    } else if n > old {
+        // Drop the replaced images before repeating the other properties.
+        for layer in layers.iter_mut() { layer.image = BackgroundImage::None; }
+        for i in old..n {
+            let mut layer = layers[i % old].clone();
+            // A shorter clip list leaves later layers at the default box.
+            let d = BackgroundLayer::default();
+            (layer.clip, layer.clip_text, layer.clip_border_area) = (d.clip, d.clip_text, d.clip_border_area);
+            layers.push(layer);
+        }
+    }
+    for (layer, img) in layers.iter_mut().zip(images) {
+        layer.image = img;
+    }
+}
+
 fn ensure_layers(style: &mut ComputedStyle, n: usize) {
     if style.background_layers.len() < n {
         style.background_layers.resize(n, BackgroundLayer::default());
@@ -1326,27 +1356,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                     None => return true,
                 }
             }
-            // The image list defines the number of layers.
-            let n = images.len();
-            let old = style.background_layers.len();
-            style.background_layers.truncate(n);
-            if old > 0 && n > old {
-                // New layers take the other properties the lists already
-                // set, repeated over the layers (order-independent lists).
-                for i in old..n {
-                    let mut layer = style.background_layers[i % old].clone();
-                    layer.image = BackgroundImage::None;
-                    // (A clip list shorter than the image list leaves the
-                    // later layers at the default box.)
-                    let d = BackgroundLayer::default();
-                    (layer.clip, layer.clip_text, layer.clip_border_area) = (d.clip, d.clip_text, d.clip_border_area);
-                    style.background_layers.push(layer);
-                }
-            }
-            ensure_layers(style, n);
-            for (layer, img) in style.background_layers.iter_mut().zip(images) {
-                layer.image = img;
-            }
+            set_images(&mut style.background_layers, images.into_iter());
             sync_compat(style);
         }
         "background-size" => {

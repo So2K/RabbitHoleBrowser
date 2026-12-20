@@ -3909,7 +3909,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "grid-column-start" => to.grid_column_start = from.grid_column_start.clone(),
         "grid-column-end" => to.grid_column_end = from.grid_column_end.clone(),
         "background-image" => {
-            to.background_layers = from.background_layers.clone();
+            props::background::set_images(&mut to.background_layers, from.background_layers.iter().map(|l| l.image.clone()));
             to.background_image = from.background_image.clone();
         }
         // `inherit` on one background longhand takes that property only:
