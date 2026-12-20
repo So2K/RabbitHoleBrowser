@@ -13,7 +13,7 @@ def inner(svg):
     return svg[svg.index('</title>')+8:svg.rindex('</svg>')]
 def render(svg,w,h=None):
     return Image.open(io.BytesIO(bytes(resvg_py.svg_to_bytes(svg_string=svg,width=w,height=h or w)))).convert('RGBA')
-def wrap(content,vb,w): 
+def wrap(content,vb,w):
     x,y,s=vb; return f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{w}" viewBox="{x} {y} {s} {s}">{content}</svg>'
 def geom(content):
     # symbol coords in 256 box; find farthest opaque radius from its bbox center
@@ -37,7 +37,7 @@ dens={'mdpi':108,'hdpi':162,'xhdpi':216,'xxhdpi':324,'xxxhdpi':432}
 for d,L in dens.items():
     c=small if d in('mdpi','hdpi') else full
     layer(c,L,SAFE*1.0*1) if False else None
-    cx,cy,R,_=geom(c); 
+    cx,cy,R,_=geom(c);
     # fraction: R must be SAFE of layer size L -> half-size h = R/(2*SAFE)
     h=R/(2*SAFE)
     for kind,mono in(('foreground',False),('monochrome',True)):
