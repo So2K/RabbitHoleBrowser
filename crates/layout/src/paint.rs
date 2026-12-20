@@ -2312,28 +2312,41 @@ fn backdrop_filter(rect: Rect, radii: Radii, filters: &[rabbithole_style::Filter
     let mut data = Vec::with_capacity(pw * ph);
     for py in 0..ph {
         let y = y0 as usize + mirror(py as i32 - e, h);
-        for px in 0..pw {
-            let x = x0 as usize + mirror(px as i32 - e, w);
-            data.push(canvas.data[y * cw + x]);
-        }
+        let start = y * cw + x0 as usize;
+        let row = &canvas.data[start..start + w];
+        data.extend((-e..0).map(|x| row[mirror(x, w)]));
+        data.extend_from_slice(row);
+        data.extend((0..e).map(|x| row[mirror(x + w as i32, w)]));
     }
-    let mut px = crate::filter::from_opaque(&data, pw, ph);
-    match svg {
-        Some((u, fonts)) => {
-            // Layout coordinates → buffer pixels.
-            let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -((x0 - e) as f32), -((y0 - e) as f32)], canvas.transform());
-            let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
-            px = u.apply(filters, px, &lm, device_scale(&canvas.transform()), fonts);
+    let scale = device_scale(&canvas.transform());
+    let reduced = match filters {
+        [rabbithole_style::FilterOp::Blur(sigma)] => {
+            rabbithole_svg::filter::css::reduced_backdrop(&data, pw, ph, e as usize, sigma * scale)
         }
-        None => crate::filter::apply(&mut px, filters, device_scale(&canvas.transform())),
-    }
+        _ => None,
+    };
+    let (px, offset) = if let Some(interior) = reduced {
+        (interior, 0)
+    } else {
+        let mut px = crate::filter::from_opaque(&data, pw, ph);
+        match svg {
+            Some((u, fonts)) => {
+                // Layout coordinates → buffer pixels.
+                let m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -((x0 - e) as f32), -((y0 - e) as f32)], canvas.transform());
+                let lm = rabbithole_style::multiply_matrix(m, [1.0, 0.0, 0.0, 1.0, dx, dy]);
+                px = u.apply(filters, px, &lm, scale, fonts);
+            }
+            None => crate::filter::apply(&mut px, filters, scale),
+        }
+        (px, e as usize)
+    };
     // Keep the box's part, composited over the original backdrop (drop
     // shadows / opacity may leave it partly transparent).
     let mut rgba = Vec::with_capacity(w * h * 4);
     for y in 0..h {
         for x in 0..w {
             let i = (y + e as usize) * pw + x + e as usize;
-            let c = px.px[i];
+            let c = px.px[(y + offset) * px.w + x + offset];
             let o = data[i];
             let ch = |s: u32| ((o >> s) & 0xff) as f32 / 255.0;
             let inv = 1.0 - c[3];
