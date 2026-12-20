@@ -8,15 +8,7 @@ use rabbithole_style::values::{components, ident};
 /// A computed length: pixels keep six significant digits.
 fn length(l: &Length) -> String {
     match l {
-        Length::Px(v) => {
-            if *v == 0.0 {
-                return "0px".into();
-            }
-            let decimals = (5 - v.abs().log10().floor() as i32).clamp(0, 12) as usize;
-            let text = format!("{v:.decimals$}");
-            let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
-            format!("{text}px")
-        }
+        Length::Px(v) => super::precise_px(*v),
         other => position_css(other),
     }
 }

@@ -21,6 +21,16 @@ fn width(c: &[Token]) -> Option<String> {
     length("outline-width", c)
 }
 
+/// Parse with the same grammar as the cascade, without resolving the
+/// units in the specified value or filling in omitted components yet.
+pub(super) fn text_stroke(tokens: &[Token]) -> Option<(Option<String>, Option<String>)> {
+    let parts = rabbithole_style::props::text::text_stroke_parts(
+        "-webkit-text-stroke", &components(tokens), &rabbithole_style::values::calc_context())?;
+    let width = match parts.width { Some((tokens, _)) => Some(width(tokens)?), None => None };
+    let color = match parts.color { Some((tokens, _)) => Some(specified_color("-webkit-text-stroke-color", tokens)?), None => None };
+    Some((width, color))
+}
+
 fn style(c: &[Token]) -> Option<String> {
     let k = ident(c)?.to_ascii_lowercase();
     matches!(k.as_str(), "auto" | "none" | "dotted" | "dashed" | "solid" | "double" | "groove" | "ridge" | "inset" | "outset").then_some(k)
@@ -29,7 +39,7 @@ fn style(c: &[Token]) -> Option<String> {
 /// The specified value of an outline property: `None` when `name` is not
 /// one, `Some(None)` when `tokens` are invalid, else its serialization.
 pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
-    if !matches!(name, "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor" | "shape-margin") || deferred(tokens) {
+    if !matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "outline" | "outline-width" | "outline-style" | "outline-offset" | "resize" | "box-sizing" | "user-select" | "field-sizing" | "cursor" | "shape-margin") || deferred(tokens) {
         return None;
     }
     // (Cursor images go through the generic path.)
@@ -43,6 +53,8 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
         }
     }
     Some(match (name, parts.as_slice()) {
+        ("-webkit-text-stroke", _) => text_stroke(tokens).map(|(w, c)| w.into_iter().chain(c).collect::<Vec<_>>().join(" ")),
+        ("-webkit-text-stroke-width", [c]) => text_stroke(c).and_then(|(w, _)| w),
         ("outline-width", [c]) => width(c),
         ("outline-style", [c]) => style(c).filter(|k| k != "hidden"),
         ("outline-offset", [c]) => match ident(c).map(|k| k.to_ascii_lowercase()).as_deref() {

@@ -141,6 +141,7 @@
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
     'hyphenate-limit-lines', 'hyphenate-limit-chars',
     'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry', 'd',
+    '-webkit-text-stroke', '-webkit-text-stroke-width', '-webkit-text-stroke-color', '-webkit-text-fill-color',
     'marker', 'marker-start', 'marker-mid', 'marker-end',
     'paint-order', 'path-length', 'fill-color', 'stroke-color', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
@@ -162,6 +163,7 @@
   }
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
+    ['-webkit-text-stroke',['-webkit-text-stroke-width','-webkit-text-stroke-color']],
     ['position-try',['position-try-order','position-try-fallbacks']],
     ['place-content',['align-content','justify-content']]
   ]);
@@ -184,6 +186,11 @@
     name = canonicalPropertyName(name);
     const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : sideLonghands.get(name) || pairedLonghands.get(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
+  }
+  function textStroke(width, color) {
+    if (color === 'currentcolor' || width === color) return width;
+    if (width === '0px') return color;
+    return width+' '+color;
   }
   function declarationValue(list,name) {
     name = canonicalPropertyName(name);
@@ -224,6 +231,8 @@
     if (pair) {
       const a=direct(pair[0]), b=direct(pair[1]);
       if (a && b && a[2]===b[2]) {
+        if (name === '-webkit-text-stroke' && !cssWide.has(a[1]) && !cssWide.has(b[1]))
+          return [name,textStroke(a[1],b[1]),a[2]];
         if (name === 'position-try' && a[1] === 'normal' && !cssWide.has(b[1])) return [name,b[1],a[2]];
         if (a[1]===b[1]) return [name,a[1],a[2]];
         if (!cssWide.has(a[1]) && !cssWide.has(b[1])) return [name,a[1]+' '+b[1],a[2]];
@@ -249,6 +258,11 @@
           list[i+j][1] === value && list[i+j][2] === priority)) {
         name = 'marker';
         i += 2;
+      } else if (other && name === '-webkit-text-stroke-width' && other[0] === '-webkit-text-stroke-color' &&
+          other[2] === priority && (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
+        name = '-webkit-text-stroke';
+        value = textStroke(value, other[1]);
+        i++;
       } else if (other && name === 'position-try-order' && other[0] === 'position-try-fallbacks' && other[2] === priority &&
           (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
         name = 'position-try';
