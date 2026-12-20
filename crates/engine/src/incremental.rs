@@ -1466,6 +1466,12 @@ impl Engine {
         self.paint_damage_detail(page, origin).map(|d| d.0)
     }
 
+    /// [`Engine::paint_damage_since`] for an embedder that paints only
+    /// `window` (CSS px relative to `origin`): damage elsewhere is left out.
+    pub fn paint_damage_since_in(&self, page: &mut Page, origin: (f32, f32), window: rabbithole_gfx::Rect) -> Option<Vec<rabbithole_gfx::Rect>> {
+        rabbithole_layout::with_damage_window(window, || self.paint_damage_since(page, origin))
+    }
+
     /// [`Engine::paint_damage_since`] and whether the display list itself
     /// changed since then (`false`: only animated pictures stepped inside an
     /// otherwise equal list, so what is derived from the items' places, such as
