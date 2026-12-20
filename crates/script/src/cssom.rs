@@ -2745,9 +2745,8 @@ fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
         None => None,
     };
     // (SVG presentation values are the declared tokens, not zoomed lengths.)
-    let svg_declared = n.doc == 0
-        && (svg::handles(prop)
-            || matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y")
+    let svg_declared = matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y")
+        || n.doc == 0 && (svg::handles(prop)
             || (matches!(prop, "width" | "height" | "inline-size" | "block-size")
                 && with_doc(0, |doc| svg::interior(doc, n.node))));
     Some(match style {
@@ -3460,14 +3459,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "border-image-width" => "1".into(),
         "border-image-outset" => "0".into(),
         "border-image-repeat" => "stretch".into(),
-        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0)) {
-            Length::Auto => "auto".into(),
-            Length::Percent(p) => format!("{}%", images::number(p)),
-            Length::Calc(v, p) if p == 0.0 => px(v),
-            Length::Calc(v, p) if v == 0.0 => format!("{}%", images::number(p)),
-            Length::Calc(v, p) => format!("calc({}% + {})", images::number(p), px(v)),
-            l => length_css(&l, 0.0),
-        },
+        "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
+            let value = s.svg_length(prop).or_else(|| rabbithole_style::SvgGeometry::default().get(prop)).unwrap_or(Length::Px(0.0));
+            svg::geometry_css(s, value)
+        }
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
             mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
         }
@@ -3952,19 +3947,36 @@ pub(crate) fn computed_value_native(realm: &mut Realm, _: Value, args: &[Value])
 
 /// SVG geometry uses unrounded CSS dimensions. Leave plain attributes
 /// to SVGLength, including its double-precision absolute unit conversions.
-pub(crate) fn svg_style_size(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+pub(crate) fn svg_style_geometry(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Undefined) };
     let Some(s) = with_env(|env| env.computed_style(n.node)) else { return Ok(Value::Undefined) };
-    let sizes = [s.svg_dimension("width"), s.svg_dimension("height")];
-    if sizes == [None, None] { return Ok(Value::Undefined); }
-    let viewport = if sizes.iter().flatten().any(|l| l.has_percent()) {
+    if s.svg_geometry.is_none() && s.width.is_auto() && s.height.is_auto() {
+        return Ok(Value::Undefined);
+    }
+    let names = with_doc(0, |doc| -> &'static [&'static str] {
+        match doc.tag(n.node) {
+            Some("circle") => &["cx", "cy", "r"],
+            Some("ellipse") => &["cx", "cy", "rx", "ry"],
+            Some("svg" | "use") => &["x", "y"],
+            Some("rect") => &["x", "y", "width", "height", "rx", "ry"],
+            _ => &["x", "y", "width", "height"],
+        }
+    });
+    let viewport = if names.iter().any(|name| s.svg_length(name).is_some_and(|l| l.has_percent())) {
         with_env(|env| env.svg_viewport(n.node))
     } else { None };
-    let values = sizes.into_iter().enumerate().map(|(axis, size)| {
-        let Some(length) = size else { return Value::Undefined };
-        if length.is_auto() { return Value::Number(0.0); }
-        let base = viewport.map(|(w, h)| if axis == 0 { w } else { h });
-        length.resolve_definite(base).map_or(Value::Undefined, |v| Value::Number(v.max(0.0) as f64))
+    let values = names.iter().copied().map(|name| {
+        let Some(length) = s.svg_length(name) else { return Value::Undefined };
+        // An explicit auto radius takes the other radius, not the attribute.
+        if length.is_auto() { return if matches!(name, "rx" | "ry") { Value::Null } else { Value::Number(0.0) }; }
+        let base = viewport.map(|(w, h)| match name {
+            "y" | "cy" | "ry" | "height" => h,
+            "r" => ((w * w + h * h) * 0.5).sqrt(),
+            _ => w,
+        });
+        let Some(v) = s.resolve_svg_length(length, base) else { return Value::Undefined };
+        let v = if matches!(name, "x" | "y" | "cx" | "cy") { v } else { v.max(0.0) };
+        Value::Number(v as f64)
     }).collect();
     Ok(realm.new_array_value(values))
 }

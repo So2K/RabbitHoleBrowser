@@ -3124,10 +3124,16 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
         // gave every shape of a chart its own declarations to apply.)
         // Variables, calculated lengths and relative units need the
         // cascade's length context. Keep simple shape sizes shareable.
-        let contextual_size = matches!(name, "width" | "height")
-            && matches!(el.tag.as_str(), "rect" | "image" | "foreignObject")
-            && (value.contains('(') || (value.trim_end().ends_with(|c: char| c.is_ascii_alphabetic())
-                && !value.trim_end().ends_with("px") && svg_length_attr(value, false).is_some()));
+        let geometry = match name {
+            "width" | "height" => matches!(el.tag.as_str(), "rect" | "image" | "foreignObject"),
+            "x" | "y" => matches!(el.tag.as_str(), "rect" | "image" | "foreignObject" | "svg" | "use"),
+            "cx" | "cy" => matches!(el.tag.as_str(), "circle" | "ellipse"),
+            "rx" | "ry" => matches!(el.tag.as_str(), "rect" | "ellipse"),
+            "r" => el.tag == "circle",
+            _ => false,
+        };
+        let contextual_size = geometry && (value.contains('(') || (value.trim_end().ends_with(|c: char| c.is_ascii_alphabetic())
+            && !value.trim_end().ends_with("px") && svg_length_attr(value.trim_start().trim_start_matches('-'), false).is_some()));
         let mapped = contextual_size || svg_mapped_attribute(name) || (SVG_PROPS.contains(&name) && value.contains("var("))
             || (svg_stroke_metric(name) && value.contains('('));
         // (A value cannot add other declarations.)
@@ -3988,9 +3994,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
             let v = from.svg_geometry.as_deref().copied().unwrap_or_default().get(prop).unwrap_or(Length::Px(0.0));
-            let mut g = to.svg_geometry.as_deref().copied().unwrap_or_default();
-            g.set(prop, v);
-            to.svg_geometry = if g == SvgGeometry::default() { None } else { Some(Box::new(g)) };
+            to.svg_geometry.get_or_insert_with(Default::default).set(prop, v);
         }
         "mask-border" => to.mask_border = from.mask_border.clone(),
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {

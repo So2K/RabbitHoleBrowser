@@ -3467,20 +3467,6 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
                 let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| p.computed_font_size()) };
                 (size != inherited).then(|| format!("{size}px"))
             }
-            // Geometry properties set by CSS (the attributes are not mapped;
-            // an initial value leaves the attribute).
-            "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => match s.svg_geometry.as_deref()?.get(prop).filter(|v| Some(*v) != rabbithole_style::SvgGeometry::default().get(prop))? {
-                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
-                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
-                _ => None,
-            },
-            // `width` / `height` of shapes and images are CSS properties
-            // (SVG 2 §8); the root keeps its attributes.
-            "width" | "height" if node != n => match s.svg_dimension(prop)? {
-                l @ (rabbithole_style::Length::Px(_) | rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..)) => Some(svg_length_text(&l)),
-                rabbithole_style::Length::Auto => Some("auto".into()),
-                _ => None,
-            },
             // Likewise the page's font family list.
             "font-family" => {
                 let inherited = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)).map(|p| &p.font_family_list) };
@@ -3501,7 +3487,7 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             _ => s.svg_props.iter().find(|(n, _)| n == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
         }
     };
-    rabbithole_svg::SvgTree::from_dom_with_resources(doc, n, &style_of, viewport, resources)
+    rabbithole_svg::SvgTree::from_styled_dom(doc, n, styles, &style_of, viewport, resources)
 }
 
 /// A length for the SVG renderer's transform parser: `Npx`, `N%` or

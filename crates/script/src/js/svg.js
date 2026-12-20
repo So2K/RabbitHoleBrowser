@@ -96,8 +96,12 @@
     const st = l[S];
     if (st.attr) {
       const length = parseLength(st.el.getAttribute(st.attr));
-      if (length && length.num < 0 && (st.attr === 'width' || st.attr === 'height') &&
-          ['rect', 'image', 'foreignObject'].includes(st.el.localName)) return { unit: 1, num: 0 };
+      if (length && length.num < 0) {
+        const name = st.el.localName;
+        if (((st.attr === 'width' || st.attr === 'height') && ['rect', 'image', 'foreignObject'].includes(name)) ||
+            ((st.attr === 'rx' || st.attr === 'ry') && (name === 'rect' || name === 'ellipse')) ||
+            (st.attr === 'r' && name === 'circle')) return { unit: 1, num: 0 };
+      }
       return length || st.def || { unit: 1, num: 0 };
     }
     refresh(st);
@@ -695,19 +699,24 @@
   const len = (el, attr, dir) => { const r = parseLength(el.getAttribute(attr)); return r ? r.num * unitFactor(r.unit, el, dir) : 0; };
   // Shape geometry follows the cascade. SVGAnimatedLength.baseVal
   // continues to expose the attribute, including while CSS overrides it.
-  function geometrySize(el) {
-    const css = N.svgStyleSize(el);
-    return [css?.[0] ?? len(el, 'width', 'x'), css?.[1] ?? len(el, 'height', 'y')];
+  function geometryBox(el) {
+    const css = N.svgStyleGeometry(el);
+    return [css?.[0] ?? len(el, 'x', 'x'), css?.[1] ?? len(el, 'y', 'y'),
+            css?.[2] ?? len(el, 'width', 'x'), css?.[3] ?? len(el, 'height', 'y'), css?.[4], css?.[5]];
+  }
+  function geometryRadius(el, attr, dir, css) {
+    if (css !== undefined) return css;
+    const r = parseLength(el.getAttribute(attr));
+    return r && r.num >= 0 ? r.num * unitFactor(r.unit, el, dir) : null;
   }
   function geometryPath(el) {
     switch (el.localName) {
       // (Path data up to its first error, re-serialized.)
       case 'path': return parsePathData(el.getAttribute('d')).map((sg) => sg.type + ' ' + sg.values.join(' ')).join(' ');
       case 'rect': {
-        const x = len(el, 'x', 'x'), y = len(el, 'y', 'y');
-        const [w, h] = geometrySize(el);
+        const [x, y, w, h, cssRx, cssRy] = geometryBox(el);
         if (w <= 0 || h <= 0) return '';
-        let rx = el.hasAttribute('rx') ? len(el, 'rx', 'x') : null, ry = el.hasAttribute('ry') ? len(el, 'ry', 'y') : null;
+        let rx = geometryRadius(el, 'rx', 'x', cssRx), ry = geometryRadius(el, 'ry', 'y', cssRy);
         if (rx === null) rx = ry || 0;
         if (ry === null) ry = rx;
         rx = Math.min(Math.max(rx, 0), w / 2); ry = Math.min(Math.max(ry, 0), h / 2);
@@ -715,11 +724,12 @@
         return `M${x + rx} ${y}H${x + w - rx}A${rx} ${ry} 0 0 1 ${x + w} ${y + ry}V${y + h - ry}A${rx} ${ry} 0 0 1 ${x + w - rx} ${y + h}H${x + rx}A${rx} ${ry} 0 0 1 ${x} ${y + h - ry}V${y + ry}A${rx} ${ry} 0 0 1 ${x + rx} ${y}Z`;
       }
       case 'circle': case 'ellipse': {
-        const cx = len(el, 'cx', 'x'), cy = len(el, 'cy', 'y');
-        // (An ellipse's missing or auto radius takes the other one.)
-        const auto = (a) => { const v = el.getAttribute(a); return v === null || v.trim() === 'auto'; };
-        let rx = el.localName === 'circle' ? len(el, 'r', 'o') : len(el, 'rx', 'x'), ry = el.localName === 'circle' ? rx : len(el, 'ry', 'y');
-        if (el.localName === 'ellipse') { if (auto('rx') && !auto('ry')) rx = ry; else if (auto('ry') && !auto('rx')) ry = rx; }
+        const css = N.svgStyleGeometry(el), circle = el.localName === 'circle';
+        const cx = css?.[0] ?? len(el, 'cx', 'x'), cy = css?.[1] ?? len(el, 'cy', 'y');
+        let rx = circle ? (css?.[2] ?? len(el, 'r', 'o')) : geometryRadius(el, 'rx', 'x', css?.[2]);
+        let ry = circle ? rx : geometryRadius(el, 'ry', 'y', css?.[3]);
+        if (rx === null) rx = ry || 0;
+        if (ry === null) ry = rx;
         if (rx <= 0 || ry <= 0) return '';
         return `M${cx + rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy + ry}A${rx} ${ry} 0 0 1 ${cx - rx} ${cy}A${rx} ${ry} 0 0 1 ${cx} ${cy - ry}A${rx} ${ry} 0 0 1 ${cx + rx} ${cy}Z`;
       }
@@ -994,11 +1004,15 @@
           }
           break;
         }
-        m = new g.DOMMatrix([1, 0, 0, 1, n.x.baseVal.value, n.y.baseVal.value]).multiply(m);
+        const [x, y] = geometryBox(n);
+        m = new g.DOMMatrix([1, 0, 0, 1, x, y]).multiply(m);
         if (!screen && n !== el) break;
       } else {
         if (n.hasAttribute('transform')) m = attrMatrix(n, 'transform').multiply(m);
-        if (n.localName === 'use' && n !== el) m = new g.DOMMatrix([1, 0, 0, 1, len(n, 'x', 'x'), len(n, 'y', 'y')]).multiply(m);
+        if (n.localName === 'use' && n !== el) {
+          const [x, y] = geometryBox(n);
+          m = new g.DOMMatrix([1, 0, 0, 1, x, y]).multiply(m);
+        }
       }
       n = n.parentNode;
     }
@@ -1039,15 +1053,16 @@
     }
     if (name === 'image' || name === 'foreignObject' || name === 'foreignobject') {
       // (An empty one has no bounding box and adds nothing to its parent's.)
-      const [w, h] = geometrySize(el);
-      return w > 0 && h > 0 ? { x: len(el, 'x', 'x'), y: len(el, 'y', 'y'), width: w, height: h } : null;
+      const [x, y, w, h] = geometryBox(el);
+      return w > 0 && h > 0 ? { x, y, width: w, height: h } : null;
     }
     if (name === 'use') {
       const id = (el.getAttribute('href') || el.getAttribute('xlink:href') || '').replace(/^#/, '');
       const ref = id && el.ownerDocument.getElementById(id);
       if (!ref || !isSvg(ref)) return null;
       const r = ref.hasAttribute('transform') ? mapRect(bbox(ref, depth + 1), attrMatrix(ref, 'transform')) : bbox(ref, depth + 1);
-      return r && { x: r.x + len(el, 'x', 'x'), y: r.y + len(el, 'y', 'y'), width: r.width, height: r.height };
+      const [x, y] = geometryBox(el);
+      return r && { x: r.x + x, y: r.y + y, width: r.width, height: r.height };
     }
     if (name === 'text' || name === 'tspan' || name === 'textPath') {
       const text = el.textContent || '';

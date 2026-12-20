@@ -704,3 +704,96 @@ fn svg_shape_dimensions_keep_cssom_bbox_and_paint_in_user_units() {
     eval(&mut e, &mut p, "r.style.width='auto'; r.style.height='auto'");
     assert_eq!(dims(&mut e, &mut p), "120px/0px/0px/0/0/24");
 }
+
+#[test]
+fn svg_calculated_positions_follow_viewbox_changes_and_explicit_zero() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=240 height=120 viewBox='0 0 120 60'>
+        <rect id=r x='calc(10% + 1em)' y='calc(50% - 5px)' style='font-size:8px' width=40 height=20 fill='red'/>
+        </svg>"));
+    let probe = |e: &mut Engine, p: &mut Page, x: u32, y: u32, inside| {
+        let js = format!("document.elementFromPoint({x}, {y}).id === 'r'");
+        assert_eq!(eval(e, p, &js), if inside { "true" } else { "false" });
+        e.present(p);
+        assert_eq!(rgb(e, p, x, y), if inside { (255, 0, 0) } else { (255, 255, 255) });
+    };
+    let origin = |e: &mut Engine, p: &mut Page| eval(e, p, "[r.getBBox().x, r.getBBox().y].join('/')");
+    eval(&mut e, &mut p, "var s = document.getElementById('s'), r = document.getElementById('r')");
+    assert_eq!(origin(&mut e, &mut p), "20/25");
+    probe(&mut e, &mut p, 42, 52, true);
+    probe(&mut e, &mut p, 36, 52, false);
+    eval(&mut e, &mut p, "s.setAttribute('viewBox','0 0 240 120')");
+    assert_eq!(origin(&mut e, &mut p), "32/55");
+    probe(&mut e, &mut p, 36, 57, true);
+    probe(&mut e, &mut p, 36, 52, false);
+    eval(&mut e, &mut p, "r.setAttribute('x','25'); r.setAttribute('y','33'); r.style.x='0px'; r.style.y='calc(5% - 8px)'");
+    assert_eq!(origin(&mut e, &mut p), "0/-2");
+    assert_eq!(eval(&mut e, &mut p, "[getComputedStyle(r).x, r.x.baseVal.value, r.y.baseVal.value].join('/')"), "0px/25/33");
+    probe(&mut e, &mut p, 3, 5, true);
+    eval(&mut e, &mut p, "r.style.removeProperty('x'); r.style.removeProperty('y')");
+    assert_eq!(origin(&mut e, &mut p), "25/33");
+    probe(&mut e, &mut p, 3, 5, false);
+}
+
+#[test]
+fn svg_mixed_radii_and_centers_share_geometry_with_paint() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=100 height=100 viewBox='0 0 100 100' style='zoom:2'>
+        <circle id=c cx=2 cy=2 r=1 fill='blue' style='cx:calc(30% + 12px); cy:calc(50% - 2px); r:calc(10% + 1px)'/>
+        <rect id=r x=60 y=60 width=30 height=30 rx=2 ry=1 fill='red' style='rx:calc(10% + 3px);ry:auto'/>
+        </svg>"));
+    let circle = eval(&mut e, &mut p, "var c = document.getElementById('c'), r = document.getElementById('r'), b = c.getBBox();
+        [Math.round(b.x), Math.round(b.y), Math.round(b.width), Math.round(b.height), c.r.baseVal.value].join('/')");
+    assert_eq!(circle, "31/37/22/22/1");
+    assert_eq!(rgb(&e, &p, 84, 96), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 110, 96), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 123, 123), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 149, 123), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "r.isPointInFill({x:61,y:61})"), "false");
+    eval(&mut e, &mut p, "r.style.rx='0px'");
+    assert_eq!(eval(&mut e, &mut p, "r.isPointInFill({x:61,y:61})"), "true");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 123, 123), (255, 0, 0));
+}
+
+#[test]
+fn svg_comparison_lengths_resolve_in_the_nearest_user_space() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=130 height=80 style='zoom:2' viewBox='0 0 130 80'>
+        <svg id=s x=8 width=100 height=60 viewBox='0 0 100 60'>
+          <rect id=r x=2 y=3 width=4 height=6 fill=red
+             style='x:calc(10px + min(40%, 38px));y:max(25%, 20px);width:clamp(10px,25%,50px);height:min(40px,50%)'/>
+        </svg></svg>"));
+    let probe = |e: &mut Engine, p: &mut Page| eval(e, p, "var r = document.getElementById('r'), b = r.getBBox();
+        [b.x, b.y, b.width, b.height, getComputedStyle(r).width, document.elementFromPoint(120,50).id==='r'].join('/')");
+    assert_eq!(probe(&mut e, &mut p), "48/20/25/30/25px/true");
+    assert_eq!(rgb(&e, &p, 120, 50), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 21, 12), (255, 255, 255));
+    eval(&mut e, &mut p, "document.getElementById('s').setAttribute('viewBox','0 0 200 120')");
+    assert_eq!(probe(&mut e, &mut p), "48/30/50/40/50px/false");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 120, 50), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 80, 50), (255, 0, 0));
+}
+
+#[test]
+fn svg_use_and_nested_positions_follow_the_cascade_and_animated_zero() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>
+        #u{{animation:move 20s linear forwards}}
+        @keyframes move{{from{{x:50px}} to{{x:0px}}}}
+        </style><svg width=200 height=100>
+        <defs><rect id=d width=20 height=20 fill=blue /></defs>
+        <use id=u href=#d x=60 style='y:calc(10% + 2px)'/>
+        <svg id=n width=40 height=40 x=4 style='x:calc(50% + 8px);y:10%'>
+          <rect width=20 height=20 fill=red />
+        </svg></svg>"));
+    eval(&mut e, &mut p, "document.getAnimations()[0].finish()");
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 5, 15), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 65, 15), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 110, 15), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "var u = document.getElementById('u'), m = document.getElementById('n').getCTM();
+        [u.getBBox().x, u.getBBox().y, u.x.baseVal.value, document.elementFromPoint(5,15).id, m.e, m.f].join('/')"), "0/12/60/u/108/10");
+}
