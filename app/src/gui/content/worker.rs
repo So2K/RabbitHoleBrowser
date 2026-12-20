@@ -2677,6 +2677,10 @@ impl Worker {
             }
         }
         let plan = plan.ok();
+        // Android merges the leading scrolling runs into the base pixels anyway (a canvas frame); a plan
+        // that has a backdrop layer cannot have tiles for them, so they join the base tiles instead.
+        #[cfg(target_os = "android")]
+        let plan = plan.map(|p| if self.tiled_layers_on && self.tiled_base && crate::lab::isolated() { fold_leading_scroll_layers(p) } else { p });
         let plan_is_some = plan.is_some();
         // Can pixels of the previous frame be shifted and reused when the
         // page scrolls? Not with fixed backgrounds (the list is rebuilt per
@@ -2791,6 +2795,9 @@ impl Worker {
         // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
+        if scrollstats::on() && !transport {
+            scrollstats::trace(&format!("notransport reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
+        }
         // (tiles, device origin of the window): what the frame carries.
         let mut exported: Option<(Vec<super::tiles::TileUpdate>, (i32, i32))> = None;
         if !tiled_ok {
@@ -4639,6 +4646,21 @@ fn scroll_rows_can_merge(layers: &[Arc<PageLayer>], nested_sticky: bool) -> bool
     false
 }
 
+/// A plan with a backdrop layer: the runs of scrolling content (scrolled with the page, animated or not) that
+/// lead its layers, below every fixed or sticky layer, are painted into the base (the pixels they would be
+/// merged into), so the base can still travel as tiles. Other plans are as they were.
+#[cfg(any(test, target_os = "android"))]
+fn fold_leading_scroll_layers(mut plan: LayerPlan) -> LayerPlan {
+    if !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))) {
+        return plan;
+    }
+    let lead = plan.layers.iter().take_while(|l| matches!(l.0, LayerKind::Scroll | LayerKind::Animated(_))).count();
+    if lead == 0 { return plan; }
+    plan.base = plan.layers[lead - 1].1.end;
+    plan.layers.drain(..lead);
+    plan
+}
+
 #[cfg(any(test, target_os = "android"))]
 fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
     let mut budget = super::MobileLayerBudget::new();
@@ -4821,6 +4843,25 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
     assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
     let opaque = make(960.0);
     assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+}
+
+#[test]
+fn leading_scroll_runs_of_a_backdrop_plan_join_the_base() {
+    let plan = |kinds: Vec<LayerKind>| {
+        let mut at = 100;
+        LayerPlan { base: at, layers: kinds.into_iter().map(|k| { let r = at..at + 10; at += 10; (k, r) }).collect() }
+    };
+    let backdrop = plan(vec![LayerKind::Animated(0), LayerKind::Scroll, LayerKind::Fixed, LayerKind::StickyBackdrop(0)]);
+    let folded = fold_leading_scroll_layers(backdrop.clone());
+    assert_eq!(folded.base, 120);
+    assert_eq!(folded.layers.iter().map(|l| l.0).collect::<Vec<_>>(), [LayerKind::Fixed, LayerKind::StickyBackdrop(0)]);
+    assert_eq!(folded.layers[0].1, 120..130);
+    // Scrolling runs above a fixed layer stay layers.
+    let above = plan(vec![LayerKind::Fixed, LayerKind::Scroll, LayerKind::FixedBackdrop]);
+    assert_eq!(fold_leading_scroll_layers(above.clone()), above);
+    // Without a backdrop layer the plan is untouched (they are tiles of their own).
+    let plain = plan(vec![LayerKind::Animated(0), LayerKind::Fixed]);
+    assert_eq!(fold_leading_scroll_layers(plain.clone()), plain);
 }
 
 /// A document layer is independent of the canvas beneath it. Even if that
