@@ -1066,6 +1066,8 @@
       return r && { x: r.x + x, y: r.y + y, width: r.width, height: r.height };
     }
     if (name === 'text' || name === 'tspan' || name === 'textPath') {
+      const placed = N.svgTextMetrics(el, 0, 0xffffffff);
+      if (placed) return placed.count ? placed : null;
       const text = el.textContent || '';
       const m = textMetrics(el)(text);
       let x = len(el, 'x', 'x') + len(el, 'dx', 'x');
@@ -1227,7 +1229,15 @@
         if (start > 0 && text.charCodeAt(start) >= 0xdc00 && text.charCodeAt(start) <= 0xdfff) --start;
         if (end < text.length && text.charCodeAt(end) >= 0xdc00 && text.charCodeAt(end) <= 0xdfff) ++end;
       }
+      // A raw DOM range can address positions removed by whitespace
+      // processing. Use the placed cells only when the indices agree.
+      const placed = end > start && N.svgTextMetrics(el, start, end - start);
+      if (placed && placed.count === text.length) {
+        const b = mapRect(placed, ctm(el, true));
+        return new g.DOMRect(b.x, b.y, b.width, b.height);
+      }
       const r = bbox(el), measure = textMetrics(el);
+      if (!r) return null;
       const left = start ? measure(text.slice(0, start)).width : 0;
       const right = end === text.length ? r.width : measure(text.slice(0, end)).width;
       const b = mapRect({ x: r.x + left, y: r.y, width: right - left, height: r.height }, ctm(el, true));
@@ -1236,22 +1246,59 @@
     const chars = (el) => Array.from(el.textContent || '');
     const startX = (el) => len(el, 'x', 'x') + len(el, 'dx', 'x');
     const startY = (el) => len(el, 'y', 'y') + len(el, 'dy', 'y');
-    const bad = (el, i, what) => { if (i < 0 || i >= chars(el).length) throw domError(`Failed to execute '${what}' on 'SVGTextContentElement': The charnum provided (${i}) is greater than or equal to the maximum bound (${chars(el).length}).`, 'IndexSizeError'); };
+    // Measure against the complete enclosing <text>, including for a
+    // tspan. Keep the font-only fallback for trees without SVG layout.
+    const checked = (el, i, what, n = 1) => {
+      const placed = N.svgTextMetrics(el, i, n);
+      const count = placed ? placed.count : chars(el).length;
+      if (i >= count) throw domError(`Failed to execute '${what}' on 'SVGTextContentElement': The charnum provided (${i}) is greater than or equal to the maximum bound (${count}).`, 'IndexSizeError');
+      return placed;
+    };
     const methods = {
-      getNumberOfChars() { return chars(this).length; },
-      getComputedTextLength() { return textMetrics(this)(this.textContent || '').width; },
-      getSubStringLength(i, n) { i = i >>> 0; bad(this, i, 'getSubStringLength'); return textMetrics(this)(chars(this).slice(i, i + (n >>> 0)).join('')).width; },
-      getStartPositionOfChar(i) { i = i >>> 0; bad(this, i, 'getStartPositionOfChar'); return new g.DOMPoint(startX(this) + textMetrics(this)(chars(this).slice(0, i).join('')).width, startY(this)); },
-      getEndPositionOfChar(i) { i = i >>> 0; bad(this, i, 'getEndPositionOfChar'); return new g.DOMPoint(startX(this) + textMetrics(this)(chars(this).slice(0, i + 1).join('')).width, startY(this)); },
+      getNumberOfChars() {
+        const m = N.svgTextMetrics(this, 0, 0);
+        return m ? m.count : chars(this).length;
+      },
+      getComputedTextLength() {
+        const m = N.svgTextMetrics(this, 0, 0xffffffff);
+        return m ? m.length : textMetrics(this)(this.textContent || '').width;
+      },
+      getSubStringLength(i, n) {
+        i = i >>> 0; n = n >>> 0;
+        const m = checked(this, i, 'getSubStringLength', n);
+        return m ? m.length : textMetrics(this)(chars(this).slice(i, i + n).join('')).width;
+      },
+      getStartPositionOfChar(i) {
+        i = i >>> 0;
+        const m = checked(this, i, 'getStartPositionOfChar');
+        if (m) return new g.DOMPoint(m.startX, m.startY);
+        return new g.DOMPoint(startX(this) + textMetrics(this)(chars(this).slice(0, i).join('')).width, startY(this));
+      },
+      getEndPositionOfChar(i) {
+        i = i >>> 0;
+        const m = checked(this, i, 'getEndPositionOfChar');
+        if (m) return new g.DOMPoint(m.endX, m.endY);
+        return new g.DOMPoint(startX(this) + textMetrics(this)(chars(this).slice(0, i + 1).join('')).width, startY(this));
+      },
       getExtentOfChar(i) {
-        i = i >>> 0; bad(this, i, 'getExtentOfChar');
+        i = i >>> 0;
+        const placed = checked(this, i, 'getExtentOfChar');
+        if (placed) return new g.DOMRect(placed.x, placed.y, placed.width, placed.height);
         const mt = textMetrics(this), cs = chars(this);
         const x0 = startX(this) + mt(cs.slice(0, i).join('')).width, m = mt(cs[i]);
         return new g.DOMRect(x0, startY(this) - m.fontAscent, m.width, m.fontAscent + m.fontDescent);
       },
-      getRotationOfChar(i) { i = i >>> 0; bad(this, i, 'getRotationOfChar'); const r = numbers(this.getAttribute('rotate')); return r.length ? r[Math.min(i, r.length - 1)] : 0; },
+      getRotationOfChar(i) {
+        i = i >>> 0;
+        const m = checked(this, i, 'getRotationOfChar');
+        const r = numbers(this.getAttribute('rotate'));
+        return (m ? m.rotation : 0) + (r.length ? r[Math.min(i, r.length - 1)] : 0);
+      },
       getCharNumAtPosition(p = {}) {
-        const mt = textMetrics(this), cs = chars(this), x = +p.x || 0, y = +p.y || 0;
+        const x = +p.x || 0, y = +p.y || 0;
+        const placed = N.svgTextMetrics(this, 0, 0xffffffff, x, y);
+        if (placed) return placed.hit;
+        const mt = textMetrics(this), cs = chars(this);
         let cx = startX(this);
         const fm = mt('x');
         if (y < startY(this) - fm.fontAscent || y > startY(this) + fm.fontDescent) return -1;
@@ -1259,7 +1306,7 @@
         return -1;
       },
       selectSubString(i, n) {
-        i = i >>> 0; bad(this, i, 'selectSubString');
+        i = i >>> 0; checked(this, i, 'selectSubString', 0);
         const sel = g.getSelection && g.getSelection();
         const t = this.firstChild;
         if (!sel || !t || t.nodeType !== 3) return;

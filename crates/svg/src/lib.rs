@@ -11,6 +11,7 @@ mod color;
 pub mod filter;
 mod hit;
 mod marker;
+mod measure;
 mod paint;
 mod parse;
 mod style;

@@ -4340,6 +4340,33 @@ pub(crate) fn svg_style_geometry(realm: &mut Realm, _: Value, args: &[Value]) ->
     Ok(realm.new_array_value(values))
 }
 
+/// Position and length of a range of SVG character cells, or undefined
+/// for elements without an inline SVG layout.
+pub(crate) fn svg_text_metrics(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let first = realm.to_number(arg(args, 1))? as usize;
+    let count = realm.to_number(arg(args, 2))? as usize;
+    let point = if args.len() >= 5 {
+        Some(rabbithole_gfx::Point {
+            x: realm.to_number(arg(args, 3))? as f32, y: realm.to_number(arg(args, 4))? as f32,
+        })
+    } else { None };
+    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Undefined) };
+    let Some(m) = with_env(|env| env.svg_text_metrics(n.node, first..first.saturating_add(count), point))
+        else { return Ok(Value::Undefined) };
+    let r = m.bounds.unwrap_or_default();
+    let o = realm.new_object();
+    for (key, value) in [
+        ("count", m.count as f64), ("length", m.length as f64),
+        ("x", r.x as f64), ("y", r.y as f64), ("width", r.w as f64), ("height", r.h as f64),
+        ("startX", m.start.x as f64), ("startY", m.start.y as f64),
+        ("endX", m.end.x as f64), ("endY", m.end.y as f64),
+        ("hit", m.hit.map_or(-1.0, |i| i as f64)), ("rotation", m.rotation as f64),
+    ] {
+        realm.define_property(o, key, Value::Number(value), 0);
+    }
+    Ok(Value::Object(o))
+}
+
 /// `exSize(element)`: the x-height of the element's font in px (what an
 /// `ex` length is worth on it), or undefined without a computed style.
 pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {

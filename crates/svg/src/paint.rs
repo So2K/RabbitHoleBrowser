@@ -1093,6 +1093,25 @@ pub(crate) struct TextRun<'a> {
     pub font: rabbithole_gfx::FontId,
 }
 
+impl TextRun<'_> {
+    pub(crate) fn baseline_shift(&self, fonts: &FontContext, text: &crate::text::TextNode) -> f32 {
+        let size = self.props.font_size;
+        let fm = fonts.metrics(self.font, size);
+        // The alignment point of the run: the baseline moves by the distance
+        // from it to the chosen baseline.
+        match self.props.dominant_baseline {
+            DominantBaseline::Auto if !text.central => 0.0,
+            DominantBaseline::Alphabetic => 0.0,
+            DominantBaseline::Central | DominantBaseline::Auto => (fm.ascent - fm.descent) / 2.0,
+            DominantBaseline::Middle => size * 0.25,
+            DominantBaseline::Hanging => fm.ascent * 0.8,
+            DominantBaseline::Mathematical => fm.ascent * 0.5,
+            DominantBaseline::TextTop => fm.ascent,
+            DominantBaseline::TextBottom => -fm.descent,
+        }
+    }
+}
+
 /// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
 pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun<'a>> {
     let mut out: Vec<TextRun> = Vec::with_capacity(text.chunks.len());
@@ -1149,19 +1168,7 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
-        let fm = fonts.metrics(placed[0].font, size);
-        // The alignment point of the run: the baseline moves by the distance
-        // from it to the chosen baseline.
-        let baseline_shift = match placed[0].props.dominant_baseline {
-            DominantBaseline::Auto if !text.central => 0.0,
-            DominantBaseline::Alphabetic => 0.0,
-            DominantBaseline::Central | DominantBaseline::Auto => (fm.ascent - fm.descent) / 2.0,
-            DominantBaseline::Middle => size * 0.25,
-            DominantBaseline::Hanging => fm.ascent * 0.8,
-            DominantBaseline::Mathematical => fm.ascent * 0.5,
-            DominantBaseline::TextTop => fm.ascent,
-            DominantBaseline::TextBottom => -fm.descent,
-        };
+        let baseline_shift = placed[0].baseline_shift(fonts, text);
         for (k, (c, item)) in run.iter().zip(placed).enumerate() {
             cursor_x += c.dx;
             cursor_y += c.dy;

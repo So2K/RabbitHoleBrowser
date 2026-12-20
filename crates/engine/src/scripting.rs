@@ -885,6 +885,29 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn svg_text_metrics(&mut self, node: NodeId, range: std::ops::Range<usize>, point: Option<rabbithole_gfx::Point>)
+        -> Option<rabbithole_gfx::font::SvgTextMetrics>
+    {
+        self.ensure_layout();
+        let page = &self.page;
+        let root = page.doc.ancestor_or_self(node, |id| page.incr.svg_trees.contains_key(&id))?;
+        let svg = page.incr.svg_trees.get(&root)?;
+        let content = page.layout.box_of(&page.doc, root)?.content_rect;
+        let zoom = page.styles.get(root).map_or(1.0, |style| style.effective_zoom);
+        let resized = svg.kind.resized(content, zoom);
+        // As for hit testing, a script can query the new geometry before
+        // the next paint. Do not mark the previous raster as up to date.
+        let fresh;
+        let tree = match &svg.tree {
+            Some(tree) if resized.is_none() => tree.as_ref(),
+            _ => {
+                let viewport = resized.unwrap_or(svg.kind).viewport();
+                fresh = crate::build_inline_svg(&page.doc, &page.styles, root, viewport, None)?;
+                &fresh
+            }
+        };
+        tree.measure_text(&page.fonts, &page.doc, node, range, point)
+    }
     fn svg_viewport(&mut self, node: NodeId) -> Option<(f32, f32)> {
         self.ensure_layout();
         let page = &self.page;
