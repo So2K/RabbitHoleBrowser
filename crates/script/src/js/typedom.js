@@ -649,6 +649,13 @@
     const sums = args.map((a) => parseSum(a));
     if (sums.some((s) => !s)) return null;
     try {
+      if (sameUnit(sums) && (sums[0].unit === 'number' || CANONICAL[sums[0].unit])) {
+        if (f.name === 'min' || f.name === 'max') return minmax(sums[0], sums.slice(1), f.name === 'max');
+        if (f.name === 'clamp' && sums.length === 3) {
+          const [lo, val, hi] = sums;
+          return new CSSUnitValue(Math.max(lo.value, Math.min(val.value, hi.value)), lo.unit);
+        }
+      }
       switch (f.name) {
         // (A calc() is a sum, even of one value.)
         case 'calc': case '-webkit-calc': return sums.length === 1 ? (sums[0] instanceof CSSUnitValue ? new CSSMathSum(sums[0]) : sums[0]) : null;
@@ -674,19 +681,69 @@
       if (!next) return null;
       terms.push(t.text === '-' ? negate(next) : next);
     }
-    try { return terms.length === 1 ? terms[0] : new CSSMathSum(...terms); } catch (e) { return null; }
+    try { return terms.length === 1 ? terms[0] : parsedSum(terms); } catch (e) { return null; }
+  }
+  // A parsed calculation uses canonical absolute units and folds its
+  // literal terms. Unlike to(), it retains context-dependent comparisons
+  // and products of dimensions (including division by a dimension).
+  function parsedSum(terms) {
+    const out = [], units = new Map();
+    function add(v, negative) {
+      if (v instanceof CSSMathSum) {
+        for (const item of v.values) add(item, negative);
+      } else if (v instanceof CSSMathNegate) {
+        add(v.value, !negative);
+      } else if (v instanceof CSSUnitValue) {
+        const value = negative ? -v.value : v.value;
+        const old = units.get(v.unit);
+        if (old) old.value += value;
+        else {
+          const item = new CSSUnitValue(value, v.unit);
+          units.set(v.unit, item);
+          out.push(item);
+        }
+      } else out.push(negative ? new CSSMathNegate(v) : v);
+    }
+    for (const v of terms) add(v, false);
+    if (out.length === 1) return out[0];
+    // In a sum a negative non-leading term is represented as subtraction.
+    for (let i = 1; i < out.length; i++) {
+      const v = out[i];
+      if (v instanceof CSSUnitValue && v.value < 0) out[i] = new CSSMathNegate(negate(v));
+    }
+    return new CSSMathSum(...out);
+  }
+
+  function scaleLiteral(v, factor) {
+    if (v instanceof CSSUnitValue) return new CSSUnitValue(v.value * factor, v.unit);
+    if (!(v instanceof CSSMathSum)) return null;
+    const terms = [];
+    for (const item of v.values) {
+      const term = item instanceof CSSMathNegate ? negate(item.value) : item;
+      if (!(term instanceof CSSUnitValue)) return null;
+      terms.push(new CSSUnitValue(term.value * factor, term.unit));
+    }
+    return parsedSum(terms);
   }
   function parseProduct(tokens, pos) {
-    let first = parseUnit(tokens, pos);
+    const first = parseUnit(tokens, pos);
     if (!first) return null;
     const factors = [first];
+    const scalar = (v) => v instanceof CSSUnitValue && v.unit === 'number';
     while (pos.i < tokens.length) {
       const t = tokens[pos.i];
       if (t.type !== 'delim' || (t.text !== '*' && t.text !== '/')) break;
       pos.i++;
-      const next = parseUnit(tokens, pos);
+      let next = parseUnit(tokens, pos);
       if (!next) return null;
-      factors.push(t.text === '/' ? new CSSMathInvert(next) : next);
+      if (t.text === '/') {
+        next = scalar(next) ? new CSSUnitValue(1 / next.value, 'number') : new CSSMathInvert(next);
+      }
+      const left = factors[0];
+      const folded = factors.length === 1 && (scalar(next) ? scaleLiteral(left, next.value) :
+        scalar(left) ? scaleLiteral(next, left.value) : null);
+      if (folded) factors[0] = folded;
+      else factors.push(next);
     }
     try { return factors.length === 1 ? factors[0] : new CSSMathProduct(...factors); } catch (e) { return null; }
   }
@@ -696,12 +753,14 @@
     if (t.type === 'num') {
       pos.i++;
       const u = unitName(t.unit);
-      return u === null ? null : new CSSUnitValue(t.value, u);
+      if (u === null) return null;
+      const c = CANONICAL[u];
+      return c ? new CSSUnitValue(t.value * c[1], c[0]) : new CSSUnitValue(t.value, u);
     }
     if (t.type === 'ident') {
       const k = t.name.toLowerCase();
       const c = { e: Math.E, pi: Math.PI, infinity: Infinity, '-infinity': -Infinity, nan: NaN }[k];
-      if (c === undefined) return null;
+      if (typeof c !== 'number') return null;
       pos.i++;
       return new CSSUnitValue(c, 'number');
     }

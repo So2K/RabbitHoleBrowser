@@ -241,10 +241,12 @@ fn typed_box_lengths_follow_logical_axes_and_zoom() {
       box.style.writingMode = 'horizontal-tb';
       box.style.marginLeft = 'calc(25% - 3px)';
       const mixed = map.get('margin-left');
-      out.push(map.get('inline-size'), map.get('block-size'), mixed.constructor.name, mixed.values[0], mixed.values[1]);
+      const sub = mixed.values[1];
+      out.push(map.get('inline-size'), map.get('block-size'), mixed.constructor.name, mixed.values[0],
+        sub.constructor.name, sub.value, sub.to('px'));
       out.join('|')
     "#;
-    assert_eq!(eval(&e, &mut page, js), "60%|12px|20%|none|12.5%|6.25%|12px|60%|CSSMathSum|25%|-3px");
+    assert_eq!(eval(&e, &mut page, js), "60%|12px|20%|none|12.5%|6.25%|12px|60%|CSSMathSum|25%|CSSMathNegate|3px|-3px");
 }
 
 #[test]
@@ -471,6 +473,36 @@ fn typed_numeric_conversions_reject_unresolved_units_and_empty_lists() {
             for (const f of [() => v.toSum(), () => v.to('px'), () => v.to('number')]) {
                 try { f(); return 'accepted ' + v; } catch (e) { if (!(e instanceof TypeError)) return e.name; }
             }
+        }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_numeric_parser_simplifies_without_flattening_dimensional_products() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const parse = s => CSSNumericValue.parse(s);
+        const length = parse('calc(2 * (1in + 3px))');
+        if (!(length instanceof CSSMathSum) || length.values.length !== 1 ||
+            !length.values[0].equals(CSS.px(198))) return 'canonical sum';
+        const mixed = parse('calc(1em - 8px + 3px + 1vh)').values;
+        if (mixed.length !== 3 || !(mixed[1] instanceof CSSMathNegate) ||
+            !mixed[1].value.equals(CSS.px(5)) || mixed[2].unit !== 'vh') return 'subtraction';
+        const scaled = parse('calc((1em + 2px) / 2)').values;
+        if (!scaled[0].equals(CSS.em(.5)) || !scaled[1].equals(CSS.px(1))) return 'distribution';
+        const ratio = parse('calc(4px / 2px)');
+        if (!(ratio instanceof CSSMathProduct) || !(ratio.values[1] instanceof CSSMathInvert) ||
+            !ratio.to('number').equals(CSS.number(2))) return 'inverse';
+        if (!parse('min(2in, 1px)').equals(CSS.px(1)) ||
+            !parse('clamp(10px, 2px, 1px)').equals(CSS.px(10)) ||
+            !(parse('min(2em, 1px)') instanceof CSSMathMin) ||
+            !(parse('max(20%, 10%)') instanceof CSSMathMax)) return 'comparison';
+        if (!parse('1in').equals(CSS.in(1)) || !parse('calc(1in)').values[0].equals(CSS.px(96)))
+            return 'literal';
+        for (const bad of ['calc(1s + 1px)', 'calc(constructor)', 'calc(1+ 2)']) {
+            try { parse(bad); return bad; } catch (e) { if (e.name !== 'SyntaxError') return e.name; }
         }
         return 'ok';
     })()"#);
