@@ -14,6 +14,7 @@ mod font_props;
 mod fonts;
 mod gaps;
 use rabbithole_style::props::trigger;
+mod generated;
 mod grid;
 mod images;
 mod svg;
@@ -1119,7 +1120,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
-        || name == "object-position"
+        || matches!(name, "object-position" | "content")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
@@ -1307,6 +1308,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if name == "content" && !wide {
+            return generated::specified(tokens, &parts);
+        }
         if name == "object-position" {
             if wide || rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
             return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
@@ -2864,6 +2868,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         // A same-origin frame's document. Grid templates have a dedicated
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
+        if prop == "content" { return Some(generated::computed(&s, Some(n))); }
         if stage == ValueStage::Computed {
             if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
         }
@@ -2883,6 +2888,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     // layout box only when the value actually depends on it, so scripts
     // that interleave style writes and reads don't force full layouts.
     let style = with_env(|env| env.computed_style(n.node))?;
+    if prop == "content" { return Some(generated::computed(&style, Some(n))); }
     if stage == ValueStage::Computed {
         if let Some(value) = computed_box_value(&style, prop) { return Some(value); }
     }
@@ -3573,19 +3579,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "flex-shrink" => effects::num(s.flex_shrink),
         "order" => s.order.to_string(),
         "user-select" => "auto".into(),
-        "content" => {
-            use rabbithole_style::{Content, ContentItem};
-            match &s.content {
-                Content::None => "none".into(),
-                Content::Items(items) => match items.as_slice() {
-                    [ContentItem::Url(url)] => format!("url({})", css_string(url)),
-                    [ContentItem::ScaledUrl(url, scale)] => format!("image-set(url({}) {}dppx)", css_string(url), effects::num(*scale)),
-                    [ContentItem::String(text)] => css_string(text),
-                    _ => "normal".into(),
-                },
-                Content::Normal => "normal".into(),
-            }
-        }
+        "content" => generated::computed(s, None),
         p if p.starts_with("transition") || p.starts_with("animation") => timing_css(s, p).unwrap_or_default(),
         _ => String::new(),
     }
@@ -3907,6 +3901,15 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
         return Ok(Value::str(&tokens.as_deref().map(custom_tokens_to_css).unwrap_or_default()));
     }
     let value = match pseudo.filter(|_| node.doc == 0) {
+        Some(pseudo) if property == "content" => {
+            let style = with_env(|env| env.computed_pseudo_style(node.node, pseudo));
+            let value = style.as_deref().map(|s| generated::computed(s, Some(node))).unwrap_or_else(|| "normal".into());
+            Some(if value == "normal" && matches!(pseudo, PseudoElement::Before | PseudoElement::After) {
+                "none".into()
+            } else {
+                value
+            })
+        }
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
             .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
             .or_else(|| computed_value(node, property)),

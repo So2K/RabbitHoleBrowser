@@ -12,56 +12,134 @@ fn counter_style_arg(arg: Option<&Vec<&[Token]>>) -> Option<CounterStyleRef> {
     let [c] = arg.as_slice() else { return None };
     match c {
         [Token::Ident(k)] => {
-            if ["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w)) {
+            if !counter_name(k) {
                 return None;
             }
-            Some(match crate::cascade::list_style_type(k) {
-                Some(t) => CounterStyleRef::Type(t),
+            let lower = k.to_ascii_lowercase();
+            Some(match crate::cascade::list_style_type(&lower) {
+                Some(t) if t.css_name() == lower => CounterStyleRef::Type(t),
+                Some(_) => CounterStyleRef::Named(lower),
+                None if crate::counter_style::is_predefined(&lower) => CounterStyleRef::Named(lower),
                 None => CounterStyleRef::Named(k.clone()),
             })
         }
         _ => parse_symbols(c).map(|(system, syms)| CounterStyleRef::Symbols(system, syms)),
-        _ => None,
     }
 }
 
-fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
-    if comps.len() == 1 {
-        if values::is_ident(comps[0], "normal") {
-            return Some(Content::Normal);
-        }
-        if values::is_ident(comps[0], "none") {
-            return Some(Content::None);
+/// The two lists have different grammars. Only the first contributes to
+/// layout, image loading, counter evaluation and quote nesting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ContentValue {
+    pub main: Content,
+    pub alternative: Vec<ContentItem>,
+}
+
+impl ComputedStyle {
+    fn full_content(&self) -> Option<&std::rc::Rc<ContentValue>> {
+        self.rare.as_ref()?.own.as_ref()?.generated.as_ref()
+    }
+
+    /// The computed value, including any non-visual part.
+    pub fn generated_content(&self) -> (&Content, &[ContentItem]) {
+        match self.full_content() {
+            Some(v) => (&v.main, &v.alternative),
+            None => (&self.content, &[]),
         }
     }
-    let mut items = Vec::new();
+
+    fn set_content(&mut self, value: ContentValue, pseudo: bool) {
+        let visible = pseudo || is_single_image(&value.main);
+        let store = !value.alternative.is_empty() || (!visible && matches!(value.main, Content::Items(_)));
+        let extra = if store {
+            self.content = if visible { value.main.clone() } else { Content::Normal };
+            Some(std::rc::Rc::new(value))
+        } else {
+            self.content = if visible { value.main } else { Content::Normal };
+            None
+        };
+        if extra.is_some() || self.full_content().is_some() {
+            self.rare_mut().set_own(|r| r.generated = extra);
+        }
+    }
+
+    pub(crate) fn copy_content(&mut self, from: &Self) {
+        self.content = from.content.clone();
+        if from.full_content().is_some() || self.full_content().is_some() {
+            self.rare_mut().set_own(|r| r.generated = from.full_content().cloned());
+        }
+    }
+}
+
+/// Parse without resolving relative URLs or choosing a document base.
+pub fn specified(comps: &[&[Token]]) -> Option<ContentValue> {
+    let ctx = ApplyCtx { len: values::calc_context(), pseudo: true, base: None, document_base: "", resolve: &|_, url| Some(url.into()) };
+    parse_content(comps, rabbithole_gfx::Color::BLACK, &ctx)
+}
+
+/// Substitutions defer validation of the containing list, but an empty
+/// attr() or a quoted attribute name is invalid even at parse time.
+pub fn pending(tokens: &[Token]) -> Option<bool> {
+    if !crate::specified_math::pending_substitution(tokens) {
+        return None;
+    }
+    for (i, t) in tokens.iter().enumerate() {
+        if matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")) {
+            let mut args = tokens[i + 1..].iter().filter(|v| !matches!(v, Token::Whitespace));
+            let first = args.next();
+            if !matches!(first, Some(Token::Ident(_)))
+                && !(matches!(first, Some(Token::Delim('|'))) && matches!(args.next(), Some(Token::Ident(_)))) {
+                return Some(false);
+            }
+        }
+    }
+    Some(true)
+}
+
+fn parse_content(comps: &[&[Token]], current: rabbithole_gfx::Color, ctx: &ApplyCtx) -> Option<ContentValue> {
+    if let [c] = comps {
+        if values::is_ident(c, "normal") || values::is_ident(c, "none") {
+            let main = if values::is_ident(c, "normal") { Content::Normal } else { Content::None };
+            return Some(ContentValue { main, alternative: Vec::new() });
+        }
+    }
+    let slash = comps.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let main = parse_list(&comps[..slash.unwrap_or(comps.len())], false, current, ctx)?;
+    let alternative = match slash {
+        Some(i) => parse_list(&comps[i + 1..], true, current, ctx)?,
+        None => Vec::new(),
+    };
+    Some(ContentValue { main: Content::Items(main), alternative })
+}
+
+fn parse_list(comps: &[&[Token]], alt: bool, current: rabbithole_gfx::Color, ctx: &ApplyCtx) -> Option<Vec<ContentItem>> {
+    if comps.is_empty() {
+        return None;
+    }
+    let mut items = Vec::with_capacity(comps.len());
     for c in comps {
         match c {
             [Token::String(s)] => items.push(ContentItem::String(s.clone())),
-            [Token::Ident(i)] => match i.to_ascii_lowercase().as_str() {
+            [Token::Ident(i)] if !alt => match i.to_ascii_lowercase().as_str() {
                 "open-quote" => items.push(ContentItem::OpenQuote),
                 "close-quote" => items.push(ContentItem::CloseQuote),
                 "no-open-quote" => items.push(ContentItem::NoOpenQuote),
                 "no-close-quote" => items.push(ContentItem::NoCloseQuote),
-                "normal" | "none" => return None,
                 _ => return None,
             },
-            [Token::Url(u)] => items.push(ContentItem::Url(ctx.url(u))),
+            [Token::Url(u)] if !alt => items.push(ContentItem::Url(ctx.url(u))),
             _ => {
                 let name = super::fn_name(c)?;
                 let args = super::fn_args(c);
                 match name.as_str() {
-                    "url" => {
+                    "url" if !alt => {
                         let u = crate::cascade::url_of(c)?;
                         items.push(ContentItem::Url(ctx.url(&u)));
                     }
                     "attr" => {
-                        let a = args.first()?.first()?;
-                        let n = match a {
-                            [Token::Ident(n)] | [Token::String(n)] => n.to_ascii_lowercase(),
-                            _ => return None,
-                        };
-                        items.push(ContentItem::Attr(n));
+                        let [a] = args.as_slice() else { return None };
+                        let [[Token::Ident(n)]] = a.as_slice() else { return None };
+                        items.push(ContentItem::Attr(n.to_ascii_lowercase()));
                     }
                     "counter" => {
                         if args.is_empty() || args.len() > 2 {
@@ -89,19 +167,18 @@ fn parse_content(comps: &[&[Token]], ctx: &ApplyCtx) -> Option<Content> {
                         let style = counter_style_arg(args.get(2))?;
                         items.push(ContentItem::Counters(n, sep, style));
                     }
-                    "image-set" | "-webkit-image-set" => match super::background::parse_image(c, rabbithole_gfx::Color::BLACK, ctx) {
-                        Some(BackgroundImage::Url(u)) => items.push(ContentItem::Url(u)),
-                        Some(BackgroundImage::ScaledUrl(u, r)) => items.push(ContentItem::ScaledUrl(u, r)),
-                        Some(_) => {}
-                        None => return None,
+                    _ if !alt => match super::background::parse_image(c, current, ctx)? {
+                        BackgroundImage::Url(u) => items.push(ContentItem::Url(u)),
+                        BackgroundImage::ScaledUrl(u, r) => items.push(ContentItem::ScaledUrl(u, r)),
+                        BackgroundImage::None => return None,
+                        image => items.push(ContentItem::Image(Box::new(image))),
                     },
-                    "linear-gradient" | "radial-gradient" | "var" => {}
                     _ => return None,
                 }
             }
         }
     }
-    Some(Content::Items(items))
+    Some(items)
 }
 
 /// Is the content list one image?
@@ -180,13 +257,8 @@ pub(crate) fn parse_counters(comps: &[&[Token]], default: i32) -> Option<Vec<(St
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     match name {
         "content" => {
-            match parse_content(comps, ctx) {
-                Some(c) if ctx.pseudo => style.content = c,
-                // On an element, a single image replaces its contents
-                // (CSS Content 3 §2); `normal` / `none` keep them.
-                Some(c @ Content::Items(_)) if is_single_image(&c) => style.content = c,
-                Some(Content::Normal | Content::None) => style.content = Content::Normal,
-                _ => {}
+            if let Some(value) = parse_content(comps, style.color, ctx) {
+                style.set_content(value, ctx.pseudo);
             }
         }
         "counter-reset" => {
