@@ -838,7 +838,12 @@ impl LayoutBox {
     /// reversed flex and right-to-left flow.
     pub fn scroll_end(&self, size: (f32, f32)) -> (f32, f32) {
         let p = self.padding_rect();
-        let (x, y) = ((size.0 - p.w).max(0.0), (size.1 - p.h).max(0.0));
+        // CSS Overflow §3: clip keeps the content extent, but has no
+        // scroll range even when the other axis scrolls. Hidden still
+        // permits script scrolling, unlike wheel or keyboard input.
+        use rabbithole_style::Overflow::Clip;
+        let x = if self.style.overflow_x == Clip { 0.0 } else { (size.0 - p.w).max(0.0) };
+        let y = if self.style.overflow_y == Clip { 0.0 } else { (size.1 - p.h).max(0.0) };
         let (right, bottom) = crate::block::scroll_origin_far_sides(&self.style);
         (if right { -x } else { x }, if bottom { -y } else { y })
     }
