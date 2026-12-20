@@ -1344,8 +1344,10 @@ fn matte_cost_with_and_without_an_overlay() {
 fn matte_cost_on_the_dimmed_several_page() {
     use std::time::Instant;
     let frames: String = (0..6).map(|i| format!(r#"<iframe style="position:absolute;left:{}px;top:{}px;width:300px;height:200px" src="https://child.test/{i}"></iframe>"#, 10 + (i % 3) * 310, 10 + (i / 3) * 210)).collect();
-    let body = format!(r#"{frames}<div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div><main style="height:1600px"></main>"#);
-    for scale in [1.0f32, 2.0, 2.625] {
+    // `heavy` adds 1500 paragraphs of text under the frames: a display list of thousands of items.
+    let text: String = (0..1500).map(|i| format!("<p style=\"position:absolute;left:5px;top:{}px;margin:0\">line {i} of an ordinary page with some words in it</p>", 450 + i * 14)).collect();
+    for (heavy, scale) in [(false, 1.0f32), (false, 2.0), (false, 2.625), (true, 2.625)] {
+        let body = format!(r#"{frames}<div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div><main style="height:1600px"></main>{}"#, if heavy { text.as_str() } else { "" });
         let (dw, dh) = (1080u32, 1800u32);
         let view = Viewport { width: dw as f32 / scale, height: dh as f32 / scale };
         let (mut owner, _) = isolated(OWNER);
@@ -1364,7 +1366,7 @@ fn matte_cost_on_the_dimmed_several_page() {
             let t = Instant::now();
             for _ in 0..n { page.remote_frame_mattes(scale, (0., step * n as f32), (dw, dh)); }
             let cached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-            println!("matte cost scale {scale} {what}: uncached {uncached:.3} ms, cached {cached:.3} ms, {count} mattes, {bytes} bytes of matte runs per frame");
+            println!("matte cost{} scale {scale} {what}: uncached {uncached:.3} ms, cached {cached:.3} ms, {count} mattes, {bytes} bytes of matte runs per frame", if heavy { " (heavy page)" } else { "" });
         }
     }
 }
