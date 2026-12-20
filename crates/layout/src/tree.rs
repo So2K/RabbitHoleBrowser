@@ -209,7 +209,24 @@ pub struct Fragment {
 pub struct LineBox {
     pub rect: Rect,
     pub baseline: f32,
+    /// Trailing advance excluded from line alignment and
+    /// scrollable overflow (CSS Text 3 §8.2).
+    pub hanging: f32,
     pub fragments: Vec<Fragment>,
+}
+
+impl LineBox {
+    /// Preserve the original fragments and advances for painting,
+    /// selection and hit testing.
+    pub(crate) fn overflow_rects(&self) -> impl Iterator<Item = Rect> + '_ {
+        self.fragments.iter().enumerate().map(move |(i, f)| {
+            let mut r = f.rect;
+            if self.hanging > 0. && i + 1 == self.fragments.len() && matches!(f.kind, FragmentKind::Text { .. }) {
+                r.w = (r.w - self.hanging).max(0.);
+            }
+            r
+        })
+    }
 }
 
 /// A list-item marker.

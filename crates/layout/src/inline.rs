@@ -3572,6 +3572,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.lines.push(LineBox {
             rect: Rect::new(self.cur.left, y, (self.cur.align_right - self.cur.left).max(0.0), h),
             baseline,
+            hanging: hang,
             fragments,
         });
         self.first_line = false;
