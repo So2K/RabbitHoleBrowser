@@ -373,7 +373,7 @@ mod tests {
         for i in 0..12 {
             v.push(DisplayItem::Text {
                 x: 10.0 + 40.0 * i as f32, y: 30.0 + 20.0 * i as f32, font: FontId(0), size: 16.0, color: Color::BLACK, text: format!("Tile text {i}"),
-                letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false,
+                letter_spacing: 0.0, word_spacing: 0.0, shadows: Box::default(), stroke: None, small_caps: false, oblique: false,
             });
         }
         v
@@ -387,6 +387,35 @@ mod tests {
             }
         }
         j
+    }
+
+    #[test]
+    fn raster_workers_share_outlines_for_stroked_and_justified_glyphs() {
+        let _serial = serial();
+        let fonts = FontContext::new();
+        let mut items = items();
+        for (i, item) in items.iter_mut().enumerate() {
+            if let DisplayItem::Text { stroke, color, small_caps, oblique, letter_spacing, word_spacing, .. } = item {
+                *stroke = Some(crate::tree::GlyphStroke { width: 1.5, color: Color::BLACK, first: i % 2 == 0 });
+                *color = Color::TRANSPARENT;
+                *small_caps = i % 2 == 1;
+                *oblique = i % 3 == 0;
+                *letter_spacing = 0.5;
+                *word_spacing = 2.0;
+            }
+        }
+        let index = ItemIndex::build_items(&items, &[]);
+        let src = TileSource { items: &items, index: Some(&index), view: TileView::new(1.5), fast: None };
+        let pool = RasterPool::new(2);
+        let (done, report) = raster_tiles(&pool, &src, &fonts, &jobs());
+        assert_eq!((report.misses, report.retried, report.failed, report.redone_with_context), (0, 0, 0, false));
+        let mut ink = false;
+        for tile in done {
+            let reference = raster_tile_indexed(&items, &index, tile.rect, &src.view, &fonts);
+            ink |= reference.data.iter().any(|pixel| *pixel & 0x00ff_ffff == 0);
+            assert_eq!(**tile.pixels.as_ref().unwrap(), reference.data);
+        }
+        assert!(ink);
     }
 
     #[test]

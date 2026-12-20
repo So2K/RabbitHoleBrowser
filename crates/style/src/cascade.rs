@@ -5528,6 +5528,21 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         if svg_paint_for_color(name).is_some() && wide_keyword(value).is_none() && !svg_valid_color(value) {
             return;
         }
+        if name == "paint-order" {
+            // SVG walks the ancestor chain at paint time. HTML text needs
+            // the relative order in the computed style of the run itself.
+            let first = match wide_keyword(value) {
+                Some(Wide::Initial) => false,
+                Some(_) => parent.stroke_first(),
+                None => match svg_paint_order(value) {
+                    Some((_, first)) => first,
+                    None => return,
+                },
+            };
+            if first != style.stroke_first() {
+                style.rare_mut().set_more(|m| m.stroke_first = first);
+            }
+        }
         // A later shorthand also resets the color component.
         if let Some(color) = svg_color_for_paint(name) {
             style.svg_props.retain(|(n, _)| n != color);
@@ -5552,9 +5567,6 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         if name == "d" && wide_keyword(value).is_none() && svg_path_data(value).is_none() {
-            return;
-        }
-        if name == "paint-order" && wide_keyword(value).is_none() && svg_paint_order(value).is_none() {
             return;
         }
         let v = if matches!(name, "path-length" | "d") && values::is_ident(value, "inherit") {

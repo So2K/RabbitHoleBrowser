@@ -18,7 +18,6 @@ pub struct HighlightStyle {
     pub background: Option<Color>,
     /// `background-color: currentcolor`: the highlight's text color.
     pub background_is_currentcolor: bool,
-    pub text_fill: Option<Color>,
     pub shadows: Option<Vec<Shadow>>,
     /// `text-decoration` of the highlight: lines, color, style.
     pub decoration: Option<(TextDecoration, Option<Color>, TextDecorationStyle)>,
@@ -27,7 +26,7 @@ pub struct HighlightStyle {
 impl HighlightStyle {
     /// No `::selection` rule applies: the UA default colors are used.
     pub fn is_unstyled(&self) -> bool {
-        self.color.is_none() && self.background.is_none() && !self.background_is_currentcolor && self.text_fill.is_none() && self.shadows.is_none() && self.decoration.is_none()
+        self.color.is_none() && self.background.is_none() && !self.background_is_currentcolor && self.shadows.is_none() && self.decoration.is_none()
     }
 }
 
@@ -79,7 +78,6 @@ pub(crate) fn resolve(own: Option<&(ComputedStyle, Vec<String>)>, parent: Option
         color: if has(&|n| n == "color") { Some(style.color) } else { inherited.color },
         background: if has(&|n| n == "background" || n == "background-color") { Some(style.background_color) } else if has(&|n| n == "background-color:currentcolor") { None } else { inherited.background },
         background_is_currentcolor: if has(&|n| n == "background" || n == "background-color") { false } else { has(&|n| n == "background-color:currentcolor") || inherited.background_is_currentcolor },
-        text_fill: if has(&|n| n == "-webkit-text-fill-color") { style.text_fill_color.or(Some(style.color)) } else { inherited.text_fill },
         shadows: if has(&|n| n == "text-shadow") { Some(style.text_shadow.clone()) } else { inherited.shadows },
         decoration: if has(&|n| n.starts_with("text-decoration")) { Some((style.text_decoration, style.text_decoration_color, style.text_decoration_style)) } else { inherited.decoration },
     }

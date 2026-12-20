@@ -3567,7 +3567,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                                 skip_ink: style.text_decoration_skip_ink,
                                 skip_spaces: skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0)),
                             })),
-                            shadows: style.text_shadow.clone(),
+                            shadows: style.text_shadow.as_slice().into(),
+                            stroke: crate::tree::GlyphStroke::for_style(&style).map(Box::new),
                             // Real small capitals when the face has them (the
                             // smcp feature); otherwise synthesized, unless
                             // font-synthesis-small-caps forbids it.

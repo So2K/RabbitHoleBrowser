@@ -992,7 +992,6 @@ impl<'a> Painter<'a> {
     /// Only stroked text needs outlines. Batch whole glyphs so the
     /// temporary path and its expanded stroke stay bounded on long runs.
     fn stroke_text(&mut self, run: &TextRun, text: &str, stroke: &Paint, transform: &rabbithole_gfx::Matrix) {
-        const MAX_SEGMENTS: usize = 8192;
         let size = run.props.font_size;
         let origin = Point::new(run.x, run.y);
         // A complete glyph outline outside an expanded clip need never
@@ -1006,22 +1005,10 @@ impl<'a> Painter<'a> {
                 r.inset(-pad, -pad, -pad, -pad)
             })
         };
-        let mut path = Vec::new();
-        for glyph in self.fonts.shape(run.font, size, text, 0.0) {
-            let mut start = path.len();
-            if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, MAX_SEGMENTS) {
-                if start == 0 { continue; }
-                self.paint_stroke(&path, &run.props, stroke, transform);
-                path.clear();
-                start = 0;
-                // A glyph larger than the entire budget omits its stroke.
-                self.fonts.append_glyph_path(&mut path, &glyph, size, origin, MAX_SEGMENTS);
-            }
-            if clip.is_some_and(|r| outside_clip(&path[start..], r)) {
-                path.truncate(start);
-            }
-        }
-        if !path.is_empty() { self.paint_stroke(&path, &run.props, stroke, transform); }
+        let glyphs = self.fonts.shape(run.font, size, text, 0.0);
+        rabbithole_gfx::raster_fonts::glyph_paths(self.fonts, &glyphs, size, origin, clip, |path| {
+            self.paint_stroke(path, &run.props, stroke, transform);
+        });
     }
 
     fn text_color(&self, p: &Props) -> Option<Color> {
@@ -1040,27 +1027,6 @@ impl<'a> Painter<'a> {
             _ => spec.resolve_color(space.color).map(|c| c.scale_alpha(p.fill_opacity)),
         }
     }
-}
-
-/// Bézier segments stay within the convex hull of their control points.
-/// Reject only when every point is outside the same side of the clip.
-fn outside_clip(path: &[PathSeg], r: Rect) -> bool {
-    let sides = |p: Point| {
-        (p.x < r.x) as u8 | ((p.x > r.right()) as u8) << 1 |
-            ((p.y < r.y) as u8) << 2 | ((p.y > r.bottom()) as u8) << 3
-    };
-    let mut common = 15;
-    for segment in path {
-        common &= match *segment {
-            PathSeg::MoveTo(p) | PathSeg::LineTo(p) => sides(p),
-            PathSeg::QuadTo(a, b) => sides(a) & sides(b),
-            PathSeg::CubicTo(a, b, c) => sides(a) & sides(b) & sides(c),
-            PathSeg::Close => continue,
-            PathSeg::ArcTo { .. } => return false,
-        };
-        if common == 0 { return false; }
-    }
-    true
 }
 
 fn reflect_stops(stops: &[ColorStop]) -> Vec<ColorStop> {

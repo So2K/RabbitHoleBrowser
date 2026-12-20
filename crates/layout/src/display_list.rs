@@ -54,7 +54,8 @@ pub enum DisplayItem {
         letter_spacing: f32,
         /// Extra space after each word separator (justification).
         word_spacing: f32,
-        shadows: Vec<Shadow>,
+        shadows: Box<[Shadow]>,
+        stroke: Option<crate::tree::GlyphStroke>,
         small_caps: bool,
         oblique: bool,
     },
@@ -791,7 +792,7 @@ impl HitList {
 fn mask_glyphs(it: DisplayItem, out: &mut Vec<DisplayItem>) {
     match it {
         DisplayItem::Text { x, y, font, size, text, letter_spacing, word_spacing, small_caps, oblique, .. } => {
-            out.push(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Vec::new(), small_caps, oblique });
+            out.push(DisplayItem::Text { x, y, font, size, color: Color::BLACK, text, letter_spacing, word_spacing, shadows: Box::default(), stroke: None, small_caps, oblique });
         }
         it @ (DisplayItem::PushClip(_) | DisplayItem::PushClipRounded(..) | DisplayItem::PushClipPath { .. } | DisplayItem::PopClip | DisplayItem::PushTransform(_) | DisplayItem::PopTransform) => out.push(it),
         DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => {
@@ -2267,7 +2268,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         text: m.text.to_string(),
                         letter_spacing: 0.0,
                         word_spacing: 0.0,
-                        shadows: Vec::new(),
+                        shadows: Box::default(),
+                        stroke: None,
                         small_caps: false,
                         oblique: false,
                     });
@@ -2430,7 +2432,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         text: text.to_string(),
                         letter_spacing: *letter_spacing,
                         word_spacing: *word_spacing,
-                        shadows: Vec::new(),
+                        shadows: Box::default(),
+                        stroke: None,
                         small_caps: *small_caps,
                         oblique: *oblique,
                     })
@@ -3035,7 +3038,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             text: text.to_string(),
             letter_spacing: st.letter_spacing,
             word_spacing: 0.0,
-            shadows: Vec::new(),
+            shadows: Box::default(),
+            stroke: None,
             small_caps: false,
             oblique: false,
         });
@@ -3076,7 +3080,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 text: alt,
                 letter_spacing: 0.0,
                         word_spacing: 0.0,
-                shadows: Vec::new(),
+                shadows: Box::default(),
+                stroke: None,
                 small_caps: false,
                 oblique: false,
             });
@@ -3154,7 +3159,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             text: label,
             letter_spacing: 0.0,
                         word_spacing: 0.0,
-            shadows: Vec::new(),
+            shadows: Box::default(),
+            stroke: None,
             small_caps: false,
             oblique: false,
         });
@@ -3577,6 +3583,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         hidden,
                         decoration_info,
                         shadows,
+                        stroke,
                         small_caps,
                         oblique,
                         emphasis,
@@ -3642,7 +3649,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                     text: text.to_string(),
                                     letter_spacing: *letter_spacing,
                                     word_spacing: *word_spacing,
-                                    shadows: vec![sh.clone()],
+                                    shadows: Box::new([sh.clone()]),
+                                    stroke: None,
                                     small_caps: *small_caps,
                                     oblique: *oblique,
                                 });
@@ -3659,7 +3667,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             text: text.to_string(),
                             letter_spacing: *letter_spacing,
                             word_spacing: *word_spacing,
-                            shadows: if decoration_info.is_some() { Vec::new() } else { shadows.clone() },
+                            shadows: if decoration_info.is_some() { Box::default() } else { shadows.clone() },
+                            stroke: stroke.as_deref().copied(),
                             small_caps: *small_caps,
                             oblique: *oblique,
                         };
@@ -3695,7 +3704,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// them (CSS Pseudo-Elements 4 §3.6, CSS Custom Highlight API §5).
     fn paint_highlighted_text(&mut self, f: &Fragment, item: DisplayItem, ranges: &[(usize, usize, usize)], src: Option<NodeId>, decorations: Option<&DecorationInfo>) {
         use rabbithole_style::highlight::HighlightStyle;
-        let DisplayItem::Text { font, size, ref text, letter_spacing, word_spacing, .. } = item else {
+        let DisplayItem::Text { font, size, ref text, letter_spacing, word_spacing, stroke, .. } = item else {
             self.list.push(item);
             return;
         };
@@ -3775,33 +3784,72 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if a >= b {
                 continue;
             }
-            let top_style = ranges.iter().enumerate().rev().find(|(i, r)| r.0 <= a && b <= r.1 && styles[*i].as_ref().is_some_and(|s| s.color.is_some() || s.text_fill.is_some() || s.shadows.is_some())).map(|(i, _)| i);
+            let mut active = ranges.iter().enumerate().rev()
+                .filter(|(i, r)| r.0 <= a && b <= r.1 && styles[*i].is_some())
+                .map(|(i, _)| i);
+            // Compatibility fill/stroke properties do not apply to a
+            // highlight. Even an overlay with only a background drops the
+            // originating outline, without hiding a lower highlight color.
+            let outlined = stroke.and_then(|_| active.clone().next());
+            let top_style = active.find(|&i| styles[i].as_ref().is_some_and(|s| s.color.is_some() || s.shadows.is_some())).or(outlined);
             match parts.last_mut() {
                 Some(last) if last.1 == a && last.2.map(|i| &styles[i]) == top_style.map(|i| &styles[i]) => last.1 = b,
                 _ => parts.push((a, b, top_style)),
             }
         }
+        // A stroke belongs to the whole glyph, even when it extends into
+        // an adjacent highlight. Paint independent pieces without a clip
+        // only if shaping them separately gives the very same glyphs at
+        // the same positions. Joined scripts, ligatures split by the
+        // boundary and reordered text keep the full-run clip below.
+        let shaped = match &item {
+            DisplayItem::Text { stroke: Some(_), small_caps: false, shadows, .. }
+                if parts.len() > 1 && shadows.is_empty() && word_spacing == 0.0 =>
+            {
+                Some(fonts.shape(font, size, text, letter_spacing))
+                    .filter(|run| run.is_sorted_by_key(|g| g.byte_index))
+            }
+            _ => None,
+        };
         for &(a, b, st) in &parts {
             let whole = a == 0 && b >= text.len();
-            let piece = match st.and_then(|i| styles[i].as_ref()) {
+            let mut piece = match st.and_then(|i| styles[i].as_ref()) {
                 None => item.clone(),
                 Some(h) => match &item {
-                    DisplayItem::Text { x, y, font, size, color, text, letter_spacing, word_spacing, shadows, small_caps, oblique } => DisplayItem::Text {
+                    DisplayItem::Text { x, y, font, size, color, text, letter_spacing, word_spacing, shadows, small_caps, oblique, .. } => DisplayItem::Text {
                         x: *x,
                         y: *y,
                         font: *font,
                         size: *size,
-                        color: h.text_fill.or(h.color).unwrap_or(*color),
+                        color: h.color.unwrap_or(*color),
                         text: text.clone(),
                         letter_spacing: *letter_spacing,
                         word_spacing: *word_spacing,
-                        shadows: h.shadows.clone().unwrap_or_else(|| shadows.clone()),
+                        shadows: h.shadows.as_deref().map_or_else(|| shadows.clone(), Box::from),
+                        stroke: None,
                         small_caps: *small_caps,
                         oblique: *oblique,
                     },
                     other => other.clone(),
                 },
             };
+            if let (Some(run), DisplayItem::Text { x, text, .. }) = (&shaped, &mut piece) {
+                let glyphs = &run[run.partition_point(|g| g.byte_index < a)..run.partition_point(|g| g.byte_index < b)];
+                if let (Some(first), Some(sub)) = (glyphs.first(), text.get(a..b)) {
+                    let mut isolated = fonts.shape(font, size, sub, letter_spacing);
+                    for g in &mut isolated {
+                        g.byte_index += a;
+                        g.x += first.x;
+                    }
+                    if isolated == glyphs {
+                        *x += first.x;
+                        text.truncate(b);
+                        text.drain(..a);
+                        self.list.push(piece);
+                        continue;
+                    }
+                }
+            }
             if whole {
                 self.list.push(piece);
             } else {
@@ -3872,7 +3920,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 text: e.mark.to_string(),
                 letter_spacing: 0.0,
                         word_spacing: 0.0,
-                shadows: Vec::new(),
+                shadows: Box::default(),
+                stroke: None,
                 small_caps: false,
                 oblique: false,
             });

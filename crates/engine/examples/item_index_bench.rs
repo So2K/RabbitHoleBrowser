@@ -30,7 +30,7 @@ fn synthetic(n: usize, fonts: &FontContext) -> Vec<D> {
         v.push(D::Rect { rect: Rect::new(8.0, y, 395.0, h), color: Color::rgb(250, 250, 250), radius: 6.0 });
         v.push(D::PushClip(Rect::new(8.0, y, 395.0, h)));
         for l in 0..5 {
-            v.push(D::Text { x: 16.0, y: y + 24.0 * (l + 1) as f32, font, size: 16.0, color: Color::rgb(20, 20, 20), text: format!("Line {l} of paragraph {k}: the quick brown fox jumps over the lazy dog"), letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false });
+            v.push(D::Text { x: 16.0, y: y + 24.0 * (l + 1) as f32, font, size: 16.0, color: Color::rgb(20, 20, 20), text: format!("Line {l} of paragraph {k}: the quick brown fox jumps over the lazy dog"), letter_spacing: 0.0, word_spacing: 0.0, shadows: Box::default(), stroke: None, small_caps: false, oblique: false });
         }
         v.push(D::PopClip);
         if k % 4 == 0 {

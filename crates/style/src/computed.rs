@@ -1604,8 +1604,11 @@ pub struct TextStroke {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// Relative fill/stroke order inherited by HTML text runs.
+    pub stroke_first: bool,
     /// `-webkit-text-stroke`.
-    pub text_stroke: TextStroke,
+    pub text_stroke_width: f32,
+    pub text_stroke_color: Option<Color>,
     /// `list-style-type`: the counter style name or the marker string when
     /// the type is `Named` / `Str`.
     pub list_style_name: Option<std::rc::Rc<str>>,
@@ -1631,7 +1634,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { text_stroke: TextStroke::default(), list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
+        RareMore { stroke_first: false, text_stroke_width: 0.0, text_stroke_color: None, list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1826,13 +1829,21 @@ impl RareProps {
 }
 
 impl ComputedStyle {
+    pub fn stroke_first(&self) -> bool {
+        self.rare.as_ref().and_then(|r| r.more.as_ref()).is_some_and(|m| m.stroke_first)
+    }
+
     pub fn text_stroke(&self) -> TextStroke {
-        self.rare.as_ref().and_then(|r| r.more.as_ref()).map_or(TextStroke::default(), |m| m.text_stroke)
+        let Some(m) = self.rare.as_ref().and_then(|r| r.more.as_ref()) else { return TextStroke::default() };
+        TextStroke { width: m.text_stroke_width, color: m.text_stroke_color }
     }
 
     pub fn set_text_stroke(&mut self, stroke: TextStroke) {
         if stroke != self.text_stroke() {
-            self.rare_mut().set_more(|m| m.text_stroke = stroke);
+            self.rare_mut().set_more(|m| {
+                m.text_stroke_width = stroke.width;
+                m.text_stroke_color = stroke.color;
+            });
         }
     }
 

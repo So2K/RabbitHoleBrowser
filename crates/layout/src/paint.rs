@@ -2647,11 +2647,12 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             letter_spacing,
             word_spacing,
             shadows,
+            stroke,
             small_caps,
             oblique,
         } => {
             let (px, py) = (x + dx, y + dy);
-            if !text_in_view(px, py, *size, shadows, view) {
+            if !text_in_view(px, py, *size, shadows, *stroke, view) {
                 return;
             }
             if *word_spacing != 0.0 {
@@ -2670,6 +2671,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                         letter_spacing: *letter_spacing,
                         word_spacing: 0.0,
                         shadows: shadows.clone(),
+                        stroke: *stroke,
                         small_caps: *small_caps,
                         oblique: *oblique,
                     };
@@ -2686,6 +2688,10 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                     draw_text_basic(canvas, fonts, *font, *size, text, px + sh.x, py + sh.y, sh.color, *letter_spacing);
                 }
             }
+            let outline = |canvas: &mut Canvas, s: crate::tree::GlyphStroke| {
+                canvas.stroke_text_ext(fonts, *font, *size, text, px, py, s.color, s.width, *letter_spacing, *small_caps, *oblique);
+            };
+            if let Some(s) = stroke.filter(|s| s.first) { outline(canvas, s); }
             if color.a == 0 {
                 // Invisible glyphs (only their shadows show).
             } else if st.ext && (*small_caps || *oblique || letter_spacing.abs() >= 0.01) {
@@ -2693,6 +2699,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             } else {
                 draw_text_basic(canvas, fonts, *font, *size, text, px, py, *color, *letter_spacing);
             }
+            if let Some(s) = stroke.filter(|s| !s.first) { outline(canvas, s); }
         }
         DisplayItem::Image { rect, src, image, opacity, zoom, pixelated } => {
             let placed = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas, st.ext) } else { None };
@@ -2827,12 +2834,12 @@ pub(crate) fn word_pieces(text: &str) -> Vec<(usize, usize, usize)> {
 /// Whether a text run with its baseline origin at (`px`, `py`), or one of its
 /// shadows (offset and blurred), can reach `view`. The run's own extent is
 /// bounded vertically and on the right (nothing is culled on the left).
-fn text_in_view(px: f32, py: f32, size: f32, shadows: &[Shadow], view: Rect) -> bool {
+fn text_in_view(px: f32, py: f32, size: f32, shadows: &[Shadow], stroke: Option<crate::tree::GlyphStroke>, view: Rect) -> bool {
     let reaches = |ox: f32, oy: f32, pad: f32| {
         let (x, y) = (px + ox, py + oy);
         !(y + size + pad < view.y - 2.0 || y - size * 1.5 - pad > view.bottom() + 2.0 || x - pad > view.right())
     };
-    reaches(0.0, 0.0, 0.0) || shadows.iter().any(|s| reaches(s.x, s.y, s.blur.abs() * 3.0 + 2.0))
+    reaches(0.0, 0.0, stroke.map_or(0.0, |s| s.outset())) || shadows.iter().any(|s| reaches(s.x, s.y, s.blur.abs() * 3.0 + 2.0))
 }
 
 fn draw_text_basic(canvas: &mut Canvas, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str, px: f32, py: f32, color: Color, letter_spacing: f32) {
@@ -3065,7 +3072,7 @@ mod video_plane_tests {
         list.items.push(DisplayItem::Rect { rect: Rect::new(6.0, 21.0, 38.0, 19.0), color: Color::rgba(10, 40, 90, 148), radius: 2.0 });
         list.items.push(DisplayItem::Text {
             x: 7.0, y: 34.0, font: FontId(0), size: 12.0, color: Color::WHITE, text: "Play".into(),
-            letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false,
+            letter_spacing: 0.0, word_spacing: 0.0, shadows: Box::default(), stroke: None, small_caps: false, oblique: false,
         });
         list.items.push(DisplayItem::PopLayer(0.8));
         // An affine transform on a control uses the normal foreground painter.

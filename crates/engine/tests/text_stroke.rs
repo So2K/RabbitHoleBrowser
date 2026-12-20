@@ -62,3 +62,56 @@ fn stroke_lengths_compute_on_the_parent_but_currentcolor_resolves_on_the_child()
     assert_eq!(eval(&mut e, &mut p, "t.style.setProperty(k,'unset');css()"), "6px rgb(255, 0, 0)");
     assert_eq!(eval(&mut e, &mut p, "t.style.setProperty(k,'inherit');css()"), "6px rgb(255, 0, 0)");
 }
+
+#[test]
+fn text_stroke_follows_the_glyph_outlines_and_the_inherited_paint_order() {
+    let pixels = |order: &str, fill: &str| {
+        let (e, p) = page(&format!("div{{color:red;-webkit-text-fill-color:{fill};-webkit-text-stroke:4px lime;paint-order:{order}}}"));
+        let image = e.snapshot(&p);
+        let mut counts = [0; 2];
+        for rgb in image.rgba.chunks_exact(4) {
+            if rgb[0] > 200 && rgb[1] < 50 && rgb[2] < 50 { counts[0] += 1; }
+            if rgb[1] > 200 && rgb[0] < 50 && rgb[2] < 50 { counts[1] += 1; }
+        }
+        counts
+    };
+    let normal = pixels("normal", "red");
+    let behind = pixels("stroke fill", "red");
+    let hollow = pixels("fill", "transparent");
+    assert!(normal[1] > 100 && behind[1] > 100 && hollow[1] > 100, "{normal:?} {behind:?} {hollow:?}");
+    assert!(behind[0] > normal[0] && behind[1] < normal[1]);
+    assert_eq!(hollow[0], 0);
+    assert_eq!(hollow[1], normal[1]);
+}
+
+#[test]
+fn highlight_paint_ignores_prefixed_strokes_and_fill_colors() {
+    let (mut e, mut p) = page("span{color:red;-webkit-text-stroke:3px lime}
+        ::highlight(mark){background-color:blue}
+        span::selection{color:red;background:blue;-webkit-text-fill-color:lime;-webkit-text-stroke:4px lime}");
+    let green = |e: &Engine, p: &Page| e.snapshot(p).rgba.chunks_exact(4).filter(|px| px[1] > 220 && px[0] < 30).count();
+    let before = green(&e, &p);
+    assert!(before > 100);
+    eval(&mut e, &mut p, "var t=document.getElementById('t').firstChild,r=new Range();
+        r.setStart(t,0);r.setEnd(t,2);CSS.highlights.set('mark',new Highlight(r))");
+    assert_eq!(green(&e, &p), 0);
+    eval(&mut e, &mut p, "CSS.highlights.clear()");
+    assert_eq!(green(&e, &p), before);
+    eval(&mut e, &mut p, "getSelection().addRange(r)");
+    assert_eq!(green(&e, &p), 0);
+}
+
+#[test]
+fn highlight_between_words_preserves_the_neighbors_overhanging_outlines() {
+    let (mut e, mut p) = page("span{-webkit-text-stroke:9px lime;color:red}
+        span span{-webkit-text-stroke-width:0;background:blue}
+        ::highlight(mark){background:blue}");
+    eval(&mut e, &mut p, "var t=document.getElementById('t');t.textContent='W M W';
+        var r=new Range();r.setStart(t.firstChild,1);r.setEnd(t.firstChild,4);
+        CSS.highlights.set('mark',new Highlight(r))");
+    let marked = e.snapshot(&p);
+    eval(&mut e, &mut p, "CSS.highlights.clear();t.innerHTML='W<span> M </span>W'");
+    let separate = e.snapshot(&p);
+    let diff = marked.rgba.chunks_exact(4).zip(separate.rgba.chunks_exact(4)).filter(|(a,b)| a != b).count();
+    assert_eq!(diff, 0);
+}

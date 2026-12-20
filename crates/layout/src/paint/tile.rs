@@ -377,7 +377,7 @@ mod tests {
     fn text(x: f32, y: f32, shadows: Vec<Shadow>) -> DisplayItem {
         DisplayItem::Text {
             x, y, font: FontId(0), size: 16.0, color: Color::BLACK, text: "Shadow".into(), letter_spacing: 0.0, word_spacing: 0.0,
-            shadows, small_caps: false, oblique: false,
+            shadows: shadows.into_boxed_slice(), stroke: None, small_caps: false, oblique: false,
         }
     }
 
@@ -404,6 +404,23 @@ mod tests {
             assert!(inked(&whole) > 0, "{name}: the shadow shows in the whole paint");
             let tile = raster_tile(&items, TileRect::new(0, 0, 64, 64), &view, &fonts);
             assert_eq!(compare(&whole, &tile), PixelDiff::default(), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_outlines_cross_tile_edges_even_when_the_fill_is_outside() {
+        let fonts = FontContext::new();
+        let mut item = text(37.25, 29.5, vec![]);
+        let DisplayItem::Text { stroke, color, .. } = &mut item else { unreachable!() };
+        *color = Color::TRANSPARENT;
+        *stroke = Some(crate::tree::GlyphStroke { width: 16.0, color: Color::BLACK, first: false });
+        let items = [item];
+        for scale in [1.0, 1.5, 2.625] {
+            let view = TileView::new(scale);
+            let whole = raster_whole(&items, 240, 150, &view, &fonts);
+            let tiled = raster_grid(&items, 240, 150, 32, &view, &fonts);
+            assert!(inked(&whole) > 0);
+            assert_eq!(compare(&whole, &tiled), PixelDiff::default(), "scale {scale}");
         }
     }
 
