@@ -564,7 +564,11 @@ fn ua_form_controls_and_placeholder() {
     assert_eq!(ta.resize, Resize::Both);
     assert!(matches!(ta.width, Length::Px(w) if w > 100.0), "{:?}", ta.width);
     let sized = doc.element_by_id("s").unwrap();
-    assert!(matches!(t.get(sized).unwrap().width, Length::Px(w) if w > 60.0 && w < 80.0));
+    // The intrinsic character count is resolved in layout against the
+    // selected font. It must not synthesize a computed CSS width.
+    assert_eq!(t.get(sized).unwrap().width, Length::Auto);
+    let (doc, t) = styled("<input size=10 style='width:51px'>", "");
+    assert_eq!(style_of(&doc, &t, "input").width, Length::Px(51.0));
 }
 
 #[test]

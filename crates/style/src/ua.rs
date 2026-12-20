@@ -108,8 +108,10 @@ input, select, button, textarea {
 }
 input, select, textarea { white-space: nowrap; overflow: hidden; }
 html|input:not([type=range i], [type=checkbox i], [type=radio i]) { overflow: clip; }
-input { border: 1px solid #767676; padding: 2px 3px; background-color: Field; width: 11em; cursor: text; }
-input[type=search i] { box-sizing: border-box; width: calc(11em + 8px); }
+input { border: 1px solid #767676; padding: 2px 3px; background-color: Field; cursor: text; }
+input[type=search i] { box-sizing: border-box; }
+input[type=date i], input[type=week i], input[type=time i], input[type=month i],
+input[type=datetime-local i], input[type=number i] { inline-size: 11em; }
 input[type=hidden i] { display: none; }
 input[type=checkbox i], input[type=radio i] {
   box-sizing: border-box; width: 13px; height: 13px; padding: 0; border: none;

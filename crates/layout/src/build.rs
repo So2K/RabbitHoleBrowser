@@ -878,7 +878,7 @@ impl<'a> Builder<'a> {
             let text_like = tag != "input" || matches!(input_type(doc, node).as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number");
             if text_like {
                 // The box sizes to its text: the width and height the UA
-                // sheet (or `size`/`cols`/`rows`) gave are dropped.
+                // sheet (or `cols`/`rows`) gave are dropped.
                 let mut s = (**style).clone();
                 if tag == "select" || s.ua_default_size & 5 != 0 {
                     s.width = rabbithole_style::Length::Auto;
@@ -1144,9 +1144,56 @@ impl<'a> Builder<'a> {
         t
     }
 
+    // HTML §15.5.6. A text entry with an auto inline size takes its
+    // intrinsic width from the primary font even when the value is empty.
+    fn size_text_entry(&self, node: NodeId, style: &ComputedStyle) {
+        use rabbithole_style::{BoxSizing, Length};
+        let vertical = style.writing_mode.is_vertical();
+        let (inline_size, start, end) = if vertical {
+            (style.height, style.inset.top, style.inset.bottom)
+        } else {
+            (style.width, style.inset.left, style.inset.right)
+        };
+        if !inline_size.is_auto() {
+            return;
+        }
+        // Auto-sized, absolutely positioned controls stretch between
+        // opposing insets. Keep auto for the positioned layout algorithm.
+        if matches!(style.position, Position::Absolute | Position::Fixed)
+            && !start.is_auto() && !end.is_auto()
+            && matches!(style.justify_self, rabbithole_style::ItemAlign::Auto | rabbithole_style::ItemAlign::Normal | rabbithole_style::ItemAlign::Stretch)
+        {
+            return;
+        }
+        let columns = self.doc().attr(node, "size").and_then(|s| {
+            let s = s.trim_start_matches([' ', '\t', '\r', '\n', '\x0c']);
+            let s = s.strip_prefix('+').unwrap_or(s);
+            let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+            s[..digits].parse::<u32>().ok().filter(|&n| n > 0)
+        }).unwrap_or(20);
+        let fonts = self.ctx.fonts;
+        let font = fonts.select_family_stretch(&style.font_family_list, style.font_family, style.font_weight, style.is_italic(), style.font_stretch_percent());
+        let mut size = fonts.text_entry_width(font, style.font_size, columns);
+        if style.box_sizing == BoxSizing::BorderBox {
+            size += if vertical { crate::block::vertical_extras(style) } else { crate::block::horizontal_extras(style, 0.0) };
+        }
+        let mut s = style.clone();
+        if vertical {
+            s.height = Length::Px(size);
+            s.ua_default_size |= 2;
+        } else {
+            s.width = Length::Px(size);
+            s.ua_default_size |= 1;
+        }
+        self.pending.borrow_mut().last_mut().expect("prepared box").layout.style = Rc::new(s);
+    }
+
     fn build_input(&self, node: NodeId, style: &Rc<ComputedStyle>) -> Vec<LayoutBox> {
         let doc = self.doc();
         let ty = input_type(doc, node);
+        if matches!(ty.as_str(), "text" | "search" | "tel" | "url" | "email" | "password") && !style.field_sizing_content() {
+            self.size_text_entry(node, style);
+        }
         let appearance_none = style.appearance == rabbithole_style::Appearance::None;
         let text = match ty.as_str() {
             "submit" => doc.attr(node, "value").unwrap_or("Submit").to_string(),
