@@ -1267,7 +1267,7 @@ mod tests {
         let ctx = rabbithole_style::values::calc_context();
         let image = rabbithole_style::props::background::parse_gradient(&tokens, Color::BLACK, &ctx).unwrap();
         let BackgroundImage::LinearGradient { stops, interp, .. } = image else { panic!() };
-        let samples = stops_with_missing_components(&stops, 100.0, interp).unwrap();
+        let samples = component_stops(&stops, 100.0, interp).unwrap();
         assert_eq!(samples.len(), 4);
         assert!(samples.iter().all(|sample| sample.offset == 0.5));
         assert_eq!(samples[0].color, Color::BLACK);
