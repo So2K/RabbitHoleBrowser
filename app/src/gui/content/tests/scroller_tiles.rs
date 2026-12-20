@@ -168,7 +168,9 @@ fn an_inner_scroll_rasters_only_the_exposed_tiles() {
     eprintln!("scroller scroll@1 layer tiles rastered per step: on {on:?} off {off:?}");
     let (on_total, off_total): (u64, u64) = (on.iter().sum(), off.iter().sum());
     assert!(off_total >= 8 * list.len() as u64 / 2, "without the layer the scroller is rastered again: {off:?}");
-    assert!(on_total * 3 <= off_total, "the scroller layer rasters a third at most: on {on_total} vs off {off_total}");
+    // Without the layer the damage of the scroller is cut to the window that clips it, so that path
+    // rasters fewer tiles than it did; the layer still rasters a fraction of them.
+    assert!(on_total * 4 <= off_total * 3, "the scroller layer rasters three quarters at most: on {on_total} vs off {off_total}");
     assert!(on.iter().all(|&n| n <= 8), "a step exposes at most two rows of tiles: {on:?}");
     // At scale 2.625 too (whole device px steps).
     let list = steps(&to_all(&[8.0, 16.0, 24.0, 32.0, 40.0, 48.0, 56.0, 64.0]));
@@ -195,7 +197,7 @@ fn a_clipping_wrapper_taller_inside_than_its_box_does_not_hide_the_scroller_and_
         let off = raster_counts(tab + 1, &page, dev, &list, false);
         eprintln!("overflowing wrapper layer tiles rastered per step: on {on:?} off {off:?}");
         let (on_total, off_total): (u64, u64) = (on.iter().sum(), off.iter().sum());
-        assert!(on_total * 2 <= off_total, "the scroller layer rasters half at most: on {on_total} vs off {off_total}");
+        assert!(on_total * 4 <= off_total * 3, "the scroller layer rasters three quarters at most: on {on_total} vs off {off_total}");
     }
 }
 

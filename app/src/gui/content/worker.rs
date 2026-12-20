@@ -2698,6 +2698,10 @@ impl Worker {
         // arriving before the split shift it), or the split is where it was and the same runs
         // follow it (the items of a run changed: the damage of the list holds what to paint again).
         let same_split = |c: &PaintCache| c.fixed_tail == fixed_tail || (split_kinds.is_some() && c.fixed_split == split_kinds && !no_split_reuse());
+        // The canvas of the base is also valid when the same kinds of runs follow the base wherever the
+        // split lies now: the damage of the whole list holds what to paint again (items of the page
+        // and of a run changing in the same frame move the split and the run's size at once).
+        let same_kinds = |c: &PaintCache| same_split(c) || (split_kinds.is_some() && c.fixed_split.as_ref().map(|k| &k.1) == split_kinds.as_ref().map(|k| &k.1) && !no_kind_reuse());
         let base_end = fixed_split.unwrap_or(page.display_list.items.len());
         let fixed_origin = (sx - origin.0, sy - origin.1);
         let raster_view = Rect::new(0.0, 0.0, w as f32, h as f32);
@@ -2887,7 +2891,7 @@ impl Worker {
             // kept while the viewport stays where it was (a video frame, a timer or an
             // animation changed the page, not the scroll): the damage is then relative
             // to that same viewport, and the canvas has not moved.
-            let can_reuse = same_split(&c) && c.fixed_scroll == fixed_scroll
+            let can_reuse = same_kinds(&c) && c.fixed_scroll == fixed_scroll
                 && (fixed_scroll.is_none() || ((video_update || !no_fixed_scroll_reuse()) && c.origin == origin));
             // A canvas of another height (the margins follow the speed of the scroll) keeps the
             // rows both canvases cover: only the rows it did not have are painted.
@@ -2898,7 +2902,13 @@ impl Worker {
             let dy = shift.round() as i64;
             let exact = (shift - dy as f32).abs() < 0.01 && dy.unsigned_abs() < h.min(old_h) as u64;
             let old_damage_origin = c.fixed_scroll.unwrap_or(c.origin);
-            let damage = if compatible && exact { self.engine.paint_damage_since(page, old_damage_origin) } else { None };
+            let damage = if compatible && exact {
+                // Only the rows the canvas will hold are painted; pieces moving elsewhere do not count.
+                let window = Rect::new(-16.0, (origin.1 - old_damage_origin.1) - 16.0, w as f32 / s + 32.0, h as f32 / s + 32.0);
+                self.engine.paint_damage_since_in(page, old_damage_origin, window)
+            } else {
+                None
+            };
             pp.reason = if !can_reuse { "no-reuse" } else if !compatible { "incompatible" } else if !exact { "inexact-shift" } else if damage.is_none() { "damage-none" } else { "damage" };
             pp.dy = dy;
             if scrollstats::on() {
@@ -5332,6 +5342,11 @@ fn reshape_rows(c: &mut Canvas, dy: i64, new_h: u32) -> Vec<(u32, u32)> {
 fn no_split_reuse() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var_os("RH_NO_SPLIT_REUSE").is_some())
+}
+
+fn no_kind_reuse() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_KIND_REUSE").is_some())
 }
 
 fn no_canvas_reshape() -> bool {

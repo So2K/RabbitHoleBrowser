@@ -98,3 +98,35 @@ fn a_bar_that_gains_and_loses_items_does_not_repaint_the_page_under_it() {
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
+
+#[test]
+fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
+    let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    rabbithole_engine::tiles::set_test_override(Some(true));
+    let tab = 32_005;
+    // Every tick both the bar and a box in the page change their number of items, so the split between
+    // the page and the bar moves and the bar's size changes at once.
+    let script = "function go(k){var b=document.getElementById('bar'),d=document.getElementById('dots'),t=setInterval(function(){k++;\
+        var s='',e='';for(var i=0;i<1+k%6;i++)s+='<i style=\"margin:0 8px\">item '+i+'</i>';\
+        for(var i=0;i<2+(k*5)%7;i++)e+='<u style=\"display:inline-block;width:20px;height:20px;margin:4px;background:#c33\"></u>';\
+        b.innerHTML=s;d.innerHTML=e;if(k>=12)clearInterval(t)},80)}";
+    let html = page("<i>item 0</i>", script).replace("<script>", "<div id=dots style='position:absolute;top:400px;left:20px;width:400px'></div><script>");
+    let (h, rx) = spawn_with(tab, &html);
+    h.send(ToContent::Scroll { x: 0.0, y: 300.0 });
+    settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(300));
+    let before = stats(tab);
+    h.send(ToContent::Eval("go(0)".into()));
+    let frame = settle(&rx, tab, Duration::from_secs(8), Duration::from_millis(800)).expect("frames while both change");
+    let after = stats(tab);
+    eprintln!("page and bar changing: full {} partial {}", after.full - before.full, after.partial - before.partial);
+    assert!(after.partial + after.full >= before.partial + before.full + 6, "the page changed several times");
+    assert!(after.full - before.full <= 1, "{} full paints while only a box and the bar changed", after.full - before.full);
+    rabbithole_engine::tiles::set_test_override(None);
+    let (h2, rx2) = spawn_with(tab + 1000, &html);
+    h2.send(ToContent::Scroll { x: 0.0, y: 300.0 });
+    settle(&rx2, tab + 1000, Duration::from_millis(600), Duration::from_millis(300));
+    h2.send(ToContent::Eval("go(11)".into()));
+    let want = settle(&rx2, tab + 1000, Duration::from_secs(5), Duration::from_millis(500)).expect("fresh frame");
+    let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
+    assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
+}
