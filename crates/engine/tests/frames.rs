@@ -3010,3 +3010,37 @@ fn adopting_an_observed_frame_node_into_an_auxiliary_document_preserves_the_fram
     })()"#);
     assert_eq!(result, "true/ab<p>cdef</p>gh/2/true/true/true/true/42");
 }
+
+#[test]
+fn shared_adopted_tree_reads_use_the_current_document_after_retirement() {
+    let mut engine = engine();
+    engine.shared_frame_agents = true;
+    let mut page = load(&mut engine, "<body></body>");
+    let out = eval(&engine, &mut page, r#"
+        (() => {
+            const frame = document.createElement('iframe');
+            document.body.appendChild(frame);
+            const doc = frame.contentDocument;
+            const subtree = doc.createElement('section');
+            const left = doc.createElement('b'), right = doc.createElement('i');
+            const text = doc.createTextNode('current');
+            subtree.append(left, text, right);
+            subtree.setAttribute('title','original');
+            document.body.appendChild(subtree);
+            frame.remove();
+            const p = document.createElement('p');
+            subtree.append(p);
+            return [
+                subtree.nodeType, text.nodeType, subtree.nodeName, subtree.localName, right.tagName,
+                subtree.firstElementChild === left, subtree.lastElementChild === p,
+                left.nextElementSibling === right, right.previousElementSibling === left,
+                subtree.firstChild === left, subtree.lastChild === p,
+                left.nextSibling === text, right.previousSibling === text,
+                subtree.childElementCount, subtree.children.length, subtree.childNodes.length,
+                subtree.hasChildNodes(), subtree.textContent, text.nodeValue,
+                subtree.hasAttribute('title'), subtree.getAttribute('title'), subtree.getRootNode() === document
+            ].join('|');
+        })()
+    "#);
+    assert_eq!(out, "1|3|SECTION|section|I|true|true|true|true|true|true|true|true|3|3|4|true|current|current|true|original|true");
+}

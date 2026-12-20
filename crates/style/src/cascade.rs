@@ -2164,6 +2164,19 @@ fn apply_declarations(
         }
     }
 
+    // CSS Display 3, Appendix B: these HTML elements have no contents
+    // that can be promoted to boxes in their parent's formatting context.
+    if !pseudo && style.display == Display::Contents && doc.element(node).is_some_and(|e| {
+        e.ns == rabbithole_dom::Namespace::Html && matches!(e.tag.as_str(),
+            "br" | "wbr" | "meter" | "progress" | "canvas" | "embed" | "object" | "audio" |
+            "iframe" | "img" | "video" | "frame" | "frameset" | "input" | "textarea" | "select")
+    }) {
+        style.display = Display::None;
+    }
+
+    // Only the used display is adjusted for atomic inline controls
+    // and replaced table parts. Blockification still affects both.
+    let mut computed_display = style.display;
     // An element whose box is always a block container makes an atomic
     // inline for `display: inline` (CSS Display §2.5).
     if !pseudo && style.display == Display::Inline && matches!(doc.tag(node), Some("button" | "fieldset" | "textarea")) {
@@ -2196,7 +2209,7 @@ fn apply_declarations(
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
     let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
-        style.display = match style.display {
+        let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
             | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableCaption | Display::TableColumn
             | Display::TableColumnGroup if !is_root => Display::Block,
@@ -2207,7 +2220,10 @@ fn apply_declarations(
             Display::Contents if is_root => Display::Block,
             d => d,
         };
+        style.display = blockify(style.display);
+        computed_display = blockify(computed_display);
     }
+    style.computed_display = (computed_display != style.display).then_some(computed_display);
     apply_decorations(&mut style, parent);
     // A flex or grid item with a z-index other than `auto` is a stacking
     // context even when it is not positioned (CSS Flexbox §4.3, Grid §9.5):
@@ -3537,10 +3553,12 @@ pub fn copy_computed_property(prop: &str, from: &ComputedStyle, to: &mut Compute
 fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
     match prop {
         "display" => {
-            to.display = from.display;
+            to.display = from.computed_display();
+            to.computed_display = None;
             to.run_in = from.run_in;
-            to.display_text = from.display_text;
-            to.display_before_blockification = from.display;
+            to.display_spelling = from.display_spelling;
+            to.spelling_for = from.spelling_for;
+            to.display_before_blockification = to.display;
             to.webkit_box = from.webkit_box;
             to.grid_lanes = from.grid_lanes;
         }
@@ -5409,6 +5427,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             // keep font-size from pass 1 semantics simple: take from `from`
             fresh.font_size = from.font_size;
             (fresh.zoom, fresh.effective_zoom) = own_zoom;
+            fresh.display = fresh.computed_display();
+            fresh.computed_display = None;
             fresh.display_before_blockification = fresh.display;
             fresh.transform_specified = true;
             *style = fresh;
@@ -5449,8 +5469,10 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         "display" => {
             if let Some(d) = display_spec(&comps) {
                 style.display = d.display;
+                style.computed_display = None;
                 style.display_before_blockification = d.display;
-                style.display_text = d.text.map(|t| (d.display, t));
+                style.display_spelling = d.text;
+                style.spelling_for = if d.text.is_some() { d.display } else { Display::Inline };
                 style.webkit_box = comps.len() == 1 && values::ident(comps[0]).is_some_and(|k| k == "-webkit-box" || k == "-webkit-inline-box");
                 style.grid_lanes = d.lanes;
                 style.run_in = d.run_in;
@@ -6868,6 +6890,7 @@ mod tests {
     fn display_inline_on_an_always_block_container_is_atomic() {
         let (doc, t) = styled("<div><button>b</button><fieldset></fieldset><span>s</span></div>", "button, fieldset, span { display: inline }");
         assert_eq!(style_of(&doc, &t, "button").display, Display::InlineBlock);
+        assert_eq!(style_of(&doc, &t, "button").computed_display(), Display::Inline);
         assert_eq!(style_of(&doc, &t, "fieldset").display, Display::InlineBlock);
         assert_eq!(style_of(&doc, &t, "span").display, Display::Inline);
     }

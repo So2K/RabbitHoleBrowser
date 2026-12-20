@@ -1,5 +1,6 @@
 //! `Element`, `HTMLElement` and the tag-specific subclasses.
 
+use crate::agent::node_read;
 use crate::env::with_env;
 use crate::focus::{FocusContext, FocusUpdate};
 use rabbithole_js::V;
@@ -3860,15 +3861,15 @@ pub(crate) fn install(realm: &mut Realm) {
     crate::node::install_child_node(realm, el);
     crate::node::install_non_document_type_child_node(realm, el);
     let acc = |realm: &mut Realm, name: &str, g: rabbithole_js::NativeFn, s: Option<rabbithole_js::NativeFn>| realm.define_accessor(el, name, Some(g), s, ACC);
-    acc(realm, "tagName", e_tag_name, None);
-    acc(realm, "localName", e_local_name, None);
-    acc(realm, "namespaceURI", e_namespace_uri, None);
-    acc(realm, "prefix", e_prefix, None);
-    acc(realm, "id", e_id_get, Some(id_set));
-    acc(realm, "className", e_class_name_get, Some(e_class_name_set));
+    acc(realm, "tagName", node_read!(e_tag_name), None);
+    acc(realm, "localName", node_read!(e_local_name), None);
+    acc(realm, "namespaceURI", node_read!(e_namespace_uri), None);
+    acc(realm, "prefix", node_read!(e_prefix), None);
+    acc(realm, "id", node_read!(e_id_get), Some(id_set));
+    acc(realm, "className", node_read!(e_class_name_get), Some(e_class_name_set));
     acc(realm, "classList", e_class_list, Some(e_class_list_set));
     acc(realm, "part", e_part, Some(e_part_set));
-    acc(realm, "attributes", e_attributes, None);
+    acc(realm, "attributes", node_read!(e_attributes), None);
     acc(realm, "innerHTML", e_inner_html_get, Some(e_inner_html_set));
     acc(realm, "outerHTML", e_outer_html_get, Some(e_outer_html_set));
     acc(realm, "clientWidth", e_client_width, None);
@@ -3883,16 +3884,16 @@ pub(crate) fn install(realm: &mut Realm) {
     let m = |realm: &mut Realm, name: &str, arity: u32, f: rabbithole_js::NativeFn| {
         realm.define_method(el, name, arity, f);
     };
-    m(realm, "getAttribute", 1, e_get_attribute);
-    m(realm, "getAttributeNS", 2, e_get_attribute_ns);
+    m(realm, "getAttribute", 1, node_read!(e_get_attribute));
+    m(realm, "getAttributeNS", 2, node_read!(e_get_attribute_ns));
     m(realm, "setAttribute", 2, e_set_attribute);
     m(realm, "setAttributeNS", 3, e_set_attribute_ns);
     m(realm, "removeAttribute", 1, e_remove_attribute);
     m(realm, "removeAttributeNS", 2, e_remove_attribute_ns);
-    m(realm, "hasAttribute", 1, e_has_attribute);
-    m(realm, "hasAttributeNS", 2, e_has_attribute_ns);
-    m(realm, "hasAttributes", 0, e_has_attributes);
-    m(realm, "getAttributeNames", 0, e_get_attribute_names);
+    m(realm, "hasAttribute", 1, node_read!(e_has_attribute));
+    m(realm, "hasAttributeNS", 2, node_read!(e_has_attribute_ns));
+    m(realm, "hasAttributes", 0, node_read!(e_has_attributes));
+    m(realm, "getAttributeNames", 0, node_read!(e_get_attribute_names));
     m(realm, "toggleAttribute", 1, e_toggle_attribute);
     m(realm, "getAttributeNode", 1, e_get_attribute_node);
     m(realm, "setAttributeNode", 1, e_set_attribute_node);

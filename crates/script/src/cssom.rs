@@ -2618,16 +2618,17 @@ fn display_css(d: Display) -> &'static str {
 /// The computed `display`: the canonical keywords recorded for the box
 /// kind it still is.
 fn computed_display(s: &ComputedStyle) -> String {
-    match (s.webkit_box, s.display) {
+    let display = s.computed_display();
+    match (s.webkit_box, display) {
         (true, Display::Flex) => return "-webkit-box".to_string(),
         (true, Display::InlineFlex) => return "-webkit-inline-box".to_string(),
         _ => {}
     }
-    match s.display_text {
-        Some((d, text)) if d == s.display => text.to_string(),
-        _ if s.grid_lanes && s.display == Display::Grid => "grid-lanes".to_string(),
-        _ if s.grid_lanes && s.display == Display::InlineGrid => "inline-grid-lanes".to_string(),
-        _ => display_css(s.display).to_string(),
+    match s.display_text() {
+        Some((d, text)) if d == display => text.to_string(),
+        _ if s.grid_lanes && display == Display::Grid => "grid-lanes".to_string(),
+        _ if s.grid_lanes && display == Display::InlineGrid => "inline-grid-lanes".to_string(),
+        _ => display_css(display).to_string(),
     }
 }
 

@@ -783,6 +783,22 @@ pub(crate) fn in_adopted_node_realm(
     Some(realm.in_realm(owner as u16, |r| native(r, this.clone(), args)))
 }
 
+/// A read through a node's original prototype must follow the node
+/// when it was adopted and its creation document has since retired.
+/// Keep the normal entry point for all other calls, including reads
+/// of nodes that still belong to the retired document.
+macro_rules! node_read {
+    ($read:path) => {
+        |realm, this, args| {
+            match $crate::agent::in_adopted_node_realm(realm, &this, args, &[], $read) {
+                Some(result) => result,
+                None => $read(realm, this, args),
+            }
+        }
+    };
+}
+pub(crate) use node_read;
+
 /// The document of a realm sharing an agent went away (its host is
 /// dropped while other realms live on): its listeners and timers are
 /// released (their callbacks stay rooted with the realm's other

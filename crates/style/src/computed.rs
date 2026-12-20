@@ -2511,6 +2511,9 @@ pub struct ComputedStyle {
     /// absolute lengths were multiplied by at computed-value time.
     pub effective_zoom: f32,
     pub display: Display,
+    /// Some elements use a box type different from their computed
+    /// display. CSSOM and explicit inheritance still see the computed one.
+    pub(crate) computed_display: Option<Display>,
     /// Display without root/item/out-of-flow blockification. Absolute static
     /// positions distinguish hypothetical block and inline-level boxes.
     pub display_before_blockification: Display,
@@ -2918,7 +2921,8 @@ pub struct ComputedStyle {
     /// The canonical `display` keywords when they say more than `display`
     /// does (`flow-root list-item`, `ruby-base`, `run-in flex`), with the
     /// `display` they were computed for: used only while it still matches.
-    pub display_text: Option<(Display, &'static str)>,
+    pub(crate) display_spelling: Option<&'static str>,
+    pub(crate) spelling_for: Display,
     /// `container-type: size`: a size container, which is size-contained.
     pub container_size: bool,
     /// `container-type: inline-size` or `size`: a query container (and
@@ -3072,12 +3076,22 @@ impl ComputedStyle {
         }
     }
 
+    /// Serialization override and the computed display it describes.
+    pub fn display_text(&self) -> Option<(Display, &'static str)> {
+        self.display_spelling.map(|text| (self.spelling_for, text))
+    }
+
+    pub fn computed_display(&self) -> Display {
+        self.computed_display.unwrap_or(self.display)
+    }
+
     /// Initial values (the root element inherits from this).
     pub fn initial() -> ComputedStyle {
         ComputedStyle {
             zoom: 1.0,
             effective_zoom: 1.0,
             display: Display::Inline,
+            computed_display: None,
             display_before_blockification: Display::Inline,
             box_parent_display: Display::Inline,
             position: Position::Static,
@@ -3295,7 +3309,8 @@ impl ComputedStyle {
             current_color_deps: None,
             contain_style: false,
             run_in: false,
-            display_text: None,
+            display_spelling: None,
+            spelling_for: Display::Inline,
             container_size: false,
             container_inline: false,
             container_scroll_state: false,
