@@ -1303,3 +1303,37 @@ fn matte_cost_with_and_without_an_overlay() {
         }
     }
 }
+
+/// `cargo test --profile ci --features jit -p rabbithole-engine --test remote_frames matte_cost_on_the_dimmed -- --ignored --nocapture`:
+/// six frames under a fixed 30% dimmer (the phone fixture) at the device scales of phones and desktops,
+/// at whole and fractional scrolls. Prints the cost of an uncached `remote_frame_mattes` call
+/// (milliseconds), the same page's cost when the answer is cached, and the bytes the mattes put on the wire.
+#[test]
+#[ignore]
+fn matte_cost_on_the_dimmed_several_page() {
+    use std::time::Instant;
+    let frames: String = (0..6).map(|i| format!(r#"<iframe style="position:absolute;left:{}px;top:{}px;width:300px;height:200px" src="https://child.test/{i}"></iframe>"#, 10 + (i % 3) * 310, 10 + (i / 3) * 210)).collect();
+    let body = format!(r#"{frames}<div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div><main style="height:1600px"></main>"#);
+    for scale in [1.0f32, 2.0, 2.625] {
+        let (dw, dh) = (1080u32, 1800u32);
+        let view = Viewport { width: dw as f32 / scale, height: dh as f32 / scale };
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<style>*{{margin:0;border:0}}</style>{body}"), url(OWNER), view);
+        wait(&owner, &mut page, |p| p.remote_frames().len() == 6);
+        for (what, step) in [("whole-pixel scrolls", 1.0f32 / scale), ("fractional scrolls", 0.37 + 0.5 / scale)] {
+            let n = 12;
+            let t = Instant::now();
+            let mut bytes = 0;
+            for k in 0..n {
+                let m = page.remote_frame_mattes(scale, (0., step * (k + 1) as f32), (dw, dh));
+                bytes = m.iter().map(|m| m.pixels.len() * 4 + m.tint.as_ref().map_or(0, |t| t.len() * 4)).sum::<usize>();
+                assert_eq!(m.len(), 6);
+            }
+            let uncached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            let t = Instant::now();
+            for _ in 0..n { page.remote_frame_mattes(scale, (0., step * n as f32), (dw, dh)); }
+            let cached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
+            println!("matte cost scale {scale} {what}: uncached {uncached:.3} ms, cached {cached:.3} ms, {bytes} bytes of matte pixels per frame");
+        }
+    }
+}
