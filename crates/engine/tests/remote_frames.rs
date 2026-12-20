@@ -1397,7 +1397,7 @@ fn matte_cost_on_the_dimmed_several_page() {
 fn assert_warped(page: &mut Page, frame: &RemoteFrame, forward: &dyn Fn(f32, f32) -> (f32, f32), scale: f32, scroll: (f32, f32), what: &str) {
     let (w, h) = ((420. * scale) as u32, (260. * scale) as u32);
     let layer = page.remote_frame_layers().into_iter().find(|l| l.id == frame.id).unwrap();
-    assert!(!layer.clip.is_empty(), "{what}: the frame is not hidden");
+    assert!(!layer.clip.is_empty() && layer.warped, "{what}: the frame is not hidden and is reported warped");
     let found = mattes(page, scale, scroll, w, h);
     assert_eq!(found.len(), 1, "{what}");
     let m = &found[0];

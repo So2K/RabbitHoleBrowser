@@ -17,6 +17,7 @@ struct Placement {
     clip: Rect,
     anchor: RemoteAnchor,
     interactive: bool,
+    warped: bool,
     scripts_disabled: bool,
     forms_disabled: bool,
     ancestors: Vec<String>,
@@ -27,7 +28,7 @@ impl From<&RemoteFrame> for Placement {
     fn from(frame: &RemoteFrame) -> Self {
         Self {
             id: frame.id, navigation: frame.navigation, rect: frame.rect, clip: frame.clip, anchor: frame.anchor,
-            interactive: frame.interactive, scripts_disabled: frame.scripts_disabled,
+            interactive: frame.interactive, warped: frame.warped, scripts_disabled: frame.scripts_disabled,
             forms_disabled: frame.forms_disabled, ancestors: frame.ancestors.clone(), frame_policy: frame.frame_policy.clone(),
         }
     }

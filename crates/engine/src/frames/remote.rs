@@ -250,6 +250,10 @@ pub struct RemoteFrame {
     pub rect: Rect,
     pub clip: Rect,
     pub interactive: bool,
+    /// Drawn rotated, scaled or skewed: `rect` is the image of the box corner and
+    /// `clip` the bounding box of the transformed clip, which may exceed `rect`.
+    /// The frame's matte carries the map (see [`RemoteMatte::xform`]).
+    pub warped: bool,
     /// Nearest owner first. The browser validates against its own tree.
     pub ancestors: Vec<String>,
     /// Retained in the browser. Do not send these lists to a child.
@@ -843,7 +847,7 @@ impl Page {
                     id: frame.id, navigation: remote.serial, request: Arc::clone(&remote.request),
                     placement_only: remote.placement_only,
                     frame_policy: remote.frame_policy.clone(),
-                    rect, clip, anchor, interactive, ancestors: ancestor_origins_of(self),
+                    rect, clip, anchor, interactive, warped, ancestors: ancestor_origins_of(self),
                     scripts_disabled: remote.scripts_disabled, forms_disabled: remote.forms_disabled, origin_sandboxed: remote.origin_sandboxed,
                 });
             } else if let Some(local) = &frame.page {

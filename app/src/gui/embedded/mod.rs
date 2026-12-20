@@ -531,7 +531,9 @@ impl Tree {
         for mut frame in snapshot.frames {
             frame.scripts_disabled |= scripts_disabled;
             frame.forms_disabled |= forms_disabled;
-            frame.clip = frame.clip.intersect(&frame.rect);
+            // A warped frame's clip is the bounding box of its transformed box: it is
+            // bounded by the owner's area when composing, and pixels still need the marker.
+            if !frame.warped { frame.clip = frame.clip.intersect(&frame.rect); }
             if let Some(pos) = self.nodes.iter().position(|n| n.matches(owner, frame.id, frame.navigation)) {
                 let hidden = !self.nodes[pos].shown();
                 let spec = &mut self.nodes[pos].spec;
@@ -547,6 +549,7 @@ impl Tree {
                 spec.clip = frame.clip;
                 spec.anchor = frame.anchor;
                 spec.interactive = frame.interactive;
+                spec.warped = frame.warped;
                 self.resize(app, idx, pos, hidden);
                 continue;
             }
@@ -1071,7 +1074,7 @@ impl Tree {
         let spec = RemoteFrame {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url.clone())), placement_only: false, anchor: RemoteAnchor::Document,
-            rect, clip: rect, interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
+            rect, clip: rect, interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,
         };
         let document = Document {
@@ -1178,7 +1181,7 @@ mod tests {
         let spec = RemoteFrame {
             name: String::new(),
             id: 1, navigation: 1, request: Arc::new(Request::get(url)), placement_only: true, anchor, rect, clip: rect,
-            interactive: true, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
+            interactive: true, warped: false, ancestors: Vec::new(), frame_policy: Vec::new(), scripts_disabled: false,
             forms_disabled: false, origin_sandboxed: false,
         };
         Node { owner, spec, document: None, load: FrameLoad::new(Instant::now()), stopped: None, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }

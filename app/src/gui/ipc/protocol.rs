@@ -1275,6 +1275,7 @@ mod tests {
             rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
             clip: Rect::new(0.0, 20.0, 152.0, 100.0),
             interactive: true,
+            warped: false,
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
             forms_disabled: false,

@@ -290,7 +290,7 @@ impl Encode for Snapshot {
             frame.request.referrer_policy.encode(w);
             frame.rect.encode(w);
             frame.clip.encode(w);
-            let input = u8::from(frame.interactive);
+            let input = u8::from(frame.interactive) | if frame.warped { 0x80 } else { 0 };
             match frame.anchor {
                 RemoteAnchor::Document => w.u8(input),
                 RemoteAnchor::Viewport => w.u8(2 | input),
@@ -350,7 +350,8 @@ impl Decode for Snapshot {
             let clip = Rect::decode(r)?;
             let flags = r.u8()?;
             let interactive = flags & 1 != 0;
-            let anchor = match flags >> 1 {
+            let warped = flags & 0x80 != 0;
+            let anchor = match (flags & 0x7f) >> 1 {
                 0 => RemoteAnchor::Document,
                 1 => RemoteAnchor::Viewport,
                 2 => {
@@ -375,7 +376,7 @@ impl Decode for Snapshot {
             let count = r.len(8)?;
             if count > 16 { return Err(WireError::Invalid("remote frame policies")); }
             let frame_policy = (0..count).map(|_| read_text(r, 4096)).collect::<Result<Vec<_>, _>>()?;
-            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
+            let frame = RemoteFrame { id, name, navigation, request: Arc::new(request), placement_only, rect, clip, anchor, interactive, warped, ancestors, scripts_disabled, forms_disabled, origin_sandboxed, frame_policy };
             if descriptor_size(&frame).is_none() { return Err(WireError::Invalid("invalid remote frame")); }
             frames.push(frame);
         }

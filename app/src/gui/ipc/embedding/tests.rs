@@ -17,6 +17,7 @@ fn frame(id: u64) -> RemoteFrame {
         rect: Rect::new(-8.0, 20.0, 160.0, 120.0),
         clip: Rect::new(0.0, 20.0, 152.0, 100.0),
         interactive: true,
+        warped: false,
         ancestors: vec![PARENT.into(), TOP.into()],
         scripts_disabled: true,
         forms_disabled: false,
@@ -96,6 +97,20 @@ fn snapshot_anchor_round_trips_independently_of_interactivity() {
 }
 
 #[test]
+fn snapshot_warped_flag_round_trips_with_every_anchor_and_input_mode() {
+    let modes = [RemoteAnchor::Document, RemoteAnchor::Viewport, RemoteAnchor::Sticky(sticky())];
+    for (warped, interactive) in [(false, false), (false, true), (true, false), (true, true)] {
+        let frames = modes.into_iter().enumerate().map(|(i, anchor)| RemoteFrame {
+            anchor, interactive, warped, clip: Rect::new(-50.0, -30.0, 400.0, 300.0), ..frame(i as u64 + 1)
+        }).collect();
+        let decoded = from_bytes::<Snapshot>(&to_bytes(&snapshot(frames))).unwrap();
+        for (child, anchor) in decoded.frames.iter().zip(modes) {
+            assert_eq!((child.anchor, child.interactive, child.warped), (anchor, interactive, warped));
+        }
+    }
+}
+
+#[test]
 fn snapshot_anchor_rejects_unknown_flags_bad_inset_tags_and_truncation() {
     let encoded = |anchor| to_bytes(&snapshot(vec![RemoteFrame { anchor, interactive: false, ..frame(1) }]));
     let mut document = encoded(RemoteAnchor::Document);
@@ -104,7 +119,7 @@ fn snapshot_anchor_rejects_unknown_flags_bad_inset_tags_and_truncation() {
     let offset = document.iter().zip(&viewport).position(|(a, b)| a != b).unwrap();
     assert_eq!((document[offset], viewport[offset]), (0, 2));
     assert_eq!(document[offset + 1..], viewport[offset + 1..]);
-    for flags in 6..=u8::MAX {
+    for flags in (6..=u8::MAX).filter(|f| f & 0x7f >= 6) {
         document[offset] = flags;
         assert_eq!(from_bytes::<Snapshot>(&document).unwrap_err(), WireError::Invalid("remote frame placement"));
     }
