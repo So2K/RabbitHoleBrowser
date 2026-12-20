@@ -17,15 +17,17 @@ Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
 Linux, macOS and Windows, as a command line tool, as an MCP server for LLM
 agents, and as an Android app.
 
-[Download the latest release for Windows, Linux, Apple silicon or Android arm64](https://github.com/i234dev/RabbitHoleBrowser/releases/latest).
+[Download the latest release](https://github.com/i234dev/RabbitHoleBrowser/releases/latest): a Windows x64 zip, a Linux x64 tar.gz, a macOS arm64 (Apple silicon) tar.gz and an Android arm64 APK.
 
 [See how it renders compared with Chrome](#rendering-compared-with-chrome).
 
-![RabbitHole 0.2.69 rendering its about:home page](docs/about-home.png)
+![RabbitHole 0.2.78 rendering its about:home page](docs/about-home.png)
 
 ![Wikipedia's Web browser article rendered by RabbitHole](docs/wikipedia.png)
 
-_Both images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer._
+<img alt="RabbitHole 0.2.78 on Android, about:home" src="docs/about-home-android.png" width="270">
+
+_These images were produced by RabbitHole's renderer: every pixel comes from its own rasterizer. The desktop captures are headless `screenshot` output on macOS (Apple silicon); the Android one is a screenshot of the app on a Samsung Galaxy A50 (4 GB)._
 [Home page capture](docs/about-home.capture.json) · [Wikipedia article](https://en.wikipedia.org/wiki/Web_browser) · [Wikipedia capture](docs/wikipedia.capture.json)
 
 > **Security notice.** RabbitHole is experimental. Avoid banking, email,
@@ -151,12 +153,17 @@ process failure affects the tabs it hosts. The start-up log and
 
 ## Status (v0.2.78)
 
-This delivery reduces work in hidden tabs, shares more JavaScript data
+This release adds `postMessage` and message ports between isolated cross-site frames,
+animation of registered custom properties, `box-decoration-break: clone`,
+SVG `textPath`, and the new Möbius brand in the app, the launcher icon and
+`about:home`. It also reduces work in hidden tabs, shares more JavaScript data
 and releases unused image memory. Android starts with a smaller graphics
-allocation for tiles. Pages and embedded frames now use the display pixel ratio
+allocation for tiles. Pages and embedded frames use the display pixel ratio
 when choosing images and evaluating media queries. The player displays
-reordered MP4 pictures at their intended times, including after a loop.
-See the [release notes](CHANGELOG.md#0278) for the CSS, worker and networking changes.
+reordered MP4 pictures at their intended times, including after a loop. On the
+official CSS tests the named assertions passing rose from 89.59 % to 94.26 %
+(see the table below). See the [release notes](CHANGELOG.md#0278) and
+[0.2.77](CHANGELOG.md#0277) for the touch, CSS, worker and networking changes.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -180,6 +187,8 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | WPT testharness on macOS | 2,049,798 / 2,167,450 cases passed (94.5719%), compared with 2,049,792 / 2,167,448 (94.5717%) in 0.2.66. | 2026-12-12, `bec13e66` vs `df2518e5` | WPT `831baf28`, 38,242 pages per revision on a MacBook Air M5 with macOS 27.2.1, Cargo `ci`, four workers per revision and a 5 s base timeout. [Record](docs/benchmarks/desktop-2026-12-12-v0.2.67.md#wpt-testharness) |
 | Selected WPT subtests, Windows | ORB 167/169, CORB 72/73, Web Crypto 84/84 | 2026-12-14, `2b8e125f` | WPT 831baf28, Windows 11 x64 MSVC release, forced JIT and incremental GC stress, protected processes, two loopback origins with a custom adapter. [Record](docs/benchmarks/windows-2026-12-14.md#web-platform-samples) |
 | WPT CSS reftests | 87.0 % (17,066 / 19,627) | 2026-11-30, `5ab2d9b4` | WPT `831baf28`, 8 workers, automatic mouse actions. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| Official CSS testharness | 94.26 % of named assertions (184,563 / 195,795; 8,211 pages); 5,441 pages with every assertion passing. 0.2.77 on the same corpus: 89.59 % (175,384 / 195,757); 4,619 pages | 2026-12-20, 0.2.78, `eb845574` | WPT `831baf28`, Mac M3 Pro, JIT on. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
+| CSS visual reftests | 82.13 % (21,425 / 26,087); all visual reftests 23,006 / 29,390. 0.2.77: 77.72 % (20,275 / 26,087); 21,825 / 29,390 | 2026-12-20, 0.2.78, `eb845574` | Same corpus, machine and conditions as the row above; +1,254 passes, 73 losses. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
 | Speedometer 3.1 | Median geometric mean 74.31 ms for the 0.2.66 candidate (`4e9a3f86`) vs 73.91 ms for 0.2.65 (`b926a44f`), median pair ratio 0.9940 (1 of 20 pairs faster) | 2026-12-11 | Corpus `1386415be8fe`, MacBook Air M5 on AC power, headless `shot`, ARM64 release, native JIT, 20 alternating pairs. [Record](docs/benchmarks/speedometer-2026-12-11-v0.2.66.md) |

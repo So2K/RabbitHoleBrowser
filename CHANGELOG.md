@@ -8,6 +8,18 @@ historical and are not refreshed.
 
 ## 0.2.78
 
+Brand: the Möbius symbol and wordmark appear in the app, on `about:home`,
+in the splash screens and in the Android launcher icon, whose symbol now
+fills the adaptive icon's safe zone.
+
+Frames and messaging: `postMessage` and message ports work across isolated
+cross-site frames, including large messages.
+
+CSS: registered custom properties animate, `box-decoration-break: clone`
+is supported and SVG `textPath` follows more of the specification. On the
+official CSS tests the named assertions passing rose from 89.59 % to
+94.26 % ([record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md)).
+
 ### Memory, scrolling and rendering
 
 Large embedded dialogs on high-density screens can use a smaller backing

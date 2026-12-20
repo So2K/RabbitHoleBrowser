@@ -1,19 +1,19 @@
 {
-  "browser_version": "0.2.59",
-  "source_revision_before_documentation_commit": "cd170b57755188469b2518aef381edc5b0357473",
-  "binary": "CI artifact browser-ubuntu-latest-cd170b57755188469b2518aef381edc5b0357473 (run 46947522979) on Dell WSL2 x86-64",
-  "profile": "release",
-  "jit": "on (default)",
-  "binary_sha256": "0daf5bfa30ecb004f3a5d1709f4bfa731fae47a2d0fd0342965b61f8cc64bac3",
+  "browser_version": "0.2.78",
+  "source_revision_before_documentation_commit": "eb8455747c21a6fdd24cfc581049ed3a1f5b2c9c",
+  "binary": "RabbitHole 0.2.78 candidate, macOS arm64 desktop executable built with the ci profile (release settings without LTO) on a Mac M3 Pro",
+  "profile": "ci",
+  "jit": "on",
+  "binary_sha256": "ae00e5371725e69e54f703a39f2e028941abc24f69daab21c03f43ed7cf25f90",
   "performance_measurement": false,
-  "url": "https://en.wikipedia.org/wiki/Web_browser",
+  "url": "https://en.wikipedia.org/wiki/Web_browser?safemode=1",
   "title": "Web browser - Wikipedia",
-  "scope": "Live public Wikipedia article captured with the RabbitHole CLI. The page and its assets can change.",
+  "scope": "Live public Wikipedia article captured with the RabbitHole CLI. The safemode query turns off site scripts that add a fundraising banner. The page and its assets can change.",
   "visual_review": "Article heading, text, thumbnail and video poster are visible.",
   "viewport_css_px": [
     1100,
     800
   ],
-  "captured_utc": "2026-12-02T19:48:17+00:00",
-  "png_sha256": "78a1be10cddf8d4c58e1f544d9b580c5e3dd6184a351b18885198f5d05554bb1"
+  "captured_utc": "2026-12-20T20:05:00Z",
+  "png_sha256": "7723a4533be40ff6764e71dbb8d2c22d9d07b26753d405de238f875f0fdb531d"
 }
