@@ -1121,6 +1121,7 @@ fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || matches!(name, "object-position" | "paint-order")
         || rabbithole_style::cascade::svg_stroke_metric(name)
+        || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
         || wrap_property(name)
@@ -1315,7 +1316,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
                 .then(|| shapes::specified_position(&parts));
         }
-        if (rabbithole_style::cascade::svg_stroke_metric(name) || rabbithole_style::props::effects::radius_property(name))
+        if (rabbithole_style::SvgGeometry::property(name) || rabbithole_style::cascade::svg_stroke_metric(name) || rabbithole_style::props::effects::radius_property(name))
             && !rabbithole_style::specified_math::pending_substitution(tokens)
             && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
             return None;
@@ -1331,7 +1332,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }
             return Some(out.join(", "));
         }
-        if name == "path-length" && matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) {
+        if (name == "path-length" || rabbithole_style::SvgGeometry::property(name)) && matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) {
             return Some("0px".into());
         }
         if let Some(valid) = rabbithole_style::cascade::integer_validator(name) {

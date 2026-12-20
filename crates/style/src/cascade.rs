@@ -6345,6 +6345,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if name == "paint-order" {
         return Some(crate::specified_math::pending_substitution(value) || svg_paint_order(value).is_some());
     }
+    if SvgGeometry::property(name) {
+        return Some(crate::specified_math::pending_substitution(value) ||
+            props::effects::svg_geometry_length(name, &values::components(value), &values::calc_context()).is_some());
+    }
     if svg_stroke_metric(name) {
         return Some(crate::specified_math::pending_substitution(value) ||
             svg_stroke_value(name, value, &values::calc_context()).is_some());

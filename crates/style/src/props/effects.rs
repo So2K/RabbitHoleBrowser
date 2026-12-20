@@ -427,6 +427,25 @@ fn parse_scale_prop(comps: &[&[Token]]) -> Option<Option<TransformOp>> {
     Some(Some(TransformOp::Scale3d(x, y, z)))
 }
 
+/// SVG geometry properties take a CSS length-percentage. SVG's extra
+/// unitless syntax applies to attributes only. A negative literal radius
+/// is invalid, while a calculation clamps once the base is known.
+pub(crate) fn svg_geometry_length(name: &str, comps: &[&[Token]], ctx: &LengthContext) -> Option<Length> {
+    let [c] = comps else { return None };
+    if matches!(name, "rx" | "ry") && values::is_ident(c, "auto") { return Some(Length::Auto); }
+    let radius = matches!(name, "r" | "rx" | "ry");
+    if radius && values::negative_literal(c) { return None; }
+    // Zero as a literal is a length. A numeric function has its own type.
+    if let Some(Token::Function(f)) = c.first() {
+        if f.eq_ignore_ascii_case("calc-size") || values::number(c).is_some() { return None; }
+    }
+    Some(match super::len_no_auto(c, ctx)? {
+        Length::Px(v) if radius => Length::Px(v.max(0.0)),
+        Length::Percent(v) if radius => Length::Percent(v.max(0.0)),
+        l => l,
+    })
+}
+
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &ApplyCtx) -> bool {
     let original = name;
     let name = match name {
@@ -575,15 +594,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" => {
-            // <length-percentage> (`r`, `rx`, `ry` not negative; `auto` for `rx`, `ry`).
-            let v = if comps.len() != 1 {
-                None
-            } else if matches!(name, "rx" | "ry") && values::is_ident(c0, "auto") {
-                Some(Length::Auto)
-            } else {
-                super::len_no_auto(c0, ctx).filter(|l| !matches!(name, "r" | "rx" | "ry") || !matches!(l, Length::Px(v) | Length::Percent(v) if *v < 0.0))
-            };
-            if let Some(v) = v {
+            if let Some(v) = svg_geometry_length(name, comps, ctx) {
                 style.svg_geometry.get_or_insert_with(Default::default).set(name, v);
             }
         }
