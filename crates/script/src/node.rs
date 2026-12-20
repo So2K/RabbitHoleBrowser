@@ -829,8 +829,11 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
     }
     let (previous, next) = match siblings {
         Some(s) => s,
-        // An insertion: the nodes are in place.
-        None if removed.is_empty() => with_doc(parent.doc, |doc| (doc.prev_sibling(added[0].node), added.last().and_then(|l| doc.next_sibling(l.node)))),
+        // The nodes are in place. A transient observer can follow them
+        // into an auxiliary document while its host state is borrowed.
+        None if removed.is_empty() => with_doc_in_state(&st, parent.doc, |doc| {
+            (doc.prev_sibling(added[0].node), added.last().and_then(|l| doc.next_sibling(l.node)))
+        }),
         None => (None, None),
     };
     let previous_sibling = previous.map(|node| NodeRef { doc: parent.doc, node });
