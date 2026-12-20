@@ -798,6 +798,12 @@ impl Page {
     #[doc(hidden)]
     pub fn matte_rasters(&self) -> u64 { self.frames.matte_rasters }
 
+    /// Entries and bytes of the cached nested stand-in rasters (tests).
+    #[doc(hidden)]
+    pub fn nested_stand_in_stats(&self) -> (usize, usize) {
+        (self.frames.nested_stand_ins.len(), self.frames.nested_stand_ins.iter().map(|(_, i)| i.rgba.len()).sum())
+    }
+
     /// [`Page::remote_frame_mattes`] always rastered (no analytic shortcut, no
     /// cache): the reference the shortcut is tested against.
     #[doc(hidden)]

@@ -39,6 +39,27 @@ fn nested_host(f: &ChildFrame) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MatteKey { list: (u64, u64), scale: u32, scroll: (u32, u32), viewport: (u32, u32), nested: u64 }
 
+/// Most stand-in rasters of local children kept per page, and their total bytes: a
+/// raster is the child's whole box at device scale (4-8 MB at scale 2-2.625).
+pub(super) const STAND_IN_ENTRIES: usize = 2;
+pub(super) const STAND_IN_BYTES: usize = 16 << 20;
+
+fn stand_in_bytes(image: &Image) -> usize { image.rgba.len() }
+
+/// Keeps `image` as the most recently used entry, evicting the least recently used
+/// ones until at most [`STAND_IN_ENTRIES`] fit in [`STAND_IN_BYTES`]. An image larger
+/// than the budget is not kept (its matte is built uncached).
+fn keep_stand_in(stands: &mut Vec<(StandInKey, Arc<Image>)>, key: StandInKey, image: Arc<Image>) {
+    let bytes = stand_in_bytes(&image);
+    if bytes > STAND_IN_BYTES { return; }
+    let mut total: usize = stands.iter().map(|(_, i)| stand_in_bytes(i)).sum();
+    while !stands.is_empty() && (stands.len() >= STAND_IN_ENTRIES || total + bytes > STAND_IN_BYTES) {
+        total -= stand_in_bytes(&stands[0].1);
+        stands.remove(0);
+    }
+    stands.push((key, image));
+}
+
 /// What a nested stand-in raster of a local child depends on.
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct StandInKey { child: usize, stamp: u64, scale: u32, marker: usize, rgb: [u8; 3] }
@@ -693,7 +714,11 @@ impl Page {
         // or list: keep it while the child, the scale and the placeholder stay.
         let key = StandInKey { child: n.child, stamp: child_stamp(c), scale: scale.to_bits(), marker: Arc::as_ptr(&n.marker) as usize, rgb };
         let reuse = analytic_cache;
-        if reuse { if let Some((_, image)) = self.frames.nested_stand_ins.iter().find(|(k, _)| *k == key) { return Some(Arc::clone(image)); } }
+        if reuse {
+            let stands = &mut self.frames.nested_stand_ins;
+            // Most recently used last: a hit moves to the back.
+            if let Some(at) = stands.iter().position(|(k, _)| *k == key) { let hit = stands.remove(at); let image = Arc::clone(&hit.1); stands.push(hit); return Some(image); }
+        }
         let child = c.page.as_mut()?;
         let animated = list_animated(&child.display_list.items);
         let stand_in = solid(&n.marker, rgb);
@@ -711,11 +736,9 @@ impl Page {
         image.rgba = Arc::new(canvas.to_rgba8());
         let image = Arc::new(image);
         if reuse && !animated {
-            let stands = &mut self.frames.nested_stand_ins;
-            // Older answers for this placeholder are stale; bound the rest.
-            stands.retain(|(k, _)| !(k.child == key.child && k.marker == key.marker && k.rgb == key.rgb));
-            if stands.len() >= 16 { stands.clear(); }
-            stands.push((key, Arc::clone(&image)));
+            // Older answers for this placeholder are stale.
+            self.frames.nested_stand_ins.retain(|(k, _)| !(k.child == key.child && k.marker == key.marker && k.rgb == key.rgb));
+            keep_stand_in(&mut self.frames.nested_stand_ins, key, Arc::clone(&image));
         }
         Some(image)
     }

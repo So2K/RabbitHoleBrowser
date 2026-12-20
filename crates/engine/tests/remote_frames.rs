@@ -1792,3 +1792,47 @@ fn nested_mattes_reusing_the_stand_in_rasters_equal_the_unoptimised_ones() {
         assert!(compared > 0, "scale {scale}: no nested matte");
     }
 }
+
+#[test]
+fn the_nested_stand_in_raster_cache_is_bounded_and_the_mattes_stay_equal() {
+    // Three local children, each with a remote frame: six stand-in rasters could be kept (a black
+    // and a white one per child), at most two are, within the byte budget; the mattes stay the reference's.
+    let big = Viewport { width: 1280., height: 800. };
+    let scale = 2.0f32;
+    let doc = "<style>*{margin:0;border:0}</style><div style='height:20px;background:#468'></div><iframe style='display:block;width:200px;height:100px' src='https://child.test/a'></iframe>";
+    let child = format!(r#"<iframe style="display:block;width:300px;height:200px" srcdoc="{doc}"></iframe>"#);
+    let body = format!(r#"<style>*{{margin:0;border:0}}</style>{child}{child}{child}<div style="position:fixed;left:0;top:0;width:1280px;height:800px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(scale);
+    let mut page = owner.load_html(&body, url(OWNER), big);
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 3);
+    settle(&owner, &mut page);
+    let dev = ((1280. * scale) as u32, (800. * scale) as u32);
+    for scroll in [0.0f32, 0.25, 3.0, 0.5] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        settle(&owner, &mut page);
+        let fast = page.remote_frame_mattes(scale, (0., scroll), dev);
+        let slow = page.remote_frame_mattes_raster(scale, (0., scroll), dev);
+        assert_eq!(fast.len(), 3, "scroll {scroll}");
+        assert_eq!(fast, slow, "scroll {scroll}");
+        let (entries, bytes) = page.nested_stand_in_stats();
+        assert!(entries <= 2, "{entries} stand-in rasters cached");
+        assert!(bytes <= 16 << 20, "{bytes} bytes cached");
+    }
+    assert!(page.nested_stand_in_stats().0 > 0, "the cache is used at all");
+
+    // A child whose raster alone is over the budget (1300x900 at scale 2 is 18.7 MB) is not cached.
+    let doc = "<style>*{margin:0;border:0}</style><iframe style='display:block;width:200px;height:100px' src='https://child.test/a'></iframe>";
+    let body = format!(r#"<style>*{{margin:0;border:0}}</style><iframe style="display:block;width:1300px;height:900px" srcdoc="{doc}"></iframe><div style="position:fixed;left:0;top:0;width:1300px;height:800px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(scale);
+    let mut page = owner.load_html(&body, url(OWNER), Viewport { width: 1300., height: 800. });
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 1);
+    settle(&owner, &mut page);
+    let dev = (2600, 1600);
+    let fast = page.remote_frame_mattes(scale, (0., 0.), dev);
+    let slow = page.remote_frame_mattes_raster(scale, (0., 0.), dev);
+    assert_eq!(fast.len(), 1);
+    assert_eq!(fast, slow);
+    assert_eq!(page.nested_stand_in_stats(), (0, 0));
+}
