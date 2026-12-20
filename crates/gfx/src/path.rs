@@ -345,6 +345,13 @@ fn flatten_cubic(p0: Point, p1: Point, p2: Point, p3: Point, tol: f32, out: &mut
 /// Convert an SVG elliptical arc to cubic Béziers (center parameterization,
 /// SVG implementation notes F.6.5).
 pub fn arc_to_cubics(from: Point, rx: f32, ry: f32, rotation: f32, large_arc: bool, sweep: bool, to: Point) -> Vec<(Point, Point, Point)> {
+    arc_to_cubics_within(from, rx, ry, rotation, large_arc, sweep, to, std::f32::consts::FRAC_PI_2)
+}
+
+/// Like `arc_to_cubics`, with no cubic spanning more than `max_sweep`
+/// radians. A quarter turn is off the ellipse by about 3e-4 of its radius;
+/// smaller pieces follow it far more closely, for measuring along an arc.
+pub fn arc_to_cubics_within(from: Point, rx: f32, ry: f32, rotation: f32, large_arc: bool, sweep: bool, to: Point, max_sweep: f32) -> Vec<(Point, Point, Point)> {
     let mut rx = rx.abs();
     let mut ry = ry.abs();
     if rx < 1e-6 || ry < 1e-6 || (from.x == to.x && from.y == to.y) {
@@ -387,7 +394,7 @@ pub fn arc_to_cubics(from: Point, rx: f32, ry: f32, rotation: f32, large_arc: bo
     } else if sweep && dtheta < 0.0 {
         dtheta += std::f32::consts::TAU;
     }
-    let segments = ((dtheta.abs() / (std::f32::consts::FRAC_PI_2)).ceil() as usize).max(1);
+    let segments = ((dtheta.abs() / max_sweep).ceil() as usize).max(1);
     let delta = dtheta / segments as f32;
     let t = 4.0 / 3.0 * (delta / 4.0).tan();
     let mut out = Vec::with_capacity(segments);
