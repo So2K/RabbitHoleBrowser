@@ -192,6 +192,7 @@ const MAX_DEPTH: usize = 64;
 
 struct Builder<'a> {
     doc: &'a Document,
+    styles: Option<&'a rabbithole_style::StyledTree>,
     style_of: &'a dyn Fn(NodeId, &str) -> Option<String>,
     resources: Option<&'a dyn crate::FilterResources>,
     rules: Vec<&'a StyleRule>,
@@ -264,12 +265,12 @@ pub fn element_viewport(doc: &Document, node: NodeId, layout: impl Fn(NodeId) ->
 
 /// Build the tree for the `<svg>` element `root`.
 pub fn build(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>) -> Option<Built> {
-    build_in(doc, root, style_of, None, None)
+    build_in(doc, root, None, style_of, None, None)
 }
 
 /// `viewport`: the size the root viewport takes (an image's concrete
 /// size), resolving percentages when there is no `viewBox`.
-pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>, resources: Option<&dyn crate::FilterResources>) -> Option<Built> {
+pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::StyledTree>, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>, resources: Option<&dyn crate::FilterResources>) -> Option<Built> {
     if !doc.is_element(root, "svg") {
         return None;
     }
@@ -294,7 +295,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
     let (vw, vh) = view.root(viewport);
 
-    let mut b = Builder { doc, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
+    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
     let root_idx = b.build_node(root, 0, true)?;
     b.resolve_filters();
     b.resolve_gradients();
@@ -331,17 +332,25 @@ impl<'a> Builder<'a> {
         attr_ci(self.doc, n, name)
     }
 
-    /// A geometry property (`x`, `cx`, `r`, ...): the page's computed
-    /// value (CSS or the attribute), else the attribute.
-    fn geo(&self, n: NodeId, name: &str) -> Option<String> {
-        (self.style_of)(n, name).or_else(|| self.attr(n, name).map(str::to_string))
+    /// Resolve percentages only after entering the appropriate viewport.
+    /// A CSS auto suppresses the attribute. An invalid radius is omitted.
+    fn geo(&self, n: NodeId, name: &str, reference: f32) -> Option<f32> {
+        let radius = matches!(name, "r" | "rx" | "ry");
+        if let Some(style) = self.styles.and_then(|styles| styles.get(n)) {
+            if let Some(length) = style.svg_length(name) {
+                let v = style.resolve_svg_length(length, Some(reference))?;
+                return Some(if radius { v.max(0.0) } else { v });
+            }
+        } else if let Some(value) = (self.style_of)(n, name) {
+            let v = crate::units::css_len(&value, reference)?;
+            return Some(if radius { v.max(0.0) } else { v });
+        }
+        let v = parse_length(self.attr(n, name)?)?.resolve(reference);
+        (!radius || v >= 0.0).then_some(v)
     }
 
     fn size(&self, n: NodeId, name: &str, reference: f32, default: f32) -> f32 {
-        if let Some(value) = (self.style_of)(n, name) {
-            return crate::units::css_len(&value, reference).unwrap_or(default).max(0.0);
-        }
-        length_or(self.attr(n, name), reference, default)
+        self.geo(n, name, reference).unwrap_or(default).max(0.0)
     }
 
     fn href(&self, n: NodeId) -> Option<String> {
@@ -478,8 +487,8 @@ impl<'a> Builder<'a> {
                     let children = self.build_children(n, depth);
                     mk(Kind::Root, children)
                 } else {
-                    let x = length_or(self.attr(n, "x"), vw, 0.0);
-                    let y = length_or(self.attr(n, "y"), vh, 0.0);
+                    let x = self.geo(n, "x", vw).unwrap_or(0.0);
+                    let y = self.geo(n, "y", vh).unwrap_or(0.0);
                     let view = Viewport::read(self.doc, n);
                     let viewbox = view.viewbox;
                     let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
@@ -531,8 +540,8 @@ impl<'a> Builder<'a> {
                 if href.is_empty() {
                     return None;
                 }
-                let x = length_or(self.attr(n, "x"), vw, 0.0);
-                let y = length_or(self.attr(n, "y"), vh, 0.0);
+                let x = self.geo(n, "x", vw).unwrap_or(0.0);
+                let y = self.geo(n, "y", vh).unwrap_or(0.0);
                 let width = self.attr(n, "width").and_then(parse_length).map(|l| l.resolve(vw));
                 let height = self.attr(n, "height").and_then(parse_length).map(|l| l.resolve(vh));
                 // Make sure the referenced element exists in the tree even
@@ -555,34 +564,34 @@ impl<'a> Builder<'a> {
                 mk(Kind::Shape(path), Vec::new())
             }
             "rect" => {
-                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
-                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
+                let x = self.geo(n, "x", vw).unwrap_or(0.0);
+                let y = self.geo(n, "y", vh).unwrap_or(0.0);
                 let w = self.size(n, "width", vw, 0.0);
                 let h = self.size(n, "height", vh, 0.0);
                 if w <= 0.0 || h <= 0.0 {
                     return None;
                 }
-                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
+                let rx_attr = self.geo(n, "rx", vw);
+                let ry_attr = self.geo(n, "ry", vh);
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0).clamp(0.0, w / 2.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0).clamp(0.0, h / 2.0);
                 let path = rect_path(Rect::new(x, y, w, h), rx, ry);
                 mk(Kind::Shape(path), Vec::new())
             }
             "circle" => {
-                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
-                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
-                let r = length_or(self.geo(n, "r").as_deref(), diag, 0.0);
+                let cx = self.geo(n, "cx", vw).unwrap_or(0.0);
+                let cy = self.geo(n, "cy", vh).unwrap_or(0.0);
+                let r = self.geo(n, "r", diag).unwrap_or(0.0);
                 if r <= 0.0 {
                     return None;
                 }
                 mk(Kind::Shape(ellipse(cx, cy, r, r)), Vec::new())
             }
             "ellipse" => {
-                let cx = length_or(self.geo(n, "cx").as_deref(), vw, 0.0);
-                let cy = length_or(self.geo(n, "cy").as_deref(), vh, 0.0);
-                let rx_attr = self.geo(n, "rx").as_deref().and_then(parse_length).map(|l| l.resolve(vw));
-                let ry_attr = self.geo(n, "ry").as_deref().and_then(parse_length).map(|l| l.resolve(vh));
+                let cx = self.geo(n, "cx", vw).unwrap_or(0.0);
+                let cy = self.geo(n, "cy", vh).unwrap_or(0.0);
+                let rx_attr = self.geo(n, "rx", vw);
+                let ry_attr = self.geo(n, "ry", vh);
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0);
                 if rx <= 0.0 || ry <= 0.0 {
@@ -623,8 +632,8 @@ impl<'a> Builder<'a> {
             "image" => {
                 let href = self.href(n)?;
                 let image = decode_data_url(&href)?;
-                let x = length_or(self.geo(n, "x").as_deref(), vw, 0.0);
-                let y = length_or(self.geo(n, "y").as_deref(), vh, 0.0);
+                let x = self.geo(n, "x", vw).unwrap_or(0.0);
+                let y = self.geo(n, "y", vh).unwrap_or(0.0);
                 let w = self.size(n, "width", vw, image.natural_width as f32);
                 let h = self.size(n, "height", vh, image.natural_height as f32);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));

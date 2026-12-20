@@ -1401,15 +1401,24 @@ pub struct SvgGeometry {
     /// An explicit CSS auto overrides the corresponding SVG attribute.
     pub width_auto: bool,
     pub height_auto: bool,
+    // Zero and auto are valid CSS overrides of a presentation attribute.
+    specified: u8,
 }
 
 impl Default for SvgGeometry {
     fn default() -> Self {
-        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0), width_auto: false, height_auto: false }
+        SvgGeometry { cx: Length::Px(0.0), cy: Length::Px(0.0), r: Length::Px(0.0), rx: Length::Auto, ry: Length::Auto, x: Length::Px(0.0), y: Length::Px(0.0), width_auto: false, height_auto: false, specified: 0 }
     }
 }
 
 impl SvgGeometry {
+    fn bit(name: &str) -> u8 {
+        match name {
+            "cx" => 1, "cy" => 2, "r" => 4, "rx" => 8, "ry" => 16, "x" => 32, "y" => 64,
+            _ => 0,
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<Length> {
         Some(match name {
             "cx" => self.cx,
@@ -1424,6 +1433,7 @@ impl SvgGeometry {
     }
 
     pub fn set(&mut self, name: &str, v: Length) {
+        self.specified |= Self::bit(name);
         match name {
             "cx" => self.cx = v,
             "cy" => self.cy = v,
@@ -1438,20 +1448,22 @@ impl SvgGeometry {
 }
 
 impl ComputedStyle {
-    /// Width or height in SVG user units. Absent CSS leaves the attribute
+    /// A geometry length from the cascade. Absent CSS leaves the attribute
     /// in effect without putting every shape's dimensions in its style.
-    pub fn svg_dimension(&self, name: &str) -> Option<Length> {
-        let size = match name { "width" => self.width, "height" => self.height, _ => return None };
-        if size.is_auto() {
-            let g = self.svg_geometry.as_deref()?;
-            let explicit = if name == "width" { g.width_auto } else { g.height_auto };
-            if !explicit { return None; }
+    pub fn svg_length(&self, name: &str) -> Option<Length> {
+        let g = self.svg_geometry.as_deref();
+        match name {
+            "width" if !self.width.is_auto() || g.is_some_and(|g| g.width_auto) => Some(self.width),
+            "height" if !self.height.is_auto() || g.is_some_and(|g| g.height_auto) => Some(self.height),
+            _ => g.filter(|g| g.specified & SvgGeometry::bit(name) != 0)?.get(name),
         }
-        Some(match size {
-            Length::Px(v) => Length::Px(v / self.effective_zoom),
-            Length::Calc(v, p) => Length::Calc(v / self.effective_zoom, p),
-            other => other,
-        })
+    }
+
+    /// The SVG viewport is in user units. Evaluate CSS calculations in
+    /// their zoomed coordinate system, then return to user units.
+    pub fn resolve_svg_length(&self, length: Length, base: Option<f32>) -> Option<f32> {
+        let zoom = self.effective_zoom;
+        length.resolve_definite(base.map(|b| b * zoom)).map(|v| v / zoom)
     }
 }
 
@@ -3811,6 +3823,11 @@ impl ComputedStyle {
         }
         if let Some(v) = s.column_width.as_mut() {
             *v *= ratio;
+        }
+        if let Some(g) = s.svg_geometry.as_deref_mut() {
+            for length in [&mut g.cx, &mut g.cy, &mut g.r, &mut g.rx, &mut g.ry, &mut g.x, &mut g.y] {
+                l(length);
+            }
         }
         l(&mut s.shape_margin);
         l(&mut s.flex_basis);

@@ -162,6 +162,18 @@ pub(super) fn interior(doc: &rabbithole_dom::Document, node: rabbithole_dom::Nod
     svg(node) && doc.parent(node).is_some_and(svg)
 }
 
+/// Serialize computed geometry in SVG user units.
+pub(super) fn geometry_css(s: &ComputedStyle, length: rabbithole_style::Length) -> String {
+    use rabbithole_style::Length;
+    let zoom = s.effective_zoom;
+    match length {
+        Length::Px(v) => super::px(v / zoom),
+        Length::Calc(v, p) => super::position_css(&Length::Calc(v / zoom, p)),
+        Length::Math(_) if zoom != 1.0 => super::unzoom_css(&super::position_css(&length), zoom),
+        _ => super::position_css(&length),
+    }
+}
+
 /// Resolve geometry lengths against the nearest SVG viewport. A hidden
 /// shape, a non-sizing element or a Typed OM read keeps the computed value.
 pub(super) fn size(
@@ -169,7 +181,8 @@ pub(super) fn size(
 ) -> String {
     use rabbithole_style::{Display, Length};
     let applies = matches!(tag, "rect" | "image" | "foreignObject");
-    let length = s.svg_dimension(prop).or_else(|| {
+    let css = s.svg_length(prop);
+    let length = css.or_else(|| {
         if !applies && !matches!(tag, "symbol" | "use") { return None; }
         let tokens = rabbithole_css::Tokenizer::tokenize(attr?.trim());
         if !matches!(tokens.as_slice(), [Token::Number(..) | Token::Dimension(..) | Token::Percentage(_)]) { return None; }
@@ -179,10 +192,12 @@ pub(super) fn size(
     }).unwrap_or(Length::Auto);
     if !matches!(length, Length::Px(_)) && applies && stage == super::ValueStage::Resolved && !matches!(s.display, Display::None | Display::Contents) {
         if let Some((w, h)) = super::with_env(|env| env.svg_viewport(node)) {
-            return super::px(length.resolve_or_zero(if prop == "width" { w } else { h }).max(0.0));
+            let base = if prop == "width" { w } else { h };
+            let value = if css.is_some() { s.resolve_svg_length(length, Some(base)).unwrap_or(0.0) } else { length.resolve_or_zero(base) };
+            return super::px(value.max(0.0));
         }
     }
-    super::position_css(&length)
+    if css.is_some() { geometry_css(s, length) } else { super::position_css(&length) }
 }
 
 /// The geometry properties and `transform`, mapped from the presentation
@@ -215,17 +230,7 @@ pub(super) fn geometry_attribute(tag: &str, prop: &str, attr: &dyn Fn(&str) -> O
         let parts: Vec<String> = m.iter().map(|v| number(*v as f32)).collect();
         return Some(format!("matrix({})", parts.join(", ")));
     }
-    let unset = match prop {
-        "width" => s.width.is_auto(),
-        "height" => s.height.is_auto(),
-        _ => {
-            let initial = rabbithole_style::SvgGeometry::default();
-            s.svg_geometry.as_deref().copied().unwrap_or_default().get(prop) == initial.get(prop)
-        }
-    };
-    if !unset {
-        return None;
-    }
+    if s.svg_length(prop).is_some() { return None; }
     let tokens = rabbithole_css::Tokenizer::tokenize(&attr(prop)?);
     let comps = values::components(&tokens);
     let [c] = comps.as_slice() else { return None };

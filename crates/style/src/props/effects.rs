@@ -584,9 +584,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 super::len_no_auto(c0, ctx).filter(|l| !matches!(name, "r" | "rx" | "ry") || !matches!(l, Length::Px(v) | Length::Percent(v) if *v < 0.0))
             };
             if let Some(v) = v {
-                let mut g = style.svg_geometry.as_deref().copied().unwrap_or_default();
-                g.set(name, v);
-                style.svg_geometry = if g == SvgGeometry::default() { None } else { Some(Box::new(g)) };
+                style.svg_geometry.get_or_insert_with(Default::default).set(name, v);
             }
         }
         "outline-offset" => {

@@ -1689,10 +1689,9 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             }
         }
         (Cx | Cy | R | Rx | Ry | X | Y, Val::L(l)) => {
-            let mut g = s.svg_geometry.as_deref().copied().unwrap_or_default();
-            // (Radii are not negative.)
-            g.set(p.name(), if matches!(p, R | Rx | Ry) { clamp_lp(*l) } else { *l });
-            s.svg_geometry = if g == rabbithole_style::SvgGeometry::default() { None } else { Some(Box::new(g)) };
+            // Radii are not negative. An animated zero still overrides the attribute.
+            let value = if matches!(p, R | Rx | Ry) { clamp_lp(*l) } else { *l };
+            s.svg_geometry.get_or_insert_with(Default::default).set(p.name(), value);
         }
         (MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset, v) => {
             let mut mb = s.mask_border.as_deref().cloned().unwrap_or_default();

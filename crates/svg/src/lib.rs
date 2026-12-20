@@ -173,7 +173,7 @@ impl SvgTree {
                 }
             }
         }
-        let mut built = parse::build_in(&doc, root, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))), resources)?;
+        let mut built = parse::build_in(&doc, root, None, &|_, _| None, viewport.or(view_box.map(|v| (v.w, v.h))), resources)?;
         if let Some(vb) = view_box {
             built.viewbox = Some(vb);
         }
@@ -209,7 +209,17 @@ impl SvgTree {
     }
 
     pub fn from_dom_with_resources(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) -> Option<String>, viewport: Option<(f32, f32)>, resources: Option<&dyn FilterResources>) -> Option<SvgTree> {
-        parse::build_in(doc, root, style_of, viewport, resources).map(|built| SvgTree { built })
+        parse::build_in(doc, root, None, style_of, viewport, resources).map(|built| SvgTree { built })
+    }
+
+    /// Inline SVG with a page cascade. Keep typed lengths until the
+    /// nearest viewport, including the base for comparisons, is known.
+    pub fn from_styled_dom(
+        doc: &Document, root: NodeId, styles: &rabbithole_style::StyledTree,
+        style_of: &dyn Fn(NodeId, &str) -> Option<String>,
+        viewport: Option<(f32, f32)>, resources: Option<&dyn FilterResources>,
+    ) -> Option<SvgTree> {
+        parse::build_in(doc, root, Some(styles), style_of, viewport, resources).map(|built| SvgTree { built })
     }
 
     /// A non-scaling stroke needs the CSS viewport even with a viewBox.
