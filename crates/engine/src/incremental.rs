@@ -97,6 +97,8 @@ pub struct IncrementalState {
     /// The tree each rasterized inline `<svg>` root shows (`true`: drawn
     /// as an image of its laid-out size), for hit testing.
     pub(crate) svg_trees: HashMap<NodeId, crate::present::InlineSvg>,
+    /// Only present while author selection ink affects inline SVG text.
+    pub(crate) svg_selection: Option<Box<crate::svg_selection::Selections>>,
     /// Inline `<svg>` roots rasterized when the page is presented.
     pub(crate) pending_svgs: Vec<crate::present::PendingSvg>,
     /// Document area (CSS px) the embedder is about to paint: child

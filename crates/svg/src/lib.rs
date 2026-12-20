@@ -122,6 +122,24 @@ fn resolved_size((iw, ih, vb): (Option<f32>, Option<f32>, Option<ViewBox>),
     }
 }
 
+/// Paint from the highlight on a single text node. A missing range
+/// covers the whole node. Partial ranges are UTF-16 DOM offsets.
+#[derive(Clone, Copy, PartialEq)]
+pub struct SelectedText {
+    pub fill: Option<Color>,
+    pub stroke: Option<Color>,
+    pub range: Option<(u32, u32)>,
+}
+
+/// Map a boundary text node's UTF-16 offsets to its displayed chunks.
+/// The caller can share the whitespace and case mapping with HTML.
+pub type SelectionOffsets<'a> = dyn Fn(NodeId, &[&str], (u32, u32)) -> Vec<Option<std::ops::Range<usize>>> + 'a;
+
+pub struct TextSelection<'a> {
+    pub sources: &'a std::collections::HashMap<NodeId, SelectedText>,
+    pub offsets: &'a SelectionOffsets<'a>,
+}
+
 /// A parsed, renderable SVG document.
 pub struct SvgTree {
     built: Built,
@@ -348,14 +366,14 @@ impl SvgTree {
 
     /// Draw into `canvas` filling `dest` (applies viewBox + preserveAspectRatio).
     pub fn render(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect) {
-        self.render_mode(canvas, fonts, dest, false);
+        self.render_mode(canvas, fonts, dest, false, None);
     }
 
     /// Draw as an image whose concrete size is `dest` (SVG as a CSS image:
     /// the size replaces `width`/`height`, so `dest` is the viewport and
     /// content without a `viewBox` is not scaled).
     pub fn render_viewport(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect) {
-        self.render_mode(canvas, fonts, dest, true);
+        self.render_mode(canvas, fonts, dest, true, None);
     }
 
     /// The user space of the root drawn into `dest` (see
@@ -405,7 +423,8 @@ impl SvgTree {
         hit::hit_test(&self.built, fonts, m, size, (x, y))
     }
 
-    fn render_mode(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect, viewport: bool) {
+    fn render_mode(&self, canvas: &mut Canvas, fonts: &FontContext, dest: Rect, viewport: bool,
+        selection: Option<&TextSelection<'_>>) {
         let Some((m, (vw, vh))) = self.root_space(dest, viewport) else { return };
         let b = &self.built;
         if !b.overflow_visible {
@@ -423,6 +442,7 @@ impl SvgTree {
         }
         {
             let mut painter = paint::Painter::new(b, canvas, fonts, (vw, vh), host);
+            painter.selection = selection;
             painter.paint_root();
         }
         if b.view_transform.is_some() {
@@ -442,7 +462,7 @@ impl SvgTree {
             let mut c = Canvas::new(pw as u32, ph as u32);
             c.clear(bg);
             c.push_transform(m);
-            self.render_mode(&mut c, fonts, Rect::new(0.0, 0.0, vw, vh), true);
+            self.render_mode(&mut c, fonts, Rect::new(0.0, 0.0, vw, vh), true, None);
             c.data
         };
         let black = render(Color::BLACK);
@@ -452,7 +472,7 @@ impl SvgTree {
 
     /// Rasterize to an RGBA image with a transparent background.
     pub fn rasterize(&self, fonts: &FontContext, width: u32, height: u32) -> Image {
-        self.rasterize_mode(fonts, width, height, None)
+        self.rasterize_with_selection(fonts, width, height, None, None)
     }
 
     /// Rasterize as an image of concrete size `width`×`height` (see
@@ -461,17 +481,19 @@ impl SvgTree {
     pub fn rasterize_viewport(&self, fonts: &FontContext, width: f32, height: f32, scale: f32) -> Image {
         let pw = (width * scale).round().max(1.0) as u32;
         let ph = (height * scale).round().max(1.0) as u32;
-        self.rasterize_mode(fonts, pw, ph, Some((width, height)))
+        self.rasterize_with_selection(fonts, pw, ph, Some((width, height)), None)
     }
 
     /// Rasterize as an image of the CSS size `width`×`height` into exactly
     /// `pw`×`ph` pixels (each axis scaled on its own).
     pub fn rasterize_viewport_px(&self, fonts: &FontContext, width: f32, height: f32, pw: u32, ph: u32) -> Image {
-        self.rasterize_mode(fonts, pw, ph, Some((width, height)))
+        self.rasterize_with_selection(fonts, pw, ph, Some((width, height)), None)
     }
 
     /// `viewport`: render as an image of that CSS size scaled to the pixels.
-    fn rasterize_mode(&self, fonts: &FontContext, width: u32, height: u32, viewport: Option<(f32, f32)>) -> Image {
+    /// The optional selection affects paint only, never layout or hit testing.
+    pub fn rasterize_with_selection(&self, fonts: &FontContext, width: u32, height: u32,
+        viewport: Option<(f32, f32)>, selection: Option<&TextSelection<'_>>) -> Image {
         let width = width.max(1);
         let height = height.max(1);
         let dest = Rect::new(0.0, 0.0, width as f32, height as f32);
@@ -480,20 +502,20 @@ impl SvgTree {
         match viewport {
             Some((vw, vh)) => {
                 on_black.push_transform([width as f32 / vw.max(1e-3), 0.0, 0.0, height as f32 / vh.max(1e-3), 0.0, 0.0]);
-                self.render_mode(&mut on_black, fonts, Rect::new(0.0, 0.0, vw, vh), true);
+                self.render_mode(&mut on_black, fonts, Rect::new(0.0, 0.0, vw, vh), true, selection);
                 on_black.pop_transform();
             }
-            None => self.render_mode(&mut on_black, fonts, dest, false),
+            None => self.render_mode(&mut on_black, fonts, dest, false, selection),
         }
         let mut on_white = Canvas::new(width, height);
         on_white.clear(Color::WHITE);
         match viewport {
             Some((vw, vh)) => {
                 on_white.push_transform([width as f32 / vw.max(1e-3), 0.0, 0.0, height as f32 / vh.max(1e-3), 0.0, 0.0]);
-                self.render_mode(&mut on_white, fonts, Rect::new(0.0, 0.0, vw, vh), true);
+                self.render_mode(&mut on_white, fonts, Rect::new(0.0, 0.0, vw, vh), true, selection);
                 on_white.pop_transform();
             }
-            None => self.render_mode(&mut on_white, fonts, dest, false),
+            None => self.render_mode(&mut on_white, fonts, dest, false, selection),
         }
         let mut rgba = Vec::with_capacity((width * height * 4) as usize);
         for (pb, pw) in on_black.data.iter().zip(on_white.data.iter()) {

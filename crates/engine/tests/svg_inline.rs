@@ -1855,3 +1855,148 @@ fn typed_paint_order_survives_copy_and_adoption_but_not_text_replacement() {
     assert_eq!(eval(&mut e, &mut p, "map.set(key,new CSSKeywordValue('stroke'));
         box.removeAttribute('style');box.style.paintOrder='stroke';typed(box)"), "false");
 }
+
+fn svg_ink_counts(e: &Engine, p: &Page, xs: std::ops::Range<u32>) -> [usize; 3] {
+    let image = e.snapshot(p);
+    let mut counts = [0; 3];
+    for y in 0..100 {
+        for x in xs.clone() {
+            let at = ((y * image.width + x) * 4) as usize;
+            let rgb = &image.rgba[at..at + 3];
+            for i in 0..3 {
+                if rgb[i] > 170 && rgb[(i + 1) % 3] < 60 && rgb[(i + 2) % 3] < 60 {
+                    counts[i] += 1;
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[test]
+fn svg_text_selection_changes_only_the_requested_ink_and_invalidates_one_raster() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>::selection{{background-color:transparent;stroke:lime}}</style>
+        <div><svg width="200" height="90">
+          <text x="20" y="65" font-size="55" fill="blue" stroke="red" stroke-width="2">MW</text>
+        </svg><svg width="100" height="90"><rect width="100" height="90"/></svg></div>"#));
+    e.present(&mut p);
+    let before = e.snapshot(&p);
+    let colors = svg_ink_counts(&e, &p, 0..200);
+    assert!(colors[0] > 50 && colors[1] == 0 && colors[2] > 50, "{colors:?}");
+    let count = p.incr.svg_rasters;
+    eval(&mut e, &mut p, "var sel=getSelection(), r=document.createRange();
+        r.selectNodeContents(document.querySelector('div'));sel.addRange(r)");
+    e.present(&mut p);
+    let selected = svg_ink_counts(&e, &p, 0..200);
+    assert!(selected[0] == 0 && selected[1] > 50 && selected[2] > 50, "{selected:?}");
+    assert_eq!(p.incr.svg_rasters, count + 1);
+    e.rebuild_display_list(&mut p);
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, count + 1);
+    eval(&mut e, &mut p, "sel.removeAllRanges()");
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, count + 2);
+    assert!(e.snapshot(&p).rgba == before.rgba);
+}
+
+#[test]
+fn svg_text_selection_tracks_partial_ranges_and_moving_between_spans() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>
+          ::selection{{background-color:transparent;fill:lime}}
+          tspan::selection{{color:blue;fill:currentColor}}
+        </style>
+        <svg width="320" height="100"><text id="t" x="20" y="65" font-size="48"
+          fill="red">MM<tspan x="190">M</tspan></text></svg>"#));
+    let geometry = eval(&mut e, &mut p, "var t=document.getElementById('t'), sel=getSelection();
+        function select(n,start,end) {
+            var r=document.createRange();r.setStart(n,start);r.setEnd(n,end);
+            sel.removeAllRanges();sel.addRange(r);
+        }
+        function width() { return t.getBBox().width; }
+        width()");
+    eval(&mut e, &mut p, "select(t.firstChild,1,2)");
+    e.present(&mut p);
+    let middle = svg_ink_counts(&e, &p, 0..170);
+    assert!(middle[0] > 50 && middle[1] > 50 && middle[2] == 0, "{middle:?}");
+    assert_eq!(eval(&mut e, &mut p, "width()"), geometry);
+    eval(&mut e, &mut p, "select(t.lastChild.firstChild,0,1)");
+    e.present(&mut p);
+    assert_eq!(svg_ink_counts(&e, &p, 0..170)[1], 0);
+    let last = svg_ink_counts(&e, &p, 170..300);
+    assert!(last[0] == 0 && last[1] == 0 && last[2] > 50, "{last:?}");
+    eval(&mut e, &mut p, "t.setAttribute('x','20 100');select(t.firstChild,1,2)");
+    e.present(&mut p);
+    let partial = svg_ink_counts(&e, &p, 95..170);
+    assert!(partial[0] == 0 && partial[1] > 50, "{partial:?}");
+    assert!(svg_ink_counts(&e, &p, 0..90)[0] > 50);
+    assert!(svg_ink_counts(&e, &p, 170..300)[0] > 50);
+}
+
+#[test]
+fn svg_text_selection_reshades_the_middle_character_after_a_rule_change() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style id="rules">text::selection{{background-color:transparent;fill:none}}</style>
+        <svg width="200" height="100">
+          <text id="line" x="15" y="65" font-size="48" fill="red">MMM</text>
+        </svg>"#));
+    e.present(&mut p);
+    let initial = e.snapshot(&p);
+    let middle = eval(&mut e, &mut p, "var t=document.getElementById('line'),
+        start=i=>Math.round(t.getStartPositionOfChar(i).x);
+        [start(1),start(2)].join(',')");
+    let (left, right) = middle.split_once(',').unwrap();
+    let span = left.parse::<u32>().unwrap() + 2..right.parse::<u32>().unwrap() - 2;
+    assert!(svg_ink_counts(&e, &p, span.clone())[0] > 50);
+    eval(&mut e, &mut p, "var r=document.createRange(),sel=getSelection();
+        r.setStart(t.firstChild,1);r.setEnd(t.firstChild,2);sel.addRange(r)");
+    e.present(&mut p);
+    assert_eq!(svg_ink_counts(&e, &p, span.clone()), [0; 3]);
+    assert!(svg_ink_counts(&e, &p, 0..span.start)[0] > 50);
+    assert!(svg_ink_counts(&e, &p, span.end..200)[0] > 50);
+    eval(&mut e, &mut p, "document.getElementById('rules').textContent=
+        'text::selection{background-color:transparent;fill:blue}'");
+    e.present(&mut p);
+    assert!(svg_ink_counts(&e, &p, span)[2] > 50);
+    eval(&mut e, &mut p, "sel.removeAllRanges()");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == initial.rgba);
+}
+
+#[test]
+fn svg_text_selection_maps_expansions_and_reuses_the_pending_offscreen_raster() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>
+          text {{text-transform:uppercase}}
+          text::selection {{background-color:transparent; fill:lime}}
+        </style>
+        <svg width="230" height="90">
+          <text id="line" x="15" y="65" font-size="48" fill="red">MßM</text>
+        </svg>"#));
+    e.present(&mut p);
+    let initial = e.snapshot(&p);
+    let count = p.incr.svg_rasters;
+    p.incr.present_area = Some(rabbithole_engine::gfx::Rect::new(0.0, 900.0, 400.0, 300.0));
+    let positions = eval(&mut e, &mut p, "var t=document.getElementById('line'),
+        sel=getSelection(), r=document.createRange();
+        r.setStart(t.firstChild,1);r.setEnd(t.firstChild,2);sel.addRange(r);
+        [1,2,3].map(i=>Math.round(t.getStartPositionOfChar(i).x)).join(',')");
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, count);
+    p.incr.present_area = None;
+    e.present(&mut p);
+    assert_eq!(p.incr.svg_rasters, count + 1);
+    let positions: Vec<u32> = positions.split(',').map(|x| x.parse().unwrap()).collect();
+    for pair in positions.windows(2) {
+        let middle = svg_ink_counts(&e, &p, pair[0] + 1..pair[1] - 1);
+        assert!(middle[0] == 0 && middle[1] > 30, "{middle:?}");
+    }
+    eval(&mut e, &mut p, "sel.removeAllRanges()");
+    e.present(&mut p);
+    assert!(e.snapshot(&p).rgba == initial.rgba);
+}

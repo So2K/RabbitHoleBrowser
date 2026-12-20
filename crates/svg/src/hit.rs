@@ -181,7 +181,7 @@ impl Hitter<'_> {
                         continue;
                     }
                     let rp = &run.style.props;
-                    let element = chunk.dom.or(node.dom);
+                    let element = Some(chunk.dom);
                     let (fill, stroke) = hit_areas(rp.pointer_events, rp.visible, self.painted(&rp.fill), self.painted(&rp.stroke));
                     if !fill && !stroke {
                         continue;

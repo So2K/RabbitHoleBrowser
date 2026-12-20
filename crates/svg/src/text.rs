@@ -172,7 +172,10 @@ pub struct Chunk {
     pub(crate) flow: TextFlow,
     pub(crate) breaks: u32,
     /// The `<text>` or `<tspan>` holding the characters (hit testing).
-    pub dom: Option<rabbithole_dom::NodeId>,
+    pub dom: rabbithole_dom::NodeId,
+    /// The source text node. Retain the identity across line breaks
+    /// and positioning lists, even for adjacent runs with shared styles.
+    pub source: rabbithole_dom::NodeId,
 }
 
 impl Chunk {

@@ -5,6 +5,7 @@
 //! text, so a page pays nothing for them while nothing is selected.
 
 use crate::computed::{Color, ComputedStyle, Shadow, TextDecoration, TextDecorationStyle};
+use crate::values::{self, ColorValue};
 use rabbithole_dom::NodeId;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -15,6 +16,10 @@ use std::rc::Rc;
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct HighlightStyle {
     pub color: Option<Color>,
+    /// Independent SVG text paint overrides. These do not suppress the
+    /// default selection colors of ordinary HTML text.
+    pub svg_fill: Option<ColorValue>,
+    pub svg_stroke: Option<ColorValue>,
     pub background: Option<Color>,
     /// `background-color: currentcolor`: the highlight's text color.
     pub background_is_currentcolor: bool,
@@ -24,7 +29,8 @@ pub struct HighlightStyle {
 }
 
 impl HighlightStyle {
-    /// No `::selection` rule applies: the UA default colors are used.
+    /// No ordinary text styling applies. SVG fill and stroke are
+    /// resolved independently in the inline SVG renderer.
     pub fn is_unstyled(&self) -> bool {
         self.color.is_none() && self.background.is_none() && !self.background_is_currentcolor && self.shadows.is_none() && self.decoration.is_none()
     }
@@ -74,7 +80,20 @@ pub(crate) fn resolve(own: Option<&(ComputedStyle, Vec<String>)>, parent: Option
         return inherited;
     };
     let has = |pred: &dyn Fn(&str) -> bool| names.iter().any(|n| pred(n) || n == "all");
+    let ink = |prop: &str, fallback| {
+        if !has(&|n| n == prop) { return fallback; }
+        let Some((_, tokens)) = style.svg_props.iter().find(|(name, _)| name == prop) else { return fallback };
+        if values::is_ident(tokens, "none") {
+            Some(ColorValue::Color(Color::TRANSPARENT))
+        } else if values::is_ident(tokens, "initial") {
+            Some(ColorValue::Color(if prop == "fill" { Color::BLACK } else { Color::TRANSPARENT }))
+        } else {
+            values::parse_color(tokens).or(fallback)
+        }
+    };
     HighlightStyle {
+        svg_fill: ink("fill", inherited.svg_fill),
+        svg_stroke: ink("stroke", inherited.svg_stroke),
         color: if has(&|n| n == "color") { Some(style.color) } else { inherited.color },
         background: if has(&|n| n == "background" || n == "background-color") { Some(style.background_color) } else if has(&|n| n == "background-color:currentcolor") { None } else { inherited.background },
         background_is_currentcolor: if has(&|n| n == "background" || n == "background-color") { false } else { has(&|n| n == "background-color:currentcolor") || inherited.background_is_currentcolor },
