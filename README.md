@@ -355,4 +355,6 @@ person, so please open an issue first for anything large.
 RabbitHole is licensed under the [Apache License, Version 2.0](LICENSE).
 See [NOTICE](NOTICE) for project attribution and
 [third-party notices](THIRD_PARTY_NOTICES) for bundled components. The
-bundled DejaVu fonts have their [own license](assets/fonts/LICENSE-DejaVu.txt).
+bundled DejaVu fonts have their [own license](assets/fonts/LICENSE-DejaVu.txt),
+and the Inter and Space Grotesk fonts used by the interface are licensed under the SIL Open Font License 1.1
+([Inter](assets/fonts/LICENSE-Inter.txt), [Space Grotesk](assets/fonts/LICENSE-SpaceGrotesk.txt)).

@@ -123,3 +123,22 @@ that source, also carries the notices for the third-party code it includes
 (for example the OpenSSL, SSLeay and ISC-licensed parts).
 
 Copyright (c) Google Inc. and the BoringSSL authors
+
+------------------------------------------------------------------------------
+Inter and Space Grotesk (assets/fonts, used for the browser interface)
+
+The browser interface and the internal about: pages use subsets of two fonts
+licensed under the SIL Open Font License, Version 1.1 (neither carries a
+Reserved Font Name, so modified subsets may be bundled):
+
+  Inter (Regular, Bold), Copyright 2020 The Inter Project Authors
+  (https://github.com/rsms/inter): assets/fonts/Inter-*.subset.ttf,
+  licence text in assets/fonts/LICENSE-Inter.txt.
+
+  Space Grotesk (Bold), Copyright 2020 The Space Grotesk Project Authors
+  (https://github.com/floriankarsten/space-grotesk): assets/fonts/SpaceGrotesk-Bold.subset.ttf,
+  licence text in assets/fonts/LICENSE-SpaceGrotesk.txt.
+
+The subsets keep Latin, Latin-1, Latin Extended-A/B and Additional, Greek,
+Cyrillic, punctuation, currency and arrows; see assets/fonts/README.md.
+The full DejaVu fonts remain the web content defaults (assets/fonts/LICENSE-DejaVu.txt).

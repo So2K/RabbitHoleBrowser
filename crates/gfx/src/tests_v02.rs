@@ -482,7 +482,7 @@ fn name_table_parsing_and_selection() {
     assert_eq!(fonts.select_family(&["DejaVu Sans".to_string()], Family::Sans, 300, false), FontId(crate::font::SANS));
     assert_eq!(fonts.select_family(&["DejaVu Sans".to_string()], Family::Sans, 900, true), FontId(crate::font::SANS_BOLD_ITALIC));
     let faces = fonts.faces();
-    assert_eq!(faces.len(), 7);
+    assert_eq!(faces.len(), 10);
     assert!(faces.iter().any(|f| f.family == "DejaVu Serif" && f.weight == 700));
 }
 

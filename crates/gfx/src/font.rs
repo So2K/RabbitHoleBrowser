@@ -101,7 +101,18 @@ pub(crate) const SANS_BOLD_ITALIC: usize = 3;
 pub(crate) const MONO: usize = 4;
 pub(crate) const SERIF: usize = 5;
 pub(crate) const SERIF_BOLD: usize = 6;
-pub(crate) const BUNDLED_COUNT: usize = 7;
+/// Brand faces for the browser interface and about: pages. They live under
+/// private family names, have no generic family, and are not part of
+/// [`FALLBACK_ORDER`] or the "any registered face" scan (their index is
+/// below `BUNDLED_COUNT`), so web content never reaches them by a generic
+/// keyword, a default font or glyph fallback.
+pub(crate) const UI_SANS: usize = 7;
+pub(crate) const UI_SANS_BOLD: usize = 8;
+pub(crate) const UI_DISPLAY_BOLD: usize = 9;
+pub(crate) const BUNDLED_COUNT: usize = 10;
+/// Private family names of the brand faces.
+pub const UI_FAMILY: &str = "RabbitHole UI";
+pub const DISPLAY_FAMILY: &str = "RabbitHole Display";
 
 /// Fallback search order among the bundled faces when a face lacks a glyph.
 const FALLBACK_ORDER: [usize; 7] = [SANS, SERIF, MONO, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC, SERIF_BOLD];
@@ -622,14 +633,17 @@ impl FontContext {
     /// Bundled fonts with explicit limits for subsequent web-font registration.
     /// System font paths and bundled data do not consume these quotas.
     pub fn with_limits(limits: FontLimits) -> FontContext {
-        let sources: [(&str, &str, u16, bool, Family, &[u8]); BUNDLED_COUNT] = [
-            ("DejaVu Sans", "DejaVu Sans", 400, false, Family::Sans, include_bytes!("../../../assets/fonts/DejaVuSans.ttf")),
-            ("DejaVu Sans Bold", "DejaVu Sans", 700, false, Family::Sans, include_bytes!("../../../assets/fonts/DejaVuSans-Bold.ttf")),
-            ("DejaVu Sans Oblique", "DejaVu Sans", 400, true, Family::Sans, include_bytes!("../../../assets/fonts/DejaVuSans-Oblique.ttf")),
-            ("DejaVu Sans Bold Oblique", "DejaVu Sans", 700, true, Family::Sans, include_bytes!("../../../assets/fonts/DejaVuSans-BoldOblique.ttf")),
-            ("DejaVu Sans Mono", "DejaVu Sans Mono", 400, false, Family::Mono, include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")),
-            ("DejaVu Serif", "DejaVu Serif", 400, false, Family::Serif, include_bytes!("../../../assets/fonts/DejaVuSerif.ttf")),
-            ("DejaVu Serif Bold", "DejaVu Serif", 700, false, Family::Serif, include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf")),
+        let sources: [(&str, &str, u16, bool, Option<Family>, &[u8]); BUNDLED_COUNT] = [
+            ("DejaVu Sans", "DejaVu Sans", 400, false, Some(Family::Sans), include_bytes!("../../../assets/fonts/DejaVuSans.ttf")),
+            ("DejaVu Sans Bold", "DejaVu Sans", 700, false, Some(Family::Sans), include_bytes!("../../../assets/fonts/DejaVuSans-Bold.ttf")),
+            ("DejaVu Sans Oblique", "DejaVu Sans", 400, true, Some(Family::Sans), include_bytes!("../../../assets/fonts/DejaVuSans-Oblique.ttf")),
+            ("DejaVu Sans Bold Oblique", "DejaVu Sans", 700, true, Some(Family::Sans), include_bytes!("../../../assets/fonts/DejaVuSans-BoldOblique.ttf")),
+            ("DejaVu Sans Mono", "DejaVu Sans Mono", 400, false, Some(Family::Mono), include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")),
+            ("DejaVu Serif", "DejaVu Serif", 400, false, Some(Family::Serif), include_bytes!("../../../assets/fonts/DejaVuSerif.ttf")),
+            ("DejaVu Serif Bold", "DejaVu Serif", 700, false, Some(Family::Serif), include_bytes!("../../../assets/fonts/DejaVuSerif-Bold.ttf")),
+            ("Inter Regular", UI_FAMILY, 400, false, None, include_bytes!("../../../assets/fonts/Inter-Regular.subset.ttf")),
+            ("Inter Bold", UI_FAMILY, 700, false, None, include_bytes!("../../../assets/fonts/Inter-Bold.subset.ttf")),
+            ("Space Grotesk Bold", DISPLAY_FAMILY, 700, false, None, include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.subset.ttf")),
         ];
         let base_families = Rc::new(RefCell::new(HashMap::new()));
         let ctx = FontContext {
@@ -665,7 +679,7 @@ impl FontContext {
                 weight,
                 italic,
                 stretch: (100, 100),
-                generic: Some(generic),
+                generic,
                 unicode_range: None,
                 metric_overrides: Default::default(),
                 source: FaceSource::Bytes(Arc::new(bytes.to_vec())),
@@ -812,6 +826,19 @@ impl FontContext {
             return self.select_host_generic(family, weight, italic);
         }
         self.select_bundled(family, weight, italic)
+    }
+
+    /// The brand interface face (Inter) for the browser chrome and about:
+    /// pages: regular, or bold for weights of 600 and up. Not a generic
+    /// family: web content never selects it.
+    pub fn select_ui(&self, weight: u16) -> FontId {
+        FontId(if weight >= 600 { UI_SANS_BOLD } else { UI_SANS })
+    }
+
+    /// The brand display face (Space Grotesk Bold) for titles in the browser
+    /// interface and about: pages.
+    pub fn select_display(&self) -> FontId {
+        FontId(UI_DISPLAY_BOLD)
     }
 
     /// The bundled face for a generic family, CSS weight and style.
@@ -1554,7 +1581,7 @@ mod tests {
     #[test]
     fn loads_and_measures() {
         let fc = FontContext::new();
-        assert_eq!(fc.face_count(), 7);
+        assert_eq!(fc.face_count(), BUNDLED_COUNT);
         let f = fc.select(Family::Sans, 400, false);
         assert_eq!(f, FontId(SANS));
         assert_eq!(fc.select(Family::Sans, 700, true), FontId(SANS_BOLD_ITALIC));
@@ -1568,6 +1595,78 @@ mod tests {
         assert_eq!(fc.face_name(f), "DejaVu Sans");
         // Bold should be wider.
         assert!(fc.measure(fc.select(Family::Sans, 700, false), 16.0, "Hello") > w);
+    }
+
+    /// The brand faces are private: generic families, default fonts, glyph
+    /// fallback and system-font names of web content never reach them, while
+    /// the browser interface selects them by name.
+    #[test]
+    fn brand_faces_are_private_to_the_interface() {
+        let fc = FontContext::new();
+        // (d) the interface and about: pages select them.
+        assert_eq!(fc.select_ui(400), FontId(UI_SANS));
+        assert_eq!(fc.select_ui(700), FontId(UI_SANS_BOLD));
+        assert_eq!(fc.select_display(), FontId(UI_DISPLAY_BOLD));
+        assert_eq!(fc.family_of(fc.select_ui(400)), UI_FAMILY);
+        assert_eq!(fc.family_of(fc.select_display()), DISPLAY_FAMILY);
+        let by_name = fc.select_family(&[UI_FAMILY.to_string()], Family::Sans, 700, false);
+        assert_eq!(by_name, FontId(UI_SANS_BOLD));
+        let display = fc.select_family(&[DISPLAY_FAMILY.to_string(), "sans-serif".to_string()], Family::Sans, 700, false);
+        assert_eq!(display, FontId(UI_DISPLAY_BOLD));
+        // (a) generic families and the default keep the DejaVu faces.
+        for (name, weight, italic, want) in [
+            ("sans-serif", 400, false, SANS),
+            ("sans-serif", 700, false, SANS_BOLD),
+            ("sans-serif", 400, true, SANS_ITALIC),
+            ("system-ui", 400, false, SANS),
+            ("serif", 400, false, SERIF),
+            ("monospace", 400, false, MONO),
+            ("ui-sans-serif", 700, false, SANS_BOLD),
+        ] {
+            let id = fc.select_family(&[name.to_string()], Family::Sans, weight, italic);
+            assert_eq!(id, FontId(want), "{name} {weight} {italic}");
+        }
+        assert_eq!(fc.select_family(&["Nonexistent".to_string()], Family::Sans, 400, false), FontId(SANS));
+        assert_eq!(fc.select(Family::Sans, 400, false), FontId(SANS));
+        assert_eq!(fc.select(Family::Sans, 700, false), FontId(SANS_BOLD));
+        assert_eq!(fc.select(Family::Serif, 400, false), FontId(SERIF));
+        assert_eq!(fc.select(Family::Mono, 400, false), FontId(MONO));
+        // (c) the name `Inter` (or the faces' internal names) is not theirs.
+        assert!(!fc.has_family("Inter"));
+        assert!(!fc.has_family("Space Grotesk"));
+        assert!(fc.select_exact_family("inter", 400, false).is_none());
+        assert!(fc.select_exact_family("space grotesk", 700, false).is_none());
+        assert_eq!(fc.select_family(&["Inter".to_string()], Family::Sans, 400, false), FontId(SANS));
+        assert_eq!(fc.select_family(&["Inter".to_string(), "serif".to_string()], Family::Sans, 400, false), FontId(SERIF));
+        // (b) glyph fallback from any bundled or web face never lands on them.
+        let web = fc.add_font_data("Page Face", 400, false, include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")).unwrap();
+        let brand = [UI_SANS, UI_SANS_BOLD, UI_DISPLAY_BOLD];
+        for ch in ['A', 'é', 'Ж', 'α', '€', '→', '…', '\u{2603}', '東'] {
+            for prefer in [FontId(SANS), FontId(SERIF), FontId(MONO), web] {
+                if let Some(f) = fc.fallback_for_char(ch, prefer) {
+                    assert!(!brand.contains(&f.0), "{ch:?} fell back to a brand face from {prefer:?}");
+                }
+            }
+        }
+        // Text with a character the page face lacks is shaped with other faces than the brand ones.
+        let shaped = fc.shape(web, 16.0, "Ж→é", 0.0);
+        assert!(shaped.iter().all(|g| !brand.contains(&g.font.0)));
+        // A brand face lacking a character falls back to the DejaVu faces.
+        assert!(!fc.has_glyph(fc.select_ui(400), '\u{2315}'));
+        let f = fc.fallback_for_char('\u{2315}', fc.select_ui(400));
+        assert!(f.is_some_and(|f| f.0 < 7 || f.0 >= BUNDLED_COUNT), "{f:?}");
+        // The three faces load and cover Latin, Greek and Cyrillic.
+        for idx in [UI_SANS, UI_SANS_BOLD, UI_DISPLAY_BOLD] {
+            assert!(fc.try_face(idx).is_some());
+            for ch in ['R', 'é', 'ñ', 'Ж', 'α'] {
+                assert!(fc.has_glyph(FontId(idx), ch), "{idx} lacks {ch:?}");
+            }
+        }
+        // The extra heap per context is the bundled bytes (copied per context).
+        let extra = include_bytes!("../../../assets/fonts/Inter-Regular.subset.ttf").len()
+            + include_bytes!("../../../assets/fonts/Inter-Bold.subset.ttf").len()
+            + include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.subset.ttf").len();
+        assert!(extra < 450_000, "brand font bytes grew to {extra}");
     }
 
     /// Bundled faces load on first use, and every one of them is valid.

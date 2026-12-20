@@ -167,6 +167,8 @@ license_files=(
     NOTICE
     THIRD_PARTY_NOTICES
     assets/fonts/LICENSE-DejaVu.txt
+    assets/fonts/LICENSE-Inter.txt
+    assets/fonts/LICENSE-SpaceGrotesk.txt
     crates/js/data/locale-info-unicode.LICENSE
     tools/unicode/LICENSE-UNICODE.txt
     vendor/sctp-proto/LICENSE-APACHE
