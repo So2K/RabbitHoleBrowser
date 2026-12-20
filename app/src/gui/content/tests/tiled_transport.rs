@@ -35,7 +35,12 @@ fn send(h: &ContentHandle, step: &Step, at: &mut (f32, f32)) {
 
 /// Run `html` with the base tiled and the transport `on` or off; the viewport pixels after the load and each step.
 fn run(tab: u64, html: &str, dev: Dev, on: bool, steps: &[Step]) -> Vec<Shot> {
-    rabbithole_engine::tiles::set_test_override(Some(true));
+    run_tiles(tab, html, dev, true, on, steps)
+}
+
+/// [`run`] with the tiled base itself on or off.
+fn run_tiles(tab: u64, html: &str, dev: Dev, tiles: bool, on: bool, steps: &[Step]) -> Vec<Shot> {
+    rabbithole_engine::tiles::set_test_override(Some(tiles));
     transport(on);
     let (sink, rx) = sink_raw();
     let h = ContentHandle::spawn(tab, 1, config(ViewSize::new(dev.0, dev.1, dev.2)), sink.clone());
@@ -297,4 +302,46 @@ fn a_sticky_blurred_header_travels_beside_the_tiles_not_as_a_canvas() {
 
 fn canvas_empty(f: &Frame) -> bool {
     f.canvas.width == 0
+}
+
+/// Rows of colour with an in-flow glass card (`backdrop-filter`, not sticky or
+/// fixed) and a box with 3D transforms: neither keeps the page from tiling.
+fn glass_and_3d_page() -> String {
+    let mut body = String::new();
+    for i in 0..60 {
+        let (r, g, b) = ((i * 37) % 200 + 30, (i * 71) % 200 + 30, (i * 11) % 200 + 30);
+        body.push_str(&format!(
+            "<div style='width:300px;height:64px;margin:0 0 6px;padding:4px 10px;background:linear-gradient(90deg,rgb({r},{g},{b}),rgb({b},{r},{g}))'>row {i} lorem ipsum dolor</div>"));
+    }
+    format!("<!doctype html><html><body style='margin:0;font:16px sans-serif'>\
+        <div style='position:relative;width:300px'>{body}\
+        <div style='position:absolute;left:20px;top:150px;width:200px;height:90px;border-radius:12px;background:rgba(255,255,255,.35);backdrop-filter:blur(10px) saturate(1.4)'>glass card</div>\
+        <div style='position:absolute;left:60px;top:420px;width:160px;height:80px;background:#e83;transform:translate3d(14px,9px,30px)'>translate3d</div>\
+        <div style='position:absolute;left:30px;top:620px;width:200px;height:90px;background:#38e;color:#fff;transform:perspective(500px) rotateX(35deg) rotateY(-12deg)'>perspective</div>\
+        </div></body></html>")
+}
+
+#[test]
+fn a_page_with_a_glass_card_and_3d_transforms_is_tiled_and_shows_the_untiled_pixels() {
+    let _turn = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
+    let steps = [Step::Scroll(120.5), Step::Scroll(380.0), Step::Scroll(600.7), Step::Scroll(0.0)];
+    for (tab, dev) in [(1510, DEV1), (1520, DEV2)] {
+        let html = glass_and_3d_page();
+        let whole = run_tiles(tab, &html, dev, false, false, &steps);
+        let canvas = run_tiles(tab + 1, &html, dev, true, false, &steps);
+        let tiled = run_tiles(tab + 2, &html, dev, true, true, &steps);
+        for (i, ((a, b), c)) in whole.iter().zip(&canvas).zip(&tiled).enumerate() {
+            assert!(!a.tiled, "scale {}: step {i}: the untiled run sent tiles", dev.2);
+            assert!(c.tiled && c.canvas_empty, "scale {}: step {i}: the page was not carried as tiles", dev.2);
+            assert_eq!(b.px, c.px, "scale {}: step {i}: tile transport vs tiled canvas: {}", dev.2, diff(&b.px, &c.px, dev.0));
+            if i == steps.len() {
+                // Back at the top the untiled path has drifted by one level in the blurred card (it
+                // reuses rows it shifted); the tiles show exactly what a fresh load shows.
+                assert_eq!(c.px, tiled[0].px, "scale {}: back at the top the tiles differ from the first frame", dev.2);
+            } else {
+                assert_eq!(a.px, b.px, "scale {}: step {i}: tiled base vs whole: {}", dev.2, diff(&a.px, &b.px, dev.0));
+                assert_eq!(a.px, c.px, "scale {}: step {i}: tile transport vs whole: {}", dev.2, diff(&a.px, &c.px, dev.0));
+            }
+        }
+    }
 }
