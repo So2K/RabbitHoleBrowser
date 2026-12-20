@@ -164,9 +164,12 @@
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
   const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(|(?:cross-origin|integrity|referrer-policy|calc|calc-size|calc-mix|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
   const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name === 'font-width' ? 'font-stretch' : name;
+  const cornerCandidate = name => name.startsWith('corner') ||
+      (name.startsWith('border-') && name.endsWith('-radius'));
+  const cornerLonghands = name => cornerCandidate(name) ? N.cssomCorner(name) : null;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
-    const parts = (name === 'flex' || sideLonghands.has(name) || pairedLonghands.has(name)) && N.cssomExpandPlace(name,value);
+    const parts = (name === 'flex' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
     if (parts) {
       for (let i=0; i<parts.length; i+=2) list.push([parts[i],parts[i+1],important]);
     }
@@ -174,7 +177,7 @@
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = name === 'flex' ? flexLonghands : sideLonghands.get(name) || pairedLonghands.get(name);
+    const pair = name === 'flex' ? flexLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function declarationValue(list,name) {
@@ -189,6 +192,14 @@
     }
     const found = direct(name);
     if (found) return found;
+    const corners = cornerLonghands(name);
+    if (corners) {
+      const parts = corners.map(direct);
+      if (parts.every(p => p && p[2] === parts[0][2])) {
+        const value = N.cssomCorner(name, ...parts.map(p => p[1]));
+        if (value) return [name, value, parts[0][2]];
+      }
+    }
     if (name === 'flex') {
       const parts = flexLonghands.map(direct);
       if (parts.every(p => p && p[2] === parts[0][2])) {
@@ -223,6 +234,14 @@
     for (let i=0; i<list.length; i++) {
       let [name,value,priority] = list[i];
       const other = list[i+1];
+      if (name.startsWith('border-') && name.endsWith('-radius') && other && cornerCandidate(other[0])) {
+        const parts = [];
+        for (let j=i; j<list.length && j<i+8 && list[j][2] === priority && cornerCandidate(list[j][0]); j++) {
+          parts.push(list[j][0],list[j][1]);
+        }
+        const combined = N.cssomCorner('', ...parts);
+        if (combined) { name = combined[0]; i += combined[1]-1; value = combined[2]; }
+      }
       const shorthand = topSides.get(name);
       if (shorthand && sideLonghands.get(shorthand).every((k, j) => list[i+j]?.[0] === k)) {
         const all = declarationValue(list.slice(i,i+4), shorthand);
@@ -315,7 +334,7 @@
         return;
       }
       if (validate && !CSS.supports(name, value)) return;
-      if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
+      if (checkedProperties.has(name) || cornerCandidate(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
         if (value === null) return;
       }
@@ -386,7 +405,7 @@
   // Some blocks cannot be returned as raw text. In particular a page
   // descriptor is invalid in an ordinary rule, even before the first
   // property read forces parsing. Share this check with lazyStyle.
-  const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?)\s*:/i.test(text);
+  const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?|corner[-a-z]*|border-(?:[a-z-]+-)?radius)\s*:/i.test(text);
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -404,7 +423,7 @@
       if (v && pageDescriptor(kind, p)) {
         v = N.cssomPageDescriptor(p, v);
         if (v === null) return;
-      } else if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
+      } else if (kind !== 'face' && v && (checkedProperties.has(p) || cornerCandidate(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }

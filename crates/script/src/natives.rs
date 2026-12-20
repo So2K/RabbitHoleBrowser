@@ -1115,6 +1115,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomTransformList", 1, crate::cssom::cssom_transform_list);
     realm.define_method(o, "cssomFunctionSignature", 1, crate::cssom::cssom_function_signature);
     realm.define_method(o, "cssomFunctionDeclarations", 1, crate::cssom::cssom_function_declarations);
+    realm.define_method(o, "cssomCorner", 1, crate::cssom::corners::rule_value);
     realm.define_method(o, "cssomExpandPlace", 2, crate::cssom::cssom_expand_place);
     realm.define_method(o, "cssomSpecifiedValue", 2, crate::cssom::cssom_specified_value);
     realm.define_method(o, "cssomFontFamilies", 1, crate::cssom::cssom_font_families);

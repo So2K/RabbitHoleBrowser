@@ -1148,3 +1148,56 @@ fn css_corners_interpolate_the_normalized_half_corner() {
     })()"#);
     assert_eq!(out, "superellipse(0) superellipse(0) superellipse(infinity) -18 164 superellipse(infinity)");
 }
+
+#[test]
+fn css_corners_combine_two_axes_and_reset_omitted_longhands_atomically() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = d.style, cs = getComputedStyle(d);
+        s.corner = '8px 12px / 4% 5% bevel scoop';
+        const first = [s.corner,s.borderRadius,s.cornerTopRightShape,cs.cornerBottomLeft];
+        s.cornerTop = 'bevel 4px square';
+        s.cornerTopRight = 'square 1px / 2px';
+        const next = [s.cornerTop,cs.borderTopRadius];
+        s.cornerBottom = 'squircle';
+        s.cornerTopLeft = '6px';
+        return [...first,...next,s.borderBottomLeftRadius,s.cornerTopLeftShape,
+                CSS.supports('corner', 'notch 0%'), CSS.supports('border-top-radius','-1px')].join('|');
+    })()"#);
+    assert_eq!(out, "bevel scoop 8px 12px / 4% 5%|8px 12px / 4% 5%|scoop|superellipse(-1) 12px 5%|bevel square 8px 1px / 4% 2px|8px 1px / 4% 2px|0px|round|true|false");
+}
+
+#[test]
+fn css_corners_flow_relative_sides_in_rules_and_inline_declarations() {
+    let (e, mut page) = load(r#"<style>div { writing-mode:vertical-rl; direction:rtl;
+        corner-inline-start: 4px 8px / 15% scoop bevel !important; }</style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = document.styleSheets[0].cssRules[0].style;
+        const cs = getComputedStyle(d);
+        const first = [s.cornerInlineStart,s.getPropertyPriority('corner-inline-start'),
+                       s.borderStartStartRadius,s.cornerEndStartShape,cs.cornerBottom];
+        s.setProperty('corner-inline-start', '12px 9px / 3px 4px 5px');
+        const kept = s.cornerInlineStart;
+        s.removeProperty('corner-inline-start');
+        d.style.cornerBlockEnd = 'notch 3px 5px';
+        return [...first,kept,s.cornerEndStartShape,cs.cornerLeft].join('|');
+    })()"#);
+    assert_eq!(out, "scoop bevel 4px 8px / 15%|important|4px 15%|bevel|superellipse(0) superellipse(-1) 8px 4px / 15%|scoop bevel 4px 8px / 15%||superellipse(-infinity) 5px 3px");
+}
+
+#[test]
+fn css_corners_round_trip_priority_and_keep_partial_cascade_order() {
+    let (e, mut page) = load("<style>p {corner:bevel 5px}</style><div style='corner: notch 8px'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), r = document.styleSheets[0].cssRules[0].style;
+        const s = d.style, cs = getComputedStyle(d);
+        s.setProperty('border-bottom-right-radius', '3px', 'important');
+        const first = [r.corner,r.cornerBottomLeftShape,s.corner,s.cornerBottomRight,
+                       cs.cornerTopLeft,cs.cornerBottomRight];
+        s.corner = 'var(--shape)';
+        d.style.setProperty('--shape','6px round');
+        r.cornerTop = '2px / 11% scoop';
+        return [...first,s.corner,cs.corner,r.borderTopLeftRadius,r.cornerTop].join('|');
+    })()"#);
+    assert_eq!(out, "bevel 5px|bevel|||superellipse(-infinity) 8px|superellipse(-infinity) 3px|var(--shape)|6px|2px 11%|scoop 2px / 11%");
+}
