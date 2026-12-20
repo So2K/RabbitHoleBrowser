@@ -41,6 +41,10 @@ pub(super) enum Item {
     Scalar(f64, Unit),
     Position(Length),
     Color(Color),
+    /// Premultiplied channels of an accumulated or added color, kept
+    /// unclamped until serialization (CSS Values 4 §addition: the sum of
+    /// iterations can leave the gamut and a later interpolation uses it).
+    Sum([f32; 4]),
 }
 
 /// A single transform function must still be a single function after
@@ -168,6 +172,7 @@ fn emit(out: &mut Vec<Token>, item: Item) {
             out.extend(Tokenizer::tokenize(&format!("calc({p}% {sign} {}px)", v.abs())));
         }
         Item::Position(_) => {}
+        Item::Sum(c) => emit(out, Item::Color(super::clamp_sum(c))),
         Item::Color(c) => {
             let css = if c.a == 255 {
                 format!("rgb({}, {}, {})", c.r, c.g, c.b)
@@ -215,6 +220,14 @@ pub(super) fn underlying_css(style: &ComputedStyle, key: &Property) -> String {
     rabbithole_script::tokens_text(tokens)
 }
 
+fn color_value(item: Item) -> Val {
+    match item {
+        Item::Color(c) => Val::C(c),
+        Item::Sum(c) => Val::Csum(c),
+        _ => Val::C(Color::TRANSPARENT),
+    }
+}
+
 fn combine(a: &Value, b: &Value, t: Option<f32>, accumulate: bool) -> Option<Val> {
     if let (Value::Transforms(form, a), Value::Transforms(other, b)) = (a, b) {
         if form != other || a.len() != b.len() { return None; }
@@ -232,14 +245,17 @@ fn combine(a: &Value, b: &Value, t: Option<f32>, accumulate: bool) -> Option<Val
                 Some(t) => lerp_lp(&a, &b, t)?,
                 None => add_lp(a, b)?,
             }),
-            (Item::Color(a), Item::Color(b)) => {
+            (Item::Color(_) | Item::Sum(_), Item::Color(_) | Item::Sum(_)) => {
+                let (x, y) = (color_value(a), color_value(b));
                 let value = match t {
-                    Some(t) => interpolate_colors(&Val::C(a), &Val::C(b), t),
-                    None => super::resolve_sum(super::add_values(&Val::C(a), &Val::C(b))),
+                    Some(t) if matches!(x, Val::Csum(_)) || matches!(y, Val::Csum(_)) => super::interpolate(&x, &y, t),
+                    Some(t) => interpolate_colors(&x, &y, t),
+                    None => super::add_values(&x, &y),
                 };
                 match value {
                     Val::C(c) => Item::Color(c),
                     Val::Cw(c) => Item::Color(c.to_gfx()),
+                    Val::Csum(c) => Item::Sum(c),
                     _ => return None,
                 }
             }

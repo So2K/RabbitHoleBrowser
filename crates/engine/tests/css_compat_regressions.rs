@@ -2534,3 +2534,23 @@ fn css_registered_animation_transform_commits_css_units_and_recomputes_a_changed
     })()"#);
     assert_eq!(out, "translateX(30px)|scale(2) translateX(30px)|scale(2) translateX(30px)");
 }
+
+#[test]
+fn css_registered_animation_accumulates_colors_without_clamping_each_iteration() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        let next=0;
+        const run=(syntax,initial,keyframes)=>{
+            const name='--acc'+(next++);
+            CSS.registerProperty({name,syntax,inherits:false,initialValue:initial});
+            const a=d.animate({[name]:keyframes},{duration:1000,iterations:3,iterationComposite:'accumulate'});
+            a.pause(); a.currentTime=2500;
+            const v=c.getPropertyValue(name); a.cancel(); return v;
+        };
+        return [run('<color>','black',['rgb(0, 0, 0)','rgb(100, 100, 100)']),
+                run('<color>#','black',['rgb(0, 0, 0), rgb(0, 0, 0)','rgb(50, 50, 50), rgb(100, 100, 100)']),
+                run('<color>+','black',['rgb(0, 0, 0) rgb(0, 0, 0)','rgb(50, 50, 50) rgb(100, 100, 100)'])].join('|');
+    })()"#);
+    assert_eq!(out, "rgb(250, 250, 250)|rgb(125, 125, 125), rgb(250, 250, 250)|rgb(125, 125, 125) rgb(250, 250, 250)");
+}
