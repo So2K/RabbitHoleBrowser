@@ -1334,22 +1334,7 @@ impl FontContext {
         origin: crate::Point,
         limit: usize,
     ) -> bool {
-        use crate::glyph_raster::Cmd;
-        use crate::{PathSeg, Point};
-        if glyph.glyph == ZERO_WIDTH_GLYPH { return true; }
-        let Some(face) = self.hint_face(glyph.font.0) else { return true };
-        let Some(outline) = face.outline(glyph.glyph) else { return true };
-        if outline.len() > limit.saturating_sub(path.len()) { return false; }
-        let scale = size / face.upem;
-        let point = |x, y| Point::new(origin.x + glyph.x + glyph.dx + scale * x, origin.y - glyph.dy - scale * y);
-        path.extend(outline.into_iter().map(|cmd| match cmd {
-            Cmd::Move(x, y) => PathSeg::MoveTo(point(x, y)),
-            Cmd::Line(x, y) => PathSeg::LineTo(point(x, y)),
-            Cmd::Quad(cx, cy, x, y) => PathSeg::QuadTo(point(cx, cy), point(x, y)),
-            Cmd::Cubic(ax, ay, bx, by, x, y) => PathSeg::CubicTo(point(ax, ay), point(bx, by), point(x, y)),
-            Cmd::Close => PathSeg::Close,
-        }));
-        true
+        crate::raster_fonts::glyph_path(self, path, glyph, size, origin, limit)
     }
 
     /// Advance width of a single char (used for tab stops / list markers).

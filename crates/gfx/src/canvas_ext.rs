@@ -706,6 +706,40 @@ impl Canvas {
         self.fill_mask(&mask, &Shader::Solid(color));
     }
 
+    /// Stroke the outlines of the same shaped runs used by draw_text_ext.
+    /// The glyphs stay in local coordinates so the outline scales with text.
+    #[allow(clippy::too_many_arguments)]
+    pub fn stroke_text_ext(
+        &mut self, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str,
+        x: f32, baseline: f32, color: Color, width: f32, spacing: f32,
+        small_caps: bool, oblique: bool,
+    ) {
+        if color.a == 0 || !width.is_finite() || width <= 0.0 || size <= 0.0 { return; }
+        if oblique {
+            let shear = (12.0f32).to_radians().tan();
+            self.push_transform([1.0, 0.0, -shear, 1.0, baseline * shear, 0.0]);
+        }
+        let style = StrokeStyle { width, ..Default::default() };
+        let paint = Paint::Solid(color);
+        let clip = transform_rect_bounds(&invert(&self.transform()), self.clip().inset(-1.0, -1.0, -1.0, -1.0));
+        let pad = width * style.miter_limit / 2.0;
+        let clip = clip.inset(-pad, -pad, -pad, -pad);
+        let mut pen = x;
+        let mut run = |text: &str, size| {
+            let glyphs = fonts.shape(font, size, text, spacing);
+            crate::raster_fonts::glyph_paths(fonts, &glyphs, size, Point::new(pen, baseline), Some(clip), |path| {
+                self.stroke_path(path, &style, &paint);
+            });
+            pen += glyphs.last().map_or(0.0, |g| g.x + g.advance);
+        };
+        if small_caps {
+            for (s, scale) in text_runs(text, true) { run(&s, size * scale); }
+        } else {
+            run(text, size);
+        }
+        if oblique { self.pop_transform(); }
+    }
+
     /// Like `draw_text` but with letter spacing, small-caps synthesis
     /// (lowercase letters drawn as scaled capitals) and synthetic oblique
     /// (sheared glyphs) for faces lacking italic. Returns the advance in

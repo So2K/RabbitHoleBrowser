@@ -109,10 +109,11 @@ fn item_extent(item: &DisplayItem) -> Bounds {
             let e = blur.abs() * 3.0 + spread.abs() + offset.0.abs().max(offset.1.abs()) + 1.0;
             Bounds::rect(grow(*rect, e))
         }
-        D::Text { x, y, size, text, letter_spacing, word_spacing, shadows, .. } => {
+        D::Text { x, y, size, text, letter_spacing, word_spacing, shadows, stroke, .. } => {
             let n = text.chars().count() as f32;
             let w = n * (size * 1.5 + letter_spacing.abs() + word_spacing.abs()) + size * 2.0;
             let mut r = Rect::new(*x - size, *y - size * 2.0, w, size * 3.5);
+            if let Some(s) = stroke { r = grow(r, s.outset()); }
             for s in shadows {
                 let e = s.blur.abs() * 3.0 + 1.0;
                 let sr = r.translate(s.x, s.y);

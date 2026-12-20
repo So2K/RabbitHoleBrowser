@@ -16,7 +16,7 @@ use crate::font::{bidi_override_prefix, line_metrics_of, shift_coverage, FontCon
 use crate::fxhash::FxHashMap;
 use crate::glyph_raster::HintFace;
 use crate::glyph_store::GlyphStore;
-use crate::{MetricOverrides, ShapeFeatures};
+use crate::{MetricOverrides, PathSeg, Point, Rect, ShapeFeatures};
 
 /// What text painting needs from the fonts.
 pub trait TextRaster {
@@ -27,6 +27,11 @@ pub trait TextRaster {
     fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap>;
     fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>>;
     fn metrics(&self, font: FontId, size: f32) -> LineMetrics;
+    /// Append the outline of one shaped glyph. False means that appending
+    /// the entire glyph would exceed the path budget.
+    fn append_glyph_path(&self, path: &mut Vec<PathSeg>, glyph: &ShapedGlyph, size: f32, origin: Point, limit: usize) -> bool {
+        self.font_context().is_none_or(|f| f.append_glyph_path(path, glyph, size, origin, limit))
+    }
     /// The full context, when this is one (SVG text and filters need it).
     fn font_context(&self) -> Option<&FontContext> {
         None
@@ -111,6 +116,82 @@ impl FaceAccess for FontContext {
     fn has_color(&self, idx: usize) -> bool {
         self.has_color_tables(idx)
     }
+}
+
+/// Both the context and a frozen raster snapshot expose the same outlines.
+pub(crate) fn glyph_path(
+    fonts: &impl FaceAccess,
+    path: &mut Vec<PathSeg>,
+    glyph: &ShapedGlyph,
+    size: f32,
+    origin: Point,
+    limit: usize,
+) -> bool {
+    use crate::glyph_raster::Cmd;
+    if glyph.glyph == ZERO_WIDTH_GLYPH { return true; }
+    let Some(face) = fonts.hint(glyph.font.0) else { return true };
+    let Some(outline) = face.outline(glyph.glyph) else { return true };
+    if outline.len() > limit.saturating_sub(path.len()) { return false; }
+    let scale = size / face.upem;
+    let point = |x, y| Point::new(origin.x + glyph.x + glyph.dx + scale * x, origin.y - glyph.dy - scale * y);
+    path.extend(outline.into_iter().map(|cmd| match cmd {
+        Cmd::Move(x, y) => PathSeg::MoveTo(point(x, y)),
+        Cmd::Line(x, y) => PathSeg::LineTo(point(x, y)),
+        Cmd::Quad(cx, cy, x, y) => PathSeg::QuadTo(point(cx, cy), point(x, y)),
+        Cmd::Cubic(ax, ay, bx, by, x, y) => PathSeg::CubicTo(point(ax, ay), point(bx, by), point(x, y)),
+        Cmd::Close => PathSeg::Close,
+    }));
+    true
+}
+
+/// Visit bounded batches of whole glyphs. Discard outlines outside the
+/// expanded clip before flattening and widening them for a stroke.
+pub fn glyph_paths(
+    fonts: &dyn TextRaster,
+    glyphs: &[ShapedGlyph],
+    size: f32,
+    origin: Point,
+    clip: Option<Rect>,
+    mut paint: impl FnMut(&[PathSeg]),
+) {
+    const MAX_SEGMENTS: usize = 8192;
+    let mut path = Vec::new();
+    for glyph in glyphs {
+        let mut start = path.len();
+        if !fonts.append_glyph_path(&mut path, glyph, size, origin, MAX_SEGMENTS) {
+            if start == 0 { continue; }
+            paint(&path);
+            path.clear();
+            start = 0;
+            // A glyph larger than the entire budget omits its stroke.
+            fonts.append_glyph_path(&mut path, glyph, size, origin, MAX_SEGMENTS);
+        }
+        if clip.is_some_and(|r| outside_clip(&path[start..], r)) {
+            path.truncate(start);
+        }
+    }
+    if !path.is_empty() { paint(&path); }
+}
+
+/// Bézier segments stay within the convex hull of their control points.
+/// Reject only when every point is outside the same side of the clip.
+fn outside_clip(path: &[PathSeg], r: Rect) -> bool {
+    let sides = |p: Point| {
+        (p.x < r.x) as u8 | ((p.x > r.right()) as u8) << 1 |
+            ((p.y < r.y) as u8) << 2 | ((p.y > r.bottom()) as u8) << 3
+    };
+    let mut common = 15;
+    for segment in path {
+        common &= match *segment {
+            PathSeg::MoveTo(p) | PathSeg::LineTo(p) => sides(p),
+            PathSeg::QuadTo(a, b) => sides(a) & sides(b),
+            PathSeg::CubicTo(a, b, c) => sides(a) & sides(b) & sides(c),
+            PathSeg::Close => continue,
+            PathSeg::ArcTo { .. } => return false,
+        };
+        if common == 0 { return false; }
+    }
+    true
 }
 
 /// Rasterize (cached in the shared store) a glyph: from its outline, grid
@@ -260,6 +341,9 @@ impl FaceAccess for RasterFonts {
 }
 
 impl TextRaster for RasterFonts {
+    fn append_glyph_path(&self, path: &mut Vec<PathSeg>, glyph: &ShapedGlyph, size: f32, origin: Point, limit: usize) -> bool {
+        glyph_path(self, path, glyph, size, origin, limit)
+    }
     fn shape(&self, font: FontId, size: f32, text: &str, letter_spacing: f32) -> Vec<ShapedGlyph> {
         let features = ShapeFeatures { no_ligatures: letter_spacing.abs() > 0.001, no_kerning: false };
         let found = self.runs.get(&(font.0, features.key())).and_then(|m| m.get(text));

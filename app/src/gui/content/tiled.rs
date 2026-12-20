@@ -891,7 +891,7 @@ mod tests {
         for i in 0..60 {
             let y = 10.0 + i as f32 * 33.3;
             v.push(DisplayItem::Rect { rect: Rect::new(5.5, y, 200.0 + (i % 7) as f32 * 13.0, 28.0), color: Color::rgb((i * 4) as u8, tint, 200 - i as u8), radius: if i % 3 == 0 { 6.0 } else { 0.0 } });
-            v.push(DisplayItem::Text { x: 12.3, y: y + 20.0, font: FontId(0), size: 15.0, color: Color::BLACK, text: format!("row {i}"), letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false });
+            v.push(DisplayItem::Text { x: 12.3, y: y + 20.0, font: FontId(0), size: 15.0, color: Color::BLACK, text: format!("row {i}"), letter_spacing: 0.0, word_spacing: 0.0, shadows: Box::default(), stroke: None, small_caps: false, oblique: false });
         }
         v
     }

@@ -122,9 +122,9 @@ pub(super) fn shifted_eq(a: &DisplayItem, b: &DisplayItem, dx: f32, dy: f32) -> 
             D::BoxShadow { rect: r2, radii: q2, offset: o2, blur: b2, spread: s2, color: c2, inset: i2 },
         ) => rect(r1, r2) && q1 == q2 && o1 == o2 && same(*b1, *b2) && same(*s1, *s2) && c1 == c2 && i1 == i2,
         (
-            D::Text { x: x1, y: y1, font: f1, size: z1, color: c1, text: t1, letter_spacing: l1, word_spacing: w1, shadows: h1, small_caps: s1, oblique: o1 },
-            D::Text { x: x2, y: y2, font: f2, size: z2, color: c2, text: t2, letter_spacing: l2, word_spacing: w2, shadows: h2, small_caps: s2, oblique: o2 },
-        ) => near(*x1, *x2, dx) && near(*y1, *y2, dy) && f1 == f2 && z1 == z2 && c1 == c2 && t1 == t2 && l1 == l2 && w1 == w2 && h1 == h2 && s1 == s2 && o1 == o2,
+            D::Text { x: x1, y: y1, font: f1, size: z1, color: c1, text: t1, letter_spacing: l1, word_spacing: w1, shadows: h1, stroke: g1, small_caps: s1, oblique: o1 },
+            D::Text { x: x2, y: y2, font: f2, size: z2, color: c2, text: t2, letter_spacing: l2, word_spacing: w2, shadows: h2, stroke: g2, small_caps: s2, oblique: o2 },
+        ) => near(*x1, *x2, dx) && near(*y1, *y2, dy) && f1 == f2 && z1 == z2 && c1 == c2 && t1 == t2 && l1 == l2 && w1 == w2 && h1 == h2 && g1 == g2 && s1 == s2 && o1 == o2,
         (D::Image { rect: r1, src: s1, image: i1, opacity: o1, zoom: z1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, zoom: z2, pixelated: p2 }) => {
             rect(r1, r2) && s1 == s2 && D::same_image_pixels(i1, *z1, i2, *z2) && o1 == o2 && p1 == p2
         }
@@ -436,7 +436,22 @@ mod tests {
     }
 
     fn text(x: f32, y: f32, s: &str) -> DisplayItem {
-        DisplayItem::Text { x, y, font: rabbithole_engine::gfx::FontId(0), size: 16.0, color: Color::BLACK, text: s.into(), letter_spacing: 0.0, word_spacing: 0.0, shadows: Vec::new(), small_caps: false, oblique: false }
+        DisplayItem::Text { x, y, font: rabbithole_engine::gfx::FontId(0), size: 16.0, color: Color::BLACK, text: s.into(), letter_spacing: 0.0, word_spacing: 0.0, shadows: Box::default(), stroke: None, small_caps: false, oblique: false }
+    }
+
+    #[test]
+    fn outline_changes_invalidate_scrolled_text() {
+        let run = |y, width, color, first| {
+            let mut item = text(0.0, y, "M");
+            let DisplayItem::Text { stroke, .. } = &mut item else { unreachable!() };
+            *stroke = Some(rabbithole_engine::layout::tree::GlyphStroke { width, color, first });
+            item
+        };
+        let old = run(20.0, 2.0, Color::BLACK, false);
+        assert!(shifted_eq(&old, &run(15.0, 2.0, Color::BLACK, false), 0.0, -5.0));
+        for new in [run(15.0, 1.0, Color::BLACK, false), run(15.0, 2.0, Color::WHITE, false), run(15.0, 2.0, Color::BLACK, true)] {
+            assert!(!shifted_eq(&old, &new, 0.0, -5.0));
+        }
     }
 
     fn span(id: usize, item: usize, end: usize, clip: Rect, offset: (f32, f32)) -> ScrollerSpan {

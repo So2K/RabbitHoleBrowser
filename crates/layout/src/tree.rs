@@ -101,6 +101,29 @@ pub struct Emphasis {
     pub over: bool,
 }
 
+/// A text outline with the width zoomed and the color resolved on the run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlyphStroke {
+    pub width: f32,
+    pub color: Color,
+    pub first: bool,
+}
+
+impl GlyphStroke {
+    pub fn for_style(style: &ComputedStyle) -> Option<Self> {
+        let stroke = style.text_stroke();
+        let width = stroke.width * style.effective_zoom;
+        (width > 0.0 && width.is_finite()).then(|| Self {
+            width,
+            color: stroke.color.unwrap_or(style.color),
+            first: style.stroke_first(),
+        })
+    }
+
+    /// The stroker defaults to a miter limit of four half-widths.
+    pub fn outset(self) -> f32 { self.width * 2.0 }
+}
+
 /// The painting data for an applied decoration. At this point the font
 /// family list and the inset lengths have already been used by layout.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -167,7 +190,10 @@ pub enum FragmentKind {
         /// undecorated text and every other kind of line fragment.
         decoration_info: Option<Box<DecorationInfo>>,
         /// `text-shadow` list.
-        shadows: Vec<Shadow>,
+        shadows: Box<[Shadow]>,
+        // Unlike the on-screen list, every line fragment pays for
+        // this variant. Allocate stroke details only for outlined text.
+        stroke: Option<Box<GlyphStroke>>,
         /// `font-variant: small-caps` (synthesized).
         small_caps: bool,
         /// Synthetic oblique (italic requested, upright face chosen).

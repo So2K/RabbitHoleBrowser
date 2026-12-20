@@ -49,7 +49,8 @@ fn text(r: &mut Rng, fonts: &FontContext, area: (f32, f32)) -> D {
         text: WORDS[r.n(6) as usize].to_string(),
         letter_spacing: if r.n(5) == 0 { r.f(-1.0, 3.0) } else { 0.0 },
         word_spacing: if r.n(8) == 0 { r.f(0.0, 6.0) } else { 0.0 },
-        shadows,
+        shadows: shadows.into_boxed_slice(),
+        stroke: None,
         small_caps: r.n(10) == 0,
         oblique: r.n(10) == 0,
     }
