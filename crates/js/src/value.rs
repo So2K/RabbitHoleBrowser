@@ -227,7 +227,11 @@ impl JsStr {
         }
         // One allocation, exact for ASCII (no growth, no shrink).
         let mut v = Vec::with_capacity(s.len());
-        v.extend(s.encode_utf16());
+        if s.is_ascii() {
+            v.extend(s.bytes().map(u16::from));
+        } else {
+            v.extend(s.encode_utf16());
+        }
         JsStr::from_inner(StrInner::Flat(v.into()))
     }
 
