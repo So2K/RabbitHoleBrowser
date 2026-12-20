@@ -102,6 +102,12 @@ pub trait VectorRender: Send + Sync {
     fn render(&self, w: f32, h: f32, scale: f32) -> Option<Image>;
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct VectorSize {
+    viewport: [u32; 2],
+    pixels: [u16; 2],
+}
+
 /// A vector image: natural dimensions are each optional (CSS Images 3
 /// §4.1), and renderings at concrete sizes are cached.
 pub struct Vector {
@@ -112,7 +118,7 @@ pub struct Vector {
     /// Natural width / height of zero (from zero-length attributes).
     pub zero_size: (bool, bool),
     renderer: Box<dyn VectorRender>,
-    cache: Mutex<Vec<((u32, u32, u32), Arc<Image>)>>,
+    cache: Mutex<Vec<(VectorSize, Arc<Image>)>>,
 }
 
 impl std::fmt::Debug for Vector {
@@ -130,11 +136,21 @@ impl Vector {
     /// A rendering at concrete size `w`×`h` CSS px with `scale` pixels per
     /// px (cached; at most 4096 pixels per side).
     pub fn at_size(&self, w: f32, h: f32, scale: f32) -> Option<Arc<Image>> {
-        if !(w.is_finite() && h.is_finite() && scale.is_finite()) || w * scale < 0.5 || h * scale < 0.5 {
+        if !(w.is_finite() && h.is_finite() && scale.is_finite() && scale > 0.0) || w * scale < 0.5 || h * scale < 0.5 {
             return None;
         }
-        let scale = scale.min(4096.0 / w.max(h)).max(1e-3);
-        let key = ((w * 64.0).round() as u32, (h * 64.0).round() as u32, (scale * 64.0).round() as u32);
+        // Raising a tiny scale after the cap can request more than 4096
+        // pixels per side, e.g. for a very large viewport under CSS zoom.
+        let scale = scale.min(4096.0 / w.max(h));
+        // Keep sharing across 1/64 px layout fluctuations, but never
+        // reuse a raster of a different pixel size. At high zoom a subpixel
+        // change can span multiple pixels. Keep exact viewports there
+        // and at tiny scales where the 1/64 grid itself can overflow.
+        let viewport = |v: f32| {
+            if (1.0 / 64.0..=64.0).contains(&scale) { ((v * 64.0).round() / 64.0).to_bits() } else { v.to_bits() }
+        };
+        let pixels = |v: f32| (v * scale).round().max(1.0) as u16;
+        let key = VectorSize { viewport: [viewport(w), viewport(h)], pixels: [pixels(w), pixels(h)] };
         let mut cache = self.cache.lock().ok()?;
         if let Some(i) = cache.iter().position(|(k, _)| *k == key) {
             let hit = cache.remove(i);
@@ -1263,5 +1279,58 @@ impl Drop for FrameSnapshot {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod vector_viewport_tests {
+    use super::*;
+
+    /// Record the requested raster size. Never allocate a large image even
+    /// if a regression requests the entire unzoomed viewport.
+    struct Probe(Arc<Mutex<Vec<(u32, u32)>>>);
+
+    impl VectorRender for Probe {
+        fn render(&self, w: f32, h: f32, scale: f32) -> Option<Image> {
+            self.0.lock().unwrap().push(((w * scale).round() as u32, (h * scale).round() as u32));
+            Some(Image::new(1, 1, vec![0; 4]))
+        }
+    }
+
+    #[test]
+    fn large_vector_viewports_keep_the_requested_pixel_budget() {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let v = Vector::new(None, None, None, Box::new(Probe(sizes.clone())));
+        let big = 10_000_000.0;
+        assert!(v.at_size(big, big / 2.0, 0.00001).is_some());
+        assert!(v.at_size(big / 2.0, big, 2.0).is_some());
+        assert_eq!(&*sizes.lock().unwrap(), &[(100, 50), (2048, 4096)]);
+    }
+
+    #[test]
+    fn extreme_vector_scales_do_not_alias_in_the_rendering_cache() {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let v = Vector::new(None, None, None, Box::new(Probe(sizes.clone())));
+        let big = 10_000_000.0;
+        let small = v.at_size(big, big, 0.00001).unwrap();
+        let other = v.at_size(big, big, 0.00002).unwrap();
+        assert!(!Arc::ptr_eq(&small, &other));
+        assert!(Arc::ptr_eq(&small, &v.at_size(big, big, 0.00001).unwrap()));
+        let a = v.at_size(0.001, 0.001, 10_000.0).unwrap();
+        let b = v.at_size(0.002, 0.001, 10_000.0).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b));
+        assert_eq!(&*sizes.lock().unwrap(), &[(100, 100), (200, 200), (10, 10), (20, 10)]);
+    }
+
+    #[test]
+    fn small_layout_fluctuations_only_share_equal_pixel_sizes() {
+        let sizes = Arc::new(Mutex::new(Vec::new()));
+        let v = Vector::new(None, None, None, Box::new(Probe(sizes.clone())));
+        let a = v.at_size(2000.0, 1000.0, 1.0).unwrap();
+        let same = v.at_size(2000.001, 1000.001, 1.0).unwrap();
+        let other = v.at_size(2000.0, 1000.0, 1.005).unwrap();
+        assert!(Arc::ptr_eq(&a, &same));
+        assert!(!Arc::ptr_eq(&a, &other));
+        assert_eq!(&*sizes.lock().unwrap(), &[(2000, 1000), (2010, 1005)]);
     }
 }
