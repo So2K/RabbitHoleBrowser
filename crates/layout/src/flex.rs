@@ -192,6 +192,8 @@ struct FlexItem {
     align_safe: bool,
     /// `last baseline` alignment.
     last_baseline: bool,
+    /// The item sets its own writing mode (an orthogonal flow wrapper).
+    orthogonal: bool,
     /// Distance from the margin-box top to the first baseline (row axis).
     ascent: f32,
     /// Distance from the last baseline to the margin-box bottom.
@@ -855,8 +857,9 @@ impl<'a> Layouter<'a> {
         // main axis takes the first baseline from its last item.)
         let line_baseline = |line: &[usize], last: bool| -> Option<u32> {
             // (Items aligned by the other baseline still share one.)
-            let shared = line.iter().find(|&&i| participates_in_baseline(&items[i], axis) && items[i].last_baseline == last)
-                .or_else(|| line.iter().find(|&&i| participates_in_baseline(&items[i], axis)));
+            // (Only a row's items share baselines along its main axis.)
+            let shared = line.iter().find(|&&i| axis == Axis::Row && participates_in_baseline(&items[i], axis) && items[i].last_baseline == last)
+                .or_else(|| line.iter().find(|&&i| axis == Axis::Row && participates_in_baseline(&items[i], axis)));
             let &i = shared.or(if last != dir_reverse { line.last() } else { line.first() })?;
             Some(items[i].idx as u32)
         };
@@ -1081,6 +1084,7 @@ impl<'a> Layouter<'a> {
             align,
             align_safe: mods.safe,
             last_baseline: mods.last && align == ItemAlign::Baseline,
+            orthogonal: b.children[idx].wm_wrapper,
             ascent: 0.0,
             below: 0.0,
             frozen: false,
@@ -1307,6 +1311,15 @@ impl<'a> Layouter<'a> {
         // a baseline synthesized from its border box's bottom edge.
         // (Vertical containers align central baselines: synthesized
         // halfway across the border box.)
+        if axis == Axis::Column {
+            // The cross axis is the inline axis: items in the container's
+            // writing mode have no alphabetic baseline across it, so their
+            // baseline is synthesized at the line-left border edge (Align 3
+            // section 9.1). The offset is measured from the cross-start
+            // margin edge, which is the right edge of a right-to-left column.
+            it.ascent = if b.style.direction == Direction::Rtl { it.outer_cross(axis) - it.edges.margin.left } else { it.edges.margin.left };
+            return;
+        }
         let margin_top = child.rect.y - it.edges.margin.top;
         let margin_bottom = child.rect.bottom() + it.edges.margin.bottom;
         let synthesized = if b.style.central_baseline() { child.rect.y + child.rect.h / 2.0 } else { child.rect.bottom() };
@@ -1886,7 +1899,14 @@ fn natural_ratio(b: &LayoutBox) -> Option<f32> {
 /// Whether an item takes part in baseline alignment: `baseline` items of
 /// a row container without cross-axis auto margins.
 fn participates_in_baseline(it: &FlexItem, axis: Axis) -> bool {
-    it.align == ItemAlign::Baseline && axis == Axis::Row && !it.edges.auto.top && !it.edges.auto.bottom
+    it.align == ItemAlign::Baseline
+        && match axis {
+            Axis::Row => !it.edges.auto.top && !it.edges.auto.bottom,
+            // Across a column the baselines of items in the container's own
+            // writing mode are synthesized (`last baseline` keeps its
+            // fallback alignment, and orthogonal items are not supported).
+            Axis::Column => !it.last_baseline && !it.orthogonal && !it.edges.auto.left && !it.edges.auto.right,
+        }
 }
 
 /// Map `start`/`end`/`left`/`right` of a content-distribution value to

@@ -1473,3 +1473,20 @@ fn row_container_intrinsic_width_uses_item_contents_when_the_flex_basis_is_defin
     assert_near!(fx.by_id(&t, "b").rect.w, 200.0);
     assert_near!(fx.by_id(&t, "w").rect.w, 100.0);
 }
+
+#[test]
+fn column_flex_items_align_by_baseline_at_their_line_left_border_edge() {
+    // CSS Flexbox 1 section 8.3 and Box Alignment 3 section 9: across a
+    // column the baselines are synthesized, so baseline-aligned items line
+    // their line-left border edges up, the one with the largest line-left
+    // margin leading, in both directions.
+    let css = "body { margin: 0 } .c { display: flex; flex-direction: column; align-items: baseline; width: 100px }
+         .c > div { height: 10px } #r { direction: rtl }";
+    let fx = Fx::new("<div class=c id=l><div id=la style='width: 10px'></div><div id=lb style='width: 20px; margin-left: 5px'></div></div>
+         <div class=c id=r><div id=ra style='width: 10px'></div><div id=rb style='width: 20px; margin-right: 5px'></div></div>", css);
+    let t = fx.layout();
+    assert_near!(fx.by_id(&t, "la").rect.x, 5.0);
+    assert_near!(fx.by_id(&t, "lb").rect.x, 5.0);
+    assert_near!(fx.by_id(&t, "ra").rect.x, 75.0);
+    assert_near!(fx.by_id(&t, "rb").rect.x, 75.0);
+}
