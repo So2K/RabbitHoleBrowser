@@ -4901,3 +4901,17 @@ fn aspect_ratio_sizes_iframes_and_transfers_max_height_to_intrinsic_widths() {
     let b = fx.find(&t, "div")[0];
     assert_eq!((b.rect.w, b.rect.h), (100.0, 100.0));
 }
+
+#[test]
+fn min_content_minimum_width_floors_the_contribution_above_max_width() {
+    // CSS Sizing 3 §5.1 / min-width: `min-width: min-content` wins over a smaller `max-width`,
+    // both in the box's own width and in the shrink-to-fit width of its parent.
+    for css in ["min-width:min-content;max-width:50px", "width:200px;min-width:min-content;max-width:50px"] {
+        let fx = Fixture::new("<div id=s><div id=c><i></i></div></div>", &format!("body{{margin:0}} #s{{display:inline-block}} i{{display:block;width:60px;height:20px}} #c{{{css}}}"));
+        let t = fx.layout();
+        let divs = fx.find(&t, "div");
+        let get = |id: &str| *divs.iter().find(|b| b.node == fx.doc.element_by_id(id)).unwrap();
+        assert_eq!(get("c").rect.w, 60.0, "{css} child");
+        assert_eq!(get("s").rect.w, 60.0, "{css} parent");
+    }
+}

@@ -163,6 +163,9 @@ impl<'a> Layouter<'a> {
         let saved_in_float = std::mem::replace(&mut self.intrinsic_in_float, in_float);
         let saved_used = std::mem::replace(&mut self.intrinsic_cb_used, false);
         let saved_repeat = repeat_pct.then(|| std::mem::replace(&mut self.repeat_cb, (cb_w, outer_h)));
+        // The contents' sizes a `min-width: min-content | max-content` floors the
+        // contributions at, even above a `max-width` (CSS Sizing 3 §5.1: min wins).
+        let mut kw_floor: Option<(f32, f32)> = None;
         let mut result = if b.formatting == Formatting::Table {
             // A table is never narrower than its columns.
             let (min, max) = self.table_intrinsic(b, table_available);
@@ -213,6 +216,7 @@ impl<'a> Layouter<'a> {
                         _ => (cmin, cmax),
                     },
                 };
+                kw_floor = Some((lo, hi));
                 (w.max(lo), w.max(hi))
             } else {
                 (w, w)
@@ -290,7 +294,13 @@ impl<'a> Layouter<'a> {
                 }
             }
         } else {
-            self.intrinsic_contents(b, outer_h)
+            let contents = self.intrinsic_contents(b, outer_h);
+            match style.min_width {
+                Length::MinContent if b.kind != BoxKind::Image && b.formatting != Formatting::Table => kw_floor = Some((contents.0, contents.0)),
+                Length::MaxContent if b.kind != BoxKind::Image && b.formatting != Formatting::Table => kw_floor = Some((contents.1, contents.1)),
+                _ => {}
+            }
+            contents
         };
         let children_read = self.intrinsic_cb_used;
         self.intrinsic_in_float = saved_in_float;
@@ -306,6 +316,9 @@ impl<'a> Layouter<'a> {
         // contribution to other formatting contexts.
         let cacheable = !reads_outer && table_available.is_none();
         result = self.finish_intrinsic(&style, result, adj);
+        if let Some((lo, hi)) = kw_floor {
+            result = (result.0.max(lo), result.1.max(hi));
+        }
         if cacheable {
             b.intrinsic_cache = Some(result);
         }
