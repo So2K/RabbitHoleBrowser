@@ -442,6 +442,11 @@ impl<'a> Painter<'a> {
     }
 
     fn layer_bounds(&self, node: &Node, props: &Props) -> Rect {
+        if let Kind::Text(t) = &node.kind {
+            // The parse-time estimate has neither the inherited font size
+            // nor shaped advances. Use the same extents for text and spans.
+            return self.text_bounds(&layout_text(self.fonts, t, props, self.diag()));
+        }
         match node.bbox {
             Some(b) => {
                 let mut pad = props.stroke_width.max(1.0) * 2.0;
@@ -850,25 +855,94 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
-        for run in layout_text(self.fonts, text, base, self.diag()) {
-            let p = &run.props;
-            if !p.visible || run.text.is_empty() { continue; }
-            let fill = |painter: &mut Self| {
-                if let Some(color) = painter.text_color(p) {
-                    painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &run.text, run.x, run.y, color, 0.0, false, false);
+    /// Include glyph overhangs and the outer side of stroked text. An
+    /// unscaled stroke has its width in host units, not scaled font units.
+    fn text_bounds(&self, runs: &[TextRun]) -> Rect {
+        let mut host_radius = None;
+        runs.iter().filter(|r| r.props.visible && !r.text.is_empty()).map(|r| {
+            let p = &r.props;
+            let size = p.font_size.max(1.0);
+            let mut pad = size;
+            if p.stroke != PaintSpec::None && p.stroke_width > 0.0 {
+                let mut stroke = p.stroke_width * p.stroke_miterlimit.max(2.0) / 2.0;
+                if p.non_scaling_stroke {
+                    stroke *= *host_radius.get_or_insert_with(|| {
+                        let Some(inv) = crate::units::invert(&self.canvas.surface_transform()) else { return 1.0 };
+                        let m = multiply(&inv, &self.host);
+                        m[0].hypot(m[2]).max(m[1].hypot(m[3]))
+                    });
                 }
-            };
-            if !p.paint_order_stroke_first { fill(self); }
-            if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
-                let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
-                let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
-                if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
-                    self.stroke_text(&run, &run.text, &stroke, &space.transform);
+                pad += stroke;
+            }
+            Rect::new(r.x - pad, r.y - size - pad, r.width + 2.0 * pad, size + 2.0 * pad)
+        }).reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
+    }
+
+    fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
+        let runs = layout_text(self.fonts, text, base, self.diag());
+        if text.groups.is_empty() {
+            for run in &runs { self.paint_text_run(run); }
+            return;
+        }
+        // Keep the combined temporary storage of nested spans bounded
+        // even at large zoom. A group saves at most the current clip,
+        // so paint tall groups in disjoint bands of whole device pixels.
+        const MAX_SAVED_PIXELS: usize = 1024 * 1024;
+        let mut active: Vec<&crate::text::OpacityGroup> = Vec::new();
+        let mut depth = 1;
+        for g in &text.groups {
+            while active.last().is_some_and(|p| p.end <= g.start) { active.pop(); }
+            active.push(g);
+            depth = depth.max(active.len());
+        }
+        let mut paint = |painter: &mut Self| {
+            active.clear();
+            let mut groups = text.groups.iter().peekable();
+            for run in &runs {
+                while let Some(group) = groups.next_if(|g| g.start == run.chunk) {
+                    painter.canvas.begin_layer(painter.text_bounds(&runs[group.start..group.end]));
+                    active.push(group);
+                }
+                painter.paint_text_run(run);
+                while active.last().is_some_and(|g| g.end == run.chunk + 1) {
+                    painter.canvas.end_layer(active.pop().unwrap().opacity);
                 }
             }
-            if p.paint_order_stroke_first { fill(self); }
+        };
+        let clip = self.canvas.clip();
+        if clip.is_empty() { return; }
+        let width = (clip.right().ceil() - clip.x.floor()) as usize;
+        let rows = (MAX_SAVED_PIXELS / depth / width.max(1)).max(1);
+        let y0 = clip.y.floor() as usize;
+        let y1 = clip.bottom().ceil() as usize;
+        if y1 - y0 <= rows { return paint(self); }
+        let (ox, oy) = self.canvas.origin;
+        for y in (y0..y1).step_by(rows) {
+            self.canvas.push_surface_transform(translate(ox as f32, oy as f32));
+            self.canvas.push_clip(Rect::new(clip.x.floor(), y as f32, width as f32, rows as f32));
+            self.canvas.pop_transform();
+            paint(self);
+            self.canvas.pop_clip();
         }
+    }
+
+    fn paint_text_run(&mut self, run: &TextRun) {
+        let p = &run.props;
+        if !p.visible || run.text.is_empty() { return; }
+        let fill = |painter: &mut Self| {
+            if let Some(color) = painter.text_color(p) {
+                painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &run.text, run.x, run.y, color, 0.0, false, false);
+            }
+        };
+        if !p.paint_order_stroke_first { fill(self); }
+        if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
+            let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
+            let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
+            if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
+                self.stroke_text(run, &run.text, &stroke, &space.transform);
+            }
+        }
+        if p.paint_order_stroke_first { fill(self); }
     }
 
     /// Only stroked text needs outlines. Batch whole glyphs so the

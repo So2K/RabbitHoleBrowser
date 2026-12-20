@@ -1025,26 +1025,32 @@ impl<'a> Builder<'a> {
     fn build_text(&self, n: NodeId) -> TextNode {
         let (vw, vh) = self.viewport;
         let preserve = self.attr(n, "xml:space").map(|s| s == "preserve").unwrap_or(false);
-        let mut chunks = Vec::new();
-        let base = Specified::default();
-        self.collect_text(n, &base, true, preserve, &mut chunks, vw, vh, 0);
-        // Trim leading/trailing whitespace of the whole text.
+        let mut text = TextNode::default();
+        self.collect_text(n, &Specified::default(), true, preserve, &mut text, vw, vh, 0);
+        // Only the two edge chunks can become empty when trimming.
         if !preserve {
+            let chunks = &mut text.chunks;
             if let Some(first) = chunks.first_mut() {
-                let t = first.text.trim_start().to_string();
-                first.text = t;
+                let trim = first.text.len() - first.text.trim_start().len();
+                first.text.drain(..trim);
             }
             if let Some(last) = chunks.last_mut() {
-                let t = last.text.trim_end().to_string();
-                last.text = t;
+                last.text.truncate(last.text.trim_end().len());
             }
-            chunks.retain(|c| !c.text.is_empty() || c.x.is_some() || c.y.is_some());
+            let keep = |c: &Chunk| !c.text.is_empty() || c.x.is_some() || c.y.is_some();
+            let shift = usize::from(chunks.first().is_some_and(|c| !keep(c)));
+            chunks.retain(keep);
+            text.groups.retain_mut(|g| {
+                g.start = g.start.saturating_sub(shift);
+                g.end = g.end.saturating_sub(shift).min(chunks.len());
+                g.start < g.end
+            });
         }
-        TextNode { chunks }
+        text
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_text(&self, n: NodeId, inherited: &Specified, is_text_root: bool, preserve: bool, out: &mut Vec<Chunk>, vw: f32, vh: f32, depth: usize) {
+    fn collect_text(&self, n: NodeId, inherited: &Specified, is_text_root: bool, preserve: bool, out: &mut TextNode, vw: f32, vh: f32, depth: usize) {
         if depth > 16 {
             return;
         }
@@ -1052,6 +1058,12 @@ impl<'a> Builder<'a> {
         // A hidden span still advances the pen. A removed one has no
         // characters or positions, even if a descendant is visible.
         if own.display_none { return; }
+        // Open before descending so the ranges are ordered outer to inner.
+        let group = own.opacity.filter(|&o| o < 1.0).map(|opacity| {
+            let i = out.groups.len();
+            out.groups.push(crate::text::OpacityGroup { start: out.chunks.len(), end: 0, opacity });
+            i
+        });
         let spec = merge_specified(inherited, &own);
         let first_len = |name: &str, basis: f32| {
             let v = self.attr(n, name)?;
@@ -1072,15 +1084,15 @@ impl<'a> Builder<'a> {
                     }
                     let (cx, cy, cdx, cdy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
                     first = false;
-                    out.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone(), dom: Some(n) });
+                    out.chunks.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone(), dom: Some(n) });
                 }
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
-                        let before = out.len();
+                        let before = out.chunks.len();
                         self.collect_text(c, &spec, false, preserve, out, vw, vh, depth + 1);
-                        if first && out.len() > before {
+                        if first && out.chunks.len() > before {
                             // Apply the text element's own position to the first chunk.
-                            let ch = &mut out[before];
+                            let ch = &mut out.chunks[before];
                             if ch.x.is_none() {
                                 ch.x = x;
                             }
@@ -1096,8 +1108,17 @@ impl<'a> Builder<'a> {
                 _ => {}
             }
         }
-        if first && is_text_root {
-            // Empty text element: keep nothing.
+        if let Some(i) = group {
+            let end = out.chunks.len();
+            if out.groups[i].start == end {
+                out.groups.truncate(i);
+            } else if out.groups.get(i + 1).is_some_and(|g| g.start == out.groups[i].start && g.end == end) {
+                // A sole nested opacity group needs just one saved layer.
+                let opacity = out.groups.remove(i).opacity;
+                out.groups[i].opacity *= opacity;
+            } else {
+                out.groups[i].end = end;
+            }
         }
     }
 }
@@ -1109,7 +1130,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
     }
     take!(
         fill, fill_opacity, fill_rule, clip_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
-        stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
+        stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, font_size, font_family, font_weight,
         font_italic, text_anchor, text_transform, lang, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
     );

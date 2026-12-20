@@ -1157,3 +1157,22 @@ fn svg_text_transform_follows_page_css_without_changing_the_dom_or_the_next_span
     e.present(&mut p);
     assert!(image.rgba == e.snapshot(&p).rgba);
 }
+
+#[test]
+fn svg_text_opacity_tracks_css_without_removing_character_hits() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.dim {{ opacity:.5 }}</style>
+        <svg width="200" height="90">
+          <text x="15" y="65" font-size="54"><tspan id="part" class="dim">H</tspan></text>
+        </svg>"#));
+    let minimum = |e: &Engine, p: &Page| e.snapshot(p).rgba.chunks_exact(4).map(|p| p[0]).min().unwrap();
+    assert!((126..=129).contains(&minimum(&e, &p)));
+    eval(&mut e, &mut p, "var part = document.getElementById('part'); part.style.opacity='0'");
+    e.present(&mut p);
+    assert_eq!(minimum(&e, &p), 255);
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(25,50).id"), "part");
+    eval(&mut e, &mut p, "part.style.opacity='1'");
+    e.present(&mut p);
+    assert_eq!(minimum(&e, &p), 0);
+}
