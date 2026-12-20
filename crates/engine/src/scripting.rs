@@ -608,6 +608,10 @@ impl EngineEnv<'_> {
     }
 
     fn with_frame_layout<T>(&mut self, frame: Option<u64>, read: impl FnOnce(&Page) -> Option<T>) -> Option<T> {
+        self.with_frame_layout_mut(frame, |page| read(page))
+    }
+
+    pub(crate) fn with_frame_layout_mut<T>(&mut self, frame: Option<u64>, read: impl FnOnce(&mut Page) -> Option<T>) -> Option<T> {
         let Some(id) = frame.filter(|&id| id != self.page.frame_id) else {
             self.ensure_layout();
             return read(self.page);
@@ -886,6 +890,14 @@ impl HostEnv for EngineEnv<'_> {
         let pseudo = if after { rabbithole_css::PseudoElement::After } else { rabbithole_css::PseudoElement::Before };
         self.page.layout.pseudo_box_rect(node, pseudo)
     }
+    fn geometry(
+        &mut self,
+        from: rabbithole_script::geometry::Node,
+        to: Option<rabbithole_script::geometry::Node>,
+        points: Option<&[[f64; 2]]>,
+    ) -> Result<Vec<[f64; 2]>, rabbithole_script::geometry::Error> {
+        crate::geometry::convert(self, from, to, points)
+    }
     fn offset_adjustment(&mut self, frame: Option<u64>, node: NodeId, parent: Option<NodeId>) -> (f32, f32) {
         self.with_frame_layout(frame, |page| {
             if page.scroll_offsets.is_empty() && page.styles.get(node).is_none_or(|s| s.position != rabbithole_style::Position::Sticky) {
@@ -1010,23 +1022,7 @@ impl HostEnv for EngineEnv<'_> {
     fn used_box_edges(&mut self, node: NodeId) -> Option<([f32; 4], [f32; 4])> {
         self.ensure_layout();
         let (b, _) = self.page.layout.box_in_document(&self.page.doc, node)?;
-        let (r, c, bw) = (b.rect, b.content_rect, b.style.border_width);
-        let m = b.margin;
-        let padding = [c.y - r.y - bw.top, r.x + r.w - (c.x + c.w) - bw.right, r.y + r.h - (c.y + c.h) - bw.bottom, c.x - r.x - bw.left];
-        let (margin, padding) = ([m.top, m.right, m.bottom, m.left], padding.map(|v| v.max(0.0)));
-        // A box of a vertical subtree is laid out in its logical space:
-        // its edges map back to their physical sides (the inverse of the
-        // transposition of its style).
-        if !b.style.layout_transposed {
-            return Some((margin, padding));
-        }
-        let mode = b.style.writing_mode;
-        let physical = |[t, r, bo, l]: [f32; 4]| match mode {
-            rabbithole_style::WritingMode::VerticalRl => [l, t, r, bo],
-            rabbithole_style::WritingMode::SidewaysLr => [r, bo, l, t],
-            _ => [l, bo, r, t],
-        };
-        Some((physical(margin), physical(padding)))
+        Some(crate::geometry::box_edges(b))
     }
     fn element_scroll(&mut self, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
         self.ensure_layout();

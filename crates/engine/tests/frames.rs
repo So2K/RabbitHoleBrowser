@@ -2916,3 +2916,46 @@ fn nested_removal_during_pagehide_keeps_the_inner_document() {
             "before-during-after", "shared realms {shared}");
     }
 }
+
+#[test]
+fn geometry_tracks_the_transformed_frame_content_origin_in_both_directions() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"
+        <iframe id=f style="position:absolute;left:23px;top:31px;width:160px;height:80px;
+            border:2px solid;padding:3px;transform:scale(2);transform-origin:0 0"
+            srcdoc="<div id=s style='position:absolute;left:11px;top:13px;width:20px;height:8px'></div>"></iframe>"#);
+    let read = eval(&e, &mut page, r#"(() => {
+        const f=document.getElementById('f'), s=f.contentDocument.getElementById('s');
+        const p=document.convertPointFromNode({x:1,y:2}, s);
+        const b=s.convertPointFromNode(p, document);
+        const q=s.getBoxQuads({relativeTo:document})[0];
+        f.style.left='53px';
+        const moved=s.getBoxQuads({relativeTo:document})[0];
+        return [p.x,p.y,b.x,b.y,q.p1.x,q.p1.y,q.p3.x,q.p3.y,moved.p1.x].join();
+    })()"#);
+    // (23,31) + 2 * ((2,2) border + (3,3) padding + (11,13) offset).
+    assert_eq!(read, "57,71,1,2,55,67,95,83,85");
+}
+
+#[test]
+fn geometry_rejects_an_opaque_intermediate_document_even_with_same_origin_endpoints() {
+    use rabbithole_engine::scripting::EngineEnv;
+    use rabbithole_script::geometry::{Area, Error, Node};
+    use rabbithole_script::HostEnv;
+
+    let mut e = engine();
+    let nested = r#"<iframe srcdoc="<div id=leaf style='width:20px;height:10px'></div>"></iframe>"#;
+    let mut page = load(&mut e, &format!(r#"<iframe srcdoc="{}"></iframe>"#, escape_attr(nested)));
+    let middle = child(&mut page, 0);
+    let inner = child(middle, 0);
+    let from = Node { id: inner.doc.element_by_id("leaf").unwrap(), frame: Some(inner.frame_id), area: Area::Border, pseudo: None };
+    let to = Node { id: rabbithole_dom::Document::ROOT, frame: None, area: Area::Border, pseudo: None };
+    let mut env = EngineEnv { engine: &e, page: &mut page };
+    let point = [[0.0, 0.0]];
+    assert_eq!(env.geometry(from, Some(to), Some(&point)).unwrap().len(), 1);
+    // Keep the frame tree, handles and two accessible endpoint documents.
+    // Isolate only the origin check on the intermediate owner.
+    child(env.page, 0).frame_origin = Some("null#middle".into());
+    assert!(matches!(env.geometry(from, Some(to), Some(&point)), Err(Error::CrossOrigin)));
+    assert!(matches!(env.geometry(to, Some(from), None), Err(Error::CrossOrigin)));
+}

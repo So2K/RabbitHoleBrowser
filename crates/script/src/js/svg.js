@@ -1118,6 +1118,13 @@
       }
       try { return g.getComputedStyle(el).display === 'none'; } catch (e) { return false; }
     };
+    // Inner SVG graphics have no CSS layout box. Map coordinates from
+    // the local bounding box through the same screen CTM as client rects.
+    N.svgGeometry = el => {
+      if (!(el instanceof SG) || isOuterSvg(el) || !el.ownerSVGElement) return null;
+      const b = noBox(el) ? null : bbox(el);
+      return b ? { matrix: ctm(el, true).translate(b.x, b.y), width: b.width, height: b.height } : { empty: true };
+    };
     const nativeRects = g.Element.prototype.getClientRects;
     if (nativeRects) {
       hidden(SE.prototype, 'getClientRects', function getClientRects() {

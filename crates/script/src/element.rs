@@ -1391,26 +1391,6 @@ fn e_get_bounding_client_rect(realm: &mut Realm, this: Value, _: &[Value]) -> Js
     Ok(dom_rect(realm, r.x, r.y, r.w, r.h))
 }
 
-/// `pseudoRect(element, after)`: `[x, y, width, height]` of the generated
-/// box of `::before` (else `::after`) in viewport coordinates, or `null`.
-pub(crate) fn pseudo_rect(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = crate::host::node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
-    let after = realm.to_boolean(&arg(args, 1));
-    let r = if n.doc == 0 {
-        with_env(|env| {
-            let rect = env.pseudo_rect(n.node, after)?;
-            let (sx, sy) = env.scroll();
-            Some(rect.translate(-sx, -sy))
-        })
-    } else {
-        None
-    };
-    Ok(match r {
-        Some(r) => realm.new_array_value(vec![Value::Number(r.x as f64), Value::Number(r.y as f64), Value::Number(r.w as f64), Value::Number(r.h as f64)]),
-        None => Value::Null,
-    })
-}
-
 fn e_get_client_rects(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "getClientRects")?;
     // No box (display:none, detached): an empty list. An inline element has
