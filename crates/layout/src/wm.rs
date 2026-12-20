@@ -530,7 +530,11 @@ impl<'a> Layouter<'a> {
         // block's max-height or the nearest scroll container's fixed size
         // stands in, when smaller than the initial containing block
         // (CSS Writing Modes 4 §7.3.1).
-        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (self.orthogonal_inline_bound(&r.style, cb.height) - mt - mb).max(0.0) };
+        // A `stretch` inline size fills the block axis of the parent like a stretched height
+        // does: the margins that collapse through the parent's edges do not count (CSS Sizing 4).
+        let (ignore_start, ignore_end) = if rabbithole_style::is_stretch(r.style.width) { self.stretch_ignores_margins } else { (false, false) };
+        let (mt_used, mb_used) = (if ignore_start { 0.0 } else { mt }, if ignore_end { 0.0 } else { mb });
+        let avail = if is_root { cb.height.unwrap_or(vp_h) } else { (self.orthogonal_inline_bound(&r.style, cb.height) - mt_used - mb_used).max(0.0) };
         let inline_auto = r.style.width.is_auto();
         let pb_inline = r.style.padding.left.resolve_or_zero(cbw) + r.style.padding.right.resolve_or_zero(cbw) + r.style.border_width.left + r.style.border_width.right;
         let lmode = match mode {

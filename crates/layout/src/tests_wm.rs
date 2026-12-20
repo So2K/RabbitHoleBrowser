@@ -601,3 +601,23 @@ fn webkit_box_items_shrink_without_an_automatic_minimum() {
     let t = fx.layout();
     assert!(close(fx.rect(&t, "r").h, 50.0), "{}", t.dump());
 }
+
+#[test]
+fn orthogonal_stretch_ignores_only_margins_that_collapse_through_the_parent() {
+    // CSS Sizing 4 stretch-fit sizing: in the parent's block axis, a margin on a side where the
+    // parent has a border counts, the other one collapses through and does not.
+    for (parent, border, child, expected) in [
+        ("horizontal-tb", "border-top", "vertical-rl", 49.0),
+        ("horizontal-tb", "border-right", "vertical-rl", 50.0),
+        ("horizontal-tb", "border-bottom", "vertical-lr", 45.0),
+        ("horizontal-tb", "border-top", "horizontal-tb", 49.0),
+    ] {
+        let fx = Fx::new(
+            "<div id=c><div id=k></div></div>",
+            &format!("body{{margin:0}} #c{{writing-mode:{parent};width:50px;height:50px;{border}:5px solid}} #k{{writing-mode:{child};margin:1px 3px 5px 7px;width:20px;height:stretch}}"),
+        );
+        let t = fx.layout();
+        let r = fx.rect(&t, "k");
+        assert!((r.h - expected).abs() < 0.01, "{parent} {border} {child}: height {}", r.h);
+    }
+}
