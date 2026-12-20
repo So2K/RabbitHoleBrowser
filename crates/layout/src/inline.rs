@@ -580,7 +580,7 @@ impl<'a> Layouter<'a> {
             }
             _ => false,
         });
-        b.pieces = Some(pieces);
+        b.pieces = Some(pieces.into_boxed_slice());
     }
 
     fn build_pieces(&mut self, items: &[InlineItem], container: &Rc<ComputedStyle>, tcy: &[(usize, char, char)]) -> Vec<Piece> {
@@ -630,6 +630,12 @@ impl<'a> Layouter<'a> {
                     segs.clear();
                     let keep_shy = style.hyphens != 0;
                     segment_tabs(&t, ws, &mut col, &mut segs, keep_shy);
+                    // Most segments produce one piece. For a single text
+                    // node this usually avoids both growth and shrinking
+                    // the measured buffer to its final length.
+                    if items.len() == 1 {
+                        pieces.reserve_exact(segs.len());
+                    }
                     let ls = style.letter_spacing;
                     let rules = line_rules(style);
                     let anywhere = rules.line_break == 3;
@@ -863,11 +869,13 @@ impl<'a> Layouter<'a> {
     /// Lay out the inline content of `b`; returns the content height.
     pub(crate) fn layout_inline(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc) -> f32 {
         self.ensure_pieces(b);
-        let mut pieces = b.pieces.take().unwrap_or_default();
+        let pieces = b.pieces.as_deref().unwrap_or_default();
         let items = std::mem::take(&mut b.items);
         let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
-        let mut inserted_marker = false;
+        // Inside markers are measured independently of the cached content
+        // and placed once at the start of each balancing pass.
+        let mut inside_marker = None;
         if let Some(mt) = &b.marker_text {
             if cstyle.list_style_position == ListStylePosition::Inside {
                 let font = self.font_for(&cstyle);
@@ -875,16 +883,7 @@ impl<'a> Layouter<'a> {
                 let mt = self.expand_marker_tabs(&mstyle, mt);
                 let text = if b.marker_raw { mt } else { format!("{mt} ") };
                 let width = self.measurer.width(font, cstyle.font_size, &text);
-                pieces.insert(
-                    0,
-                    Piece::Word {
-                        text: Rc::from(text.as_str()),
-                        width,
-                        item: MARKER_ITEM,
-                        break_before: false,
-                    },
-                );
-                inserted_marker = true;
+                inside_marker = Some((Rc::from(text.as_str()), width));
             }
         }
         let content = b.content_rect;
@@ -928,10 +927,6 @@ impl<'a> Layouter<'a> {
             }
             b.items = items;
             b.lines = Vec::new();
-            if inserted_marker {
-                pieces.remove(0);
-            }
-            b.pieces = Some(pieces);
             return 0.0;
         }
         let (rel, rel_kids) = relative_offsets(&items, b.children.len(), cb.width, cb.height);
@@ -997,7 +992,7 @@ impl<'a> Layouter<'a> {
                 group: 0,
                 group_stats: Vec::new(),
             };
-            let h = il.run(&pieces);
+            let h = il.run(pieces, inside_marker.as_ref());
             il.resolve_insets();
             group_stats = std::mem::take(&mut il.group_stats);
             clamped = il.done;
@@ -1042,10 +1037,6 @@ impl<'a> Layouter<'a> {
                 continue;
             }
         }
-        if inserted_marker {
-            pieces.remove(0);
-        }
-        b.pieces = Some(pieces);
         b.items = items;
         if let (Some(n), Some(c)) = (outer_clamp, self.clamp.as_mut()) {
             if c.record {
@@ -1478,7 +1469,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.style(item).box_decoration_clone
     }
 
-    fn run(&mut self, pieces: &[Piece]) -> f32 {
+    fn run(&mut self, pieces: &[Piece], marker: Option<&(Rc<str>, f32)>) -> f32 {
         self.start_line(self.content_y);
         // Boxes hidden by an earlier clamped layout show again (only
         // line-clamp sets the flag: skip the walk otherwise).
@@ -1488,6 +1479,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     self.children[*c].clamped = false;
                 }
             }
+        }
+        if let Some((text, width)) = marker {
+            self.place_word(text.clone(), *width, MARKER_ITEM, false);
         }
         for (i, p) in pieces.iter().enumerate() {
             if self.done {

@@ -524,6 +524,28 @@ fn table_columns_align() {
 }
 
 #[test]
+fn an_inside_marker_is_drawn_once_and_stays_out_of_the_measured_text() {
+    let html = "<ol><li>alpha beta gamma delta epsilon</li><li></li></ol><div id=other></div>";
+    let fx = Fixture::new(html, "li{display:list-item;list-style-position:inside;width:120px;text-wrap:balance;font:16px monospace} li::marker{content:'[m]'}");
+    let (images, backgrounds) = (HashMap::new(), HashMap::new());
+    let damage = crate::LayoutDamage { full: false, dirty: [fx.doc.element_by_id("other").unwrap()].into_iter().collect() };
+    let mut t = fx.layout();
+    for _ in 0..2 {
+        let lis = fx.find(&t, "li");
+        assert_eq!(lis.len(), 2);
+        assert!(lis[0].lines.len() > 1);
+        assert_eq!(text_of(lis[1]), "[m]");
+        for li in lis {
+            let text = text_of(li);
+            assert!(text.starts_with("[m]") && text.matches("[m]").count() == 1, "{text}");
+            let pieces = li.pieces.as_deref().unwrap();
+            assert!(!pieces.iter().any(|p| matches!(p, crate::inline::Piece::Word { item: crate::inline::MARKER_ITEM, .. })));
+        }
+        t = crate::layout_incremental(t, &fx.ctx(&images, &backgrounds), &damage);
+    }
+}
+
+#[test]
 fn list_marker() {
     let html = "<ul><li>item</li></ul><ol start=3><li>x</li><li>y</li></ol>";
     let fx = Fixture::new(html, "li{display:list-item} ul,ol{padding-left:40px} ol li{list-style-type:decimal}");

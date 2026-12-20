@@ -448,7 +448,7 @@ pub struct LayoutBox {
     pub pseudo: Option<PseudoElement>,
     /// After the clamp point of a `line-clamp` container: not painted.
     pub clamped: bool,
-    pub(crate) pieces: Option<Vec<crate::inline::Piece>>,
+    pub(crate) pieces: Option<Box<[crate::inline::Piece]>>,
     pub(crate) intrinsic_cache: Option<(f32, f32)>,
     /// A flex item's row-axis content sizes measured without its own
     /// width and min/max-width (see `flex_content_sizes`), cached like

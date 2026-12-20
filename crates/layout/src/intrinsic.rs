@@ -414,7 +414,7 @@ impl<'a> Layouter<'a> {
 
     fn inline_intrinsic(&mut self, b: &mut LayoutBox) -> (f32, f32) {
         self.ensure_pieces(b);
-        let pieces = b.pieces.take().unwrap_or_default();
+        let pieces = b.pieces.as_deref().unwrap_or_default();
         let cstyle = b.style.clone();
         let container_wraps = cstyle.white_space.wraps();
         let mut min: f32 = 0.0;
@@ -452,7 +452,7 @@ impl<'a> Layouter<'a> {
                 run += w;
             }
         }
-        for p in &pieces {
+        for p in pieces {
             match p {
                 Piece::Word {
                     text, width, item, break_before,
@@ -616,7 +616,6 @@ impl<'a> Layouter<'a> {
         }
         min = min.max(run - trail - space_trail);
         max = max.max(line - trail + floats.max_width());
-        b.pieces = Some(pieces);
         (min, max)
     }
 }
