@@ -43,34 +43,56 @@ pub(crate) struct InlineSvg {
 pub(crate) enum SvgRaster {
     /// [`rabbithole_svg::SvgTree::rasterize`] at this pixel size.
     Fixed(u32, u32),
-    /// [`rabbithole_svg::SvgTree::rasterize_viewport`] for a viewport of
-    /// this CSS size at this scale.
+    /// Layout width, height and effective CSS zoom. The SVG viewport
+    /// uses the corresponding dimensions before zoom.
     Viewport(f32, f32, f32),
 }
 
 impl SvgRaster {
-    /// The new SVG viewport when layout has changed the content box.
-    pub(crate) fn resized(self, content: Rect) -> Option<Self> {
-        let Self::Viewport(w, h, scale) = self else { return None };
+    pub(crate) fn for_viewport(w: f32, h: f32, zoom: f32) -> Self {
+        Self::Viewport(w, h, Self::checked_zoom(w, h, zoom))
+    }
+
+    fn checked_zoom(w: f32, h: f32, zoom: f32) -> f32 {
+        if zoom == 1.0 { return zoom; }
+        let positive = |v: f32| v > 0.0 && v.is_finite();
+        if positive(w / zoom) && positive(h / zoom) { zoom } else { 1.0 }
+    }
+
+    /// Zoom can change the viewport even when layout keeps the same box.
+    pub(crate) fn resized(self, content: Rect, zoom: f32) -> Option<Self> {
+        let Self::Viewport(w, h, old_zoom) = self else { return None };
         let (cw, ch) = (content.w, content.h);
-        (cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5))
-            .then_some(Self::Viewport(cw, ch, scale))
+        (cw >= 1.0 && ch >= 1.0 && (old_zoom != zoom || (cw - w).abs() > 0.5 || (ch - h).abs() > 0.5))
+            .then(|| Self::for_viewport(cw, ch, zoom))
+    }
+
+    /// Undo CSS zoom around the layout origin for both the destination
+    /// and the point. Keep viewBox scaling inside the SVG renderer.
+    /// This also applies before a new non-scaling stroke has promoted
+    /// the pending raster from Fixed to Viewport on its first paint.
+    pub(crate) fn hit_space(mut rect: Rect, zoom: f32, x: f32, y: f32) -> (Rect, f32, f32) {
+        let zoom = Self::checked_zoom(rect.w, rect.h, zoom);
+        if zoom == 1.0 { return (rect, x, y); }
+        rect.w /= zoom;
+        rect.h /= zoom;
+        (rect, rect.x + (x - rect.x) / zoom, rect.y + (y - rect.y) / zoom)
     }
 
     /// The viewport the tree is built for (an image of its laid-out size).
     pub(crate) fn viewport(self) -> Option<(f32, f32)> {
         match self {
-            SvgRaster::Viewport(w, h, _) => Some((w, h)),
+            SvgRaster::Viewport(w, h, zoom) => Some((w / zoom, h / zoom)),
             SvgRaster::Fixed(..) => None,
         }
     }
 }
 
 impl PendingSvg {
-    pub(crate) fn new(node: NodeId, tree: Option<Arc<rabbithole_svg::SvgTree>>, kind: SvgRaster) -> PendingSvg {
+    pub(crate) fn new(node: NodeId, tree: Option<Arc<rabbithole_svg::SvgTree>>, kind: SvgRaster, scale: f32) -> PendingSvg {
         let (w, h) = match kind {
             SvgRaster::Fixed(w, h) => (w.max(1), h.max(1)),
-            SvgRaster::Viewport(w, h, scale) => ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32),
+            SvgRaster::Viewport(w, h, _) => ((w * scale).round().max(1.0) as u32, (h * scale).round().max(1.0) as u32),
         };
         // Zeroed allocations are not touched until written.
         let placeholder = Arc::new(Image::new(w, h, vec![0; w as usize * h as usize * 4]));
@@ -101,7 +123,7 @@ impl PendingSvg {
         let mut kind = self.kind;
         let mut tree = None;
         if matches!(self.kind, SvgRaster::Viewport(..)) {
-            if let Some(next) = page.layout.box_of(&page.doc, self.node).and_then(|b| self.kind.resized(b.content_rect)) {
+            if let Some(next) = page.layout.box_of(&page.doc, self.node).and_then(|b| self.kind.resized(b.content_rect, b.style.effective_zoom)) {
                 kind = next;
                 let filters = crate::svg_filters::Resolver::for_page(&engine.loader, page);
                 tree = crate::build_inline_svg(&page.doc, &page.styles, self.node, kind.viewport(), Some(&filters)).map(Arc::new);
@@ -113,14 +135,14 @@ impl PendingSvg {
         if matches!(kind, SvgRaster::Fixed(..)) && tree.has_non_scaling_stroke() {
             if let Some(b) = page.layout.box_of(&page.doc, self.node) {
                 let (w, h) = (b.content_rect.w, b.content_rect.h);
-                if w > 0.0 && h > 0.0 { kind = SvgRaster::Viewport(w, h, 1.0); }
+                if w > 0.0 && h > 0.0 { kind = SvgRaster::for_viewport(w, h, b.style.effective_zoom); }
             }
         }
         let img = match kind {
             // Keep the pixel size across redraws: boxes and display items
             // still refer to the original raster, even after a resize.
-            SvgRaster::Viewport(w, h, _) => {
-                let img = tree.rasterize_viewport_px(&page.fonts, w, h, self.placeholder.width, self.placeholder.height);
+            SvgRaster::Viewport(w, h, zoom) => {
+                let img = tree.rasterize_viewport_px(&page.fonts, w / zoom, h / zoom, self.placeholder.width, self.placeholder.height);
                 img.with_natural_size(self.placeholder.natural_width, self.placeholder.natural_height)
             }
             SvgRaster::Fixed(w, h) => tree.rasterize(&page.fonts, w, h),
@@ -493,7 +515,7 @@ impl Engine {
         for (&node, svg) in &page.incr.svg_trees {
             let SvgRaster::Viewport(..) = svg.kind else { continue };
             let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
-            if svg.kind.resized(b.content_rect).is_some() {
+            if svg.kind.resized(b.content_rect, b.style.effective_zoom).is_some() {
                 resized.push((node, svg.kind));
             }
         }

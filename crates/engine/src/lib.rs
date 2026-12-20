@@ -3428,19 +3428,20 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         // Without a viewBox (and both width and height), the laid-out size
         // is the viewport: percentages resolve against it and user units
         // are CSS px.
-        let (tree, kind) = if tree.viewport_dependent() {
-            let tree = build_inline_svg(doc, styles, n, Some((w, h)), Some(&filters)).unwrap_or(tree);
+        let (tree, kind, scale) = if tree.viewport_dependent() {
+            let kind = present::SvgRaster::for_viewport(w, h, st.effective_zoom);
+            let tree = build_inline_svg(doc, styles, n, kind.viewport(), Some(&filters)).unwrap_or(tree);
             // Rounding a subpixel width up to one pixel must not magnify
             // the other axis. Preserve the chosen sampling scale instead.
             let scale = if w < 1.0 { scale } else { pw as f32 / w };
             let scale = scale.min(2048.0 / h);
-            (tree, present::SvgRaster::Viewport(w, h, scale))
+            (tree, kind, scale)
         } else {
-            (tree, present::SvgRaster::Fixed(pw, ph))
+            (tree, present::SvgRaster::Fixed(pw, ph), scale)
         };
         let tree = std::sync::Arc::new(tree);
         trees.insert(n, present::InlineSvg { tree: Some(tree.clone()), kind });
-        let p = present::PendingSvg::new(n, Some(tree), kind);
+        let p = present::PendingSvg::new(n, Some(tree), kind, scale);
         // Layout sees the raster's size now; the pixels are drawn when
         // the page is presented.
         images.insert(n, p.placeholder.clone());
@@ -4220,14 +4221,17 @@ impl Page {
         let fonts = &self.fonts;
         let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {
             Some(svg) => {
-                let resized = svg.kind.resized(content);
-                let as_image = matches!(svg.kind, present::SvgRaster::Viewport(..));
+                let zoom = self.styles.get(root).map_or(1.0, |style| style.effective_zoom);
+                let resized = svg.kind.resized(content, zoom);
+                let kind = resized.unwrap_or(svg.kind);
+                let as_image = matches!(kind, present::SvgRaster::Viewport(..));
+                let (content, x, y) = present::SvgRaster::hit_space(content, zoom, x, y);
                 match &svg.tree {
                     Some(tree) if resized.is_none() => tree.hit_test(fonts, content, as_image, x, y),
                     // A script can hit a changed or resized drawing before
                     // presentation. Use the same viewport as its next paint.
                     _ => {
-                        let viewport = resized.unwrap_or(svg.kind).viewport();
+                        let viewport = kind.viewport();
                         build_inline_svg(&self.doc, &self.styles, root, viewport, None)
                             .map_or_else(Vec::new, |t| t.hit_test(fonts, content, as_image, x, y))
                     }
