@@ -381,12 +381,21 @@ fn parse_filter_color(v: &str) -> Option<ColorSpec> {
     parse_color(v)
 }
 
-fn parse_opacity(s: &str) -> Option<f32> {
-    let s = s.trim();
-    if let Some(p) = s.strip_suffix('%') {
-        return parse_number(p).map(|v| (v / 100.0).clamp(0.0, 1.0));
+fn set_opacity(slot: &mut Option<f32>, value: &str) {
+    // Simple presentation attributes need no tokenization. An invalid
+    // declaration must leave the preceding valid value intact.
+    let alpha = if value.contains('(') {
+        rabbithole_style::values::computed_opacity(&rabbithole_css::Tokenizer::tokenize(value))
+    } else if value.eq_ignore_ascii_case("initial") {
+        Some(1.0)
+    } else if let Some(p) = value.strip_suffix('%') {
+        parse_number(p).map(|v| (v / 100.0).clamp(0.0, 1.0))
+    } else {
+        parse_number(value).map(|v| v.clamp(0.0, 1.0))
+    };
+    if let Some(a) = alpha {
+        *slot = Some(a);
     }
-    parse_number(s).map(|v| v.clamp(0.0, 1.0))
 }
 
 /// A `font-family` list and the bundled generic family it falls back to.
@@ -509,7 +518,7 @@ impl Specified {
                 };
                 self.set_paint(fill, &paint, true);
             }
-            "fill-opacity" => self.fill_opacity = parse_opacity(v),
+            "fill-opacity" => set_opacity(&mut self.fill_opacity, v),
             "fill-rule" | "clip-rule" => {
                 let slot = if name == "fill-rule" { &mut self.fill_rule } else { &mut self.clip_rule };
                 *slot = match v.to_ascii_lowercase().as_str() {
@@ -523,7 +532,7 @@ impl Specified {
                 Length::Px(px) => StrokeLength::Px(px),
                 Length::Percent(p) => StrokeLength::Percent(p),
             }),
-            "stroke-opacity" => self.stroke_opacity = parse_opacity(v),
+            "stroke-opacity" => set_opacity(&mut self.stroke_opacity, v),
             "stroke-linecap" => {
                 self.stroke_linecap = match v.to_ascii_lowercase().as_str() {
                     "butt" => Some(LineCap::Butt),
@@ -558,7 +567,7 @@ impl Specified {
                     self.color = Some(c);
                 }
             }
-            "opacity" => self.opacity = parse_opacity(v),
+            "opacity" => set_opacity(&mut self.opacity, v),
             "font-size" => {
                 self.font_size = match v.to_ascii_lowercase().as_str() {
                     "xx-small" => Some(Length::Px(9.0)),
@@ -695,11 +704,7 @@ impl Specified {
                     self.flood_color = Some(c);
                 }
             }
-            "flood-opacity" => {
-                if let Some(o) = parse_opacity(v) {
-                    self.flood_opacity = Some(o);
-                }
-            }
+            "flood-opacity" => set_opacity(&mut self.flood_opacity, v),
             "lighting-color" => {
                 if let Some(c) = parse_filter_color(v) {
                     self.lighting_color = Some(c);
@@ -711,7 +716,7 @@ impl Specified {
                 _ => {}
             },
             "stop-color" => self.stop_color = parse_color(v),
-            "stop-opacity" => self.stop_opacity = parse_opacity(v),
+            "stop-opacity" => set_opacity(&mut self.stop_opacity, v),
             "overflow" => self.overflow_visible = Some(matches!(v.to_ascii_lowercase().as_str(), "visible" | "auto")),
             _ => {}
         }

@@ -166,11 +166,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
             color(tokens, s)
         }
         "stop-color" | "flood-color" | "lighting-color" => color(tokens, s),
-        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => match comps.as_slice() {
-            [[Token::Number(n, _)]] => Some(number((*n as f32).clamp(0.0, 1.0))),
-            [[Token::Percentage(p)]] => Some(number((p / 100.0).clamp(0.0, 1.0))),
-            _ => None,
-        },
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity" => values::computed_opacity(tokens).map(number),
         "stroke-miterlimit" => match comps.as_slice() {
             [[Token::Number(n, _)]] if *n >= 0.0 => Some(number(*n as f32)),
             _ => None,

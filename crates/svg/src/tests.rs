@@ -883,3 +883,23 @@ fn svg_concentric_radial_spreads_repeat_the_annulus_in_user_space() {
         assert_ne!(image.pixel(106, 20), image.pixel(137, 20), "{spread}");
     }
 }
+
+#[test]
+fn svg_opacity_functions_share_the_numeric_and_percentage_domains() {
+    let f = fonts();
+    for (value, alpha) in [
+        ("calc(10% + 10%)", 51), ("max(0.2, 0.6)", 153),
+        ("calc(100% * 4)", 255), ("calc(-0.2)", 0),
+    ] {
+        let xml = format!(r##"<svg width="36" height="12">
+            <defs><linearGradient id="g"><stop stop-opacity="{value}"/></linearGradient></defs>
+            <rect width="12" height="12" fill-opacity="{value}"/>
+            <path d="M12,6 H24" stroke="black" stroke-width="8" style="stroke-opacity:{value}"/>
+            <rect x="24" width="12" height="12" fill="url(#g)"/>
+        </svg>"##);
+        let img = SvgTree::parse(&xml).unwrap().rasterize(&f, 36, 12);
+        for x in [6, 18, 30] {
+            assert_eq!(img.pixel(x, 6)[3], alpha, "{value} x={x}");
+        }
+    }
+}
