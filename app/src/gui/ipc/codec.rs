@@ -825,6 +825,9 @@ const MAX_MATTE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_MATTE_PIXELS: u64 = 16 * 1024 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 const MAX_OCCLUDERS: usize = 256;
+/// Largest magnitude of an entry of a matte's transform.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+const MAX_XFORM: f32 = 1.0e7;
 
 /// A matte plane as its runs, `end, word` per run.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -865,6 +868,8 @@ fn encode_mattes(mattes: &[rabbithole_engine::RemoteMatte], w: &mut Writer) {
             w.u32(ow);
             w.u32(oh);
         }
+        m.xform.is_some().encode(w);
+        if let Some(a) = &m.xform { for v in a { w.u32(v.to_bits()); } }
     }
 }
 
@@ -889,7 +894,14 @@ fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, 
         for _ in 0..count {
             occluders.push((r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?));
         }
-        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels, tint, occluders });
+        let xform = if bool::decode(r)? {
+            let mut a = [0f32; 6];
+            for v in &mut a { *v = f32::from_bits(r.u32()?); }
+            // A hostile map must not overflow the browser's sampling arithmetic.
+            if !a.iter().all(|v| v.is_finite() && v.abs() < MAX_XFORM) { return Err(WireError::Invalid("matte transform")); }
+            Some(a)
+        } else { None };
+        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels, tint, occluders, xform });
     }
     Ok(out)
 }
@@ -1892,6 +1904,7 @@ mod tests {
             pixels: vec![0xff00_0001, 0x8000_0002, 3, 4, 5, 0x0100_0006].into(),
             tint: (id == 9).then(|| vec![1, 2, 3, 4, 5, 6].into()),
             occluders: vec![(-1, 0, 2, 1), (1, 1, 1, 1)],
+            xform: (id == 9).then_some([0.5, -0.25, 0.25, 0.5, -3.5, 7.0]),
         }
     }
 
@@ -2051,6 +2064,15 @@ mod tests {
         let mut m = matte(5);
         m.occluders = vec![(0, 0, 1, 1); 256];
         assert!(matte_frame(vec![m]).is_ok());
+        // A transform must be finite and bounded.
+        for bad in [f32::NAN, f32::INFINITY, 1.0e8, -1.0e8] {
+            let mut m = matte(9);
+            m.xform = Some([1.0, 0.0, 0.0, 1.0, bad, 0.0]);
+            reject(m);
+        }
+        let mut m = matte(9);
+        m.xform = Some([1.0e6, -1.0e6, 0.0, 1.0, -9.0e6, 0.0]);
+        assert!(matte_frame(vec![m]).is_ok());
         // Too many mattes, and a matte above 16 Mi pixels (cheap lie: a size alone, no pixels).
         assert!(matte_frame(vec![matte(1); 65]).is_err());
         assert!(matte_frame(vec![matte(1); 64]).is_ok());
@@ -2071,12 +2093,12 @@ mod tests {
         // Alternating words do not compress: 1536 x 1536 pixels are 18 MiB of runs each, so
         // four of them are above the 64 MiB total while one is fine. A dimmer of 4096 x 4096 is one run.
         let noisy = |id| rabbithole_engine::RemoteMatte {
-            id, offset: (0, 0), width: 1536, height: 1536, pixels: (0..1536u32 * 1536).map(|i| i & 1).collect::<Vec<u32>>().into(), tint: None, occluders: Vec::new(),
+            id, offset: (0, 0), width: 1536, height: 1536, pixels: (0..1536u32 * 1536).map(|i| i & 1).collect::<Vec<u32>>().into(), tint: None, occluders: Vec::new(), xform: None,
         };
         assert!(matte_frame(vec![noisy(1)]).is_ok());
         assert!(matte_frame(vec![noisy(1), noisy(2), noisy(3), noisy(4)]).is_err());
         let dimmer = rabbithole_engine::RemoteMatte {
-            id: 1, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(),
+            id: 1, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(), xform: None,
         };
         assert_eq!(dimmer.pixels.runs().len(), 1);
         assert_eq!(matte_frame(vec![dimmer.clone(), dimmer]).unwrap().mattes[0].pixels.len(), 4096 * 4096);

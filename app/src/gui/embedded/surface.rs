@@ -7,6 +7,8 @@ use rabbithole_engine::{RemoteAnchor, RemoteMatte, gfx::{Canvas, Rect}};
 /// How far (per channel) the owner's pixel may be from what its matte
 /// predicts and still count as "composed as the matte says".
 const MATTE_TOLERANCE: u32 = 3;
+/// The same for the partly covered pixels at the edge of a warped frame.
+const WARP_EDGE_TOLERANCE: u32 = 12;
 
 /// `t * c / 255`, rounded: one channel of a transmittance applied to a colour.
 fn mul(t: u32, c: u32) -> u32 {
@@ -444,6 +446,113 @@ impl Surface {
     }
 }
 
+impl Surface {
+    /// Compose a child drawn under a rotation, scale or skew: `matte.xform`
+    /// maps a device pixel relative to `origin` to the child's raster (at
+    /// `size`, the box the child is shown in). Inside the matte, for every
+    /// pixel the owner painted as `K + T * marker` (within [`MATTE_TOLERANCE`]),
+    /// the pixel becomes `K + T * child` with the child sampled bilinearly at
+    /// the pixel's centre. A pixel whose sample falls more than a pixel
+    /// outside the child, or that is not the owner's marker mix, is left alone.
+    /// The pixels written belong to `token` except under an occluder (input
+    /// stays with the owner there). Only an owner without per-pixel records is
+    /// supported: a warped frame below a matte-composed parent is not composed.
+    /// Returns `(owned, composed)` like [`put_composed`](Self::put_composed).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_warped(
+        &mut self, dst: &mut Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
+        marker: u32, owner: u8, token: u8, matte: &RemoteMatte,
+    ) -> (bool, bool) {
+        let Some(a) = matte.xform else { return (false, false) };
+        if size.0 == 0 || size.1 == 0 || token == 0 || token == owner || self.is_planar(owner)
+            || self.width != dst.width as usize || self.height != dst.height as usize
+            || src.width == 0 || src.height == 0 || src.data.len() < src.width as usize * src.height as usize
+            || ![origin.0, origin.1, clip.x, clip.y, clip.w, clip.h].iter().all(|f| f.is_finite())
+            || !a.iter().all(|v| v.is_finite() && v.abs() < 1.0e7)
+            || clip.is_empty() || matte.width == 0 || matte.height == 0
+            || matte.pixels.len() as u64 != u64::from(matte.width) * u64::from(matte.height)
+            || matte.tint.as_ref().is_some_and(|t| t.len() != matte.pixels.len()) {
+            return (false, false);
+        }
+        let (x, y) = (origin.0.round() as i64, origin.1.round() as i64);
+        let (mx, my) = (x + i64::from(matte.offset.0), y + i64::from(matte.offset.1));
+        // The clip is the bounding box of a shape that cuts through pixels: round outwards.
+        let x0 = (clip.x.floor() as i64).max(mx).max(0);
+        let y0 = (clip.y.floor() as i64).max(my).max(0);
+        let x1 = (clip.right().ceil() as i64).min(mx + i64::from(matte.width)).min(self.width as i64);
+        let y1 = (clip.bottom().ceil() as i64).min(my + i64::from(matte.height)).min(self.height as i64);
+        if x1 <= x0 || y1 <= y0 { return (false, false); }
+        let rows = y0 as usize * self.width..y1 as usize * self.width;
+        self.written = Some(match self.written.take() {
+            Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
+            None => rows,
+        });
+        let width = self.width;
+        let m = channels(marker);
+        // Source pixels per target pixel (a child kept at a smaller backing store).
+        let (kx, ky) = (src.width as f32 / size.0 as f32, src.height as f32 / size.1 as f32);
+        let (sw, sh) = (src.width as i64, src.height as i64);
+        let (fw, fh) = (size.0 as f32, size.1 as f32);
+        let occluders: Vec<(i64, i64, i64, i64)> = matte.occluders.iter().map(|&(ox, oy, ow, oh)|
+            (mx + i64::from(ox), my + i64::from(oy), mx + i64::from(ox) + i64::from(ow), my + i64::from(oy) + i64::from(oh))).collect();
+        let (mut any, mut seen) = (false, false);
+        let mut occ: Vec<(i64, i64)> = Vec::new();
+        // The run-length matte rows, expanded one row at a time.
+        let (mut mbuf, mut tbuf) = (vec![0u32; (x1 - x0) as usize], vec![0u32; if matte.tint.is_some() { (x1 - x0) as usize } else { 0 }]);
+        for dy in y0..y1 {
+            let at = dy as usize * width + x0 as usize;
+            let len = (x1 - x0) as usize;
+            let pixels = &mut dst.data[at..at + len];
+            let tags = &mut self.ownership[at..at + len];
+            let mat = (dy - my) as usize * matte.width as usize + (x0 - mx) as usize;
+            matte.pixels.copy_to(mat, &mut mbuf);
+            let mrow = &mbuf[..];
+            let trow = matte.tint.as_ref().map(|t| { t.copy_to(mat, &mut tbuf); &tbuf[..] });
+            // The child position of this row's first pixel centre, and its step per pixel.
+            let (u, v) = ((x0 - x) as f32 + 0.5, (dy - y) as f32 + 0.5);
+            let (mut cx, mut cy) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
+            occ.clear();
+            occ.extend(occluders.iter().filter(|o| dy >= o.1 && dy < o.3).map(|o| (o.0, o.2)));
+            for j in 0..len {
+                let (px, py) = (cx, cy);
+                cx += a[0];
+                cy += a[1];
+                if tags[j] != owner { continue; }
+                let word = mrow[j];
+                let tt = word >> 24;
+                if tt == 0 { continue; }
+                let k = channels(word);
+                let tm = match trow { Some(t) => channels(t[j]), None => [tt; 3] };
+                let (d, have) = (pixels[j], channels(pixels[j]));
+                // The anti-aliased edge of a turned box is not exactly linear in the
+                // marker (the owner resamples its placeholder): allow more there.
+                let tol = if tt >= 250 && trow.is_none() { MATTE_TOLERANCE } else { WARP_EDGE_TOLERANCE };
+                if (0..3).any(|q| have[q].abs_diff((k[q] + mul(tm[q], m[q])).min(255)) > tol) { continue; }
+                // Bilinear at the pixel centre; the border pixels extend by one pixel.
+                if px < -1.0 || py < -1.0 || px > fw + 1.0 || py > fh + 1.0 { continue; }
+                let (sx, sy) = ((px * kx - 0.5).clamp(0.0, (sw - 1) as f32), (py * ky - 0.5).clamp(0.0, (sh - 1) as f32));
+                let (ix, iy) = (sx as i64, sy as i64);
+                let (fx, fy) = (((sx - ix as f32) * 256.0) as u32, ((sy - iy as f32) * 256.0) as u32);
+                let (ix1, iy1) = ((ix + 1).min(sw - 1), (iy + 1).min(sh - 1));
+                let row = |r: i64| r as usize * src.width as usize;
+                let (p00, p10, p01, p11) = (src.data[row(iy) + ix as usize], src.data[row(iy) + ix1 as usize], src.data[row(iy1) + ix as usize], src.data[row(iy1) + ix1 as usize]);
+                let lerp = |s: u32| {
+                    let c = |p: u32| (p >> s) & 255;
+                    let top = c(p00) * (256 - fx) + c(p10) * fx;
+                    let bottom = c(p01) * (256 - fx) + c(p11) * fx;
+                    (top * (256 - fy) + bottom * fy + 32768) >> 16
+                };
+                let cc = [lerp(16), lerp(8), lerp(0)];
+                pixels[j] = (d & 0xff00_0000) | pack([0, 1, 2].map(|q| k[q] + mul(tm[q], cc[q])));
+                seen = true;
+                let abs = x0 + j as i64;
+                if !occ.iter().any(|&(l, r)| abs >= l && abs < r) { tags[j] = token; any = true; }
+            }
+        }
+        (any, seen)
+    }
+}
+
 /// The marker rule over a run: an owner pixel that is exactly the marker becomes the child's.
 fn marker_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], marker: u32, owner: u8, token: u8) -> bool {
     let mut any = false;
@@ -793,7 +902,7 @@ mod tests {
 
     fn matte(offset: (i32, i32), width: u32, height: u32, pixels: Vec<u32>) -> RemoteMatte {
         assert_eq!(pixels.len(), (width * height) as usize);
-        RemoteMatte { id: 1, offset, width, height, pixels: pixels.into(), tint: None, occluders: Vec::new() }
+        RemoteMatte { id: 1, offset, width, height, pixels: pixels.into(), tint: None, occluders: Vec::new(), xform: None }
     }
 
     /// What the owner composes over a marker: `K + T * M`.
@@ -951,7 +1060,7 @@ mod tests {
         // A matte whose pixel count lies is ignored: the plain rule composes the child.
         assert!(compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&bad), 0, 1, false));
         assert_eq!(dst.data, vec![0x112233; 4]);
-        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)] };
+        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: None };
         assert!(map.reset(&dst));
         let _ = compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&wide), 0, 1, false);
     }
@@ -1178,7 +1287,7 @@ mod tests {
         }).collect();
         let tint = (r.below(3) == 0).then(|| (0..mw * mh).map(|_| r.next() & 0x00ff_ffff).collect::<Vec<u32>>().into());
         let occluders = (0..r.below(4)).map(|_| (r.range(-2, mw as i32), r.range(-2, mh as i32), r.below(mw + 2), r.below(mh + 2))).collect();
-        RemoteMatte { id: 1, offset: (r.range(-3, 4), r.range(-3, 4)), width: mw, height: mh, pixels: pixels.into(), tint, occluders }
+        RemoteMatte { id: 1, offset: (r.range(-3, 4), r.range(-3, 4)), width: mw, height: mh, pixels: pixels.into(), tint, occluders, xform: None }
     }
 
     /// An owner raster that mostly follows `K + T * marker` per the matte, with noise.
@@ -1253,7 +1362,7 @@ mod tests {
     #[ignore]
     fn matte_timing_against_the_plain_rule() {
         let (w, h) = (1600u32, 1600u32);
-        let flat = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new() };
+        let flat = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new(), xform: None };
         let band: Vec<u32> = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); if x < 3 || y < 3 || x + 3 >= w || y + 3 >= h { (100 + x % 3 * 20) << 24 | 0x0010_1010 } else { 178 << 24 } }).collect();
         let banded = RemoteMatte { pixels: band.into(), ..flat.clone() };
         let child = fill(w, h, 0xffffff);
@@ -1297,5 +1406,129 @@ mod tests {
             assert!((0..45).all(|i| ma.hit((i % 9) as f32, (i / 9) as f32) == mb.hit((i % 9) as f32, (i / 9) as f32)));
             assert!(mb.plane_t.is_empty(), "no planes without a matte");
         }
+    }
+
+    // ---- warped (rotated, scaled, skewed) children
+
+    fn warped(offset: (i32, i32), (w, h): (u32, u32), word: u32, xform: [f32; 6]) -> RemoteMatte {
+        RemoteMatte { xform: Some(xform), ..matte(offset, w, h, vec![word; (w * h) as usize]) }
+    }
+
+    fn put_warped(dst: &mut Canvas, map: &mut Surface, child: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect, m: &RemoteMatte, owner: u8, token: u8) -> (bool, bool) {
+        map.put_warped(dst, child, size, origin, clip, MARKER, owner, token, m)
+    }
+
+    #[test]
+    fn a_child_turned_a_quarter_is_sampled_through_the_inverse_map() {
+        // A 3x2 child shown turned 90 degrees clockwise on a 2x3 patch:
+        // child (cx, cy) lands at (2 - cy, cx), so pixel (x, y) shows child (col y, row 1 - x).
+        let mut child = Canvas::new(3, 2);
+        for (i, p) in child.data.iter_mut().enumerate() { *p = (i as u32 * 40) << 16 | (i as u32 * 9) << 8 | 7; }
+        let m = warped((0, 0), (2, 3), 0xff00_0000, [0.0, -1.0, 1.0, 0.0, 0.0, 2.0]);
+        let mut dst = owner(2, 3, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        let got = put_warped(&mut dst, &mut map, &child, (3, 2), (0.0, 0.0), Rect::new(0.0, 0.0, 2.0, 3.0), &m, 0, 1);
+        assert_eq!(got, (true, true));
+        for y in 0..3 {
+            for x in 0..2 {
+                assert_eq!(dst.data[y * 2 + x] & 0xff_ffff, child.data[(1 - x) * 3 + y] & 0xff_ffff, "pixel ({x}, {y})");
+                assert_eq!(map.hit(x as f32, y as f32), Some(1));
+            }
+        }
+    }
+
+    #[test]
+    fn an_upscaled_child_is_blended_bilinearly_and_clamped_at_its_edges() {
+        let mut child = fill(2, 1, 0);
+        child.data[1] = 0x00c8_c8c8;
+        let m = warped((0, 0), (4, 1), 0xff00_0000, [0.5, 0.0, 0.0, 0.5, 0.0, 0.0]);
+        let mut dst = owner(4, 1, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (2, 1), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &m, 0, 1), (true, true));
+        let got: Vec<u32> = dst.data.iter().map(|p| p & 255).collect();
+        assert!(got.iter().zip([0u32, 50, 150, 200]).all(|(&g, w)| g.abs_diff(w) <= 1), "{got:?}");
+    }
+
+    #[test]
+    fn a_warped_child_follows_the_matte_the_tolerance_occluders_and_its_own_bounds() {
+        let child = fill(4, 4, 0x00ff_ffff);
+        // Half transparent over a grey: K = 0x40, T = 128.
+        let mut m = warped((0, 0), (4, 1), 0x8040_4040, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        m.occluders = vec![(3, 0, 1, 1)];
+        let mut dst = owner(4, 1, &m, (0, 0));
+        dst.data[1] = 0x00ff_0000; // not the owner's marker mix: left alone
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &m, 0, 1), (true, true));
+        let shown = 0x40 + mul(128, 255);
+        assert_eq!(dst.data[0] & 0xff_ffff, shown * 0x01_0101);
+        assert_eq!(dst.data[1], 0x00ff_0000);
+        assert_eq!(map.hit(1.0, 0.0), Some(0));
+        // The occluder keeps the input with the owner, the pixel is composed.
+        assert_eq!(dst.data[3] & 0xff_ffff, shown * 0x01_0101);
+        assert_eq!((map.hit(0.0, 0.0), map.hit(3.0, 0.0)), (Some(1), Some(0)));
+        // A partly covered pixel accepts a larger deviation than a fully visible one.
+        let mut half = warped((0, 0), (2, 1), 0x8040_4040, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let mut dst = owner(2, 1, &half, (0, 0));
+        dst.data[0] += 8;
+        assert!(map.reset(&dst));
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 2.0, 1.0), &half, 0, 1), (true, true));
+        assert_eq!(map.hit(0.0, 0.0), Some(1));
+        half.pixels = vec![0xff00_0000; 2].into();
+        let mut dst = owner(2, 1, &half, (0, 0));
+        dst.data[0] += 8;
+        assert!(map.reset(&dst));
+        put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 2.0, 1.0), &half, 0, 1);
+        assert_eq!((map.hit(0.0, 0.0), map.hit(1.0, 0.0)), (Some(0), Some(1)));
+        // A map that sends every pixel more than a pixel outside the child composes nothing.
+        let far = warped((0, 0), (4, 1), 0xff00_0000, [1.0, 0.0, 0.0, 1.0, 50.0, 0.0]);
+        let mut dst = owner(4, 1, &far, (0, 0));
+        let before = dst.data.clone();
+        assert!(map.reset(&dst));
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &far, 0, 1), (false, false));
+        assert_eq!(dst.data, before);
+        // Hostile values and a matte that lies about its size do nothing.
+        let mut bad = warped((0, 0), (4, 1), 0xff00_0000, [f32::NAN, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &bad, 0, 1), (false, false));
+        bad.xform = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        bad.pixels = vec![0xff00_0000; 3].into();
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &bad, 0, 1), (false, false));
+        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: Some([1.0; 6]) };
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &wide, 0, 1), (false, false));
+        // A child may not claim pixels for the owner's own token.
+        assert!(map.reset(&dst));
+        assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &far, 1, 1), (false, false));
+    }
+
+    /// `cargo test --profile ci -p rabbithole --bin rabbithole warp_timing -- --ignored --nocapture`:
+    /// a rotated 600x400 child over a uniform matte, against the plain per-pixel rule.
+    #[test]
+    #[ignore]
+    fn warp_timing_against_the_plain_rule() {
+        let (w, h) = (1280u32, 800u32);
+        let (cw, ch) = (600u32, 400u32);
+        let mut child = Canvas::new(cw, ch);
+        for (i, p) in child.data.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(2654435761) & 0xff_ffff; }
+        let r = 15f32.to_radians();
+        // Child -> viewport: rotate about the child's centre placed at (640, 400); the map is its inverse.
+        let (c, s) = (r.cos(), r.sin());
+        let xform = [c, -s, s, c, (cw as f32 / 2.0) - c * 640.0 - s * 400.0, (ch as f32 / 2.0) + s * 640.0 - c * 400.0];
+        let m = warped((0, 0), (w, h), 0xff00_0000, xform);
+        let clip = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let mut dst = owner(w, h, &m, (0, 0));
+        let mut map = Surface::default();
+        let start = dst.data.clone();
+        let mut best = f64::MAX;
+        for _ in 0..5 {
+            dst.data.copy_from_slice(&start);
+            assert!(map.reset(&dst));
+            let t = std::time::Instant::now();
+            put_warped(&mut dst, &mut map, &child, (cw, ch), (0.0, 0.0), clip, &m, 0, 1);
+            best = best.min(t.elapsed().as_nanos() as f64);
+        }
+        let covered = dst.data.iter().zip(&start).filter(|(a, b)| a != b).count();
+        println!("warp timing: {:.2} ns per matte pixel ({:.2} ns per composed pixel, {covered} composed)", best / f64::from(w * h), best / covered.max(1) as f64);
     }
 }

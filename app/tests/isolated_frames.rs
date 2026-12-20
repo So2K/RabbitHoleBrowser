@@ -464,6 +464,11 @@ const MATTE_CHILD: &str = r#"<!doctype html><style>html,body{margin:0;background
 const MATTE_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;background:#fff;height:100%}</style>
 <body><iframe src="$A/matte-leaf" style="position:absolute;left:20px;top:20px;width:100px;height:100px;border:0"></iframe>"#;
 
+// Left half red, right half blue; a click reports where it landed in the frame, in 5 px steps.
+const WARP_CHILD: &str = r#"<!doctype html><style>html,body{margin:0;height:100%}
+#l,#r{position:absolute;top:0;bottom:0;width:50%}#l{left:0;background:#cc2222}#r{right:0;background:#2222cc}</style>
+<body onclick="parent.postMessage('at:'+Math.round(event.clientX/5)+','+Math.round(event.clientY/5),'$A')"><div id="l"></div><div id="r"></div>"#;
+
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
 fn matte_page(path: &str) -> Option<String> {
@@ -476,6 +481,9 @@ fn matte_page(path: &str) -> Option<String> {
         "/matte-nested" => matte_owner(".dim{background:rgba(0,0,0,.2)}", &format!(r#"<div id="box"><iframe src="$B/matte-middle"></iframe></div><div class="dim"></div>"#)),
         "/matte-pass" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", &format!(r#"{frame}<div class="dim" onclick="window.ownerClicks++"></div>"#)),
         "/matte-block" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:auto}", &format!(r#"{frame}<div class="dim" onclick="window.ownerClicks++"></div>"#)),
+        "/warp-rotate" => matte_owner("#box{transform:rotate(90deg)}", &format!(r#"{}<script>window.lastAt='';addEventListener('message',e=>{{if(typeof e.data==='string'&&e.data.startsWith('at:'))window.lastAt=e.data.slice(3)}})</script>"#, frame.replace("matte-child", "warp-child"))),
+        "/warp-scale" => matte_owner("#box{transform:scale(1.5);transform-origin:0 0}", &format!(r#"{}<script>window.lastAt='';addEventListener('message',e=>{{if(typeof e.data==='string'&&e.data.startsWith('at:'))window.lastAt=e.data.slice(3)}})</script>"#, frame.replace("matte-child", "warp-child"))),
+        "/warp-child" => WARP_CHILD.into(),
         "/matte-child" => MATTE_CHILD.into(),
         "/matte-middle" => MATTE_MIDDLE.into(),
         "/matte-leaf" => MATTE_LEAF.into(),
@@ -1159,6 +1167,42 @@ fn desktop_frame_under_a_translucent_owner_overlay_shows_through_it() {
         }
         assert!(near(shot.get_pixel(20, top + 20).0, [0x24, 0x68, 0xac]), "owner outside the box");
     });
+}
+
+fn reddish(p: [u8; 3]) -> bool { near(p, [0xcc, 0x22, 0x22]) }
+fn bluish(p: [u8; 3]) -> bool { near(p, [0x22, 0x22, 0xcc]) }
+
+#[test]
+fn desktop_rotated_frame_shows_the_child_turned_and_keeps_the_owner_around_it() {
+    // rotate(90deg) about the box centre (190, 140): the child's left half ends up on top.
+    check_matte("/warp-rotate", |shot, top| {
+        // child (75, 50) -> (240, 65); child (225, 150) -> (140, 215).
+        let (a, b) = (shot.get_pixel(240, top + 65).0, shot.get_pixel(140, top + 215).0);
+        assert!(reddish(a), "turned left half is {a:?}");
+        assert!(bluish(b), "turned right half is {b:?}");
+        // The turned box is 200 wide: x 90..290. Beside it the owner shows.
+        let (side, far) = (shot.get_pixel(70, top + 140).0, shot.get_pixel(310, top + 140).0);
+        assert!(near(side, [0x24, 0x68, 0xac]) && near(far, [0x24, 0x68, 0xac]), "owner beside the box: {side:?} {far:?}");
+    });
+}
+
+#[test]
+fn desktop_scaled_frame_is_drawn_larger_and_a_click_reaches_the_child_point_under_it() {
+    check_matte("/warp-scale", |shot, top| {
+        // scale(1.5) from the corner (40, 40): the box covers 40..490 by 40..340.
+        let (a, b) = (shot.get_pixel(100, top + 100).0, shot.get_pixel(400, top + 300).0);
+        assert!(reddish(a), "{a:?}");
+        assert!(bluish(b), "{b:?}");
+        assert!(near(shot.get_pixel(500, top + 100).0, [0x24, 0x68, 0xac]), "owner beside the scaled box");
+    });
+    // Child (75, 50) is at (40 + 1.5 * 75, 40 + 1.5 * 50) = (152.5, 115); it reports 5 px steps: (15, 10).
+    let script = "open $A/warp-scale\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 152 115\nwait-eval window.lastAt 15,10";
+    let (report, _, _) = loopback_session(script, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    // And a rotated one: child (75, 50) is at (240, 65).
+    let script = "open $A/warp-rotate\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 240 65\nwait-eval window.lastAt 15,10";
+    let (report, _, _) = loopback_session(script, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
 }
 
 #[test]

@@ -15,6 +15,9 @@ pub(super) struct Placement {
     pub(super) scroll: (f32, f32),
     revision: u64,
     token: u8,
+    /// The frame is drawn rotated, scaled or skewed: the map from device px
+    /// relative to `origin` to the child's box (see `RemoteMatte::xform`).
+    warp: Option<[f32; 6]>,
 }
 
 #[derive(Default)]
@@ -99,13 +102,18 @@ impl Display {
     }
 
     pub(super) fn point(&self, p: Placement, x: f32, y: f32) -> (f32, f32) {
+        if let Some(a) = p.warp {
+            let (u, v) = (self.area.x + x * self.scale - p.origin.0, self.area.y + y * self.scale - p.origin.1);
+            return ((a[0] * u + a[2] * v + a[4]) / self.scale, (a[1] * u + a[3] * v + a[5]) / self.scale);
+        }
         (x - (p.origin.0 - self.area.x) / self.scale, y - (p.origin.1 - self.area.y) / self.scale)
     }
 
     /// Convert a child document point back into root viewport coordinates.
     /// The original layer must still own that pixel on the composed surface.
     pub(super) fn exposed(&self, route: Route, point: (f32, f32)) -> Option<f32> {
-        let p = self.layer(route).filter(|p| p.interactive)?;
+        // Child points do not map back through a warp (no controls, no IME anchors).
+        let p = self.layer(route).filter(|p| p.interactive && p.warp.is_none())?;
         let x = p.origin.0 + (point.0 - p.scroll.0) * self.scale;
         let y = p.origin.1 + (point.1 - p.scroll.1) * self.scale;
         (self.valid && self.surface.hit(x, y)? == p.token).then_some((y - self.area.y) / self.scale)
@@ -116,7 +124,7 @@ impl Display {
     pub(super) fn control(&self, route: Route, rect: Rect) -> Option<(Rect, Rect)> {
         if !self.valid || rect.is_empty() || ![rect.x, rect.y, rect.w, rect.h, rect.right(), rect.bottom()]
             .iter().all(|v| v.is_finite()) { return None; }
-        let p = self.layer(route).filter(|p| p.interactive)?;
+        let p = self.layer(route).filter(|p| p.interactive && p.warp.is_none())?;
         let screen = Rect::new(
             p.origin.0 + (rect.x - p.scroll.0) * self.scale,
             p.origin.1 + (rect.y - p.scroll.1) * self.scale,
@@ -193,7 +201,7 @@ impl Tree {
             } else {
                 Placement {
                     route: node.owner, origin: (area.x, area.y), clip: area,
-                    scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0,
+                    scroll: display.scroll, interactive: true, revision: root.remote_revision, token: 0, warp: None,
                 }
             };
             let (expected, owner_frame) = if parent.token == 0 {
@@ -218,8 +226,14 @@ impl Tree {
                 ((node.spec.rect.w * scale).round().max(1.0) as u32, (node.spec.rect.h * scale).round().max(1.0) as u32)
             };
             let (sx, sy) = (w as f32 / target.0 as f32, h as f32 / target.1 as f32);
-            let visible = Rect::new(((clip.x - x) * sx).floor() - 1.0, ((clip.y - y) * sy).floor() - 1.0,
-                (clip.w * sx).ceil() + 3.0, (clip.h * sy).ceil() + 3.0);
+            // The matte, if any, says how the owner combined the frame with its own layers.
+            let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
+            let warp = matte.and_then(|m| m.xform);
+            // A warped frame is sampled anywhere in its box.
+            let visible = if warp.is_some() { Rect::new(0.0, 0.0, w as f32, h as f32) } else {
+                Rect::new(((clip.x - x) * sx).floor() - 1.0, ((clip.y - y) * sy).floor() - 1.0,
+                    (clip.w * sx).ceil() + 3.0, (clip.h * sy).ceil() + 3.0)
+            };
             // A video can advance without a new frame from the renderer.
             let view = frame.video.is_empty().then_some(ChildView { route, seq: frame.seq, visible, scroll: doc.scroll, scale: raster });
             let scratch = display.scratch.pixels((w, h), view, |dst| {
@@ -230,14 +244,16 @@ impl Tree {
             // Under the owner's own translucent layers the marker is not intact:
             // the owner's matte says what it became. Only documents with
             // children of their own need the per-pixel record for them.
-            let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
             let record = (matte.is_some() || display.surface.is_planar(parent.token)) && self.nodes.iter().any(|n| n.owner == route);
-            let (owned, composed) = display.surface.put_composed(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte, record);
+            let (owned, composed) = match (matte, warp) {
+                (Some(matte), Some(_)) => display.surface.put_warped(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte),
+                _ => display.surface.put_composed(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte, record),
+            };
             if composed {
                 display.layers.push(Placement {
                     route, origin: (x, y), clip,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
-                    interactive: node.spec.interactive && parent.interactive && owned, token,
+                    interactive: node.spec.interactive && parent.interactive && owned, token, warp,
                 });
             }
         }
