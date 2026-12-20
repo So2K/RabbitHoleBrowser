@@ -195,7 +195,7 @@ impl Engine {
                 if !self.set_element_scroll_with_intent(page, n, to.0, to.1, relative) {
                     return ScriptOutcome::default();
                 }
-                let mut out = self.dispatch_event(page, n, "scroll", crate::scripting::plain_init(false));
+                let mut out = self.dispatch_event(page, n, "scroll", rabbithole_script::EventInit::simple(false, false));
                 out.relayout = true;
                 out
             }
@@ -216,7 +216,7 @@ impl Engine {
 
     fn fire_scrollend(&self, page: &mut Page, node: Option<NodeId>) -> ScriptOutcome {
         match node {
-            Some(n) => self.dispatch_event(page, n, "scrollend", crate::scripting::plain_init(false)),
+            Some(n) => self.dispatch_event(page, n, "scrollend", rabbithole_script::EventInit::simple(false, false)),
             // The document's `scrollend` bubbles to the window.
             None => self.dispatch_event(page, Document::ROOT, "scrollend", crate::scripting::plain_init(true)),
         }
