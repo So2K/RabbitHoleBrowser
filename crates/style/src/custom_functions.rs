@@ -310,6 +310,16 @@ impl<'a> FunctionEvaluation<'a> {
         self.begin(Context::Attribute(name)).is_some()
     }
 
+    /// Resolving a condition can encounter the very property whose
+    /// value it selects. A failed query normally means false, but when
+    /// the property itself is cyclic neither branch can provide a value.
+    pub(super) fn property_value(self, tokens: &[Token], vars: &'a Vars) -> Option<Vec<Token>> {
+        let resolving = self.begin(Context::Custom(self.property))?;
+        let scoped = FunctionEvaluation { resolving: Some(&resolving), ..self };
+        let value = substitute_value(tokens, vars, 0, Some(scoped))?;
+        (!resolving.cyclic.get()).then_some(value)
+    }
+
     pub(super) fn property_attrs(self, tokens: &[Token], vars: &'a Vars) -> Option<Vec<Token>> {
         let resolving = self.begin(Context::Custom(self.property))?;
         let scoped = FunctionEvaluation { resolving: Some(&resolving), ..self };
