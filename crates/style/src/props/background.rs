@@ -886,6 +886,22 @@ fn spec_mut(style: &mut ComputedStyle) -> &mut BackgroundSpec {
     style.background_spec.get_or_insert_with(Default::default)
 }
 
+/// Keep the list of a longhand when it has several values; a single value
+/// lives in the first layer.
+macro_rules! record {
+    ($style:expr, $field:ident, $vals:expr) => {{
+        let vals = &$vals;
+        if vals.len() > 1 {
+            spec_mut($style).$field = Some(vals.to_vec());
+        } else if let Some(spec) = $style.background_spec.as_mut() {
+            spec.$field = None;
+            if spec.is_empty() {
+                $style.background_spec = None;
+            }
+        }
+    }};
+}
+
 /// One `<bg-clip>`: a visual box, `border-area`, `text`, or the two keywords
 /// together in either order.
 fn parse_clip(l: &[&[Token]]) -> Option<(BoxArea, bool, bool)> {
@@ -959,13 +975,20 @@ pub(crate) fn finalize(style: &mut ComputedStyle) {
 
 /// Record animated `background-size` / `-position` values as the lists.
 pub fn record_sizes(style: &mut ComputedStyle, sizes: &[BackgroundSize]) {
-    spec_mut(style).size = Some(sizes.to_vec());
+    record!(style, size, sizes);
 }
 
 pub fn record_positions(style: &mut ComputedStyle, positions: &[(Length, Length)]) {
-    let spec = spec_mut(style);
-    spec.pos_x = Some(positions.iter().map(|p| p.0).collect());
-    spec.pos_y = Some(positions.iter().map(|p| p.1).collect());
+    if positions.len() > 1 {
+        let spec = spec_mut(style);
+        spec.pos_x = Some(positions.iter().map(|p| p.0).collect());
+        spec.pos_y = Some(positions.iter().map(|p| p.1).collect());
+    } else if let Some(spec) = style.background_spec.as_mut() {
+        (spec.pos_x, spec.pos_y) = (None, None);
+        if spec.is_empty() {
+            style.background_spec = None;
+        }
+    }
 }
 
 fn ensure_layers(style: &mut ComputedStyle, n: usize) {
@@ -1495,15 +1518,34 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 }
                 out.push(l);
             }
-            style.background_spec = Some(Box::new(BackgroundSpec {
-                attachment: Some(out.iter().map(|l| (l.fixed, l.local)).collect()),
-                clip: Some(out.iter().map(|l| (l.clip, l.clip_text, l.clip_border_area)).collect()),
-                origin: Some(out.iter().map(|l| l.origin).collect()),
-                repeat: Some(out.iter().map(|l| l.repeat).collect()),
-                size: Some(out.iter().map(|l| l.size).collect()),
-                pos_x: Some(out.iter().map(|l| l.position.0).collect()),
-                pos_y: Some(out.iter().map(|l| l.position.1).collect()),
-            }));
+            style.background_spec = if out.len() > 1 {
+                Some(Box::new(BackgroundSpec {
+                    attachment: Some(out.iter().map(|l| (l.fixed, l.local)).collect()),
+                    clip: Some(out.iter().map(|l| (l.clip, l.clip_text, l.clip_border_area)).collect()),
+                    origin: Some(out.iter().map(|l| l.origin).collect()),
+                    repeat: Some(out.iter().map(|l| l.repeat).collect()),
+                    size: Some(out.iter().map(|l| l.size).collect()),
+                    pos_x: Some(out.iter().map(|l| l.position.0).collect()),
+                    pos_y: Some(out.iter().map(|l| l.position.1).collect()),
+                }))
+            } else if out.iter().any(|l| !matches!(l.image, BackgroundImage::None)) {
+                // (The single layer holds the values.)
+                None
+            } else {
+                // A color-only background has no layer: keep what differs from the initial values.
+                let (l, d) = (&out[0], BackgroundLayer::default());
+                let spec = BackgroundSpec {
+                    attachment: ((l.fixed, l.local) != (d.fixed, d.local)).then(|| vec![(l.fixed, l.local)]),
+                    clip: ((l.clip, l.clip_text, l.clip_border_area) != (d.clip, d.clip_text, d.clip_border_area))
+                        .then(|| vec![(l.clip, l.clip_text, l.clip_border_area)]),
+                    origin: (l.origin != d.origin).then(|| vec![l.origin]),
+                    repeat: (l.repeat != d.repeat).then(|| vec![l.repeat]),
+                    size: (l.size != d.size).then(|| vec![l.size]),
+                    pos_x: (l.position.0 != d.position.0).then(|| vec![l.position.0]),
+                    pos_y: (l.position.1 != d.position.1).then(|| vec![l.position.1]),
+                };
+                (!spec.is_empty()).then(|| Box::new(spec))
+            };
             // Layers without an image are not kept (but a color-only
             // `background: red` still resets the layers).
             out.retain(|l| !matches!(l.image, BackgroundImage::None));
@@ -1538,16 +1580,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-size" => {
             let vals: Option<Vec<BackgroundSize>> = values::split_commas(comps).iter().map(|l| parse_size(l, ctx)).collect();
             if let Some(v) = vals {
-                spec_mut(style).size = Some(v.clone());
+                record!(style, size, v);
                 set_each(style, v, |l, s| l.size = s);
             }
         }
         "background-position" => {
             let vals: Option<Vec<(Length, Length)>> = values::split_commas(comps).iter().map(|l| super::parse_position(l, ctx)).collect();
             if let Some(v) = vals {
-                let spec = spec_mut(style);
-                spec.pos_x = Some(v.iter().map(|p| p.0).collect());
-                spec.pos_y = Some(v.iter().map(|p| p.1).collect());
+                record_positions(style, &v);
                 set_each(style, v, |l, p| l.position = p);
             }
         }
@@ -1587,8 +1627,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 })
                 .collect();
             if let Some(v) = vals {
-                let spec = spec_mut(style);
-                if is_x { spec.pos_x = Some(v.clone()) } else { spec.pos_y = Some(v.clone()) }
+                if is_x { record!(style, pos_x, v) } else { record!(style, pos_y, v) }
                 set_each(style, v, |l, p| {
                     if is_x {
                         l.position.0 = p;
@@ -1601,7 +1640,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-repeat" => {
             let vals: Option<Vec<(BackgroundRepeat, BackgroundRepeat)>> = values::split_commas(comps).iter().map(|l| parse_repeat(l)).collect();
             if let Some(v) = vals {
-                spec_mut(style).repeat = Some(v.clone());
+                record!(style, repeat, v);
                 set_each(style, v, |l, r| l.repeat = r);
             }
         }
@@ -1611,7 +1650,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 .map(|l| if l.len() == 1 && is_attachment_kw(l[0]) { Some((values::is_ident(l[0], "fixed"), values::is_ident(l[0], "local"))) } else { None })
                 .collect();
             if let Some(v) = vals {
-                spec_mut(style).attachment = Some(v.clone());
+                record!(style, attachment, v);
                 set_each(style, v, |l, (f, local)| {
                     l.fixed = f;
                     l.local = local;
@@ -1621,14 +1660,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "background-origin" => {
             let vals: Option<Vec<BoxArea>> = values::split_commas(comps).iter().map(|l| if l.len() == 1 { parse_box(l[0]) } else { None }).collect();
             if let Some(v) = vals {
-                spec_mut(style).origin = Some(v.clone());
+                record!(style, origin, v);
                 set_each(style, v, |l, b| l.origin = b);
             }
         }
         "background-clip" => {
             let vals: Option<Vec<(BoxArea, bool, bool)>> = values::split_commas(comps).iter().map(|l| parse_clip(l)).collect();
             if let Some(v) = vals {
-                spec_mut(style).clip = Some(v.clone());
+                record!(style, clip, v);
                 set_each(style, v, |l, (b, text, border_area)| {
                     l.clip_text = text;
                     l.clip_border_area = border_area;

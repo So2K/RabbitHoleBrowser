@@ -522,13 +522,27 @@ fn list(text: &str) -> Vec<String> {
         .collect()
 }
 
+fn keywordish(t: &str) -> bool {
+    t.split(' ').next().is_some_and(|w| matches!(w, "left" | "right" | "top" | "bottom" | "center" | "x-start" | "x-end" | "y-start" | "y-end"))
+}
+
+/// The `<position>` text of the two axes. An edge with an offset does not
+/// combine with a bare length-percentage on the other axis, so that one is
+/// anchored to its own default edge (CSS Backgrounds 3 section 2.4).
+fn position_text(x: &str, y: &str) -> String {
+    let edge = |t: &str| keywordish(t) && t.contains(' ');
+    let x = if edge(y) && !keywordish(x) { format!("left {x}") } else { x.to_string() };
+    let y = if edge(&x) && !keywordish(y) { format!("top {y}") } else { y.to_string() };
+    format!("{x} {y}")
+}
+
 /// `background-position` from its two longhands.
 pub(super) fn combine_position(x: &str, y: &str) -> Option<String> {
     let (xs, ys) = (list(x), list(y));
     if xs.len() != ys.len() || xs.is_empty() {
         return None;
     }
-    Some(xs.iter().zip(&ys).map(|(x, y)| format!("{x} {y}")).collect::<Vec<_>>().join(", "))
+    Some(xs.iter().zip(&ys).map(|(x, y)| position_text(x, y)).collect::<Vec<_>>().join(", "))
 }
 
 /// `background` from its longhands (CSSOM: the initial values are left out;
@@ -557,7 +571,7 @@ pub(super) fn combine(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
         }
         let position_initial = x == "0%" && y == "0%";
         if !position_initial || size != "auto" {
-            let mut p = format!("{x} {y}");
+            let mut p = position_text(x, y);
             if size != "auto" {
                 p.push_str(" / ");
                 p.push_str(size);
@@ -593,8 +607,6 @@ pub(super) fn combine(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 
 // ------------------------------------------------------------- computed
 
-pub(super) fn repeat_text(r: (rabbithole_style::BackgroundRepeat, rabbithole_style::BackgroundRepeat)) -> String { repeat_css(r) }
-
 fn repeat_css(r: (rabbithole_style::BackgroundRepeat, rabbithole_style::BackgroundRepeat)) -> String {
     use rabbithole_style::BackgroundRepeat as R;
     let word = |r: R| match r {
@@ -611,50 +623,62 @@ fn repeat_css(r: (rabbithole_style::BackgroundRepeat, rabbithole_style::Backgrou
     }
 }
 
-/// A computed layered longhand from the lists as written; `None` when the
-/// style has no lists (set some other way), which the layers then answer.
+/// A computed layered longhand: the list as written, or the value of the
+/// first layer (the initial value without one) when it has a single value.
 pub(super) fn computed(s: &rabbithole_style::ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::{BackgroundSize, Length};
-    let spec = s.background_spec.as_deref()?;
-    let zero = [Length::Percent(0.0)];
+    let spec = s.background_spec.as_deref();
+    let initial = rabbithole_style::BackgroundLayer::default();
+    let first = s.background_layers.first().unwrap_or(&initial);
     let one = |l: &Length| super::position_css(l);
-    let axis = |v: &Option<Vec<Length>>| -> Vec<String> { v.as_deref().unwrap_or(&zero).iter().map(one).collect() };
-    let text = match prop {
-        "background-attachment" => match &spec.attachment {
+    let axis = |v: Option<&Vec<Length>>, single: Length| -> Vec<String> {
+        match v {
+            Some(v) => v.iter().map(one).collect(),
+            None => vec![one(&single)],
+        }
+    };
+    let text: Vec<String> = match prop {
+        "background-attachment" => match spec.and_then(|b| b.attachment.as_ref()) {
             Some(v) => v.iter().map(|(fixed, local)| if *local { "local" } else if *fixed { "fixed" } else { "scroll" }.to_string()).collect(),
-            None => vec!["scroll".to_string()],
+            None => vec![(if first.local { "local" } else if first.fixed { "fixed" } else { "scroll" }).to_string()],
         },
-        "background-clip" => match &spec.clip {
-            Some(v) => v.iter().map(|(b, text, area)| match (*text, *area) {
+        "background-clip" => {
+            let one_clip = |(b, text, area): (rabbithole_style::BoxArea, bool, bool)| match (text, area) {
                 (true, true) => "border-area text".to_string(),
                 (true, false) => "text".to_string(),
                 (false, true) => "border-area".to_string(),
-                _ => super::box_area_css(*b).to_string(),
-            }).collect(),
-            None => vec!["border-box".to_string()],
-        },
-        "background-origin" => match &spec.origin {
+                _ => super::box_area_css(b).to_string(),
+            };
+            match spec.and_then(|b| b.clip.as_ref()) {
+                Some(v) => v.iter().map(|c| one_clip(*c)).collect(),
+                None => vec![one_clip((first.clip, first.clip_text, first.clip_border_area))],
+            }
+        }
+        "background-origin" => match spec.and_then(|b| b.origin.as_ref()) {
             Some(v) => v.iter().map(|b| super::box_area_css(*b).to_string()).collect(),
-            None => vec!["padding-box".to_string()],
+            None => vec![super::box_area_css(first.origin).to_string()],
         },
-        "background-repeat" => match &spec.repeat {
+        "background-repeat" => match spec.and_then(|b| b.repeat.as_ref()) {
             Some(v) => v.iter().map(|r| repeat_css(*r)).collect(),
-            None => vec!["repeat".to_string()],
+            None => vec![repeat_css(first.repeat)],
         },
-        "background-size" => match &spec.size {
-            Some(v) => v.iter().map(|z| match z {
+        "background-size" => {
+            let size = |z: &BackgroundSize| match z {
                 BackgroundSize::Cover => "cover".to_string(),
                 BackgroundSize::Contain => "contain".to_string(),
                 BackgroundSize::Auto => "auto".to_string(),
                 BackgroundSize::Explicit(w, h) if w.is_auto() && h.is_auto() => "auto".to_string(),
                 BackgroundSize::Explicit(w, h) => format!("{} {}", one(w), one(h)),
-            }).collect(),
-            None => vec!["auto".to_string()],
-        },
-        "background-position-x" => axis(&spec.pos_x),
-        "background-position-y" => axis(&spec.pos_y),
+            };
+            match spec.and_then(|b| b.size.as_ref()) {
+                Some(v) => v.iter().map(size).collect(),
+                None => vec![size(&first.size)],
+            }
+        }
+        "background-position-x" => axis(spec.and_then(|b| b.pos_x.as_ref()), first.position.0),
+        "background-position-y" => axis(spec.and_then(|b| b.pos_y.as_ref()), first.position.1),
         "background-position" => {
-            let (x, y) = (axis(&spec.pos_x), axis(&spec.pos_y));
+            let (x, y) = (axis(spec.and_then(|b| b.pos_x.as_ref()), first.position.0), axis(spec.and_then(|b| b.pos_y.as_ref()), first.position.1));
             (0..x.len().max(y.len())).map(|i| format!("{} {}", x[i % x.len()], y[i % y.len()])).collect()
         }
         _ => return None,

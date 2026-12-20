@@ -294,14 +294,18 @@ pub(crate) fn paint_backgrounds(
     } else {
         style.background_layers.clone()
     };
-    // Background color is clipped by the last layer's clip (or border-box).
-    // Without an image layer the lists of the longhands still apply to it.
+    // Background color is clipped by the last layer's clip (or border-box),
+    // and moves with the contents when that layer is `local`. The lists as
+    // written decide it (they repeat over the layers; a color-only background
+    // has no layer but keeps them).
     let spec = style.background_spec.as_deref();
-    let color_clip = layers.last().map(|l| l.clip)
-        .or_else(|| spec.and_then(|s| s.clip.as_ref()).and_then(|v| v.first()).map(|c| c.0))
+    let last = layers.len().max(1) - 1;
+    let color_clip = spec.and_then(|s| s.clip.as_ref()).map(|v| v[last % v.len()].0)
+        .or_else(|| layers.last().map(|l| l.clip))
         .unwrap_or(BoxArea::BorderBox);
-    let color_local = layers.last().map(|l| l.local && !l.fixed)
-        .or_else(|| spec.and_then(|s| s.attachment.as_ref()).and_then(|v| v.first()).map(|a| a.1 && !a.0))
+    let color_local = spec.and_then(|s| s.attachment.as_ref()).map(|v| v[last % v.len()])
+        .map(|(fixed, local)| local && !fixed)
+        .or_else(|| layers.last().map(|l| l.local && !l.fixed))
         .unwrap_or(false);
     if !style.background_color.is_transparent() {
         match geom.scrolled().filter(|_| color_local) {

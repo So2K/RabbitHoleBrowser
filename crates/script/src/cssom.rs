@@ -4088,35 +4088,6 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "mask-border-source" | "mask-border-slice" | "mask-border-width" | "mask-border-outset" | "mask-border-repeat" | "mask-border-mode" => {
             mask_border_css(s.mask_border.as_deref().cloned().unwrap_or_default(), prop)
         }
-        "background-attachment" => match s.background_layers.first() {
-            Some(l) if l.local => "local".into(),
-            Some(l) if l.fixed => "fixed".into(),
-            _ => "scroll".into(),
-        },
-        "background-repeat" => match s.background_layers.first() {
-            Some(l) => background::repeat_text(l.repeat),
-            None => "repeat".into(),
-        },
-        "background-clip" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::BorderBox, |l| l.clip)).into(),
-        "background-origin" => box_area_css(s.background_layers.first().map_or(rabbithole_style::BoxArea::PaddingBox, |l| l.origin)).into(),
-        "background-size" => match s.background_layers.first().map(|l| &l.size) {
-            Some(rabbithole_style::BackgroundSize::Cover) => "cover".into(),
-            Some(rabbithole_style::BackgroundSize::Contain) => "contain".into(),
-            Some(rabbithole_style::BackgroundSize::Explicit(w, h)) => format!("{} {}", position_css(w), position_css(h)),
-            _ => "auto".into(),
-        },
-        "background-position" | "background-position-x" | "background-position-y" => {
-            let one = |p: &(Length, Length)| match prop {
-                "background-position-x" => position_css(&p.0),
-                "background-position-y" => position_css(&p.1),
-                _ => format!("{} {}", position_css(&p.0), position_css(&p.1)),
-            };
-            if s.background_layers.is_empty() {
-                one(&(Length::Percent(0.0), Length::Percent(0.0)))
-            } else {
-                s.background_layers.iter().map(|l| one(&l.position)).collect::<Vec<_>>().join(", ")
-            }
-        }
         "text-combine-upright" | "-webkit-text-combine" => match s.text_combine_upright {
             0 => "none".into(),
             1 => "all".into(),

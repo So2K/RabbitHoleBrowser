@@ -2638,7 +2638,8 @@ fn background_value_lists_keep_their_own_length_and_the_clip_of_a_color() {
     assert_eq!(s.background_layers.len(), 3);
     let spec = s.background_spec.as_deref().expect("lists");
     assert_eq!(spec.attachment.as_deref(), Some(&[(false, false), (true, false)][..]));
-    assert_eq!(spec.repeat.as_deref().map(<[_]>::len), Some(1));
+    assert!(spec.repeat.is_none(), "a single value lives in the first layer");
+    assert_eq!(s.background_layers[0].repeat, (BackgroundRepeat::Round, BackgroundRepeat::Round));
     // The lists repeat over the layers even when they come before the image list.
     let s = one("background-attachment: scroll, fixed; background-image: url(a.png), url(b.png), url(c.png)");
     let fixed: Vec<bool> = s.background_layers.iter().map(|l| l.fixed).collect();

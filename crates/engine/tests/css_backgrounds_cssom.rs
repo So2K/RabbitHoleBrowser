@@ -153,6 +153,19 @@ fn background_shorthand_expands_and_serializes() {
             d.style.background = again;
             eq('round trip ' + input, d.style.background, again);
         }
+        // An offset from an edge is anchored on the other axis too.
+        for (const [declarations, want] of [
+            ['background: none; background-position-x: right 10px', 'right 10px top 0%'],
+            ['background: none; background-position-y: bottom 20px', 'left 0% bottom 20px'],
+            ['background: none; background-size: contain', '0% 0% / contain'],
+        ]) {
+            d.style.cssText = declarations;
+            const value = d.style.background;
+            eq(declarations, value, want);
+            d.style.cssText = '';
+            d.style.background = value;
+            eq('round trip ' + declarations, d.style.background, value);
+        }
         invalid('background', 'red, green');
         invalid('background', 'black 0 url(https://example.invalid/) / cover');
         d.style.cssText = 'background: inherit';

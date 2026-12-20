@@ -1511,6 +1511,10 @@ pub enum BackgroundSize {
 
 /// The lists of the layered `background-*` longhands (CSS Backgrounds 3
 /// §2): each keeps the number of values it was given.
+///
+/// A list is only kept when it matters: more than one value, or a value of a
+/// color-only background (which has no layer to hold it). Otherwise the first
+/// layer carries the single value.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BackgroundSpec {
     /// `background-attachment`: (fixed, local).
@@ -1522,6 +1526,13 @@ pub struct BackgroundSpec {
     pub size: Option<Vec<BackgroundSize>>,
     pub pos_x: Option<Vec<Length>>,
     pub pos_y: Option<Vec<Length>>,
+}
+
+impl BackgroundSpec {
+    pub fn is_empty(&self) -> bool {
+        self.attachment.is_none() && self.clip.is_none() && self.origin.is_none() && self.repeat.is_none()
+            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2863,9 +2874,10 @@ pub struct ComputedStyle {
     /// Background layers, first = topmost (CSS order). `background_color`
     /// is painted beneath all layers.
     pub background_layers: Vec<BackgroundLayer>,
-    /// The value lists of the `background-*` longhands as written (None: the
-    /// initial single value). Their lengths are independent of the layer
-    /// count and of each other, which getComputedStyle reports.
+    /// The value lists of the `background-*` longhands as written, where the
+    /// first layer does not hold them (see [`BackgroundSpec`]). Their lengths
+    /// are independent of the layer count and of each other, which
+    /// getComputedStyle reports.
     pub background_spec: Option<Box<BackgroundSpec>>,
     /// `mask-image` layers (with `mask-size`, `-position`, `-repeat`,
     /// `-origin`, `-clip`): the alpha of their images masks the box.

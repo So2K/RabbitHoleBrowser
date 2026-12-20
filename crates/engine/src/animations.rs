@@ -1471,8 +1471,9 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
         BackgroundPosition => Val::Positions(match s.background_spec.as_deref().filter(|b| b.pos_x.is_some() || b.pos_y.is_some()) {
             Some(b) => {
-                let zero = vec![Length::Percent(0.0)];
-                let (x, y) = (b.pos_x.as_ref().filter(|v| !v.is_empty()).unwrap_or(&zero), b.pos_y.as_ref().filter(|v| !v.is_empty()).unwrap_or(&zero));
+                let first = s.background_layers.first().map_or((Length::Percent(0.0), Length::Percent(0.0)), |l| l.position);
+                let (fx, fy) = (vec![first.0], vec![first.1]);
+                let (x, y) = (b.pos_x.as_ref().filter(|v| !v.is_empty()).unwrap_or(&fx), b.pos_y.as_ref().filter(|v| !v.is_empty()).unwrap_or(&fy));
                 (0..x.len().max(y.len())).map(|i| (x[i % x.len()], y[i % y.len()])).collect()
             }
             None => vec![s.background_layers.first().map_or((Length::Percent(0.0), Length::Percent(0.0)), |l| l.position)],
