@@ -700,8 +700,7 @@ impl Page {
     /// the owner paints over (or groups, clips or blends) get one; a frame
     /// whose marker is intact needs none. See [`RemoteMatte`].
     pub fn remote_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
-        let _ = (scale, scroll, viewport_dev);
-        Vec::new()
+        self.compute_frame_mattes(scale, scroll, viewport_dev)
     }
 
     fn collect_root_frames(&self, compositor: bool) -> Vec<RemoteFrame> {
@@ -783,13 +782,8 @@ impl Page {
             return Some((rect, Rect::default(), false, RemoteAnchor::Document));
         }
         let hits = &self.display_list.hits;
-        let mut node = Some(frame.node);
-        while let Some(n) = node {
-            if self.styles.get(n).is_some_and(|s| s.opacity < 1.0) {
-                return Some((rect, Rect::default(), false, RemoteAnchor::Document));
-            }
-            node = self.doc.flat_parent(n);
-        }
+        // Opacity groups and shape clips no longer hide the frame: its matte
+        // (see `remote_frame_mattes`) carries their exact coverage.
         let hit = hits.entries.iter().rev().find(|e| e.node == frame.node);
         let interactive = hit.is_some() && !self.doc.is_inert(frame.node);
         let Some(entry) = hit.or_else(|| hits.passive_frame(frame.node)) else {
@@ -829,7 +823,8 @@ impl Page {
                     rect = rect.translate(-x, -y);
                     clip = clip.translate(-x, -y);
                 }
-                HitScope::Transform(_) | HitScope::Shape { .. } => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
+                HitScope::Shape { bounds, .. } => clip = clip.intersect(&bounds),
+                HitScope::Transform(_) => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
                 HitScope::Fixed => return Some((rect, clip, interactive, RemoteAnchor::Viewport)),
             }
             scope = item.parent;

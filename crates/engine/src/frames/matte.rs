@@ -1,0 +1,321 @@
+//! Mattes for remote frames the owner paints over (see [`RemoteMatte`]).
+//!
+//! The owner paints each remote frame's box with an opaque marker image. When
+//! anything is painted above that image (a translucent mask, a gradient, an
+//! opacity group, a rounded clip, a blend mode) the pixels are no longer the
+//! marker. Painting is linear in the colour of the frame, so rastering the
+//! owner twice, once with the placeholder black and once white, yields the
+//! frame's coverage: `pixel = K + T * child`.
+//!
+//! A frame that only the plain marker rule can serve (nothing above it) costs
+//! one walk over the display list and nothing else.
+//!
+//! Limits: only frames that are direct children of this page get a matte.
+//! A frame inside a local same-origin child page is painted inside that
+//! child's raster image, not in this page's display list, so no matte is made
+//! for it (the plain marker rule applies there).
+use super::*;
+use rabbithole_layout::{DisplayItem, HitScope};
+use rabbithole_style::multiply_matrix;
+
+/// Most occluder rectangles of one matte; beyond that the whole matte counts.
+const MAX_OCCLUDERS: usize = 256;
+
+type Matrix = [f32; 6];
+
+struct Cand {
+    id: u64,
+    node: NodeId,
+    image: Arc<Image>,
+    /// Visible clip in viewport device px (unrounded, within the viewport).
+    clip: Rect,
+    /// The frame's placement origin in viewport device px.
+    origin: (i32, i32),
+}
+
+/// A scope of the list that can change what a frame inside it shows.
+struct Scope { start: usize, altering: bool }
+
+#[derive(Default)]
+struct Walk {
+    scroll: (f32, f32),
+    scale: f32,
+    transforms: Vec<Matrix>,
+    fixed: bool,
+    /// Inside a 3D group: coordinates are not tracked, any overlap is assumed.
+    unknown: usize,
+    scopes: Vec<Scope>,
+    /// Candidates whose placeholder has been painted, in paint order.
+    seen: Vec<usize>,
+    found: Vec<bool>,
+    altered: Vec<bool>,
+    covered: Vec<bool>,
+}
+
+impl Walk {
+    fn device(&self, r: Rect) -> Rect {
+        let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        for t in &self.transforms { m = multiply_matrix(m, *t); }
+        if !self.fixed { m = multiply_matrix([1.0, 0.0, 0.0, 1.0, -self.scroll.0, -self.scroll.1], m); }
+        if m.iter().any(|v| !v.is_finite()) { return Rect::new(f32::MIN / 4.0, f32::MIN / 4.0, f32::MAX / 2.0, f32::MAX / 2.0); }
+        let b = rabbithole_gfx::path::transform_rect_bounds(&m, r);
+        Rect::new(b.x * self.scale, b.y * self.scale, b.w * self.scale, b.h * self.scale)
+    }
+
+    /// Something is drawn in `bounds` (None: anywhere) after the frames seen so far.
+    fn draws(&mut self, cands: &[Cand], bounds: Option<Rect>) {
+        let area = match bounds { Some(b) if self.unknown == 0 => Some(self.device(b)), _ => None };
+        for &c in &self.seen {
+            if self.covered[c] { continue; }
+            if area.is_none_or(|a| !a.intersect(&cands[c].clip).is_empty()) { self.covered[c] = true; }
+        }
+    }
+
+    fn open(&mut self, altering: bool) { self.scopes.push(Scope { start: self.seen.len(), altering }); }
+
+    fn close(&mut self, altering: bool) {
+        let Some(scope) = self.scopes.pop() else { return };
+        if scope.altering || altering {
+            for &c in &self.seen[scope.start..] { self.altered[c] = true; }
+        }
+    }
+
+    fn walk(&mut self, cands: &[Cand], items: &[DisplayItem]) {
+        use DisplayItem as D;
+        for item in items {
+            match item {
+                D::PushClip(_) => self.open(false),
+                D::PushClipRounded(..) | D::PushClipPath { .. } => self.open(true),
+                D::PushLayer(_) => self.open(false),
+                D::PushTransform(m) => {
+                    self.transforms.push(*m);
+                    let translation = m[0] == 1.0 && m[1] == 0.0 && m[2] == 0.0 && m[3] == 1.0;
+                    self.open(!translation);
+                }
+                D::PopClip => self.close(false),
+                D::PopTransform => { self.transforms.pop(); self.close(false); }
+                D::PopLayer(opacity) => self.close(*opacity < 1.0),
+                // Masks and blend modes alter the layer they belong to.
+                D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_) => {
+                    if let Some(top) = self.scopes.last_mut() { top.altering = true; }
+                }
+                D::PushFixed => self.fixed = true,
+                D::PopFixed => self.fixed = false,
+                D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => {
+                    self.draws(cands, rabbithole_layout::display_item_bounds(item));
+                    self.open(true);
+                    self.walk(cands, items);
+                    self.close(true);
+                }
+                D::Transform3d(group) => {
+                    self.draws(cands, None);
+                    self.unknown += 1;
+                    self.open(true);
+                    self.walk(cands, &group.items);
+                    self.close(true);
+                    self.unknown -= 1;
+                }
+                D::Image { image, opacity, .. } if cands.iter().any(|c| Arc::ptr_eq(&c.image, image)) => {
+                    let c = cands.iter().position(|c| Arc::ptr_eq(&c.image, image)).unwrap();
+                    self.found[c] = true;
+                    if *opacity < 1.0 { self.altered[c] = true; }
+                    self.seen.push(c);
+                }
+                other => {
+                    if let Some(bounds) = rabbithole_layout::display_item_bounds(other) {
+                        // Scope openers have bounds too but draw nothing themselves.
+                        self.draws(cands, Some(bounds));
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Swap the placeholder for `with` wherever the list (or a group in it) draws it.
+fn swap(items: &mut [DisplayItem], target: &Arc<Image>, with: &Arc<Image>) {
+    for item in items {
+        match item {
+            DisplayItem::Image { image, .. } if Arc::ptr_eq(image, target) => *image = Arc::clone(with),
+            DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => swap(items, target, with),
+            DisplayItem::Transform3d(group) => swap(&mut group.items, target, with),
+            _ => {}
+        }
+    }
+}
+
+fn invert(m: Matrix) -> Option<Matrix> {
+    let det = m[0] * m[3] - m[1] * m[2];
+    if det == 0.0 || !det.is_finite() { return None; }
+    let (a, b, c, d) = (m[3] / det, -m[1] / det, -m[2] / det, m[0] / det);
+    Some([a, b, c, d, -(a * m[4] + c * m[5]), -(b * m[4] + d * m[5])])
+}
+
+fn outward(r: Rect) -> (i32, i32, i32, i32) {
+    (r.x.floor() as i32, r.y.floor() as i32, r.right().ceil() as i32, r.bottom().ceil() as i32)
+}
+
+impl Page {
+    /// The painted rectangle of a hit entry in viewport device px: through
+    /// its scopes outwards (clips intersect, translations and transforms move
+    /// the bounding box), then the scroll unless it is viewport-fixed.
+    fn hit_device_rect(&self, entry: &rabbithole_layout::HitEntry, scale: f32, scroll: (f32, f32)) -> Option<Rect> {
+        let hits = &self.display_list.hits;
+        let mut rect = entry.rect;
+        let mut scope = entry.scope;
+        let mut fixed = false;
+        while let Some(index) = scope {
+            let item = hits.scopes.get(index as usize)?;
+            match item.scope {
+                HitScope::Clip(bounds) => rect = rect.intersect(&bounds),
+                HitScope::Shape { bounds, .. } => rect = rect.intersect(&bounds),
+                HitScope::Sticky { delta: (x, y), .. } => rect = rect.translate(x, y),
+                HitScope::Transform(None) => return None,
+                HitScope::Transform(Some(inverse)) => {
+                    let forward = invert(inverse)?;
+                    rect = rabbithole_gfx::path::transform_rect_bounds(&forward, rect);
+                }
+                HitScope::Fixed => { fixed = true; break; }
+            }
+            if rect.is_empty() { return None; }
+            scope = item.parent;
+        }
+        let (dx, dy) = if fixed { (0.0, 0.0) } else { scroll };
+        Some(Rect::new((rect.x - dx) * scale, (rect.y - dy) * scale, rect.w * scale, rect.h * scale)).filter(|r| !r.is_empty())
+    }
+
+    pub(super) fn compute_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
+        let wanted = |f: &ChildFrame| f.remote.is_some() && f.pending.is_none() && !f.stale && f.image.is_some();
+        if viewport_dev.0 == 0 || viewport_dev.1 == 0 || !scale.is_finite() || scale <= 0.0
+            || !self.frames.children.iter().any(|f| wanted(f) && self.doc.is_connected(f.node)) {
+            return Vec::new();
+        }
+        let view = Rect::new(0.0, 0.0, viewport_dev.0 as f32, viewport_dev.1 as f32);
+        let layers = self.remote_frame_layers();
+        let mut cands: Vec<Cand> = Vec::new();
+        for frame in &self.frames.children {
+            if !wanted(frame) || !self.doc.is_connected(frame.node) { continue; }
+            let Some(layer) = layers.iter().find(|l| l.id == frame.id) else { continue };
+            if layer.clip.is_empty() { continue; }
+            // Where the browser puts the frame (surface.rs placement()).
+            let delta = layer.anchor.offset(scroll);
+            let x = ((layer.rect.x - (scroll.0 - delta.0)) * scale).round();
+            let y = ((layer.rect.y - (scroll.1 - delta.1)) * scale).round();
+            let visible = Rect::new(x + (layer.clip.x - layer.rect.x) * scale, y + (layer.clip.y - layer.rect.y) * scale, layer.clip.w * scale, layer.clip.h * scale).intersect(&view);
+            if visible.is_empty() { continue; }
+            cands.push(Cand { id: frame.id, node: frame.node, image: frame.image.clone().unwrap(), clip: visible, origin: (x as i32, y as i32) });
+        }
+        if cands.is_empty() { return Vec::new(); }
+
+        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], ..Walk::default() };
+        walk.walk(&cands, &self.display_list.items);
+
+        // Owner elements above the frame that receive pointer events.
+        let hits = &self.display_list.hits;
+        let mut occluders: Vec<Vec<Rect>> = vec![Vec::new(); cands.len()];
+        for (k, cand) in cands.iter().enumerate() {
+            let Some(own) = hits.entries.iter().rposition(|e| e.node == cand.node) else { continue };
+            for entry in &hits.entries[own + 1..] {
+                if entry.node == cand.node || self.is_flat_ancestor(entry.node, cand.node) { continue; }
+                if let Some(r) = self.hit_device_rect(entry, scale, scroll) {
+                    let r = r.intersect(&cand.clip);
+                    if !r.is_empty() { occluders[k].push(r); }
+                }
+            }
+        }
+
+        let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| walk.found[k] && (walk.altered[k] || walk.covered[k] || !occluders[k].is_empty())).collect();
+        needed.retain(|&k| !cands[k].clip.is_empty());
+        if needed.is_empty() { return Vec::new(); }
+
+        let background = self.background;
+        let mut canvas = Canvas::new(viewport_dev.0, viewport_dev.1);
+        let mut out = Vec::new();
+        for k in needed {
+            let cand = &cands[k];
+            let (x0, y0, x1, y1) = outward(cand.clip);
+            let (x0, y0) = (x0.max(0), y0.max(0));
+            let (x1, y1) = (x1.min(viewport_dev.0 as i32), y1.min(viewport_dev.1 as i32));
+            if x1 <= x0 || y1 <= y0 { continue; }
+            let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
+            let region = Rect::new(x0 as f32, y0 as f32, w as f32, h as f32);
+            let black = self.raster_region(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background);
+            let white = self.raster_region(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background);
+            let mut pixels = Vec::with_capacity((w * h) as usize);
+            let mut tint: Vec<u32> = Vec::new();
+            let mut tinted = false;
+            for (&b, &wh) in black.iter().zip(&white) {
+                let t = [16u32, 8, 0].map(|s| ((wh >> s) & 255).saturating_sub((b >> s) & 255));
+                let mean = (t[0] + t[1] + t[2] + 1) / 3;
+                if t.iter().max().unwrap() - t.iter().min().unwrap() > 2 { tinted = true; }
+                pixels.push((mean << 24) | (b & 0x00ff_ffff));
+                tint.push((t[0] << 16) | (t[1] << 8) | t[2]);
+            }
+            // The frame shows exactly as painted: the plain marker rule serves it.
+            let trivial = pixels.iter().all(|&p| p == 0xff00_0000);
+            let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
+            if trivial && occ.is_empty() { continue; }
+            occ.shrink_to_fit();
+            out.push(RemoteMatte {
+                id: cand.id,
+                offset: (x0 - cand.origin.0, y0 - cand.origin.1),
+                width: w, height: h,
+                pixels: pixels.into(),
+                tint: tinted.then(|| tint.into()),
+                occluders: occ,
+            });
+        }
+        out
+    }
+
+    fn is_flat_ancestor(&self, node: NodeId, of: NodeId) -> bool {
+        let mut n = self.doc.flat_parent(of);
+        while let Some(p) = n {
+            if p == node { return true; }
+            n = self.doc.flat_parent(p);
+        }
+        false
+    }
+
+    /// The display list rastered over `region` (device px) with the frame's
+    /// placeholder painted `rgb`, like the browser's page raster: white, then
+    /// the page background, then the items at the painted scroll. Returns the
+    /// region's pixels, row-major. The placeholder is restored before return.
+    fn raster_region(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], region: Rect, scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Vec<u32> {
+        let mut image = (*cand.image).clone();
+        image.rgba = Arc::new([rgb[0], rgb[1], rgb[2], 255].repeat((image.width * image.height) as usize));
+        let stand_in = Arc::new(image);
+        swap(&mut self.display_list.items, &cand.image, &stand_in);
+        canvas.push_clip(region);
+        canvas.fill_rect(region, rabbithole_gfx::Color::WHITE);
+        if background.a > 0 { canvas.fill_rect(region, background); }
+        canvas.pop_clip();
+        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        let css = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
+        rabbithole_layout::paint::paint_items_region(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, css, (0.0, 0.0));
+        canvas.pop_transform();
+        swap(&mut self.display_list.items, &stand_in, &cand.image);
+        let (x0, y0, w, h) = (region.x as usize, region.y as usize, region.w as usize, region.h as usize);
+        let stride = canvas.width as usize;
+        let mut out = Vec::with_capacity(w * h);
+        for row in y0..y0 + h { out.extend_from_slice(&canvas.data[row * stride + x0..row * stride + x0 + w]); }
+        out
+    }
+}
+
+/// Occluders relative to the matte `(x0, y0, x1, y1)`: rounded outward,
+/// without duplicates or rectangles inside another; the whole matte when
+/// there are more than [`MAX_OCCLUDERS`].
+fn occluder_rects(rects: &[Rect], (x0, y0, x1, y1): (i32, i32, i32, i32)) -> Vec<(i32, i32, u32, u32)> {
+    let mut out: Vec<(i32, i32, i32, i32)> = Vec::new();
+    for r in rects {
+        let (a, b, c, d) = outward(*r);
+        let (a, b, c, d) = (a.max(x0) - x0, b.max(y0) - y0, c.min(x1) - x0, d.min(y1) - y0);
+        if c <= a || d <= b { continue; }
+        if out.iter().any(|o| o.0 <= a && o.1 <= b && o.2 >= c && o.3 >= d) { continue; }
+        out.retain(|o| !(a <= o.0 && b <= o.1 && c >= o.2 && d >= o.3));
+        out.push((a, b, c, d));
+    }
+    if out.len() > MAX_OCCLUDERS { out = vec![(0, 0, x1 - x0, y1 - y0)]; }
+    out.into_iter().map(|(a, b, c, d)| (a, b, (c - a) as u32, (d - b) as u32)).collect()
+}

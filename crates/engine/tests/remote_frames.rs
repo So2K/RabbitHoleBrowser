@@ -638,8 +638,10 @@ fn remote_frames_keep_invisible_contexts_alive_without_input() {
     "#, url(OWNER), VIEW);
     wait(&owner, &mut page, |p| p.remote_frames().len() == 3);
     let frames = page.remote_frames();
-    assert!(frames.iter().all(|f| !f.interactive));
-    assert!(frames[0].clip.is_empty() && frames[1].clip.is_empty());
+    assert!(!frames[1].interactive && !frames[2].interactive);
+    // An opacity:0 ancestor no longer hides the frame (its matte composes it
+    // to nothing); a visibility:hidden box still has no visible clip.
+    assert!(frames[1].clip.is_empty());
 }
 
 #[test]
@@ -988,4 +990,250 @@ fn remote_siblings_are_bound_to_the_announced_origin_and_document() {
     check(&child, &mut page, "parent.length===1 && parent[0]===window");
     child.deliver_remote_message(&mut page, send(12), CHILD.into());
     check(&child, &mut page, "received===2");
+}
+
+// ---- Mattes: how the owner's painting combines with a remote frame ----
+
+use rabbithole_engine::gfx::{Color, Rect};
+use rabbithole_engine::RemoteMatte;
+
+const MATTE_CSS: &str = "*{margin:0;border:0}iframe{display:block;width:200px;height:100px}";
+
+fn matte_page(view: Viewport, body: &str) -> (Engine, Page, RemoteFrame) {
+    let (mut owner, _) = isolated(OWNER);
+    let mut page = owner.load_html(&format!("<style>{MATTE_CSS}</style>{body}"), url(OWNER), view);
+    let frame = first(&owner, &mut page);
+    (owner, page, frame)
+}
+
+/// The owner's raster like the browser's page raster (white, background, items).
+fn composed(page: &Page, scale: f32, scroll: (f32, f32), w: u32, h: u32) -> Canvas {
+    let mut cv = Canvas::new(w, h);
+    cv.clear(Color::WHITE);
+    if page.background.a > 0 { cv.fill_rect(Rect::new(0., 0., w as f32, h as f32), page.background); }
+    cv.push_transform([scale, 0., 0., scale, 0., 0.]);
+    rabbithole_engine::layout::paint::paint_items_region(&page.display_list.items, &mut cv, &page.fonts, scroll.0, scroll.1,
+        Rect::new(0., 0., w as f32 / scale, h as f32 / scale), (0., 0.));
+    cv.pop_transform();
+    cv
+}
+
+/// Where the browser puts the frame's top-left corner (device px).
+fn placement(page: &Page, id: u64, scale: f32, scroll: (f32, f32)) -> (i32, i32) {
+    let layer = page.remote_frame_layers().into_iter().find(|l| l.id == id).unwrap();
+    let d = layer.anchor.offset(scroll);
+    (((layer.rect.x - (scroll.0 - d.0)) * scale).round() as i32, ((layer.rect.y - (scroll.1 - d.1)) * scale).round() as i32)
+}
+
+fn mattes(page: &mut Page, scale: f32, scroll: (f32, f32), w: u32, h: u32) -> Vec<RemoteMatte> {
+    page.remote_frame_mattes(scale, scroll, (w, h))
+}
+
+/// `(K, T per channel)` of the matte pixel at the frame-relative device pixel (x, y).
+fn matte_at(m: &RemoteMatte, x: i32, y: i32) -> ([u32; 3], [u32; 3]) {
+    let (i, j) = (x - m.offset.0, y - m.offset.1);
+    assert!(i >= 0 && j >= 0 && (i as u32) < m.width && (j as u32) < m.height, "({x},{y}) outside the matte {m:?}");
+    let k = (j as u32 * m.width + i as u32) as usize;
+    let p = m.pixels[k];
+    let t = match &m.tint {
+        Some(tint) => [(tint[k] >> 16) & 255, (tint[k] >> 8) & 255, tint[k] & 255],
+        None => [p >> 24; 3],
+    };
+    ([(p >> 16) & 255, (p >> 8) & 255, p & 255], t)
+}
+
+fn near(a: u32, b: u32, tolerance: u32) -> bool { a.abs_diff(b) <= tolerance }
+
+/// K + T * marker must be the owner's normal pixel, everywhere in the matte.
+fn assert_matte_matches_paint(page: &Page, m: &RemoteMatte, scale: f32, scroll: (f32, f32), w: u32, h: u32) {
+    let cv = composed(page, scale, scroll, w, h);
+    let (ox, oy) = placement(page, m.id, scale, scroll);
+    let marker = remote_frame_color(m.id);
+    let mut checked = 0;
+    for j in 0..m.height as i32 {
+        for i in 0..m.width as i32 {
+            let (x, y) = (ox + m.offset.0 + i, oy + m.offset.1 + j);
+            let d = cv.data[y as usize * w as usize + x as usize];
+            let (k, t) = matte_at(m, x - ox, y - oy);
+            for (c, s) in [16u32, 8, 0].into_iter().enumerate() {
+                let expected = (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255);
+                assert!(near((d >> s) & 255, expected, 2), "pixel ({x},{y}) channel {c}: painted {:#x}, K {} T {} marker {:#x}", (d >> s) & 255, k[c], t[c], (marker >> s) & 255);
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked > 0);
+}
+
+#[test]
+fn a_translucent_overlay_over_a_frame_gets_a_matte_with_its_transmittance() {
+    let (_owner, mut page, frame) = matte_page(VIEW, r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:0;top:0;width:420px;height:260px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    let m = &found[0];
+    assert_eq!(m.id, frame.id);
+    assert_eq!((m.width, m.height), (200, 100));
+    assert!(m.tint.is_none() && m.occluders.is_empty());
+    for (x, y) in [(0, 0), (100, 50), (199, 99)] {
+        let (k, t) = matte_at(m, x, y);
+        assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{x},{y}: {k:?} {t:?}");
+    }
+    assert_matte_matches_paint(&page, m, 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn an_overlay_covering_part_of_a_frame_leaves_the_rest_fully_transmitting() {
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:100px;top:0;width:300px;height:260px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    let m = &found[0];
+    let (k, t) = matte_at(m, 50, 50);
+    assert!(k == [0; 3] && t == [255; 3], "{k:?} {t:?}");
+    let (k, t) = matte_at(m, 150, 50);
+    assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{k:?} {t:?}");
+    assert_matte_matches_paint(&page, m, 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_frame_in_an_opacity_group_is_reported_and_composed_with_that_opacity() {
+    let (_owner, mut page, frame) = matte_page(VIEW, r#"<div style="opacity:.5"><iframe src="https://child.test/a"></iframe></div>"#);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(!layer.clip.is_empty());
+    assert_eq!((layer.clip.w, layer.clip.h), (200., 100.));
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    let (k, t) = matte_at(&found[0], 100, 50);
+    assert!(t.iter().all(|&v| near(v, 128, 2)) && k.iter().all(|&v| near(v, 127, 2)), "{k:?} {t:?}");
+    assert_eq!(found[0].id, frame.id);
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_rounded_clip_around_a_frame_leaves_transparent_corners() {
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<div style="width:200px;height:100px;border-radius:50px;overflow:hidden"><iframe src="https://child.test/a"></iframe></div>"#);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    let m = &found[0];
+    assert_eq!(matte_at(m, 0, 0).1, [0; 3]);
+    assert_eq!(matte_at(m, 199, 99).1, [0; 3]);
+    assert_eq!(matte_at(m, 100, 50).1, [255; 3]);
+    assert_matte_matches_paint(&page, m, 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_clip_path_around_a_frame_reports_it_with_the_shape_coverage() {
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<div style="width:200px;height:100px;clip-path:circle(40px at 100px 50px)"><iframe src="https://child.test/a"></iframe></div>"#);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(!layer.clip.is_empty() && layer.clip.w <= 200.);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_eq!(matte_at(&found[0], 100, 50).1, [255; 3]);
+    assert_eq!(matte_at(&found[0], 61, 11).1, [0; 3]);
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_fixed_overlay_over_a_fixed_frame_follows_the_scroll() {
+    let (owner, mut page, frame) = matte_page(VIEW, r#"<main style="height:5000px"></main>
+        <iframe style="position:fixed;left:20px;top:30px" src="https://child.test/a"></iframe>
+        <div style="position:fixed;left:0;top:0;width:420px;height:260px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    for scroll in [0., 300.5, 1234.25] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let found = mattes(&mut page, 1., (0., scroll), 420, 260);
+        assert_eq!(found.len(), 1, "scroll {scroll}");
+        assert_eq!(found[0].id, frame.id);
+        let (_, t) = matte_at(&found[0], 100, 50);
+        assert!(t.iter().all(|&v| near(v, 204, 2)));
+        assert_matte_matches_paint(&page, &found[0], 1., (0., scroll), 420, 260);
+    }
+}
+
+#[test]
+fn a_frame_with_nothing_above_it_has_no_matte_and_pages_without_frames_none_either() {
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:0;top:120px;width:420px;height:100px;background:rgba(0,0,0,.2)">below the frame</div>"#);
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+    assert!(mattes(&mut page, 2., (0., 0.), 840, 520).is_empty());
+    let (mut owner, _) = isolated(OWNER);
+    let mut plain = owner.load_html("<p>text</p><div style='opacity:.5'>x</div>", url(OWNER), VIEW);
+    owner.flush_display_list(&mut plain);
+    assert!(mattes(&mut plain, 1., (0., 0.), 420, 260).is_empty());
+}
+
+#[test]
+fn only_overlays_that_receive_pointer_events_occlude_the_frame() {
+    let overlay = |extra: &str| format!(r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:60px;top:20px;width:80px;height:50px;background:rgba(0,0,0,.2);{extra}"></div>"#);
+    let (_owner, mut page, _) = matte_page(VIEW, &overlay(""));
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].occluders, vec![(60, 20, 80, 50)]);
+    // Without pointer events the overlay only tints: the frame keeps the input.
+    let (_owner, mut page, _) = matte_page(VIEW, &overlay("pointer-events:none"));
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert!(found[0].occluders.is_empty());
+    // A clickable layer that paints nothing still needs the matte for its occluder.
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:0;top:0;width:50px;height:50px"></div>"#);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].occluders, vec![(0, 0, 50, 50)]);
+    assert!(page.remote_frame_layers()[0].interactive);
+}
+
+#[test]
+fn a_multiply_blended_overlay_gives_the_matte_a_per_channel_tint() {
+    let (_owner, mut page, _) = matte_page(VIEW, r#"<iframe src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:0;top:0;width:420px;height:260px;background:#ff8000;mix-blend-mode:multiply;pointer-events:none"></div>"#);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    let m = &found[0];
+    assert!(m.tint.is_some());
+    let (k, t) = matte_at(m, 100, 50);
+    assert!(k == [0; 3] && near(t[0], 255, 2) && near(t[1], 128, 2) && near(t[2], 0, 2), "{k:?} {t:?}");
+    assert_matte_matches_paint(&page, m, 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn mattes_line_up_with_the_normal_paint_at_scales_and_fractional_scrolls() {
+    let body = r#"<main style="height:4000px"></main>
+        <iframe style="position:absolute;left:33px;top:141px" src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:10px;top:120px;width:300px;height:160px;background:linear-gradient(rgba(0,0,0,0),rgba(20,60,200,.7));pointer-events:none"></div>
+        <div style="position:fixed;left:50px;top:20px;width:90px;height:400px;opacity:.4;background:#c03030;pointer-events:none"></div>"#;
+    let (owner, mut page, _) = matte_page(VIEW, body);
+    for (scale, scroll) in [(1., (0., 0.)), (1., (0., 61.5)), (2., (0., 0.)), (2., (0., 61.3)), (1.5, (0., 70.25))] {
+        owner.set_page_scroll(&mut page, 0., scroll.1);
+        owner.flush_display_list(&mut page);
+        let (w, h) = ((420. * scale) as u32, (260. * scale) as u32);
+        let found = mattes(&mut page, scale, scroll, w, h);
+        assert_eq!(found.len(), 1, "scale {scale} scroll {scroll:?}");
+        assert_matte_matches_paint(&page, &found[0], scale, scroll, w, h);
+    }
+}
+
+#[test]
+fn matte_cost_with_and_without_an_overlay() {
+    use std::time::Instant;
+    let big = Viewport { width: 1280., height: 800. };
+    let frames: String = (0..6).map(|i| format!(r#"<iframe style="position:absolute;left:{}px;top:{}px;width:300px;height:200px" src="https://child.test/{i}"></iframe>"#, 20 + (i % 3) * 400, 40 + (i / 3) * 380)).collect();
+    let overlay = r#"<div style="position:fixed;left:0;top:0;width:1280px;height:800px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#;
+    for (name, body) in [("overlay", format!("{frames}{overlay}")), ("plain", frames.clone())] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<style>*{{margin:0;border:0}}</style>{body}"), url(OWNER), big);
+        wait(&owner, &mut page, |p| p.remote_frames().len() == 6);
+        for scale in [1.0f32, 2.0] {
+            let dev = ((1280. * scale) as u32, (800. * scale) as u32);
+            let t = Instant::now();
+            let first = page.remote_frame_mattes(scale, (0., 0.), dev);
+            let cold = t.elapsed();
+            let t = Instant::now();
+            for _ in 0..5 { page.remote_frame_mattes(scale, (0., 0.), dev); }
+            eprintln!("matte cost {name} scale {scale}: first {:?}, mean of 5 {:?}, {} mattes", cold, t.elapsed() / 5, first.len());
+            assert_eq!(first.len(), if name == "overlay" { 6 } else { 0 });
+        }
+    }
 }
