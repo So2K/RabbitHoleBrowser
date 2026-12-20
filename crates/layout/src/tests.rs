@@ -4842,3 +4842,18 @@ fn a_block_inside_a_cloned_inline_repeats_both_edges_on_every_part() {
         }
     }
 }
+
+#[test]
+fn an_empty_part_of_a_cloned_inline_between_blocks_adds_no_line() {
+    let fx = Fixture::new(
+        "<div id=c><span id=w>a<div class=b id=b1></div><span id=e></span><div class=b id=b2></div>c</span></div>",
+        "body { margin:0 } #c { font:20px/20px monospace } #w { border:20px solid; box-decoration-break:clone }
+         .b { width:50px;height:50px }",
+    );
+    let tree = fx.layout();
+    let divs = fx.find(&tree, "div");
+    assert_eq!(divs.len(), 3);
+    let (c, b1, b2) = (divs[0].rect, divs[1].rect, divs[2].rect);
+    assert_eq!(c.h, 20. + 50. + 50. + 20., "the empty part adds no line");
+    assert_eq!(b2.y, b1.bottom(), "the blocks are adjacent");
+}

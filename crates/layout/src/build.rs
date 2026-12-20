@@ -1041,6 +1041,19 @@ impl<'a> Builder<'a> {
                 let (first, last) = (k == 0, k + 1 == inline_parts.len());
                 // `box-decoration-break: clone` gives every part both
                 // edges (CSS Break 3 §5.4).
+                if style.box_decoration_clone && !(first && last) && inline_part_is_empty(&parts[i]) {
+                    // A fragment without content is not a box fragment to
+                    // clone the decoration onto: it generates no line and
+                    // has no size between the block-level boxes.
+                    let s = std::rc::Rc::make_mut(&mut parts[i].style);
+                    s.margin.left = rabbithole_style::Length::ZERO;
+                    s.margin.right = rabbithole_style::Length::ZERO;
+                    s.padding.left = rabbithole_style::Length::ZERO;
+                    s.padding.right = rabbithole_style::Length::ZERO;
+                    s.border_width.left = 0.0;
+                    s.border_width.right = 0.0;
+                    continue;
+                }
                 if (first && last) || style.box_decoration_clone {
                     continue;
                 }
@@ -2032,4 +2045,25 @@ fn at_resolution(img: &std::sync::Arc<rabbithole_gfx::Image>, res: f32) -> Optio
     }
     let (w, h) = img.natural_size();
     Some(std::sync::Arc::new((**img).clone().with_natural_size((w / res).round() as u32, (h / res).round() as u32)))
+}
+
+/// Whether a part of an inline split by a block holds nothing that could
+/// carry decoration: no text beyond collapsible white space, no replaced or
+/// atomic content, and only nested inlines that are themselves empty and
+/// undecorated.
+fn inline_part_is_empty(part: &LayoutBox) -> bool {
+    part.children.iter().all(|c| match c.kind {
+        BoxKind::Text => c.style.white_space.collapses() && c.text.as_deref().is_some_and(|t| t.trim().is_empty()),
+        BoxKind::Inline => {
+            let s = &c.style;
+            s.border_width.left == 0.0
+                && s.border_width.right == 0.0
+                && s.padding.left.resolve_or_zero(0.0) == 0.0
+                && s.padding.right.resolve_or_zero(0.0) == 0.0
+                && s.margin.left.resolve_or_zero(0.0) == 0.0
+                && s.margin.right.resolve_or_zero(0.0) == 0.0
+                && inline_part_is_empty(c)
+        }
+        _ => false,
+    })
 }
