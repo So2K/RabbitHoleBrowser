@@ -15,6 +15,7 @@ mod fonts;
 mod gaps;
 use rabbithole_style::props::trigger;
 mod generated;
+pub(crate) mod page;
 mod grid;
 mod images;
 mod svg;
@@ -1240,6 +1241,7 @@ fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || rabbithole_style::cascade::svg_marker_property(name)
+        || matches!(name, "page" | "page-orientation")
         || matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
@@ -1409,6 +1411,9 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if name == "page-orientation" {
+        return None; // A descriptor of @page only.
+    }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return specified_flex(name, tokens);
     }
@@ -1755,7 +1760,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }),
         };
     }
-    if matches!(name, "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
+    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         // Keyword properties without cascade effects: invalid values are

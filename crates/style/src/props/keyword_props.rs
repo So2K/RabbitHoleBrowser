@@ -69,6 +69,7 @@ props! {
     35 "text-decoration-skip-spaces", false, "start end";
     36 "interactivity", true, "auto";
     37 "view-transition-group", false, "normal";
+    38 "page", false, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -319,6 +320,11 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "text-rendering" => single(comps, &["auto", "optimizespeed", "optimizelegibility", "geometricprecision"])?,
         "text-spacing-trim" => single(comps, &["normal", "space-all", "space-first", "trim-start", "trim-both", "trim-all", "auto"])?,
         "touch-action" => touch_action(comps)?,
+        "page" => match comps {
+            [a] if values::is_ident(a, "auto") => "auto".into(),
+            [a] => custom_ident(a)?,
+            _ => return None,
+        },
         "view-transition-name" => match comps {
             [a] if values::is_ident(a, "none") || values::is_ident(a, "auto") || values::is_ident(a, "match-element") => values::ident(a)?,
             [a] => custom_ident(a)?,
