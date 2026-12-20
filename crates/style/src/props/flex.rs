@@ -193,7 +193,59 @@ pub fn specified_alignment(name: &str, comps: &[&[Token]]) -> Option<String> {
     }
 }
 
-fn flex_basis(c: &[Token], ctx: &ApplyCtx) -> Option<(Length, bool)> {
+/// A shorthand's components in CSSOM order. Missing components are set
+/// to their shorthand defaults, keeping specified math expressions intact.
+pub struct FlexParts<'a> {
+    pub grow: Option<(&'a [Token], f32)>,
+    pub shrink: Option<(&'a [Token], f32)>,
+    pub basis: Option<&'a [Token]>,
+    pub none: bool,
+}
+
+fn factor(c: &[Token]) -> Option<f32> {
+    if values::negative_literal(c) { return None; }
+    values::number(c).map(|v| v.max(0.0))
+}
+
+pub fn split_flex<'a>(comps: &[&'a [Token]]) -> Option<FlexParts<'a>> {
+    if !(1..=3).contains(&comps.len()) { return None; }
+    let none = comps.len() == 1 && values::is_ident(comps[0], "none");
+    let mut parts = FlexParts { grow: None, shrink: None, basis: None, none };
+    if none { return Some(parts); }
+    // CSS Flexbox §7.1: the factors must be adjacent. A unitless zero
+    // represents a length only after both factors, and only as a literal.
+    for (i, &c) in comps.iter().enumerate() {
+        if let Some(value) = factor(c) {
+            if parts.grow.is_none() {
+                parts.grow = Some((c, value));
+            } else if parts.shrink.is_none() {
+                parts.shrink = Some((c, value));
+            } else if parts.basis.is_none() && matches!(c, [Token::Number(n, _)] if *n == 0.0) {
+                parts.basis = Some(c);
+            } else {
+                return None;
+            }
+        } else if parts.basis.is_none() {
+            if parts.grow.is_some() && i + 1 != comps.len() { return None; }
+            parts.basis = Some(c);
+        } else {
+            return None;
+        }
+    }
+    Some(parts)
+}
+
+pub fn valid_flex(name: &str, comps: &[&[Token]]) -> bool {
+    let basis = |c: &[Token]| flex_basis(c, &values::calc_context()).is_some();
+    match name {
+        "flex" => split_flex(comps).is_some_and(|p| p.basis.is_none_or(basis)),
+        "flex-basis" => matches!(comps, [c] if basis(c)),
+        "flex-grow" | "flex-shrink" => matches!(comps, [c] if factor(c).is_some()),
+        _ => false,
+    }
+}
+
+fn flex_basis(c: &[Token], ctx: &values::LengthContext) -> Option<(Length, bool)> {
     // The flex-basis grammar excludes negative literal lengths/percentages.
     // Inspect the tokens, not the resolved Length: math functions may produce
     // a negative result that is instead clamped when determining the used size.
@@ -210,7 +262,17 @@ fn flex_basis(c: &[Token], ctx: &ApplyCtx) -> Option<(Length, bool)> {
             _ => None,
         };
     }
-    super::len_no_auto(c, ctx).map(|length| (length, false))
+    let parsed = values::parse_length(c)?;
+    let length = match parsed.resolve(ctx) {
+        Length::Auto => return None,
+        // A percentage in a flex basis can depend on an indefinite
+        // main size even when its coefficient is zero.
+        Length::Px(px) if matches!(parsed, values::LengthValue::Calc(lin) if lin.pct_term) => Length::Calc(px, 0.0),
+        Length::Px(px) => Length::Px(px.max(0.0)),
+        Length::Percent(p) => Length::Percent(p.max(0.0)),
+        l => l,
+    };
+    Some((length, false))
 }
 
 fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
@@ -262,67 +324,26 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
     let c0 = comps[0];
     match name {
         "flex" => {
-            if comps.len() == 1 {
-                if let Some(kw) = values::ident(c0) {
-                    match kw.as_str() {
-                        "none" => {
-                            style.flex_grow = 0.0;
-                            style.flex_shrink = 0.0;
-                            style.flex_basis = Length::Auto;
-                            style.flex_basis_content = false;
-                            return true;
-                        }
-                        "auto" => {
-                            style.flex_grow = 1.0;
-                            style.flex_shrink = 1.0;
-                            style.flex_basis = Length::Auto;
-                            style.flex_basis_content = false;
-                            return true;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            let mut grow = None;
-            let mut shrink = None;
-            let mut basis = None;
-            for c in comps {
-                if let Some(n) = values::number(c) {
-                    if n < 0.0 && matches!(c, [Token::Number(..)]) {
-                        return true;
-                    }
-                    let n = n.max(0.0);
-                    if grow.is_none() {
-                        grow = Some(n);
-                    } else if shrink.is_none() {
-                        shrink = Some(n);
-                    } else if basis.is_none() && n == 0.0 {
-                        basis = Some((Length::ZERO, false));
-                    } else {
-                        return true;
-                    }
-                } else if let Some(b) = flex_basis(c, ctx) {
-                    if basis.is_some() {
-                        return true;
-                    }
-                    basis = Some(b);
-                } else {
-                    return true;
-                }
-            }
-            if grow.is_none() && basis.is_none() {
-                return true;
-            }
-            style.flex_grow = grow.unwrap_or(1.0);
-            style.flex_shrink = shrink.unwrap_or(1.0);
-            let (length, content) = basis.unwrap_or((if grow.is_some() { Length::Percent(0.0) } else { Length::Auto }, false));
+            let Some(parts) = split_flex(comps) else { return true };
+            let (length, content) = match parts.basis {
+                Some(c) => match flex_basis(c, ctx) {
+                    Some(b) => b,
+                    None => return true,
+                },
+                None if parts.none => (Length::Auto, false),
+                None => (Length::Percent(0.0), false),
+            };
+            let default_factor = if parts.none { 0.0 } else { 1.0 };
+            style.flex_grow = parts.grow.map_or(default_factor, |(_, n)| n);
+            style.flex_shrink = parts.shrink.map_or(default_factor, |(_, n)| n);
             style.flex_basis = length;
             style.flex_basis_content = content;
         }
-        // Negative literal factors are invalid; math functions clamp.
-        "flex-grow" => {
-            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(..)])) {
-                style.flex_grow = n.max(0.0);
+        "flex-grow" | "flex-shrink" => {
+            if comps.len() == 1 {
+                if let Some(n) = factor(c0) {
+                    if name == "flex-grow" { style.flex_grow = n; } else { style.flex_shrink = n; }
+                }
             }
         }
         // Legacy: applies only to a child of a `display: -webkit-box`.
@@ -331,12 +352,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
                 style.webkit_box_flex = Some(n.max(0.0));
             }
         }
-        "flex-shrink" => {
-            if let Some(n) = values::number(c0).filter(|n| *n >= 0.0 || !matches!(c0, [Token::Number(..)])) {
-                style.flex_shrink = n.max(0.0);
-            }
-        }
         "flex-basis" => {
+            if comps.len() != 1 { return true; }
             if let Some((length, content)) = flex_basis(c0, ctx) {
                 style.flex_basis = length;
                 style.flex_basis_content = content;

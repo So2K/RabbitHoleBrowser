@@ -256,6 +256,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
 /// initial value of each (None: always written).
 fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
     Some(match name {
+        "flex" => &[("flex-grow", None), ("flex-shrink", None), ("flex-basis", None)],
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
         "outline" => &[("outline-width", Some("medium")), ("outline-style", Some("none")), ("outline-color", Some("currentcolor"))],
@@ -265,7 +266,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "flex"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -459,10 +460,65 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     Some([(align,a),(justify,b?)])
 }
 
+const FLEX: [&str; 3] = ["flex-grow", "flex-shrink", "flex-basis"];
+
+fn flex_component(name: &str, c: &[Token]) -> Option<String> {
+    if name == "flex-basis" && matches!(c, [Token::Number(n, _)] if *n == 0.0) {
+        return Some("0px".into());
+    }
+    if let Some(result) = rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+        return result;
+    }
+    Some(tokens_to_css(c).to_ascii_lowercase())
+}
+
+fn flex_values(tokens: &[Token]) -> Option<[String; 3]> {
+    use rabbithole_style::props::flex;
+    let parts = rabbithole_style::values::components(tokens);
+    if let [c] = parts.as_slice() {
+        if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+            return Some([k.clone(), k.clone(), k]);
+        }
+    }
+    if rabbithole_style::specified_math::pending_substitution(tokens) { return None; }
+    let parts = flex::split_flex(&parts)?;
+    if parts.none { return Some(["0".into(), "0".into(), "auto".into()]); }
+    let grow = match parts.grow { Some((c, _)) => flex_component(FLEX[0], c)?, None => "1".into() };
+    let shrink = match parts.shrink { Some((c, _)) => flex_component(FLEX[1], c)?, None => "1".into() };
+    let basis = match parts.basis {
+        Some(c) if flex::valid_flex(FLEX[2], &[c]) => flex_component(FLEX[2], c)?,
+        Some(_) => return None,
+        None => "0%".into(),
+    };
+    Some([grow, shrink, basis])
+}
+
+fn specified_flex(name: &str, tokens: &[Token]) -> Option<String> {
+    let parts = rabbithole_style::values::components(tokens);
+    if let [c] = parts.as_slice() {
+        if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+            return Some(k);
+        }
+    }
+    if rabbithole_style::specified_math::pending_substitution(tokens) {
+        return Some(tokens_to_css(tokens));
+    }
+    if name == "flex" {
+        return Some(flex_values(tokens)?.join(" "));
+    }
+    if !rabbithole_style::props::flex::valid_flex(name, &parts) { return None; }
+    flex_component(name, parts[0])
+}
+
 /// Rule declarations use the same shorthand parser as inline declarations.
 pub(crate) fn cssom_expand_place(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm,args,0)?;
     let value = arg_str(realm,args,1)?;
+    if name == "flex" {
+        let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
+        let items = FLEX.iter().zip(values).flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
+        return Ok(realm.new_array_value(items));
+    }
     let Some([(a,av),(b,bv)]) = expand_place(&name,&value) else { return Ok(Value::Null) };
     Ok(realm.new_array_value(vec![Value::str(a),Value::str(&av),Value::str(b),Value::str(&bv)]))
 }
@@ -621,6 +677,13 @@ impl DeclList {
                 self.items.push((longhand.into(), value.clone(), important));
             }
             return;
+        }
+        if name == "flex" {
+            if let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
+                self.items.retain(|(n, _, _)| n != "flex" && !FLEX.contains(&n.as_str()));
+                self.items.extend(FLEX.into_iter().zip(values).map(|(k, v)| (k.into(), v, important)));
+                return;
+            }
         }
         if name == "offset" {
             if let Some(longhands) = expand_offset(&value) {
@@ -1172,6 +1235,7 @@ fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || rabbithole_style::cascade::svg_marker_property(name)
+        || matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
@@ -1340,6 +1404,9 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
+        return specified_flex(name, tokens);
+    }
     if let Some(v) = textdecor::specified(name, tokens) {
         return v;
     }
@@ -3272,7 +3339,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let (row, column) = (computed_from_style(s, "row-gap", r, cb), computed_from_style(s, "column-gap", r, cb));
             if row == column { row } else { format!("{row} {column}") }
         }
-        "flex-basis" => if s.flex_basis_content { "content".into() } else { position_css(&s.flex_basis) },
+        "flex-basis" => match &s.flex_basis {
+            _ if s.flex_basis_content => "content".into(),
+            Length::Calc(px, pct) if *pct == 0.0 => {
+                let op = if *px < 0.0 { "-" } else { "+" };
+                format!("calc(0% {op} {}px)", effects::num(px.abs()))
+            }
+            l => position_css(l),
+        },
         "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
         "shape-margin" => position_css(&s.shape_margin),
