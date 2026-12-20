@@ -494,7 +494,7 @@ pub struct LayoutBox {
     /// unscrolled content origin (see `incremental::contents_fingerprint`).
     /// Cleared whenever the contents are laid out again or moved relative
     /// to the box.
-    pub(crate) contents_fp: std::cell::Cell<Option<u64>>,
+    pub(crate) contents_fp: crate::incremental::CachedFingerprint,
     /// Memoized `block::quirk_percent_inside` (quirks mode only). The answer
     /// depends only on the subtree's kinds and styles, which a reused box
     /// keeps.
@@ -636,7 +636,7 @@ impl LayoutBox {
             intrinsic_cache: None,
             flex_content_cache: None,
             layout_cache: None,
-            contents_fp: std::cell::Cell::new(None),
+            contents_fp: Default::default(),
             quirk_percent: std::cell::Cell::new(None),
             grid_columns: None,
             grid_rows: None,
