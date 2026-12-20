@@ -5243,7 +5243,27 @@ fn ease_ext(e: &Easing, x: f32, before: bool) -> f32 {
     if (0.0..=1.0).contains(&x) {
         return ease(e, x);
     }
-    x
+    let [x1, y1, x2, y2] = match e {
+        Easing::Preset(p) => **p,
+        Easing::Bezier(p) => **p,
+        _ => return x,
+    };
+    // Use the nearest control point distinct from the endpoint. A
+    // vertical tangent stays at the endpoint. When both points coincide
+    // with it, the curve is a straight line to the other endpoint.
+    let slope = |u: f64, v: f64, u2: f64, v2: f64| {
+        if u > 0.0 { v / u }
+        else if v != 0.0 { 0.0 }
+        else if u2 > 0.0 { v2 / u2 }
+        else if v2 != 0.0 { 0.0 }
+        else { 1.0 }
+    };
+    let x = f64::from(x);
+    if x < 0.0 {
+        (x * slope(x1, y1, x2, y2)) as f32
+    } else {
+        (1.0 + (x - 1.0) * slope(1.0 - x2, 1.0 - y2, 1.0 - x1, 1.0 - y1)) as f32
+    }
 }
 
 /// Values of a script keyframe effect at (eased) iteration `progress`
@@ -5773,6 +5793,25 @@ mod tests {
         assert_eq!(interpolate(&r(10.0, 20.0), &r(20.0, 40.0), 2.0), r(30.0, 60.0));
         assert_eq!(snap_line_width(0.4), 1.0);
         assert_eq!(snap_line_width(2.98), 2.0);
+    }
+
+    #[test]
+    fn cubic_bezier_extrapolates_along_the_endpoint_tangents() {
+        let ends = |s: &str| {
+            let e = parse_easing(s);
+            [-0.25, 1.25].map(|x| ease_ext(&e, x, false))
+        };
+        assert_eq!(ends("cubic-bezier(.5, 1, .5, 0)"), [-0.5, 1.5]);
+        assert_eq!(ends("cubic-bezier(.5, -1, .5, 2)"), [0.5, 0.5]);
+        // Vertical tangents stop at the endpoint. A coincident control
+        // point leaves the tangent to the next distinct point instead.
+        assert_eq!(ends("cubic-bezier(0, -1, 1, 2)"), [0.0, 1.0]);
+        assert_eq!(ends("cubic-bezier(0, 0, .5, 1)"), [-0.5, 1.0]);
+        assert_eq!(ends("cubic-bezier(.5, 0, 1, 1)"), [0.0, 1.5]);
+        assert_eq!(ends("ease-in-out"), [0.0, 1.0]);
+        assert_eq!(ends("cubic-bezier(0, 0, 0, 0)"), [-0.25, 1.25]);
+        assert_eq!(ends("cubic-bezier(1, 1, 1, 1)"), [-0.25, 1.25]);
+        assert_eq!(ends("linear"), [-0.25, 1.25]);
     }
 
     #[test]
