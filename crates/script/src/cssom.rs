@@ -1332,6 +1332,22 @@ fn typed_bit(name: &str) -> u8 {
     if name == "paint-order" { PAINT_KEYWORD } else { alpha_bit(name) }
 }
 
+/// A non-negative number with a known length unit or `%` (`12px`, `.5em`, `50%`) written for a
+/// plain sizing property: valid as written, so it needs no tokenizing.
+fn plain_size_value(name: &str, value: &str) -> bool {
+    if !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
+    let v = value.trim();
+    let split = v.bytes().position(|b| !(b.is_ascii_digit() || b == b'.')).unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    num.bytes().any(|b| b.is_ascii_digit()) && num.bytes().filter(|&b| b == b'.').count() <= 1
+        && matches!(unit, "px" | "%" | "em" | "rem" | "vw" | "vh" | "vmin" | "vmax" | "ch" | "ex" | "pt" | "cm" | "mm" | "in")
+}
+
+/// [`checked_property`] for this value of the property.
+fn checked_value(name: &str, value: &str) -> bool {
+    checked_property(name) && !plain_size_value(name, value)
+}
+
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || border_image::handles(name)
@@ -2467,13 +2483,13 @@ fn canonical_plain_numbers(name: &str, value: &str) -> Option<String> {
 pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let name = arg_str(realm, args, 0)?;
     let value = arg_str(realm, args, 1)?;
-    if !checked_property(&name) {
+    if !checked_value(&name, &value) {
         if let Some(text) = canonical_plain_numbers(&name, &value) { return Ok(Value::str(&text)); }
     }
     if name == "unicode-range" {
         return Ok(unicode_range_specified(&value).map_or(Value::Null, |s| Value::str(&s)));
     }
-    if !checked_property(&name) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) && !gradient_value(&name, &value) { return Ok(Value::str(&value)); }
+    if !checked_value(&name, &value) && !might_use_anchor(&value) && !might_use_custom_function(&value) && !might_use_math(&value) && !gradient_value(&name, &value) { return Ok(Value::str(&value)); }
     let tokens = rabbithole_css::Tokenizer::tokenize(&value);
     Ok(specified_value(&name, &tokens).map_or(Value::Null, |s| Value::str(&s)))
 }
@@ -2697,11 +2713,11 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
     let serialized;
     if prop == "unicode-range" && !value.is_empty() && unicode_range_specified(value).is_none() { return; }
     let numbers;
-    let value = match checked_property(prop).then_some(None).unwrap_or_else(|| canonical_plain_numbers(prop, value)) {
+    let value = match checked_value(prop, value).then_some(None).unwrap_or_else(|| canonical_plain_numbers(prop, value)) {
         Some(text) => { numbers = text; numbers.as_str() }
         None => value,
     };
-    let value = if !value.is_empty() && (checked_property(prop) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value) || gradient_value(prop, value)) {
+    let value = if !value.is_empty() && (checked_value(prop, value) || might_use_anchor(value) || might_use_custom_function(value) || might_use_math(value) || gradient_value(prop, value)) {
         let Some(v) = specified_value(prop, &rabbithole_css::Tokenizer::tokenize(value)) else { return };
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
