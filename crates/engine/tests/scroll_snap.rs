@@ -305,3 +305,56 @@ fn signed_scroll_state_reports_physical_edges_of_a_turned_container() {
     assert!(engine.set_element_scroll(&mut page, p, -160., 0.));
     assert_eq!(eval(&engine, &mut page, read), "no,yes");
 }
+
+#[test]
+fn clipping_one_scroll_axis_blocks_script_offsets_without_shrinking_the_area() {
+    for (mode, rtl, x, y) in [
+        ("horizontal-tb", false, 1, 1), ("horizontal-tb", true, -1, 1),
+        ("vertical-lr", false, 1, 1), ("vertical-lr", true, 1, -1),
+        ("vertical-rl", false, -1, 1), ("vertical-rl", true, -1, -1),
+        ("sideways-lr", false, 1, -1), ("sideways-lr", true, 1, 1),
+    ] {
+        let dir = if rtl { "rtl" } else { "ltr" };
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="width:100px;height:80px;writing-mode:{mode};direction:{dir};overflow:clip scroll">
+              <div style="width:300px;height:270px"></div>
+            </div>"#));
+        let result = eval(&engine, &mut page, &format!(r#"(() => {{
+            const p=document.getElementById('p');
+            const position=()=>[p.scrollLeft*{x},p.scrollTop*{y}].join();
+            const check=()=>{{
+                p.scrollTo(40*{x},50*{y});
+                const a=position();
+                p.scrollBy(20*{x},20*{y});
+                const b=position();
+                p.scrollLeft=300*{x};
+                p.scrollTop=300*{y};
+                return [a,b,position(),p.scrollWidth,p.scrollHeight].join('|');
+            }};
+            const one=check();
+            p.style.overflow='hidden clip';
+            const changed=position(), two=check();
+            p.style.overflow='auto hidden';
+            return [one,changed,two,check()].join('/');
+        }})()"#));
+        assert_eq!(result, "0,50|0,70|0,190|300|270/0,0/40,0|60,0|200,0|300|270/40,50|60,70|200,190|300|270", "{mode}/{dir}");
+    }
+}
+
+#[test]
+fn clipping_one_axis_still_allows_scroll_into_view_and_snap_on_the_other() {
+    for zoom in [1, 2] {
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="zoom:{zoom};width:100px;height:80px;overflow:clip hidden;scroll-snap-type:both mandatory">
+              <div style="position:relative;width:300px;height:270px">
+                <div id=a style="position:absolute;left:120px;top:130px;width:30px;height:30px;scroll-snap-align:start"></div>
+              </div>
+            </div>"#));
+        let got = eval(&engine, &mut page, r#"(() => {
+            const a=document.getElementById('a'), p=document.getElementById('p');
+            a.scrollIntoView({block:'start',inline:'start'});
+            return [p.scrollLeft,p.scrollTop,p.scrollWidth,p.scrollHeight].join();
+        })()"#);
+        assert_eq!(got, "0,130,300,270", "zoom {zoom}");
+    }
+}
