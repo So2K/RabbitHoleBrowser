@@ -1154,7 +1154,7 @@ fn check_matte(path: &str, check: impl FnOnce(&image::RgbImage, u32)) {
         check(&shot, top);
     });
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
-    assert_eq!(requests.iter().filter(|r| r.path == "/matte-child").count(), 1, "{requests:?}");
+    assert_eq!(requests.iter().filter(|r| r.path == "/matte-child" || r.path == "/warp-child").count(), 1, "{requests:?}");
 }
 
 #[test]

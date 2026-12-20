@@ -162,7 +162,7 @@ mod tests {
             name: String::new(),
             id: 3, navigation: 4, request: Arc::new(request("GET")), placement_only: true,
             anchor: Default::default(), rect: Rect::new(0.0, 0.0, 10.0, 10.0), clip: Rect::new(0.0, 0.0, 10.0, 10.0),
-            interactive: true, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),
+            interactive: true, warped: false, ancestors: vec!["https://a.test".into()], frame_policy: Vec::new(),
             scripts_disabled: false, forms_disabled: false, origin_sandboxed: false,
         };
         Node { owner: Route { tab: 1, epoch: 2 }, spec, document: None, load: FrameLoad::new(Instant::now()), stopped, far: false, distant: false, distance: 0.0, evicted: None, held: Vec::new(), restoring: false }
