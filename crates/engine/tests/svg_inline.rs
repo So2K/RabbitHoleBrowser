@@ -259,6 +259,33 @@ fn drawing(e: &mut Engine, attrs: &str, body: &str) -> Page {
 }
 
 #[test]
+fn svg_document_loads_parser_scripts_by_href_in_document_order() {
+    let mut e = engine();
+    let mut p = drawing(&mut e, "xmlns:xlink='http://www.w3.org/1999/xlink'", r#"
+        <script>var ran = [];</script>
+        <script href="data:text/javascript,ran.push(1)" xlink:href="data:text/javascript,ran.push(99)"
+                src="data:text/javascript,ran.push(98)" onload="ran.push(2)">ran.push(97)</script>
+        <script xlink:href="data:text/javascript,ran.push(3)"/>
+        <script src="data:text/javascript,ran.push(96)">ran.push(4)</script>
+        <script>ran.push(5)</script>"#);
+    assert_eq!(eval(&mut e, &mut p, "ran.join(',')"), "1,2,3,4,5");
+}
+
+#[test]
+fn svg_parser_scripts_keep_external_csp_checks_and_html_src_semantics() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <script>var ran = [];</script>
+        <script href="data:text/javascript,ran.push(98)" src="data:text/javascript,ran.push(1)"></script>
+        <meta http-equiv=Content-Security-Policy content="script-src 'unsafe-inline'">
+        <svg>
+            <script href="data:text/javascript,ran.push(99)" onerror="ran.push(2)">ran.push(97)</script>
+            <script>ran.push(3)</script>
+        </svg>"#);
+    assert_eq!(eval(&mut e, &mut p, "ran.join(',')"), "1,2,3");
+}
+
+#[test]
 fn svg_document_paints_and_hit_tests_the_root_viewport() {
     let mut e = engine();
     let mut p = drawing(&mut e, "", "<rect id='r' width='90%' height='80%' fill='red'/>");
