@@ -1008,3 +1008,23 @@ fn svg_d_interpolation_preserves_arc_flags_and_distinguishes_line_commands() {
     assert_eq!(eval(&mut e, &mut p, "['curve','first','last'].map(id => getComputedStyle(document.getElementById(id)).d).join('/')"),
         r#"path("M 10 15 A 15 20 30 1 1 70 50")/path("M 20 20 H 50")/path("M 20 20 V 80")"#);
 }
+
+#[test]
+fn current_color_in_svg_paint_expressions_repaints_after_ancestor_changes() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.lime {{ color:lime }}</style>
+        <div id="parent" style="color:red">
+          <svg width="120" height="80">
+            <rect x="20" y="20" width="80" height="40"
+              fill="color-mix(in hsl, transparent 0%, currentColor 100%)"
+              style="stroke:color-mix(in srgb, currentColor 50%, blue);stroke-width:10"/>
+          </svg>
+        </div>"#));
+    assert_eq!(rgb(&e, &p, 30, 30), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 20, 30), (128, 0, 128));
+    eval(&mut e, &mut p, "var host = document.getElementById('parent'); host.style.color = ''; host.classList.add('lime')");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 30, 30), (0, 255, 0));
+    assert_eq!(rgb(&e, &p, 20, 30), (0, 128, 128));
+}

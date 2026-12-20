@@ -547,3 +547,33 @@ fn css_paths_override_raw_d_and_keep_attribute_error_recovery() {
     for y in [10, 30, 50] { assert_eq!(image.pixel(40, y), [255, 0, 0, 255], "paint at {y}"); }
     for y in [20, 40, 60] { assert_eq!(image.pixel(40, y)[3], 0, "empty at {y}"); }
 }
+
+#[test]
+fn svg_paint_expressions_resolve_on_the_receiving_element() {
+    let tree = SvgTree::parse(r##"<svg width="100" height="40">
+      <g color="blue" fill="color-mix(in srgb, currentColor 50%, blue)"
+         stroke="url(#absent) rgb(from currentColor b r g)" stroke-width="8">
+        <rect x="10" y="10" width="30" height="20" color="red"/>
+        <rect x="60" y="10" width="30" height="20" color="lime"/>
+      </g>
+    </svg>"##).unwrap();
+    let image = tree.rasterize(&fonts(), 100, 40);
+    assert_eq!(image.pixel(20, 20), [128, 0, 128, 255]);
+    assert_eq!(image.pixel(70, 20), [0, 128, 128, 255]);
+    assert_eq!(image.pixel(10, 20), [0, 255, 0, 255]);
+    assert_eq!(image.pixel(60, 20), [0, 0, 255, 255]);
+}
+
+#[test]
+fn svg_paint_expressions_reject_bad_components_and_deep_nesting() {
+    use crate::style::parse_paint;
+    for invalid in [
+        "color-mix(in srgb, currentColor, bogus)",
+        "color-mix(in srgb, red, currentColor) red",
+        "url(#none) url(#nested) currentColor",
+    ] {
+        assert!(parse_paint(invalid).is_none());
+    }
+    let deep = format!("{}currentColor{}", "color-mix(in srgb, blue, ".repeat(512), ")".repeat(512));
+    assert!(parse_paint(&deep).is_none());
+}

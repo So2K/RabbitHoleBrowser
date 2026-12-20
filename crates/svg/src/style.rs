@@ -24,6 +24,8 @@ pub enum PaintSpec {
     None,
     Color(Color),
     CurrentColor,
+    /// Resolve currentColor in functional paints only after inheritance.
+    Expression(Arc<rabbithole_style::color_model::Spec>),
     ContextFill,
     ContextStroke,
     /// Share the id and fallback across inherited and contextual paints.
@@ -33,15 +35,12 @@ pub enum PaintSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PaintServer {
     pub id: Box<str>,
-    fallback: Option<ColorSpec>,
+    fallback: Option<Box<PaintSpec>>,
 }
 
 impl PaintServer {
     pub fn fallback(&self, current: Color) -> Option<Color> {
-        self.fallback.map(|spec| match spec {
-            ColorSpec::Color(c) => c,
-            ColorSpec::CurrentColor => current,
-        })
+        self.fallback.as_ref()?.resolve_color(current)
     }
 }
 
@@ -271,16 +270,62 @@ impl Props {
     }
 }
 
+impl PaintSpec {
+    fn color(spec: ColorSpec) -> Self {
+        match spec {
+            ColorSpec::Color(c) => Self::Color(c),
+            ColorSpec::CurrentColor => Self::CurrentColor,
+        }
+    }
+
+    pub(crate) fn resolve_color(&self, current: Color) -> Option<Color> {
+        use rabbithole_style::color_model::Abs;
+        match self {
+            Self::Color(c) => Some(*c),
+            Self::CurrentColor => Some(current),
+            Self::Expression(spec) => spec.resolve(Some(&Abs::from_gfx(current))).map(|c| c.to_gfx()),
+            _ => None,
+        }
+    }
+}
+
+/// A functional paint may be inherited, so resolving its currentColor
+/// against the cascade's temporary color would bind it to the wrong node.
+fn paint_color(c: &[Token]) -> Option<PaintSpec> {
+    if matches!(c.first(), Some(Token::Function(_))) {
+        let mut depth = 0usize;
+        let mut current = false;
+        for token in c {
+            match token {
+                Token::Function(_) | Token::OpenParen => {
+                    depth += 1;
+                    // Bound recursive color parsing as for CSS images.
+                    if depth > 64 { return None; }
+                }
+                Token::CloseParen => depth = depth.saturating_sub(1),
+                Token::Ident(k) if k.eq_ignore_ascii_case("currentcolor") => current = true,
+                _ => {}
+            }
+        }
+        if current {
+            let spec = rabbithole_style::color_model::Spec::parse(c)?;
+            return Some(PaintSpec::Expression(Arc::new(spec)));
+        }
+    }
+    rabbithole_style::values::parse_color_component(c).map(PaintSpec::color)
+}
+
 /// Parse a `fill`/`stroke` value.
 pub fn parse_paint(s: &str) -> Option<PaintSpec> {
     let s = s.trim();
     if s.eq_ignore_ascii_case("none") { return Some(PaintSpec::None); }
     if s.eq_ignore_ascii_case("context-fill") { return Some(PaintSpec::ContextFill); }
     if s.eq_ignore_ascii_case("context-stroke") { return Some(PaintSpec::ContextStroke); }
+    if !s.contains('(') { return parse_color(s).map(PaintSpec::color); }
+    use rabbithole_style::values;
+    let tokens = rabbithole_css::Tokenizer::tokenize(s);
+    let parts = values::components(&tokens);
     if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
-        use rabbithole_style::values;
-        let tokens = rabbithole_css::Tokenizer::tokenize(s);
-        let parts = values::components(&tokens);
         let (url, rest) = parts.split_first()?;
         let url = rabbithole_style::cascade::svg_paint_url(url)?;
         let id = url.strip_prefix('#').unwrap_or(url).into();
@@ -288,15 +333,13 @@ pub fn parse_paint(s: &str) -> Option<PaintSpec> {
         let fallback = match rest {
             [] => None,
             [c] if values::is_ident(c, "none") => None,
-            [c] => Some(values::parse_color_component(c)?),
+            [c] => Some(Box::new(paint_color(c)?)),
             _ => return None,
         };
         return Some(PaintSpec::Url(Arc::new(PaintServer { id, fallback })));
     }
-    match parse_color(s)? {
-        ColorSpec::Color(c) => Some(PaintSpec::Color(c)),
-        ColorSpec::CurrentColor => Some(PaintSpec::CurrentColor),
-    }
+    let [c] = parts.as_slice() else { return None };
+    paint_color(c)
 }
 
 /// `flood-color` / `lighting-color`: colours depending on `currentcolor`
