@@ -5,6 +5,7 @@ use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FontContext, Paint, PathSeg, Point, Rect};
 use std::borrow::Cow;
+use std::rc::Rc;
 
 const MAX_USE_DEPTH: usize = 16;
 // Markers multiply the definition's cost by the vertex count, and can
@@ -917,7 +918,8 @@ impl<'a> Painter<'a> {
                 }
                 pad += stroke;
             }
-            Rect::new(r.x - pad, r.y - size - pad, r.width + 2.0 * pad, size + 2.0 * pad)
+            let pad_x = pad * r.scale_x.max(1.0);
+            Rect::new(r.x - pad_x, r.y - size - pad, r.width + 2.0 * pad_x, size + 2.0 * pad)
         }).reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
     }
 
@@ -971,21 +973,38 @@ impl<'a> Painter<'a> {
 
     fn paint_text_run(&mut self, run: &TextRun) {
         let p = &run.props;
-        if !p.visible || run.text.is_empty() { return; }
+        if !p.visible || run.text.is_empty() || run.scale_x == 0.0 { return; }
+        if run.scale_x != 1.0 {
+            self.canvas.push_transform([run.scale_x, 0.0, 0.0, 1.0, run.x * (1.0 - run.scale_x), 0.0]);
+        }
         let fill = |painter: &mut Self| {
             if let Some(color) = painter.text_color(p) {
+                if run.scale_x != 1.0 {
+                    // Rasterizing a large horizontal stretch into an
+                    // intermediate square bitmap loses edges and wastes
+                    // memory. Keep the same outlines as the clip.
+                    let glyphs = painter.fonts.shape(run.font, p.font_size, &run.text, 0.0);
+                    let mut drew = false;
+                    rabbithole_gfx::raster_fonts::glyph_paths(painter.fonts, &glyphs, p.font_size,
+                        Point::new(run.x, run.y), None, |path| {
+                            painter.canvas.fill_path(path, rabbithole_gfx::FillRule::NonZero, &Paint::Solid(color));
+                            drew = true;
+                        });
+                    if drew { return; }
+                }
                 painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &run.text, run.x, run.y, color, 0.0, false, false);
             }
         };
         if !p.paint_order_stroke_first { fill(self); }
         if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
-            let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
+            let bbox = Rect::new(run.x, run.y - p.font_size, run.width / run.scale_x, p.font_size);
             let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
             if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
                 self.stroke_text(run, &run.text, &stroke, &space.transform);
             }
         }
         if p.paint_order_stroke_first { fill(self); }
+        if run.scale_x != 1.0 { self.canvas.pop_transform(); }
     }
 
     /// Only stroked text needs outlines. Batch whole glyphs so the
@@ -1064,59 +1083,68 @@ pub(crate) struct TextRun<'a> {
     pub x: f32,
     pub y: f32,
     pub width: f32,
-    pub props: Props,
+    pub scale_x: f32,
+    pub props: Rc<Props>,
     pub font: rabbithole_gfx::FontId,
 }
 
 /// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
 pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun<'a>> {
-    let mut out = Vec::with_capacity(text.chunks.len());
+    let mut out: Vec<TextRun> = Vec::with_capacity(text.chunks.len());
     let mut cursor_x = 0.0f32;
     let mut cursor_y = 0.0f32;
     let mut i = 0;
     let chunks = &text.chunks;
     let mut mid_word = false;
+    // Build each run once. Advance, anchoring, outlines and hit cells
+    // must all use the same transformed and shaped text.
+    for (i, c) in chunks.iter().enumerate() {
+        if c.breaks > 0 { mid_word = false; }
+        // Splitting one span into lines must not duplicate its dash
+        // array, font list and other owned properties for each line.
+        let (props, font) = if i > 0 && std::sync::Arc::ptr_eq(&chunks[i - 1].spec, &c.spec) {
+            let previous = &out[i - 1];
+            (previous.props.clone(), previous.font)
+        } else {
+            let props = base.inherit(&c.spec, diag);
+            let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
+            (Rc::new(props), font)
+        };
+        let (case, extra) = props.text_transform;
+        let text = if case == rabbithole_style::TextTransform::None && extra == 0 {
+            Cow::Borrowed(c.text.as_str())
+        } else {
+            Cow::Owned(rabbithole_style::text_transform::apply(&c.text, case, extra, props.lang, mid_word))
+        };
+        if let Some(last) = c.text.chars().next_back() {
+            mid_word = last.is_alphanumeric();
+        }
+        let width = fonts.measure(font, props.font_size, &text);
+        out.push(TextRun { chunk: i, text, x: 0.0, y: 0.0, width, scale_x: 1.0, props, font });
+    }
+    text.adjust_lengths(&mut out, |r| r.width, |r, factor| {
+        r.width *= factor;
+        r.scale_x *= factor;
+    });
     while i < chunks.len() {
         // A positioned run: this chunk and the following ones without an explicit x.
         let mut j = i + 1;
-        while j < chunks.len() && chunks[j].x.is_none() {
+        while j < chunks.len() && chunks[j].x.is_none() && chunks[j].breaks == 0 {
             j += 1;
         }
         let run = &chunks[i..j];
-        // Build each run once. Advance, anchoring, outlines and hit cells
-        // must all use the same transformed and shaped text.
-        let mut total = 0.0;
-        for (k, c) in run.iter().enumerate() {
-            let props = base.inherit(&c.spec, diag);
-            let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
-            let (case, extra) = props.text_transform;
-            let text = if case == rabbithole_style::TextTransform::None && extra == 0 {
-                Cow::Borrowed(c.text.as_str())
-            } else {
-                Cow::Owned(rabbithole_style::text_transform::apply(&c.text, case, extra, props.lang, mid_word))
-            };
-            if let Some(last) = c.text.chars().next_back() {
-                mid_word = last.is_alphanumeric();
-            }
-            let width = fonts.measure(font, props.font_size, &text);
-            total += width;
-            out.push(TextRun { chunk: i + k, text, x: 0.0, y: 0.0, width, props, font });
-        }
         let placed = &mut out[i..j];
-        if let Some(x) = run[0].x {
-            cursor_x = x;
-        }
-        if let Some(y) = run[0].y {
-            cursor_y = y;
-        }
+        let total: f32 = placed.iter().map(|r| r.width).sum();
+        let size = placed[0].props.font_size;
+        run[0].position(chunks[0].x.unwrap_or(0.0), &mut cursor_x, &mut cursor_y, size,
+            || fonts.normal_line_height(placed[0].font, size));
         let anchor_shift = match placed[0].props.text_anchor {
             TextAnchor::Start => 0.0,
             TextAnchor::Middle => total / 2.0,
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
-        let fm = fonts.metrics(placed[0].font, placed[0].props.font_size);
-        let size = placed[0].props.font_size;
+        let fm = fonts.metrics(placed[0].font, size);
         // The alignment point of the run: the baseline moves by the distance
         // from it to the chosen baseline.
         let baseline_shift = match placed[0].props.dominant_baseline {

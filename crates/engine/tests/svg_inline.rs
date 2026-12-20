@@ -1500,3 +1500,52 @@ fn typed_percentage_units_are_ready_during_attribute_reactions() {
         var b=document.getElementById('box');b.attributeStyleMap.set('fill-opacity',CSS.percent(60));
         seen.join('/')+' '+b.style.fillOpacity"),"60%/0.4 0.4");
 }
+
+#[test]
+fn svg_text_line_breaks_react_to_cascade_changes_in_paint_and_hit_testing() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.lines {{white-space:pre-line;line-height:60px}}</style>
+        <svg width="300" height="160"><text id="line" x="10" y="40" class="lines" font-size="32">Ab
+            Cd</text></svg>"#));
+    let image = e.snapshot(&p);
+    let hit = "document.elementFromPoint(16, 90).id";
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    eval(&mut e, &mut p, "var el = document.getElementById('line'); el.removeAttribute('class')");
+    assert_ne!(eval(&mut e, &mut p, hit), "line");
+    assert!(image.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "el.style.whiteSpace='pre-line'; el.style.lineHeight='60px'");
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    assert!(image.rgba == e.snapshot(&p).rgba);
+    assert_eq!(eval(&mut e, &mut p, "el.textContent.includes('\\n')"), "true");
+}
+
+#[test]
+fn svg_text_position_lists_hit_the_correct_refreshed_span() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="360" height="160"><text id="line" x="10 110 210" y="40 100 80" font-size="32">A<tspan id="span">BC</tspan></text></svg>"#));
+    let hit = "document.elementFromPoint(115, 90).id";
+    assert_eq!(eval(&mut e, &mut p, hit), "span");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(215, 72).id"), "span");
+    eval(&mut e, &mut p, "document.getElementById('line').setAttribute('x', '10 160 260')");
+    assert_ne!(eval(&mut e, &mut p, hit), "span");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(165, 90).id"), "span");
+}
+
+#[test]
+fn text_length_mutations_update_svg_paint_and_hit_geometry() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="100"><text id="line" x="20" y="60"
+            font-size="40" textLength="180" lengthAdjust="spacingAndGlyphs">XX</text></svg>"#));
+    let hit = "document.elementFromPoint(170, 45).id";
+    let expanded = e.snapshot(&p);
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    eval(&mut e, &mut p, "var el = document.getElementById('line'); el.setAttribute('textLength', '20')");
+    assert_ne!(eval(&mut e, &mut p, hit), "line");
+    assert!(expanded.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "el.setAttribute('textLength', '180')");
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    assert!(expanded.rgba == e.snapshot(&p).rgba);
+}

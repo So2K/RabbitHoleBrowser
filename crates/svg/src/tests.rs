@@ -903,3 +903,176 @@ fn svg_opacity_functions_share_the_numeric_and_percentage_domains() {
         }
     }
 }
+
+#[test]
+fn svg_text_line_breaks_start_new_anchored_runs() {
+    let fonts = fonts();
+    for anchor in ["start", "middle", "end"] {
+        let render = |style: &str, body: &str| {
+            let svg = format!(r#"<svg width="320" height="160">
+                <g style="{style}"><text x="155" y="30" text-anchor="{anchor}" font-size="24">{body}</text></g>
+            </svg>"#);
+            SvgTree::parse(&svg).unwrap().rasterize(&fonts, 320, 160)
+        };
+        let expected = render("", r#"Alpha<tspan x="155" y="70">Beta</tspan><tspan x="155" y="150">Z</tspan>"#);
+        let actual = render("white-space:pre-line;line-height:40px", "Alpha   \n  Beta\r\n \nZ");
+        assert!(expected.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(expected.rgba == actual.rgba, "anchor {anchor}");
+        assert!(actual.rgba != render("white-space:normal", "Alpha   \n  Beta\r\n \nZ").rgba);
+    }
+}
+
+#[test]
+fn svg_text_line_breaks_keep_the_span_style_and_reset_word_boundaries() {
+    let fonts = fonts();
+    let render = |style: &str, body: &str| {
+        let svg = format!(r#"<svg width="260" height="120"><style>text {{ {style} }}</style>
+            <text x="15" y="40" font-size="32"><tspan opacity=".6" fill="green">{body}</tspan></text>
+        </svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 260, 120)
+    };
+    let expected = render("", r#"Ab<tspan x="15" y="88">Cd</tspan>"#);
+    let actual = render("white-space:pre-wrap;line-height:1.5;text-transform:capitalize", "ab\ncd");
+    assert!(expected.rgba == actual.rgba);
+    let spaced = render("white-space:pre;line-height:48px", "Ab\n  Cd");
+    assert!(spaced.rgba != expected.rgba);
+    let fallback = render("white-space:pre-line;line-height:48px", "Ab\n  Cd");
+    assert!(fallback.rgba == expected.rgba);
+}
+
+#[test]
+fn svg_text_line_breaks_keep_blank_lines_compact_and_share_paint() {
+    let source = format!(r#"<svg><text x="12" y="30" white-space="pre-line" style="line-height:2px"
+        stroke-dasharray="4 1 3 2">A{}B
+C</text></svg>"#, "\n".repeat(8192));
+    let tree = SvgTree::parse(&source).unwrap();
+    let (node, text) = tree.built.nodes.iter().find_map(|node| match &node.kind {
+        crate::parse::Kind::Text(text) => Some((node, text)),
+        _ => None,
+    }).unwrap();
+    assert_eq!(text.chunks.len(), 3);
+    assert!(std::sync::Arc::ptr_eq(&text.chunks[0].spec, &text.chunks[2].spec));
+    let base = crate::style::Props::default().inherit(&node.spec, 100.0);
+    let runs = crate::paint::layout_text(&fonts(), text, &base, 100.0);
+    assert_eq!(runs.len(), 3);
+    assert_eq!((runs[0].x, runs[0].y), (12.0, 30.0));
+    assert_eq!((runs[1].x, runs[1].y), (12.0, 30.0 + 8192.0 * 2.0));
+    assert_eq!((runs[2].x, runs[2].y), (12.0, 32.0 + 8192.0 * 2.0));
+    assert_eq!(runs[1].props.stroke_dasharray.len(), 4);
+    assert!(std::rc::Rc::ptr_eq(&runs[0].props, &runs[2].props));
+}
+
+#[test]
+fn svg_text_line_breaks_cross_spans_and_leave_legacy_space_handling_alone() {
+    let fonts = fonts();
+    let render = |attrs: &str, body: &str| {
+        let svg = format!(r#"<svg width="200" height="120"><text x="100" y="40"
+            text-anchor="end" font-size="32" {attrs}>{body}</text></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 200, 120)
+    };
+    let expected = render("", r#"<tspan>A</tspan><tspan x="100" y="88">B</tspan>"#);
+    let actual = render(r#"style="white-space-collapse:preserve-breaks;line-height:150%""#,
+        "<tspan>A </tspan>\n<tspan> B</tspan>");
+    assert!(expected.rgba == actual.rgba);
+    let spaced = render("", r#"<tspan>A</tspan> <tspan x="100" y="88">B</tspan>"#);
+    assert!(spaced.rgba != expected.rgba);
+    let legacy = render(r#"xml:space="preserve""#, "A\n  B");
+    assert!(legacy.rgba == render(r#"white-space="pre""#, "A   B").rgba);
+    let style = r#"white-space="pre-line" style="line-height:48px""#;
+    assert!(render(style, "A \nB").rgba == expected.rgba);
+    assert!(render(style, "A\u{a0}\nB").rgba != expected.rgba);
+}
+
+#[test]
+fn svg_text_line_breaks_do_not_shift_opacity_groups_past_blank_spans() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="200" height="120"><text x="10" y="40"
+            style="white-space:pre-line;line-height:48px" font-size="32">{body}</text></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 200, 120)
+    };
+    let expected = render(r#"A<tspan opacity=".4" x="10" y="88">B</tspan>"#);
+    let actual = render("A<tspan> </tspan>\n<tspan opacity=\".4\">B</tspan>");
+    assert!(expected.rgba == actual.rgba);
+}
+
+#[test]
+fn svg_text_position_lists_follow_addressable_characters_and_clusters() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="300" height="150"><g font-size="32">{body}</g></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 300, 150)
+    };
+    let list = render(r#"<text x="10,60,110 205" y="40 60 100 120">a&#x301;bC</text>"#);
+    let spans = render(r#"<text><tspan x="10" y="40">a&#x301;</tspan><tspan x="110" y="100">b</tspan><tspan x="205" y="120">C</tspan></text>"#);
+    assert!(list.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(list.rgba == spans.rgba);
+    let repeated = render(r#"<text x="5" y="70 70 70 70 70">office</text>"#);
+    let single = render(r#"<text x="5" y="70">office</text>"#);
+    assert!(repeated.rgba == single.rgba);
+}
+
+#[test]
+fn svg_text_position_lists_inherit_and_do_not_change_opacity_ranges() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="300" height="130"><g font-size="40">{body}</g></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 300, 130)
+    };
+    let list = render(r#"<text x="10% 66 122 90%" y="50">A<tspan opacity=".6" x="85 95" y="90">BB</tspan>C</text>"#);
+    let spans = render(r#"<text x="30" y="50">A<tspan opacity=".6" x="85" y="90">B<tspan x="95">B</tspan></tspan><tspan x="270">C</tspan></text>"#);
+    assert!(list.rgba == spans.rgba);
+    let spaced = render(r#"<text x="30 120 195" y="65" text-anchor="middle">    ABC    </text>"#);
+    let anchored = render(r#"<text x="30" y="65" text-anchor="middle">A<tspan x="120">B</tspan><tspan x="195">C</tspan></text>"#);
+    assert!(spaced.rgba == anchored.rgba);
+}
+
+#[test]
+fn svg_text_length_adjusts_the_total_before_anchoring_and_absolute_positions() {
+    fn layout(source: &str) -> Vec<(f32, f32)> {
+        let tree = SvgTree::parse(source).unwrap();
+        let (node, text) = tree.built.nodes.iter().find_map(|node| match &node.kind {
+            crate::parse::Kind::Text(text) => Some((node, text)),
+            _ => None,
+        }).unwrap();
+        let base = crate::style::Props::default().inherit(&node.spec, 100.0);
+        crate::paint::layout_text(&fonts(), text, &base, 100.0).into_iter().map(|r| (r.x, r.width)).collect()
+    }
+    let runs = layout(r#"<svg width="300" height="100"><text x="60 160 260" text-anchor="end"
+        font-size="32" textLength="40%" lengthAdjust="spacingAndGlyphs">XXX</text></svg>"#);
+    assert_eq!(runs.len(), 3);
+    for ((x, width), end) in runs.iter().zip([60.0, 160.0, 260.0]) {
+        assert!((width - 40.0).abs() < 0.001 && (x + width - end).abs() < 0.001);
+    }
+    let spans = layout(r#"<svg><text x="20" font-size="32">A<tspan textLength="80"
+        lengthAdjust="spacingAndGlyphs">X<tspan fill="red">XX</tspan></tspan>B</text></svg>"#);
+    assert_eq!(spans.len(), 4);
+    assert!((spans[1].1 + spans[2].1 - 80.0).abs() < 0.001);
+    assert!((spans[3].0 - spans[1].0 - 80.0).abs() < 0.001);
+    let unchanged = layout(r#"<svg><text>X</text></svg>"#);
+    for bad in ["-3", "NaN", "bad"] {
+        let invalid = format!(r#"<svg><text textLength="{bad}" lengthAdjust="spacingAndGlyphs">X</text></svg>"#);
+        assert_eq!(unchanged, layout(&invalid));
+    }
+}
+
+#[test]
+fn svg_text_length_moves_glyphs_hits_and_clip_edges_together() {
+    let fonts = fonts();
+    let glyphs = r#"<text x="10" y="60" font-size="50" textLength="160" lengthAdjust="spacingAndGlyphs">XX</text>"#;
+    let build = |body: &str| SvgTree::parse(&format!(r#"<svg width="240" height="100">{body}</svg>"#)).unwrap();
+    let tree = build(glyphs);
+    let image = tree.rasterize(&fonts, 240, 100);
+    let hit = |x| !tree.hit_test(&fonts, Rect::new(0.0, 0.0, 240.0, 100.0), false, x, 44.0).is_empty();
+    assert!(hit(165.0));
+    assert!(!hit(175.0));
+    let clipped = build(&format!(r#"<clipPath id="c">{glyphs}</clipPath>
+        <rect width="240" height="100" clip-path="url(#c)"/>"#)).rasterize(&fonts, 240, 100);
+    for pixels in [&image.rgba, &clipped.rgba] {
+        let ink = |left, right| pixels.chunks_exact(4).enumerate()
+            .filter(|(i, p)| (left..right).contains(&(i % 240)) && p[3] > 64).count();
+        assert!(ink(130, 170) > 40);
+        assert_eq!(ink(175, 240), 0);
+    }
+    assert!(image.rgba == clipped.rgba);
+}
