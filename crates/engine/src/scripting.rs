@@ -972,9 +972,12 @@ impl HostEnv for EngineEnv<'_> {
         let page = &self.page;
         let root = page.doc.ancestor_or_self(node, |id| page.incr.svg_trees.contains_key(&id))?;
         let svg = page.incr.svg_trees.get(&root)?;
-        let content = page.layout.box_of(&page.doc, root)?.content_rect;
+        // Content skipped by `content-visibility` has no box. Its text is
+        // still measured, from the tree the last layout produced, so that a
+        // forced query agrees with the one made once it is visible.
         let zoom = page.styles.get(root).map_or(1.0, |style| style.effective_zoom);
-        let resized = svg.kind.resized(content, zoom);
+        let resized = page.layout.box_of(&page.doc, root)
+            .and_then(|b| svg.kind.resized(b.content_rect, zoom));
         // As for hit testing, a script can query the new geometry before
         // the next paint. Do not mark the previous raster as up to date.
         let fresh;

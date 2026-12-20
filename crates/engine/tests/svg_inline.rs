@@ -1630,6 +1630,23 @@ fn svg_text_metrics_refresh_after_styles_and_viewport_changes_before_paint() {
 }
 
 #[test]
+fn svg_text_metrics_in_skipped_content_agree_with_the_visible_ones() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}<style>.hidden {{ content-visibility: hidden }}</style>
+        <div id="box" class="hidden" style="width:100px;height:100px"></div>"#));
+    // The kerned pairs make a sum of single characters measurably wider.
+    let measured = eval(&mut e, &mut p, r#"var box = document.getElementById('box');
+        box.innerHTML = '<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg"><text id="t" x="10" y="10" style="font:10px sans-serif">AVAVAV To Ty</text></svg>';
+        var t = document.getElementById('t');
+        var forced = [t.getComputedTextLength(), t.getSubStringLength(0, 6), t.getBBox().width];
+        box.classList.remove('hidden');
+        var shown = [t.getComputedTextLength(), t.getSubStringLength(0, 6), t.getBBox().width];
+        forced.join(',') + '|' + shown.join(',')"#);
+    let (forced, shown) = measured.split_once('|').unwrap();
+    assert_eq!(forced, shown);
+}
+
+#[test]
 fn svg_text_metrics_preserve_cluster_boundaries_and_use_rendered_characters() {
     let mut e = engine();
     let mut p = load(&mut e, &format!(r#"{STYLE}
