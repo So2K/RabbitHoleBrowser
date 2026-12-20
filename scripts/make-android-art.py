@@ -30,7 +30,7 @@ def layer(content,L,frac,mono=False):
     if mono:
         content=re.sub(r'stroke="#[0-9A-Fa-f]{6}"','stroke="#FFFFFF"',content); content=re.sub(r' opacity="[0-9.]+"',' opacity="1"',content)
     return render(wrap(content,(cx-h,cy-h,2*h),L),L)
-SAFE=31/108   # symbol bounding-circle radius as fraction of layer size (safe circle is 33/108)
+SAFE=26.5/108   # farthest stroke point from the layer centre: leaves the brand clear space inside the 66dp safe zone
 full=inner(rd('symbol')); small=inner(rd('symbol-small'))
 for n,c in(('full',full),('small',small)): print(n,geom(c))
 dens={'mdpi':108,'hdpi':162,'xhdpi':216,'xxhdpi':324,'xxxhdpi':432}
