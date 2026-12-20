@@ -152,15 +152,77 @@ pub struct RemoteMatte {
     pub height: u32,
     /// `width * height` pixels, row-major, `0xTTRRGGBB`: `RRGGBB` is `K` and
     /// `TT` the transmittance `T` (255: the frame shows unchanged, 0: the
-    /// owner covers it completely).
-    pub pixels: Arc<[u32]>,
+    /// owner covers it completely). Run-length coded: a dimmer is one run.
+    pub pixels: MattePixels,
     /// Per-channel transmittance `0x00RRGGBB` when the channels differ
     /// (blend modes, coloured filters); `TT` of `pixels` is then their mean.
-    pub tint: Option<Arc<[u32]>>,
+    pub tint: Option<MattePixels>,
     /// Rectangles (device px, relative to the matte's top-left pixel:
     /// x, y, width, height) where an owner element that receives pointer
     /// events lies above the frame. Input there goes to the owner.
     pub occluders: Vec<(i32, i32, u32, u32)>,
+}
+
+/// Words of a matte (or of its tint plane), row-major, run-length coded: most
+/// of a matte is one value (a dimmer) and only the pixels along a fractional
+/// edge differ. Runs are `(end, word)` with `end` the exclusive, strictly
+/// increasing, index of the run's last pixel; equal neighbours are merged by
+/// [`MatteBuilder`], so the same pixels have the same runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MattePixels { runs: Arc<[(u32, u32)]> }
+
+impl MattePixels {
+    /// `runs` as `(end, word)`; None unless the ends strictly increase from above zero.
+    pub fn from_runs(runs: Vec<(u32, u32)>) -> Option<Self> {
+        (runs.first().is_none_or(|r| r.0 > 0) && runs.windows(2).all(|w| w[0].0 < w[1].0)).then(|| Self { runs: runs.into() })
+    }
+    pub fn runs(&self) -> &[(u32, u32)] { &self.runs }
+    /// Number of pixels.
+    pub fn len(&self) -> usize { self.runs.last().map_or(0, |r| r.0 as usize) }
+    pub fn is_empty(&self) -> bool { self.runs.is_empty() }
+    /// Bytes of the runs on the wire.
+    pub fn wire_bytes(&self) -> usize { self.runs.len() * 8 }
+    /// Fill `out` with the pixels from index `from` on (which must exist).
+    pub fn copy_to(&self, from: usize, out: &mut [u32]) {
+        let mut i = self.runs.partition_point(|r| r.0 as usize <= from);
+        let (mut at, end) = (from, from + out.len());
+        while at < end {
+            let (stop, word) = self.runs[i];
+            let to = (stop as usize).min(end);
+            out[at - from..to - from].fill(word);
+            at = to;
+            i += 1;
+        }
+    }
+}
+
+impl std::ops::Index<usize> for MattePixels {
+    type Output = u32;
+    fn index(&self, i: usize) -> &u32 { &self.runs[self.runs.partition_point(|r| r.0 as usize <= i)].1 }
+}
+
+impl From<Vec<u32>> for MattePixels {
+    fn from(pixels: Vec<u32>) -> Self {
+        let mut b = MatteBuilder::default();
+        for p in pixels { b.push(p, 1); }
+        b.finish()
+    }
+}
+
+/// Builds [`MattePixels`] in row-major order.
+#[derive(Default)]
+pub struct MatteBuilder { runs: Vec<(u32, u32)> }
+
+impl MatteBuilder {
+    pub fn push(&mut self, word: u32, count: u32) {
+        if count == 0 { return; }
+        match self.runs.last_mut() {
+            Some(last) if last.1 == word => last.0 += count,
+            Some(last) => { let end = last.0 + count; self.runs.push((end, word)); }
+            None => self.runs.push((count, word)),
+        }
+    }
+    pub fn finish(self) -> MattePixels { MattePixels { runs: self.runs.into() } }
 }
 
 /// One live remote browsing context. Both rectangles use CSS pixels in

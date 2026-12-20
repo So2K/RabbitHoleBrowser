@@ -1273,6 +1273,37 @@ fn analytic_mattes_equal_the_rastered_ones_for_full_cover_overlays() {
 }
 
 #[test]
+fn dimmers_over_frames_at_fractional_positions_equal_the_raster_and_stay_compact() {
+    // Fractional frame boxes, a dimmer and a second tint over it (the fold of two rects), and
+    // an overlay that reaches the viewport edge: every device scale a phone or a desktop has.
+    let body = r#"<main style="height:4000px"></main>
+        <iframe style="position:absolute;left:33.3px;top:41.7px;width:130.4px;height:77.9px" src="https://child.test/a"></iframe>
+        <iframe style="position:absolute;left:210.45px;top:30.2px;width:150.6px;height:90.5px" src="https://child.test/b"></iframe>
+        <div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div>
+        <div style="position:fixed;left:-5px;top:-5px;width:450px;height:300px;background:rgba(20,80,200,.15);pointer-events:none"></div>"#;
+    let (owner, mut page, _) = matte_page(VIEW, body);
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
+    let mut banded = 0;
+    for scale in [1.0f32, 1.5, 2.0, 2.625, 3.5] {
+        for scroll in [0.0f32, 0.37, 13.3, 27.71] {
+            owner.set_page_scroll(&mut page, 0., scroll);
+            owner.flush_display_list(&mut page);
+            let (w, h) = ((420. * scale).ceil() as u32, (260. * scale).ceil() as u32);
+            let fast = page.remote_frame_mattes(scale, (0., scroll), (w, h));
+            let raster = page.remote_frame_mattes_raster(scale, (0., scroll), (w, h));
+            assert_eq!(fast.len(), 2, "scale {scale} scroll {scroll}");
+            assert!(fast == raster, "scale {scale} scroll {scroll}: the analytic matte differs from the raster");
+            for m in &fast {
+                // Dense, the matte would be one word per pixel; here an interior run per row at most.
+                assert!(m.pixels.len() == (m.width * m.height) as usize);
+                if m.pixels.runs().len() <= 4 * m.height as usize + 16 { banded += 1; }
+            }
+        }
+    }
+    assert!(banded >= 30, "most mattes are a few runs per row: {banded} of 40");
+}
+
+#[test]
 fn matte_cost_with_and_without_an_overlay() {
     use std::time::Instant;
     let big = Viewport { width: 1280., height: 800. };
@@ -1326,14 +1357,14 @@ fn matte_cost_on_the_dimmed_several_page() {
             let mut bytes = 0;
             for k in 0..n {
                 let m = page.remote_frame_mattes(scale, (0., step * (k + 1) as f32), (dw, dh));
-                bytes = m.iter().map(|m| m.pixels.len() * 4 + m.tint.as_ref().map_or(0, |t| t.len() * 4)).sum::<usize>();
+                bytes = m.iter().map(|m| m.pixels.wire_bytes() + m.tint.as_ref().map_or(0, |t| t.wire_bytes())).sum::<usize>();
                 assert_eq!(m.len(), 6);
             }
             let uncached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
             let t = Instant::now();
             for _ in 0..n { page.remote_frame_mattes(scale, (0., step * n as f32), (dw, dh)); }
             let cached = t.elapsed().as_secs_f64() * 1e3 / n as f64;
-            println!("matte cost scale {scale} {what}: uncached {uncached:.3} ms, cached {cached:.3} ms, {bytes} bytes of matte pixels per frame");
+            println!("matte cost scale {scale} {what}: uncached {uncached:.3} ms, cached {cached:.3} ms, {bytes} bytes of matte runs per frame");
         }
     }
 }

@@ -300,6 +300,8 @@ impl Surface {
         if occ.len() < rowlen { occ.resize(rowlen, 0); }
         if scaled { cbuf.resize(rowlen, 0); }
         let general = planar || record;
+        // Dense rows of the matte, and the run of the matte the previous row ended in.
+        let (mut mbuf, mut tbuf, mut run): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
         // mul(tt, c) for the last uniform matte's tt (256: none yet).
         let mut lut = ([0u8; 256], 256u32);
         let (mut any, mut seen, mut recorded) = (false, false, false);
@@ -312,15 +314,28 @@ impl Surface {
                 let from = srow + (x0 - x) as usize;
                 &src.data[from..from + rowlen]
             };
-            // Where this row meets the matte: pixels `ms..me` (relative to x0).
-            let (mut ms, mut me, mut mrow, mut trow): (usize, usize, &[u32], Option<&[u32]>) = (rowlen, rowlen, &[], None);
+            // Where this row meets the matte: pixels `ms..me` (relative to x0), which
+            // start at index `from` of the matte's planes.
+            let (mut ms, mut me, mut from, mut row_matte): (usize, usize, usize, Option<&RemoteMatte>) = (rowlen, rowlen, 0, None);
             if let Some((mt, mx, my)) = placed.filter(|&(mt, _, my)| dy >= my && dy < my + i64::from(mt.height)) {
                 let (lo, hi) = (x0.max(mx), x1.min(mx + i64::from(mt.width)));
                 if lo < hi {
                     (ms, me) = ((lo - x0) as usize, (hi - x0) as usize);
-                    let at = (dy - my) as usize * mt.width as usize + (lo - mx) as usize;
-                    mrow = &mt.pixels[at..at + (me - ms)];
-                    trow = mt.tint.as_ref().map(|t| &t[at..at + (me - ms)]);
+                    from = (dy - my) as usize * mt.width as usize + (lo - mx) as usize;
+                    row_matte = Some(mt);
+                }
+            }
+            // Dense words of the row, for the per-pixel loops (tinted mattes, recorded planes).
+            let dense = row_matte.is_some() && (general || row_matte.is_some_and(|mt| mt.tint.is_some()));
+            let (mut mrow, mut trow): (&[u32], Option<&[u32]>) = (&[], None);
+            if let (true, Some(mt)) = (dense, row_matte) {
+                mbuf.resize(me - ms, 0);
+                mt.pixels.copy_to(from, &mut mbuf);
+                mrow = &mbuf;
+                if let Some(t) = &mt.tint {
+                    tbuf.resize(me - ms, 0);
+                    t.copy_to(from, &mut tbuf);
+                    trow = Some(&tbuf);
                 }
             }
             // Occluder spans over the matte part of the row, as a mask.
@@ -398,7 +413,25 @@ impl Surface {
                 let owned_tail = marker_run(&mut pixels[me..], &mut tags[me..], &crow[me..], marker, owner, token);
                 any |= owned | owned_tail;
                 seen |= owned | owned_tail;
-                let (hit, tagged) = matte_run(&mut pixels[ms..me], &mut tags[ms..me], &crow[ms..me], mrow, trow, &occ[ms..me], m, owner, token, &mut lut);
+                let (mut hit, mut tagged) = (false, false);
+                if trow.is_some() {
+                    (hit, tagged) = matte_run(&mut pixels[ms..me], &mut tags[ms..me], &crow[ms..me], mrow, trow, &occ[ms..me], m, owner, token, &mut lut);
+                } else if let Some(mt) = row_matte {
+                    // Run by run: a dimmer is one run, a fractional edge adds a few short ones.
+                    let runs = mt.pixels.runs();
+                    while runs[run].0 as usize <= from { run += 1; }
+                    let (mut at, end) = (from, from + (me - ms));
+                    while at < end {
+                        let (stop, word) = runs[run];
+                        let to = (stop as usize).min(end);
+                        let (a, b) = (ms + at - from, ms + to - from);
+                        let (h, t) = const_run(&mut pixels[a..b], &mut tags[a..b], &crow[a..b], &occ[a..b], word, m, owner, token, &mut lut);
+                        hit |= h;
+                        tagged |= t;
+                        at = to;
+                        if to == stop as usize { run += 1; }
+                    }
+                }
                 any |= tagged;
                 seen |= hit;
             }
@@ -487,6 +520,29 @@ fn matte_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], matte: &[u32], 
             return uniform_run(pixels, tags, child, occ, first, m, owner, token, &lut.0);
         }
     }
+    matte_pixels(pixels, tags, child, matte, tint, occ, m, owner, token)
+}
+
+/// `matte_pixels` over a run of one word: through the table for a long run, directly for a short one
+/// (a table costs a pass over 256 entries to build).
+#[allow(clippy::too_many_arguments)]
+fn const_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], occ: &[u8], word: u32, m: [u32; 3], owner: u8, token: u8, lut: &mut ([u8; 256], u32)) -> (bool, bool) {
+    let tt = word >> 24;
+    if tt == 0 { return (false, false); }
+    if pixels.len() >= 32 {
+        if lut.1 != tt {
+            for (c, v) in lut.0.iter_mut().enumerate() { *v = mul(tt, c as u32) as u8; }
+            lut.1 = tt;
+        }
+        return uniform_run(pixels, tags, child, occ, word, m, owner, token, &lut.0);
+    }
+    let words = [word; 32];
+    matte_pixels(pixels, tags, child, &words[..pixels.len()], None, occ, m, owner, token)
+}
+
+/// The matte rule per pixel. Returns (composed any, tagged any).
+#[allow(clippy::too_many_arguments)]
+fn matte_pixels(pixels: &mut [u32], tags: &mut [u8], child: &[u32], matte: &[u32], tint: Option<&[u32]>, occ: &[u8], m: [u32; 3], owner: u8, token: u8) -> (bool, bool) {
     let (mut seen, mut tagged) = (false, false);
     // Uniform mattes (a dimmer) repeat the same word: keep its expected colour.
     let (mut last, mut last_tint, mut want) = (u32::MAX, u32::MAX, [0u32; 3]);
@@ -1109,13 +1165,17 @@ mod tests {
 
     fn random_matte(r: &mut Rng, w: u32, h: u32) -> RemoteMatte {
         let (mw, mh) = (1 + r.below(w + 3), 1 + r.below(h + 3));
-        let uniform = r.below(3) == 0;
+        // A third uniform, a quarter a dimmer with its own edge pixels (a fractional clip), the rest noise.
+        let (uniform, banded) = (r.below(3) == 0, r.below(4) == 0);
         let word = |r: &mut Rng| {
             let tt = match r.below(4) { 0 => 0, 1 => 255, _ => r.below(256) };
             (tt << 24) | (r.next() & 0x00ff_ffff) & if r.below(2) == 0 { 0 } else { 0x00ff_ffff }
         };
         let first = word(r);
-        let pixels: Vec<u32> = (0..mw * mh).map(|_| if uniform { first } else { word(r) }).collect();
+        let pixels: Vec<u32> = (0..mw * mh).map(|i| {
+            let edge = i % mw == 0 || i % mw == mw - 1 || i / mw == 0 || i / mw == mh - 1;
+            if uniform || banded && !edge { first } else { word(r) }
+        }).collect();
         let tint = (r.below(3) == 0).then(|| (0..mw * mh).map(|_| r.next() & 0x00ff_ffff).collect::<Vec<u32>>().into());
         let occluders = (0..r.below(4)).map(|_| (r.range(-2, mw as i32), r.range(-2, mh as i32), r.below(mw + 2), r.below(mh + 2))).collect();
         RemoteMatte { id: 1, offset: (r.range(-3, 4), r.range(-3, 4)), width: mw, height: mh, pixels: pixels.into(), tint, occluders }
@@ -1187,29 +1247,34 @@ mod tests {
     }
 
     /// `cargo test --profile ci -p rabbithole --bin rabbithole matte_timing -- --ignored --nocapture`:
-    /// a fixture-like composition (a uniform 70% matte, no tint, no occluders) against the plain rule.
+    /// a fixture-like composition (a 70% dimmer, no tint, no occluders) against the plain rule, for a
+    /// matte that is one word and for one with a different band of 3 pixels all around (a fractional clip).
     #[test]
     #[ignore]
     fn matte_timing_against_the_plain_rule() {
         let (w, h) = (1600u32, 1600u32);
-        let matte = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new() };
+        let flat = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new() };
+        let band: Vec<u32> = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); if x < 3 || y < 3 || x + 3 >= w || y + 3 >= h { (100 + x % 3 * 20) << 24 | 0x0010_1010 } else { 178 << 24 } }).collect();
+        let banded = RemoteMatte { pixels: band.into(), ..flat.clone() };
         let child = fill(w, h, 0xffffff);
         let clip = Rect::new(0.0, 0.0, w as f32, h as f32);
         let mut map = Surface::default();
-        let mut time = |f: &mut dyn FnMut(&mut Canvas, &mut Surface) -> bool| {
-            let mut best = f64::MAX;
-            for _ in 0..7 {
-                let mut dst = owner(w, h, &matte, (0, 0));
-                assert!(map.reset(&dst));
-                let t = std::time::Instant::now();
-                assert!(f(&mut dst, &mut map));
-                best = best.min(t.elapsed().as_nanos() as f64 / f64::from(w * h));
-            }
-            best
-        };
-        let composed = time(&mut |dst, map| map.put_composed(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1, Some(&matte), false).0);
-        let plain = time(&mut |dst, map| { dst.clear(rabbithole_engine::gfx::Color::from_u32(MARKER)); map.put_sized(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1) });
-        println!("matte timing: put_composed {composed:.2} ns/px, put_sized {plain:.2} ns/px, ratio {:.2}", composed / plain);
+        for (name, matte) in [("one word", &flat), ("banded", &banded)] {
+            let mut time = |f: &mut dyn FnMut(&mut Canvas, &mut Surface) -> bool| {
+                let mut best = f64::MAX;
+                for _ in 0..7 {
+                    let mut dst = owner(w, h, matte, (0, 0));
+                    assert!(map.reset(&dst));
+                    let t = std::time::Instant::now();
+                    assert!(f(&mut dst, &mut map));
+                    best = best.min(t.elapsed().as_nanos() as f64 / f64::from(w * h));
+                }
+                best
+            };
+            let composed = time(&mut |dst, map| map.put_composed(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1, Some(matte), false).0);
+            let plain = time(&mut |dst, map| { dst.clear(rabbithole_engine::gfx::Color::from_u32(MARKER)); map.put_sized(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1) });
+            println!("matte timing ({name}): put_composed {composed:.2} ns/px, put_sized {plain:.2} ns/px, ratio {:.2}", composed / plain);
+        }
     }
 
     #[test]

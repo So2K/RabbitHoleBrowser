@@ -246,6 +246,41 @@ fn uniform_matte(rects: &[(Rect, rabbithole_gfx::Color)], clip: Rect, placed: Op
     Some((over(0), over(0x00ff_ffff)))
 }
 
+/// Margin (device px) kept between the uniform interior of a matte and every
+/// edge of the painted placeholder or the visible clip. The placeholder is
+/// painted at its fractional position while the clip follows the rounded
+/// placement (half a pixel apart at most), and antialiasing reaches a pixel
+/// beyond an edge.
+const EDGE_MARGIN: i32 = 2;
+
+/// [`uniform_matte`] for a clip that does not land on whole device pixels (a
+/// phone's scale, a fractional scroll): the pixels at least [`EDGE_MARGIN`]
+/// inside the placeholder and the clip, and covered with a pixel to spare by
+/// every rect, are all the same `(black, white)` pair; the band around them
+/// is left to the caller to raster. Returns that interior `(x0, y0, x1, y1)`.
+fn uniform_interior(rects: &[(Rect, rabbithole_gfx::Color)], clip: Rect, placed: Option<Rect>, region: (i32, i32, i32, i32), viewport: (u32, u32)) -> Option<((i32, i32, i32, i32), (u32, u32))> {
+    let p = placed?;
+    let (vw, vh) = (viewport.0 as f32, viewport.1 as f32);
+    // A side that both extend past the viewport edge needs no margin there.
+    let lo = |c: f32, q: f32| if c <= 0.0 && q <= 0.0 { i32::MIN } else { c.max(q).ceil() as i32 + EDGE_MARGIN };
+    let hi = |c: f32, q: f32, v: f32| if c >= v && q >= v { i32::MAX } else { c.min(q).floor() as i32 - EDGE_MARGIN };
+    let x0 = lo(clip.x, p.x).max(region.0);
+    let y0 = lo(clip.y, p.y).max(region.1);
+    let x1 = hi(clip.right(), p.right(), vw).min(region.2);
+    let y1 = hi(clip.bottom(), p.bottom(), vh).min(region.3);
+    if x1 <= x0 || y1 <= y0 { return None; }
+    let (fx0, fy0, fx1, fy1) = (x0 as f32, y0 as f32, x1 as f32, y1 as f32);
+    for (r, _) in rects {
+        let left = r.x <= fx0 - 1.0 || (fx0 <= 0.0 && r.x <= 0.0);
+        let top = r.y <= fy0 - 1.0 || (fy0 <= 0.0 && r.y <= 0.0);
+        let right = r.right() >= fx1 + 1.0 || (fx1 >= vw && r.right() >= fx1);
+        let bottom = r.bottom() >= fy1 + 1.0 || (fy1 >= vh && r.bottom() >= fy1);
+        if !(left && top && right && bottom) { return None; }
+    }
+    let over = |start: u32| rects.iter().fold(start, |v, (_, c)| blend(v, *c, c.a as u32));
+    Some(((x0, y0, x1, y1), (over(0), over(0x00ff_ffff))))
+}
+
 fn invert(m: Matrix) -> Option<Matrix> {
     let det = m[0] * m[3] - m[1] * m[2];
     if det == 0.0 || !det.is_finite() { return None; }
@@ -359,25 +394,28 @@ impl Page {
             let region = Rect::new(x0 as f32, y0 as f32, w as f32, h as f32);
             let uniform = if analytic && !walk.altered[k] && walk.plain[k] { uniform_matte(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev) } else { None };
             let n = (w * h) as usize;
-            let (pixels, tint, tinted): (Vec<u32>, Vec<u32>, bool) = if let Some((black, white)) = uniform {
+            let (pixels, tint): (MattePixels, Option<MattePixels>) = if let Some((black, white)) = uniform {
                 let (p, t, tinted) = matte_pixel(black, white);
-                (vec![p; n], if tinted { vec![t; n] } else { Vec::new() }, tinted)
+                (MattePixels::from_runs(vec![(n as u32, p)]).unwrap(), tinted.then(|| MattePixels::from_runs(vec![(n as u32, t)]).unwrap()))
+            } else if let Some(banded) = (analytic && !walk.altered[k] && walk.plain[k]).then(|| uniform_interior(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev)).flatten()
+                .and_then(|(inner, pair)| self.banded_matte(&mut canvas, cand, (x0, y0, x1, y1), inner, pair, scale, scroll, background)) {
+                (banded, None)
             } else {
-                let black = self.raster_region(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background);
-                let white = self.raster_region(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background);
-                let mut pixels = Vec::with_capacity(n);
-                let mut tint: Vec<u32> = Vec::with_capacity(n);
+                let black = self.raster_regions(&mut canvas, cand, [0, 0, 0], &[region], scale, scroll, background).remove(0);
+                let white = self.raster_regions(&mut canvas, cand, [255, 255, 255], &[region], scale, scroll, background).remove(0);
+                let mut pixels = MatteBuilder::default();
+                let mut tint = MatteBuilder::default();
                 let mut tinted = false;
                 for (&b, &wh) in black.iter().zip(&white) {
                     let (p, t, d) = matte_pixel(b, wh);
                     tinted |= d;
-                    pixels.push(p);
-                    tint.push(t);
+                    pixels.push(p, 1);
+                    tint.push(t, 1);
                 }
-                (pixels, tint, tinted)
+                (pixels.finish(), tinted.then(|| tint.finish()))
             };
             // The frame shows exactly as painted: the plain marker rule serves it.
-            let trivial = pixels.iter().all(|&p| p == 0xff00_0000);
+            let trivial = pixels.runs().iter().all(|r| r.1 == 0xff00_0000);
             let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
             if trivial && occ.is_empty() { continue; }
             occ.shrink_to_fit();
@@ -385,8 +423,8 @@ impl Page {
                 id: cand.id,
                 offset: (x0 - cand.origin.0, y0 - cand.origin.1),
                 width: w, height: h,
-                pixels: pixels.into(),
-                tint: tinted.then(|| tint.into()),
+                pixels,
+                tint,
                 occluders: occ,
             });
         }
@@ -402,31 +440,75 @@ impl Page {
         false
     }
 
-    /// The display list rastered over `region` (device px) with the frame's
-    /// placeholder painted `rgb`, like the browser's page raster: white, then
-    /// the page background, then the items at the painted scroll. Returns the
-    /// region's pixels, row-major. The placeholder is restored before return.
-    fn raster_region(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], region: Rect, scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Vec<u32> {
+    /// The display list rastered over each of `regions` (device px, whole
+    /// numbers) with the frame's placeholder painted `rgb`, like the browser's
+    /// page raster: white, then the page background, then the items at the
+    /// painted scroll. Returns each region's pixels, row-major. The
+    /// placeholder is restored before return.
+    #[allow(clippy::too_many_arguments)]
+    fn raster_regions(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], regions: &[Rect], scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Vec<Vec<u32>> {
         let mut image = (*cand.image).clone();
         image.rgba = Arc::new([rgb[0], rgb[1], rgb[2], 255].repeat((image.width * image.height) as usize));
         let stand_in = Arc::new(image);
         swap(&mut self.display_list.items, &cand.image, &stand_in);
-        // A canvas of the region alone, its pixel grid shifted by whole device
-        // pixels so that everything lands where the full raster puts it.
-        let (x0, y0, w, h) = (region.x as i32, region.y as i32, region.w as u32, region.h as u32);
-        if canvas.width != w || canvas.height != h { canvas.resize(w, h); }
-        canvas.clear(rabbithole_gfx::Color::WHITE);
-        if background.a > 0 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
-        canvas.push_transform([scale, 0.0, 0.0, scale, -(x0 as f32), -(y0 as f32)]);
-        // paint_items culls with a view that is a superset of the area in user
-        // space (CSS px less scroll) and of the canvas in device px.
-        let user = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
-        let device = Rect::new(0.0, 0.0, w as f32, h as f32);
-        let view = user.union(&device);
-        rabbithole_layout::paint::paint_items(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, view, (0.0, 0.0));
-        canvas.pop_transform();
+        let mut out = Vec::with_capacity(regions.len());
+        for region in regions {
+            // A canvas of the region alone, its pixel grid shifted by whole device
+            // pixels so that everything lands where the full raster puts it.
+            let (x0, y0, w, h) = (region.x as i32, region.y as i32, region.w as u32, region.h as u32);
+            if canvas.width != w || canvas.height != h { canvas.resize(w, h); }
+            canvas.clear(rabbithole_gfx::Color::WHITE);
+            if background.a > 0 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
+            canvas.push_transform([scale, 0.0, 0.0, scale, -(x0 as f32), -(y0 as f32)]);
+            // paint_items culls with a view that is a superset of the area in user
+            // space (CSS px less scroll) and of the canvas in device px.
+            let user = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
+            let device = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let view = user.union(&device);
+            rabbithole_layout::paint::paint_items(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, view, (0.0, 0.0));
+            canvas.pop_transform();
+            out.push(canvas.data.clone());
+        }
         swap(&mut self.display_list.items, &stand_in, &cand.image);
-        canvas.data.clone()
+        out
+    }
+
+    /// The matte of a region whose `inner` rectangle is the uniform
+    /// `(black, white)` pair and whose surrounding band (a few pixels wide,
+    /// along the fractional edges) is rastered. None when the band is tinted.
+    #[allow(clippy::too_many_arguments)]
+    fn banded_matte(&mut self, canvas: &mut Canvas, cand: &Cand, (x0, y0, x1, y1): (i32, i32, i32, i32), (ix0, iy0, ix1, iy1): (i32, i32, i32, i32), (black, white): (u32, u32), scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Option<MattePixels> {
+        let (w, ih) = (x1 - x0, iy1 - iy0);
+        // Top, bottom, left and right bands, the left and right ones between them.
+        let bands = [(x0, y0, w, iy0 - y0), (x0, iy1, w, y1 - iy1), (x0, iy0, ix0 - x0, ih), (ix1, iy0, x1 - ix1, ih)];
+        let regions: Vec<Rect> = bands.iter().filter(|b| b.2 > 0 && b.3 > 0).map(|b| Rect::new(b.0 as f32, b.1 as f32, b.2 as f32, b.3 as f32)).collect();
+        let mut words: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+        for (slot, rgb) in [[0u8, 0, 0], [255, 255, 255]].into_iter().enumerate() {
+            words[slot] = self.raster_regions(canvas, cand, rgb, &regions, scale, scroll, background).into_iter().flatten().collect();
+        }
+        let mut edge = Vec::with_capacity(words[0].len());
+        for (&b, &wh) in words[0].iter().zip(&words[1]) {
+            let (p, _, tinted) = matte_pixel(b, wh);
+            if tinted { return None; }
+            edge.push(p);
+        }
+        let (inner, _, tinted) = matte_pixel(black, white);
+        if tinted { return None; }
+        // Cursor into the concatenated bands, which follow the order of `bands`.
+        let sizes: Vec<usize> = bands.iter().map(|b| if b.2 > 0 && b.3 > 0 { (b.2 * b.3) as usize } else { 0 }).collect();
+        let starts = [0, sizes[0], sizes[0] + sizes[1], sizes[0] + sizes[1] + sizes[2]];
+        let mut out = MatteBuilder::default();
+        let row = |out: &mut MatteBuilder, from: usize, len: i32| for &p in &edge[from..from + len as usize] { out.push(p, 1); };
+        for y in y0..y1 {
+            if y < iy0 { row(&mut out, starts[0] + ((y - y0) * w) as usize, w); }
+            else if y >= iy1 { row(&mut out, starts[1] + ((y - iy1) * w) as usize, w); }
+            else {
+                row(&mut out, starts[2] + ((y - iy0) * (ix0 - x0)) as usize, ix0 - x0);
+                out.push(inner, (ix1 - ix0) as u32);
+                row(&mut out, starts[3] + ((y - iy0) * (x1 - ix1)) as usize, x1 - ix1);
+            }
+        }
+        Some(out.finish())
     }
 }
 

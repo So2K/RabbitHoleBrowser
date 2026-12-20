@@ -815,7 +815,7 @@ fn read_layer(r: &mut Reader, mut bytes: usize, max_bands: usize) -> Result<Page
     PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
 }
 
-/// Most mattes, their pixel bytes together, pixels of one, and occluders of one
+/// Most mattes, their run bytes together, pixels of one, and occluders of one
 /// a frame may carry: a renderer is not trusted with the browser's memory.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 const MAX_MATTES: usize = 64;
@@ -826,6 +826,26 @@ const MAX_MATTE_PIXELS: u64 = 16 * 1024 * 1024;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 const MAX_OCCLUDERS: usize = 256;
 
+/// A matte plane as its runs, `end, word` per run.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn encode_runs(p: &rabbithole_engine::MattePixels, w: &mut Writer) {
+    let flat: Vec<u32> = p.runs().iter().flat_map(|&(end, word)| [end, word]).collect();
+    w.u32_vec(&flat);
+}
+
+/// Decode a matte plane of exactly `area` pixels: runs whose ends strictly
+/// increase from above zero to `area`. `left` is what the frame may still take (bytes).
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn decode_runs(r: &mut Reader, area: u64, left: &mut usize, what: &'static str) -> Result<rabbithole_engine::MattePixels, WireError> {
+    let flat = r.u32_vec_bounded(*left / 4)?;
+    *left -= flat.len() * 4;
+    if flat.len() % 2 != 0 { return Err(WireError::Invalid(what)); }
+    let runs: Vec<(u32, u32)> = flat.chunks_exact(2).map(|c| (c[0], c[1])).collect();
+    let pixels = rabbithole_engine::MattePixels::from_runs(runs).ok_or(WireError::Invalid(what))?;
+    if pixels.len() as u64 != area { return Err(WireError::Invalid(what)); }
+    Ok(pixels)
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn encode_mattes(mattes: &[rabbithole_engine::RemoteMatte], w: &mut Writer) {
     w.len(mattes.len());
@@ -835,9 +855,9 @@ fn encode_mattes(mattes: &[rabbithole_engine::RemoteMatte], w: &mut Writer) {
         w.u32(m.offset.1 as u32);
         w.u32(m.width);
         w.u32(m.height);
-        w.u32_vec(&m.pixels);
+        encode_runs(&m.pixels, w);
         m.tint.is_some().encode(w);
-        if let Some(tint) = &m.tint { w.u32_vec(tint); }
+        if let Some(tint) = &m.tint { encode_runs(tint, w); }
         w.len(m.occluders.len());
         for &(x, y, ow, oh) in &m.occluders {
             w.u32(x as u32);
@@ -861,22 +881,15 @@ fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, 
         let (width, height) = (r.u32()?, r.u32()?);
         let area = u64::from(width) * u64::from(height);
         if area > MAX_MATTE_PIXELS { return Err(WireError::Invalid("matte size")); }
-        let pixels = r.u32_vec_bounded(left / 4)?;
-        if pixels.len() as u64 != area { return Err(WireError::Invalid("matte pixels")); }
-        left -= pixels.len() * 4;
-        let tint = if bool::decode(r)? {
-            let tint = r.u32_vec_bounded(left / 4)?;
-            if tint.len() as u64 != area { return Err(WireError::Invalid("matte tint")); }
-            left -= tint.len() * 4;
-            Some(Arc::from(tint))
-        } else { None };
+        let pixels = decode_runs(r, area, &mut left, "matte pixels")?;
+        let tint = if bool::decode(r)? { Some(decode_runs(r, area, &mut left, "matte tint")?) } else { None };
         let count = r.len(16)?;
         if count > MAX_OCCLUDERS { return Err(WireError::Length(count as u64)); }
         let mut occluders = Vec::with_capacity(count);
         for _ in 0..count {
             occluders.push((r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?));
         }
-        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels: Arc::from(pixels), tint, occluders });
+        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels, tint, occluders });
     }
     Ok(out)
 }
@@ -2055,11 +2068,38 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn matte_bytes_are_bounded_in_total() {
-        // Five 4096 x 4096 mattes are 80 MiB of pixels: above the 64 MiB total.
-        let big = |id| rabbithole_engine::RemoteMatte {
-            id, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(),
+        // Alternating words do not compress: 1536 x 1536 pixels are 18 MiB of runs each, so
+        // four of them are above the 64 MiB total while one is fine. A dimmer of 4096 x 4096 is one run.
+        let noisy = |id| rabbithole_engine::RemoteMatte {
+            id, offset: (0, 0), width: 1536, height: 1536, pixels: (0..1536u32 * 1536).map(|i| i & 1).collect::<Vec<u32>>().into(), tint: None, occluders: Vec::new(),
         };
-        assert!(matte_frame(vec![big(1), big(2), big(3), big(4), big(5)]).is_err());
+        assert!(matte_frame(vec![noisy(1)]).is_ok());
+        assert!(matte_frame(vec![noisy(1), noisy(2), noisy(3), noisy(4)]).is_err());
+        let dimmer = rabbithole_engine::RemoteMatte {
+            id: 1, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(),
+        };
+        assert_eq!(dimmer.pixels.runs().len(), 1);
+        assert_eq!(matte_frame(vec![dimmer.clone(), dimmer]).unwrap().mattes[0].pixels.len(), 4096 * 4096);
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn malformed_matte_runs_are_rejected() {
+        let decode = |flat: &[u32], area: u64| {
+            let mut w = Writer::new();
+            w.u32_vec(flat);
+            decode_runs(&mut Reader::new(&w.buf), area, &mut (1 << 20), "matte pixels").map(|p| p.runs().to_vec())
+        };
+        assert_eq!(decode(&[4, 7, 6, 8], 6).unwrap(), vec![(4, 7), (6, 8)]);
+        assert!(decode(&[], 0).unwrap().is_empty());
+        assert!(decode(&[], 6).is_err(), "no runs for six pixels");
+        assert!(decode(&[4, 7, 6], 6).is_err(), "odd word count");
+        assert!(decode(&[0, 7, 6, 8], 6).is_err(), "an empty first run");
+        assert!(decode(&[4, 7, 4, 8, 6, 9], 6).is_err(), "an empty run");
+        assert!(decode(&[4, 7, 3, 8, 6, 9], 6).is_err(), "ends go back");
+        assert!(decode(&[4, 7, 5, 8], 6).is_err(), "too few pixels");
+        assert!(decode(&[4, 7, 9, 8], 6).is_err(), "too many pixels");
+        assert!(decode(&[7, 7], 6).is_err(), "one run past the end");
     }
 
     #[test]
