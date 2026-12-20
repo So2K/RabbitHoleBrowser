@@ -1,7 +1,7 @@
 //! CSS Borders 4, sizing and shaping the corners. The physical shorthands
 //! follow top-to-bottom or left-to-right order. Logical ones stay logical
 //! in CSSOM and are mapped to physical corners only in the cascade.
-use super::{effects, values, ApplyCtx, ComputedStyle, Length, LengthContext};
+use super::{effects, ApplyCtx, ComputedStyle, Length, LengthContext};
 use crate::{CornerShape, Direction, WritingMode};
 use rabbithole_css::Token;
 
