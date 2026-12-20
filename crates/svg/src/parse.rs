@@ -816,7 +816,7 @@ impl<'a> Builder<'a> {
                     height: l("height"),
                     units_bbox: self.attr(n, "patternunits").map(|u| !u.eq_ignore_ascii_case("userSpaceOnUse")),
                     content_bbox: self.attr(n, "patterncontentunits").map(|u| u.eq_ignore_ascii_case("objectBoundingBox")),
-                    transform: self.attr(n, "patterntransform").map(parse_transform),
+                    transform: self.attr(n, "patterntransform").and_then(crate::units::parse_transform_strict),
                     viewbox: self.attr(n, "viewbox").and_then(parse_viewbox),
                     par: self.attr(n, "preserveaspectratio").map(|p| parse_aspect_ratio(Some(p))),
                     href: self.href(n).map(|h| h.trim_start_matches('#').to_string()),
@@ -902,7 +902,7 @@ impl<'a> Builder<'a> {
         g.fy = l("fy");
         let _ = (vw, vh);
         g.units_bbox = self.attr(n, "gradientunits").map(|u| !u.eq_ignore_ascii_case("userSpaceOnUse"));
-        g.transform = self.attr(n, "gradienttransform").map(parse_transform);
+        g.transform = self.attr(n, "gradienttransform").and_then(crate::units::parse_transform_strict);
         g.spread = self.attr(n, "spreadmethod").map(|s| match s.to_ascii_lowercase().as_str() {
             "reflect" => Spread::Reflect,
             "repeat" => Spread::Repeat,

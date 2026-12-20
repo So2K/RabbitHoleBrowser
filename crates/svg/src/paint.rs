@@ -531,10 +531,29 @@ impl<'a> Painter<'a> {
         self.use_depth -= 1;
     }
 
+    /// A singular transform makes the referenced paint server unavailable.
+    /// Test the resolved matrix after template inheritance, before any
+    /// constant-color fast path. Even a very small nonzero scale is valid.
+    fn paint_server(&self, id: &str) -> Option<usize> {
+        let &idx = self.tree.ids.get(id)?;
+        let transform = match &self.tree.nodes[idx].kind {
+            Kind::Gradient(g) => g.transform,
+            Kind::Pattern(p) => p.transform,
+            _ => return None,
+        };
+        if let Some(m) = transform {
+            let [a, b, c, d, _, _] = m.map(f64::from);
+            if !m.iter().all(|v| v.is_finite()) || a * d == b * c {
+                return None;
+            }
+        }
+        Some(idx)
+    }
+
     /// The `<pattern>` a paint refers to, if any.
     fn pattern_of(&self, spec: &PaintSpec) -> Option<usize> {
         let PaintSpec::Url(url) = spec else { return None };
-        let &idx = self.tree.ids.get(url.id.as_ref())?;
+        let idx = self.paint_server(&url.id)?;
         matches!(self.tree.nodes[idx].kind, Kind::Pattern(_)).then_some(idx)
     }
 
@@ -742,7 +761,7 @@ impl<'a> Painter<'a> {
     fn make_paint(&self, spec: &PaintSpec, opacity: f32, space: PaintSpace) -> Option<Paint> {
         match spec {
             PaintSpec::Url(url) => {
-                if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
+                if let Some(idx) = self.paint_server(&url.id) {
                     match &self.tree.nodes[idx].kind {
                         Kind::Gradient(g) => return self.gradient_paint(g, opacity, space),
                         // Pattern strokes are not supported: no paint.
@@ -984,7 +1003,7 @@ impl<'a> Painter<'a> {
         let (spec, space) = self.source(&p.fill, self.space(p, Rect::new(0.0, 0.0, 0.0, 0.0)));
         match spec {
             PaintSpec::Url(url) => {
-                if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
+                if let Some(idx) = self.paint_server(&url.id) {
                     if let Kind::Gradient(g) = &self.tree.nodes[idx].kind {
                         if let Some(s) = g.stops.first() {
                             return Some(s.color.scale_alpha(p.fill_opacity));
