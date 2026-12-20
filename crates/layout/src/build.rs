@@ -1039,7 +1039,9 @@ impl<'a> Builder<'a> {
             let rtl = style.direction == rabbithole_style::Direction::Rtl;
             for (k, &i) in inline_parts.iter().enumerate() {
                 let (first, last) = (k == 0, k + 1 == inline_parts.len());
-                if first && last {
+                // `box-decoration-break: clone` gives every part both
+                // edges (CSS Break 3 §5.4).
+                if (first && last) || style.box_decoration_clone {
                     continue;
                 }
                 let s = std::rc::Rc::make_mut(&mut parts[i].style);

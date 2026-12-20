@@ -4788,3 +4788,57 @@ fn outer_clones_include_only_their_childs_margins() {
         }
     }
 }
+
+/// Fragments of the inline boxes of `id`, in document order, across the
+/// anonymous blocks that a block inside an inline splits it into.
+fn inline_box_fragments(b: &LayoutBox, id: rabbithole_dom::NodeId, out: &mut Vec<(bool, bool, Rect, Option<Rect>)>) {
+    for line in &b.lines {
+        let text = line.fragments.iter().find(|f| matches!(f.kind, FragmentKind::Text { .. })).map(|f| f.rect);
+        for f in &line.fragments {
+            if let FragmentKind::InlineBox { left_edge, right_edge, .. } = &f.kind {
+                if f.node == Some(id) {
+                    out.push((*left_edge, *right_edge, f.rect, text));
+                }
+            }
+        }
+    }
+    for c in &b.children {
+        inline_box_fragments(c, id, out);
+    }
+}
+
+#[test]
+fn a_block_inside_a_cloned_inline_repeats_both_edges_on_every_part() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for mode in ["slice", "clone"] {
+                let fx = Fixture::new("<div><span id=s>One<div>Block</div>Two</span></div>", &format!(r#"
+                    body {{ margin:0 }} div {{ width:300px;direction:{direction};font:18px/30px monospace }}
+                    span {{ direction:{span};box-decoration-break:{mode};border:2px solid;padding:0 10px 0 5px;margin:0 60px 0 30px }}"#));
+                let tree = fx.layout();
+                let id = fx.doc.element_by_id("s").unwrap();
+                let mut parts = Vec::new();
+                inline_box_fragments(&tree.root, id, &mut parts);
+                let hint = format!("{direction}/{span}/{mode}");
+                assert_eq!(parts.len(), 2, "{hint}");
+                for (n, (left, right, border, text)) in parts.iter().enumerate() {
+                    if mode == "clone" {
+                        assert!(*left && *right, "{hint}, part {n}");
+                        let text = text.unwrap();
+                        assert!((text.x - border.x - 7.).abs() < 0.1, "{hint}, part {n}: left edge");
+                        assert!((border.right() - text.right() - 12.).abs() < 0.1, "{hint}, part {n}: right edge");
+                    } else {
+                        // Sliced, the opening edge stays on the first part
+                        // and the closing edge goes to the last.
+                        let text = text.unwrap();
+                        let (opening, closing) = if span == "ltr" { (7., 12.) } else { (12., 7.) };
+                        let (left_w, right_w) = if span == "ltr" { (opening, closing) } else { (closing, opening) };
+                        let (before, after) = if n == 0 { (if span == "ltr" { left_w } else { 0. }, if span == "ltr" { 0. } else { right_w }) } else { (if span == "ltr" { 0. } else { left_w }, if span == "ltr" { right_w } else { 0. }) };
+                        assert!((text.x - border.x - before).abs() < 0.1, "{hint}, part {n}: left edge");
+                        assert!((border.right() - text.right() - after).abs() < 0.1, "{hint}, part {n}: right edge");
+                    }
+                }
+            }
+        }
+    }
+}
