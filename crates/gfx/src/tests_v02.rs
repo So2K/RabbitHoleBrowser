@@ -234,6 +234,25 @@ fn box_shadow_falloff() {
 }
 
 #[test]
+fn box_shadow_of_an_empty_box_follows_its_spread() {
+    let mut c = Canvas::new(80, 80);
+    c.draw_box_shadow(Rect::new(40.0, 40.0, 0.0, 0.0), [(0.0, 0.0); 4], (0.0, 0.0), 0.0, 10.0, Color::BLACK, false);
+    assert_eq!(px(&c, 35, 35), Color::BLACK);
+    assert_eq!(px(&c, 45, 45), Color::BLACK);
+    assert_eq!(px(&c, 25, 40), Color::WHITE);
+}
+
+#[test]
+fn box_shadow_stays_strong_under_the_antialiased_edge_of_its_box() {
+    // The box edge at x = 20.5 half-covers the pixel column 20: the box painted over
+    // it leaves the shadow below, so most of the shadow must remain there.
+    let mut c = Canvas::new(80, 80);
+    c.draw_box_shadow(Rect::new(20.5, 20.0, 40.0, 40.0), [(0.0, 0.0); 4], (0.0, 0.0), 0.0, 5.0, Color::BLACK, false);
+    assert!(px(&c, 20, 40).r < 64, "{:?}", px(&c, 20, 40));
+    assert_eq!(px(&c, 40, 40), Color::WHITE);
+}
+
+#[test]
 fn transforms() {
     let mut c = Canvas::new(60, 60);
     // Rotate 90° clockwise about the origin then translate so the rect (0,0,20,10) lands at x∈[40,50], y∈[0,20].

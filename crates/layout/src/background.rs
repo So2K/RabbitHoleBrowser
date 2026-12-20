@@ -295,9 +295,28 @@ pub(crate) fn paint_backgrounds(
         style.background_layers.clone()
     };
     // Background color is clipped by the last layer's clip (or border-box).
-    let color_clip = layers.last().map(|l| l.clip).unwrap_or(BoxArea::BorderBox);
+    // Without an image layer the lists of the longhands still apply to it.
+    let spec = style.background_spec.as_deref();
+    let color_clip = layers.last().map(|l| l.clip)
+        .or_else(|| spec.and_then(|s| s.clip.as_ref()).and_then(|v| v.first()).map(|c| c.0))
+        .unwrap_or(BoxArea::BorderBox);
+    let color_local = layers.last().map(|l| l.local && !l.fixed)
+        .or_else(|| spec.and_then(|s| s.attachment.as_ref()).and_then(|v| v.first()).map(|a| a.1 && !a.0))
+        .unwrap_or(false);
     if !style.background_color.is_transparent() {
-        push_fill(list, area_rect(geom, color_clip), area_radii(geom, color_clip), style.background_color);
+        match geom.scrolled().filter(|_| color_local) {
+            // `local` moves the color with the scrolled contents, seen
+            // through the scrollport (CSS Backgrounds 3 §3.6).
+            Some(scrolled) => {
+                let port = area_rect(geom, BoxArea::PaddingBox);
+                let port_radii = area_radii(geom, BoxArea::PaddingBox);
+                list.items.push(if has_radii(&port_radii) { DisplayItem::PushClipRounded(port, port_radii) } else { DisplayItem::PushClip(port) });
+                let clip = if color_clip == BoxArea::BorderBox { BoxArea::PaddingBox } else { color_clip };
+                push_fill(list, area_rect(&scrolled, clip), area_radii(&scrolled, clip), style.background_color);
+                list.items.push(DisplayItem::PopClip);
+            }
+            None => push_fill(list, area_rect(geom, color_clip), area_radii(geom, color_clip), style.background_color),
+        }
     }
     // Layers: the first layer is on top, so paint from the last.
     for layer in layers.iter().rev() {

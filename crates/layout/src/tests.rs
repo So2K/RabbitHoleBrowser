@@ -4944,3 +4944,28 @@ fn replaced_min_max_table_uses_border_boxes_for_a_border_box_aspect_ratio() {
         assert_eq!((b.rect.w, b.rect.h), (w, h), "{style}");
     }
 }
+
+#[test]
+fn a_color_only_background_follows_its_clip_box_and_local_attachment() {
+    use rabbithole_gfx::Color;
+    let green = Color::rgb(0, 128, 0);
+    let fills = |list: &crate::DisplayList| -> Vec<Rect> {
+        list.items.iter().filter_map(|i| match i { DisplayItem::Rect { rect, color, .. } if *color == green => Some(*rect), _ => None }).collect()
+    };
+    // `background: <box> <color>` clips the color to that box although it has no image layer.
+    let fx = Fixture::new(
+        "<div id=d></div>",
+        "body { margin: 0 } #d { width: 100px; height: 50px; padding: 10px; border: 5px solid transparent; background: green content-box }",
+    );
+    let rects = fills(&fx.display_list());
+    assert_eq!(rects.len(), 1, "{rects:?}");
+    assert_eq!((rects[0].x, rects[0].y, rects[0].w, rects[0].h), (15.0, 15.0, 100.0, 50.0));
+    // `local` moves the color with the scrolled contents of a scroll container.
+    let fx = Fixture::new(
+        "<div id=s><div id=c></div></div>",
+        "body { margin: 0 } #s { width: 100px; height: 100px; overflow: scroll; background: green local } #c { height: 400px }",
+    );
+    let rects = fills(&fx.display_list());
+    assert_eq!(rects.len(), 1, "{rects:?}");
+    assert!(rects[0].h >= 400.0, "{rects:?}");
+}

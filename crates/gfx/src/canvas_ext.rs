@@ -556,7 +556,8 @@ impl Canvas {
     /// blur (sigma = blur / 2), spread and color; `inset` draws the shadow
     /// inside the box instead. The box itself is not painted.
     pub fn draw_box_shadow(&mut self, rect: Rect, radii: Radii, offset: (f32, f32), blur: f32, spread: f32, color: Color, inset: bool) {
-        if color.a == 0 || rect.is_empty() {
+        // An empty box still casts an outer shadow that its spread gives size.
+        if color.a == 0 || (inset && rect.is_empty()) {
             return;
         }
         let m = self.transform();
@@ -604,7 +605,7 @@ impl Canvas {
                 let mut mask = shape_mask(&shadow_shape, region);
                 box_blur(&mut mask.data, mask.width as usize, mask.height as usize, blur_r, 3);
                 // Knock out the element's own border box.
-                knock_out(&mut mask, &box_shape);
+                knock_out_edge(&mut mask, &box_shape);
                 mask
             });
             self.fill_mask(&mask, &Shader::Solid(color));
@@ -1814,7 +1815,21 @@ fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
 }
 
 /// Remove the coverage of `shape` from `mask` (mask *= 1 - shape).
+#[cfg(test)]
 fn knock_out(mask: &mut Mask, shape: &RoundedBox) {
+    knock_out_by(mask, shape, |c| c);
+}
+
+/// The border box of an outer shadow's element is painted over it, so a
+/// partly covered edge pixel keeps most of the shadow: removing its exact
+/// coverage as well would let the page show through between the two (a
+/// light seam on the anti-aliased edge of a rounded box).
+fn knock_out_edge(mask: &mut Mask, shape: &RoundedBox) {
+    knock_out_by(mask, shape, |c| c * c * c);
+}
+
+/// Remove `removed(coverage)` of `shape` from `mask`.
+fn knock_out_by(mask: &mut Mask, shape: &RoundedBox, removed: impl Fn(f32) -> f32) {
     let r = shape.r;
     let x0 = (r.x.floor() as i32).max(mask.x0);
     let y0 = (r.y.floor() as i32).max(mask.y0);
@@ -1833,7 +1848,7 @@ fn knock_out(mask: &mut Mask, shape: &RoundedBox) {
             }
             let c = shape.coverage(x, y);
             if c > 0.0 {
-                mask.data[i] = (mask.data[i] as f32 * (1.0 - c) + 0.5) as u8;
+                mask.data[i] = (mask.data[i] as f32 * (1.0 - removed(c)) + 0.5) as u8;
             }
         }
     }

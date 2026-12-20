@@ -2647,9 +2647,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         // A scroll container's scrolled padding box (`background-attachment:
         // local` positions against its scrollable overflow area).
+        // The overflow area starts at the far edge in right-to-left flow and in
+        // reversed flex containers, where the scroll offset counts from there.
         let scrolled = b.scroll_container.then(|| {
             let p = b.padding_rect();
-            Rect::new(p.x - b.scroll_offset.0, p.y - b.scroll_offset.1, b.scroll_width.max(p.w), b.scroll_height.max(p.h))
+            let (far_x, far_y) = crate::block::scroll_origin_far_sides(&b.style);
+            let (w, h) = (b.scroll_width.max(p.w), b.scroll_height.max(p.h));
+            let x = if far_x { p.right() - w } else { p.x };
+            let y = if far_y { p.bottom() - h } else { p.y };
+            Rect::new(x - b.scroll_offset.0, y - b.scroll_offset.1, w, h)
         });
         let geom = BoxGeometry {
             border: rect,
