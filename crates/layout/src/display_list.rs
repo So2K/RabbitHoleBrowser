@@ -2359,7 +2359,15 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::PopClip);
         }
         if let Some(k) = span {
-            self.list.scrollers[k].end = self.list.items.len();
+            let end = self.list.items.len();
+            // The background, float and content phases each open a clip.
+            // An empty phase has no tiles to move. Keep its clip items and
+            // discard just the last, still-open span, preserving all indices.
+            if self.list.scrollers[k].item + 1 == end && k + 1 == self.list.scrollers.len() {
+                self.list.scrollers.pop();
+            } else {
+                self.list.scrollers[k].end = end;
+            }
         }
         if let Some(saved) = saved_scope {
             self.pop_clip(saved);

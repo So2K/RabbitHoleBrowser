@@ -110,6 +110,99 @@ fn text_of(b: &LayoutBox) -> String {
 }
 
 #[test]
+fn nested_scrollers_index_only_their_nonempty_paint_phases() {
+    let fx = Fixture::new("<main id=outer><div id=inner><p>scroll</p></div></main>",
+        "body{margin:0}main,div{height:40px;overflow:hidden}main{width:80px}div{width:160px}p{width:320px;margin:0}");
+    let tree = fx.layout();
+    let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+    let spans = &list.scrollers;
+    for s in spans {
+        assert!(s.item + 1 < s.end);
+        assert!(matches!(list.items[s.item], DisplayItem::PushClip(r) if r == s.clip));
+        assert!(matches!(list.items[s.end], DisplayItem::PopClip));
+    }
+    let text = list.items.iter().position(|it| matches!(it, DisplayItem::Text { text, .. } if text == "scroll")).unwrap();
+    let covering: Vec<_> = spans.iter().filter(|s| s.item < text && text < s.end).collect();
+    assert_eq!(covering.len(), 2);
+    let (outer, inner) = (covering[0], covering[1]);
+    assert!(outer.item < inner.item && inner.end < outer.end);
+    assert_eq!((outer.clip.w, inner.clip.w), (80., 160.));
+}
+
+
+#[test]
+fn unchanged_text_is_shared_but_layout_transforms_keep_distinct_bytes() {
+    use crate::{inline::Piece, tree::InlineItem};
+    use std::rc::Rc;
+    for (source, css, expected) in [
+        ("untouched", "", "untouched"),
+        ("Félix", "", "Félix"),
+        ("two words", "", "two words"),
+        ("lower", "text-transform:uppercase", "LOWER"),
+        ("a  b", "", "a b"),
+        ("a\u{ad}b", "", "ab"),
+        ("a\u{a0}b", "", "a b"),
+        ("a\tb", "white-space:pre", "a b"),
+    ] {
+        let fx = Fixture::new(&format!("<div>{source}</div>"), &format!("div{{{css}}}"));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        let InlineItem::Text { text: original, .. } = &b.items[0] else { panic!("{source}") };
+        assert_eq!(&**original, source);
+        assert_eq!(text_of(b), expected);
+        if let [Piece::Word { text, .. }] = b.pieces.as_deref().unwrap() {
+            assert_eq!(Rc::ptr_eq(text, original), &**text == source, "{source}");
+        }
+        let mut count = 0;
+        for f in &b.lines[0].fragments {
+            if let FragmentKind::Text { text, .. } = &f.kind {
+                assert_eq!(Rc::ptr_eq(text, original), &**text == source, "{source}");
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+}
+
+#[test]
+fn bidi_isolates_separate_adjacent_higher_levels_but_embeddings_do_not() {
+    // All the letters run opposite to the paragraph. An isolate keeps
+    // them on its side of the boundary. An embedding lets the reversal
+    // cross the boundary, as in the unstyled case.
+    for (dir, left, right) in [("rtl", "abc", "def"), ("ltr", "אב", "גד")] {
+        for which in ["a", "b", "both"] {
+            for mode in ["isolate", "normal", "embed"] {
+                let selector = if which == "both" { "span".to_owned() } else { format!("#{which}") };
+                let fx = Fixture::new(&format!("<div dir={dir}><span id=a>{left}</span><span id=b>{right}</span></div>"),
+                    &format!("div{{font:20px/24px monospace}}{selector}{{direction:{dir};unicode-bidi:{mode}}}"));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                let pos = |name| {
+                    let node = fx.doc.element_by_id(name);
+                    b.lines[0].fragments.iter().find(|f| f.node == node && matches!(f.kind, FragmentKind::Text { .. })).unwrap().rect
+                };
+                let (a, b) = (pos("a"), pos("b"));
+                let a_before_b = (dir == "ltr") == (mode == "isolate");
+                let (l, r) = if a_before_b { (a, b) } else { (b, a) };
+                assert!((l.right() - r.x).abs() < 0.01, "{dir}/{which}/{mode}: {a:?} {b:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn bidi_reversal_of_one_run_preserves_its_fractional_origin() {
+    for start in ["0.1px", "4.2px", "128px", "425.3px"] {
+        let fx = Fixture::new("<div>שלום</div>",
+            &format!("body{{margin:0}}div{{font:13px/20px sans-serif;padding-left:{start}}}"));
+        let tree = fx.layout();
+        let line = &fx.find(&tree, "div")[0].lines[0];
+        let f = &line.fragments[0];
+        assert_eq!(f.rect.x, line.rect.x, "singleton at {start}");
+    }
+}
+
+#[test]
 fn negative_leading_keeps_the_baseline_above_the_next_row() {
     // DejaVu Sans Mono at 15px has rounded ascent/descent 14 and 4.
     // 15px line height leaves -3px leading, with -2px above the baseline.

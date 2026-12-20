@@ -18,8 +18,9 @@ use crate::tree::{BoxKind, LayoutBox, LayoutTree};
 use crate::LayoutContext;
 use rabbithole_dom::NodeId;
 use rabbithole_style::ComputedStyle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::num::NonZeroU64;
 use std::rc::Rc;
 
 pub(crate) fn debug_timing() -> bool {
@@ -118,6 +119,38 @@ impl std::hash::Hasher for FastHasher {
     fn write_u64(&mut self, v: u64) {
         self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
     }
+}
+
+/// Keep the memoized hash in one word per layout box. Empty boxes
+/// routinely hash to zero, so store the complement. An all-ones hash
+/// is recomputed on the next access and can never alias another value.
+#[derive(Debug, Default)]
+pub(crate) struct CachedFingerprint(Cell<Option<NonZeroU64>>);
+
+impl CachedFingerprint {
+    pub(crate) fn get(&self) -> Option<u64> {
+        self.0.get().map(|n| !n.get())
+    }
+
+    pub(crate) fn set(&self, value: Option<u64>) {
+        self.0.set(value.and_then(|v| NonZeroU64::new(!v)));
+    }
+}
+
+#[test]
+fn cached_fingerprint_keeps_zero_and_recomputes_all_ones() {
+    assert_eq!(std::mem::size_of::<CachedFingerprint>(), std::mem::size_of::<u64>());
+    let cache = CachedFingerprint::default();
+    assert_eq!(cache.get(), None);
+    for value in [0, 1, 1 << 63, u64::MAX - 1] {
+        cache.set(Some(value));
+        assert_eq!(cache.get(), Some(value));
+        cache.set(Some(u64::MAX));
+        assert_eq!(cache.get(), None);
+    }
+    cache.set(Some(0));
+    cache.set(None);
+    assert_eq!(cache.get(), None);
 }
 
 /// Geometry of everything laid out inside `b`, relative to its content

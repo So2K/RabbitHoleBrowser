@@ -28,6 +28,54 @@ fn check(engine: &Engine, page: &mut Page, what: &str) {
 }
 
 #[test]
+fn scrolling_layers_follow_added_and_removed_background_and_float_phases() {
+    use rabbithole_engine::layout::DisplayItem;
+    let (engine, mut page) = load(r#"<!doctype html>
+        <style>
+          body { margin: 0; background: white }
+          main { width: 80px; height: 40px; overflow: hidden; font: 14px/20px monospace }
+          div { width: 160px; height: 40px }
+          i { display: none; float: left; width: 20px; height: 30px; background: lime }
+          .bg div { background: blue }
+          .floats i { display: block }
+        </style>
+        <main id="box"><i></i><div>text</div></main>"#);
+    let node = id(&page, "box");
+    for class in ["", "bg", "bg floats", "floats", "", "floats", "bg floats", "bg", ""] {
+        let bg = class.contains("bg");
+        let float = class.contains("floats");
+        page.doc.set_attr(node, "class", Some(class));
+        check(&engine, &mut page, class);
+        // Keep part of every active phase in view, but move the edge
+        // of the float back and forth across the sampled pixel.
+        for x in [9., 16., 0.] {
+            assert!(engine.set_element_scroll(&mut page, node, x, 0.));
+            if let Err(e) = engine.check_incremental(&mut page) {
+                panic!("{class} offset {x}: {e}");
+            }
+            let list = &page.display_list;
+            assert_eq!(list.scrollers.len(), 1 + usize::from(bg) + usize::from(float), "{class} at {x}");
+            for s in &list.scrollers {
+                assert!(s.item + 1 < s.end);
+                assert!(matches!(list.items[s.item], DisplayItem::PushClip(r) if r == s.clip));
+                assert!(matches!(list.items[s.end], DisplayItem::PopClip));
+                assert_eq!(s.offset, (x, 0.));
+            }
+            let shot = engine.snapshot(&page);
+            let i = (27 * shot.width as usize + 7) * 4;
+            let expected = if float && x < 13. { [0, 255, 0] } else if bg { [0, 0, 255] } else { [255; 3] };
+            assert_eq!(&shot.rgba[i..i + 3], &expected, "{class} at {x}");
+        }
+    }
+    // With only the short word left, scrolling it out of the clip
+    // removes the final span. It reappears when we scroll it back.
+    for (x, count) in [(70., 0), (0., 1)] {
+        assert!(engine.set_element_scroll(&mut page, node, x, 0.));
+        assert_eq!(page.display_list.scrollers.len(), count);
+    }
+}
+
+#[test]
 fn visited_links_follow_subtree_removals_and_base_changes() {
     let (engine, mut page) = load(
         r#"<!doctype html><main id="container"><div id="remove"><a href="/other">Other</a></div>
