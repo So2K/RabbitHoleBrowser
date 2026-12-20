@@ -4671,16 +4671,120 @@ fn negative_closing_margins_do_not_fit_a_word_past_the_line_end() {
     // A word has to fit before its closing edges are considered. An
     // atomic box fits as one unit with its margins.
     for direction in ["ltr", "rtl"] {
-        for mode in ["slice", "clone"] {
+        for (span, mode) in [("ltr", "slice"), ("rtl", "slice"), ("ltr", "clone"), ("rtl", "clone")] {
             for (content, expected) in [("bbb", 2), ("<b></b>", 1)] {
                 let fx = Fixture::new(&format!("<div><span>aaa {content}</span></div>"), &format!(r#"
                     body {{ margin:0 }} div {{ width:60px;direction:{direction};font:16px/24px monospace }}
-                    span {{ box-decoration-break:{mode};padding-inline-end:10px;margin-inline-end:-20px }}
+                    span {{ direction:{span};box-decoration-break:{mode};padding-inline-end:10px;margin-inline-end:-20px }}
                     b {{ display:inline-block;width:29px;height:12px }}"#));
                 let tree = fx.layout();
                 let b = fx.find(&tree, "div")[0];
-                assert_eq!(b.lines.len(), expected, "{direction}/{mode}/{content}");
+                assert_eq!(b.lines.len(), expected, "{direction}/{span}/{mode}/{content}");
             }
+        }
+    }
+}
+
+#[test]
+fn cloned_inline_margins_and_edges_repeat_on_continued_lines() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for align in ["start", "center", "left", "right"] {
+                let fx = Fixture::new("<div><span id=s>One<br>Two</span></div>", &format!(r#"
+                    body {{ margin:0 }} div {{ width:300px;direction:{direction};text-align:{align};font:18px/30px monospace }}
+                    span {{ direction:{span};box-decoration-break:clone;border:2px solid;padding:0 10px 0 5px;margin:0 60px 0 30px }}"#));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                let id = fx.doc.element_by_id("s").unwrap();
+                let hint = format!("{direction}/{span}/{align}");
+                assert_eq!(b.lines.len(), 2, "{hint}");
+                for (n, line) in b.lines.iter().enumerate() {
+                    let border = line.fragments.iter().find_map(|f| match &f.kind {
+                        FragmentKind::InlineBox { left_edge: true, right_edge: true, .. } if f.node == Some(id) => Some(f.rect),
+                        _ => None,
+                    }).unwrap();
+                    let text = line.fragments.iter().find(|f| matches!(f.kind, FragmentKind::Text { .. })).unwrap().rect;
+                    let near = |x: f32, y: f32| assert!((x - y).abs() < 0.1, "{hint}, line {n}: {x} != {y}");
+                    near(text.x - border.x, 7.);
+                    near(border.right() - text.right(), 12.);
+                    match align {
+                        "center" => near(border.x - 30., 300. - border.right() - 60.),
+                        "left" => near(border.x, 30.),
+                        "start" if direction == "ltr" => near(border.x, 30.),
+                        _ => near(300. - border.right(), 60.),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cloned_edge_after_the_last_break_is_not_a_new_line() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for content in ["aaa<br>", "aaa<br><br>", "aaa<br>bbb"] {
+                let fx = Fixture::new(&format!("<div><span>{content}</span></div>"), &format!(r#"
+                    body {{ margin:0 }} div {{ width:300px;direction:{direction};font:18px/30px monospace }}
+                    span {{ direction:{span};box-decoration-break:clone;border:2px solid;padding:0 10px 0 5px;margin:0 60px 0 30px }}"#));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                let expected = if content == "aaa<br>" { 1 } else { 2 };
+                assert_eq!(b.lines.len(), expected, "{direction}/{span}/{content}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wrapped_box_does_not_clone_onto_the_previous_line() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for content in ["bbb", "<b></b>"] {
+                let fx = Fixture::new(&format!("<div>aaaaaaa <span id=s>{content}</span></div>"), &format!(r#"
+                    body {{ margin:0 }} div {{ width:120px;direction:{direction};font:16px/24px monospace }}
+                    span {{ direction:{span};box-decoration-break:clone;border:2px solid;padding:0 10px 0 5px;margin:0 20px 0 15px }}
+                    b {{ display:inline-block;width:28px;height:7px }}"#));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                let id = fx.doc.element_by_id("s").unwrap();
+                let hint = format!("{direction}/{span}/{content}");
+                assert_eq!(b.lines.len(), 2, "{hint}");
+                let boxes: Vec<_> = b.lines.iter().enumerate().flat_map(|(i, line)| {
+                    line.fragments.iter().filter_map(move |f| match &f.kind {
+                        FragmentKind::InlineBox { .. } if f.node == Some(id) => Some((i, f.rect)),
+                        _ => None,
+                    })
+                }).collect();
+                assert_eq!(boxes.len(), 1, "{hint}");
+                let (line, border) = boxes[0];
+                assert_eq!(line, 1, "{hint}");
+                let error = if direction == "ltr" { border.x - 15. } else { 120. - border.right() - 20. };
+                assert!(error.abs() < 0.1, "{hint}: {error}");
+            }
+        }
+    }
+}
+
+#[test]
+fn outer_clones_include_only_their_childs_margins() {
+    for direction in ["ltr", "rtl"] {
+        let fx = Fixture::new("<div><span id=s><em id=t>aaa<br>bbb</em></span></div>", &format!(r#"
+            body {{ margin:0 }} div {{ width:300px;direction:{direction};font:16px/24px monospace }}
+            span,em {{ box-decoration-break:clone }}
+            span {{ border:2px solid;padding:0 10px 0 5px;margin:0 20px 0 15px }}
+            em {{ border:1px solid;padding:0 6px 0 3px;margin:0 13px 0 8px }}"#));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        assert_eq!(b.lines.len(), 2);
+        for line in &b.lines {
+            let rect = |name| {
+                let id = fx.doc.element_by_id(name).unwrap();
+                line.fragments.iter().find(|f| f.node == Some(id) && matches!(f.kind, FragmentKind::InlineBox { .. })).unwrap().rect
+            };
+            let (outer, inner) = (rect("s"), rect("t"));
+            assert!((inner.x - outer.x - 15.).abs() < 0.1);
+            assert!((outer.right() - inner.right() - 25.).abs() < 0.1);
         }
     }
 }

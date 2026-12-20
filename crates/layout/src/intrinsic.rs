@@ -559,7 +559,7 @@ impl<'a> Layouter<'a> {
                 }
                 Piece::Open(i) | Piece::Close(i) => {
                     let s = item_style(&b.items, &cstyle, *i);
-                    let right = matches!(p, Piece::Open(_)) == crate::inline::opening_right(s, &cstyle);
+                    let right = matches!(p, Piece::Open(_)) == crate::inline::opening_right(s);
                     let (margin, decoration) = inline_edge(s, 0.0, right);
                     let e = margin + decoration;
                     line += e;

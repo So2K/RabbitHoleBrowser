@@ -62,9 +62,10 @@ pub(crate) const MARKER_ITEM: usize = usize::MAX;
 
 /// Across a line break browsers keep the opening side of a sliced
 /// inline on its first line (CSS 2 §8.6), even when its direction
-/// differs from the block's. Clones have both sides on each line.
-pub(crate) fn opening_right(style: &ComputedStyle, block: &ComputedStyle) -> bool {
-    (if style.box_decoration_clone { block } else { style }).direction == Direction::Rtl
+/// differs from the block's. Clones have both sides on each line,
+/// but still consider the opening margin before fitting the text.
+pub(crate) fn opening_right(style: &ComputedStyle) -> bool {
+    style.direction == Direction::Rtl
 }
 
 /// Margin and decoration at one physical edge.
@@ -1590,23 +1591,30 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.frag_ws.clear();
         let x = self.cur.x;
         for o in &mut self.cur.open {
+            // The caller restores boxes that move to this line whole.
+            // Charging a cloned opening here would duplicate their edge.
+            if o.start_x == f32::MAX { continue; }
             o.start_x = x;
             o.started_here = false;
             o.start_margin = false;
             o.pending = 0.0;
         }
-        // `box-decoration-break: clone` boxes start every line with their
-        // start edge.
+        // Clone the margin as well as the opening edge (CSS Break 3
+        // §5.4). A continuation is still not a fresh inline after a
+        // trailing line break, so it cannot make a line on its own.
         if self.cur.open.iter().any(|o| self.items_clone(o.item)) {
             let cw = self.content_w;
             let mut x = x;
             for i in 0..self.cur.open.len() {
-                let st = self.style(self.cur.open[i].item).clone();
+                if self.cur.open[i].start_x == f32::MAX { continue; }
                 self.cur.open[i].start_x = x;
                 self.cur.open[i].origin_x = x;
+                let st = self.style(self.cur.open[i].item);
                 if st.box_decoration_clone {
-                    self.cur.open[i].started_here = true;
-                    x += inline_edge(&st, cw, self.cstyle.direction == Direction::Rtl).1;
+                    let (margin, edge) = inline_edge(st, cw, opening_right(st));
+                    self.cur.open[i].start_margin = margin != 0.0;
+                    self.cur.open[i].start_x += margin;
+                    x += margin + edge;
                 }
             }
             self.cur.x = x;
@@ -1724,7 +1732,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     fn open(&mut self, i: usize, first_child: usize) {
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let (margin, decoration) = inline_edge(&style, cw, opening_right(&style, self.cstyle));
+        let (margin, decoration) = inline_edge(&style, cw, opening_right(&style));
         let start = margin + decoration;
         if start != 0.0 {
             self.cur.boxed = true;
@@ -1753,7 +1761,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let o = self.cur.open.remove(pos);
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let (margin, decoration) = inline_edge(&style, cw, !opening_right(&style, self.cstyle));
+        let (margin, decoration) = inline_edge(&style, cw, !opening_right(&style));
         let end = self.cur.x + decoration;
         // (Only a box that started on the line: the end of one continued
         // from the previous line, after a forced break, makes no line.)
@@ -1776,7 +1784,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 x: o.start_x,
                 w: (end - o.start_x).max(0.0),
                 item: i,
-                left_edge: o.started_here,
+                left_edge: o.started_here || style.box_decoration_clone,
                 right_edge: true,
                 tail_space,
                 spacing_only: !visible,
@@ -1789,8 +1797,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.x = end + margin;
     }
 
-    /// The line builder advances in the block's direction. A sliced
-    /// inline that runs the other way charges its own opening decoration
+    /// The line builder advances in the block's direction. An inline
+    /// that runs the other way charges its own opening decoration
     /// first for wrapping, then needs that decoration after its content.
     /// Exchange physical sides before L2, preserving the total advance.
     /// This also works for empty inlines and negative margins, where the
@@ -1798,7 +1806,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     fn orient_edges(&mut self, bg: &mut BgFrag, closed: usize, first_child: usize) -> f32 {
         let i = bg.item;
         let style = self.style(i);
-        if style.direction == self.cstyle.direction || style.box_decoration_clone {
+        if style.direction == self.cstyle.direction {
             return 0.0;
         }
         let rtl = style.direction == Direction::Rtl;
@@ -1850,24 +1858,35 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         first != (flags & 2 != 0)
     }
 
-    /// The end edges (border and padding) every line carries for the open
-    /// `box-decoration-break: clone` boxes: room kept at the line's end.
+    /// Margin and decoration at the end of each cloned fragment.
+    fn clone_end(&self, item: usize) -> (f32, f32) {
+        let st = self.style(item);
+        if st.box_decoration_clone {
+            inline_edge(st, self.content_w, !opening_right(st))
+        } else {
+            (0., 0.)
+        }
+    }
+
     fn clone_end_w(&self) -> f32 {
-        let cw = self.content_w;
-        self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| inline_edge(st, cw, self.cstyle.direction != Direction::Rtl).1).sum()
+        self.cur.open.iter().map(|o| {
+            let (margin, edge) = self.clone_end(o.item);
+            margin + edge
+        }).sum()
     }
 
     /// Closing edges move with their last inline, including when a
     /// descendant ends a stack of nested spans. Cloned decorations are
-    /// already reserved on every line, but their margins belong here.
+    /// already reserved on every line along with their margins.
     fn closing_edges(&self, tail: &[Piece]) -> f32 {
         let mut width = 0.0;
         for piece in tail {
             match piece {
                 Piece::Close(i) => {
                     let style = self.style(*i);
-                    let (margin, edge) = inline_edge(style, self.content_w, !opening_right(style, self.cstyle));
-                    width += margin + if style.box_decoration_clone { 0.0 } else { edge };
+                    if style.box_decoration_clone { continue; }
+                    let (margin, edge) = inline_edge(style, self.content_w, !opening_right(style));
+                    width += margin + edge;
                 }
                 Piece::Space { .. } | Piece::Abs(_) => {}
                 _ => break,
@@ -2210,7 +2229,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
                 break;
             }
-            self.finish_line(false);
+            self.break_before_open_boxes();
         }
         if !self.cur.has_content && !self.bfc.is_empty() {
             // The line is at least as tall as the box: it must clear the
@@ -2318,8 +2337,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         let first = trailing.iter().map(|&i| self.cur.open[i].origin_x).fold(f32::INFINITY, f32::min);
         let advance = self.cur.x - first;
-        // (Boxes without start edges stay where they opened.)
-        if advance <= 0.01 {
+        // A clone with only an end decoration would still leave
+        // that edge on the previous line if we kept its opening.
+        if advance <= 0.01 && !trailing.iter().any(|&i| self.items_clone(self.cur.open[i].item)) {
             return self.finish_line(false);
         }
         let saved: Vec<(usize, f32, f32)> = trailing.iter().map(|&i| (i, self.cur.open[i].start_x - first, self.cur.open[i].origin_x - first)).collect();
@@ -3378,12 +3398,26 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // Line clamp: this is the last allowed line and content follows.
         let more_follows = !self.final_flush || self.ellipsize_final;
         let clamp_hit = matches!(self.max_lines, Some(n) if self.lines.len() + 1 >= n) && more_follows;
-        let overflows = self.cur.x > self.cur.right + 0.5;
+        // An outer fragment encloses the end margins of inner clones,
+        // never its own. The full advance participates in alignment.
+        let mut tail = 0.0;
+        let mut ends = Vec::new();
+        if self.cur.open.iter().any(|o| self.items_clone(o.item)) {
+            ends.resize(self.cur.open.len(), (0.0, false));
+            for (end, item) in ends.iter_mut().zip(&self.cur.open).rev() {
+                if item.start_x == f32::MAX { continue; }
+                let (margin, edge) = self.clone_end(item.item);
+                *end = (tail + edge, margin != 0.0);
+                tail += margin + edge;
+            }
+        }
+        let advance = self.cur.x + tail;
+        let overflows = advance > self.cur.right + 0.5;
         // A line can end in an inline margin, outside the last glyph or
         // the inline border box. Count the final advance, not each margin
         // separately: a negative margin can pull a later inline back.
-        if overflows && self.cur.frags.last().is_some_and(|f| f.x + f.w < self.cur.x) {
-            self.end_overflow = self.end_overflow.max(self.cur.x - self.content_x - self.content_w);
+        if overflows && self.cur.frags.last().is_some_and(|f| f.x + f.w < advance) {
+            self.end_overflow = self.end_overflow.max(advance - self.content_x - self.content_w);
         }
         let block_ellipsis = clamp_hit && self.cstyle.block_ellipsis.is_some();
         if block_ellipsis {
@@ -3392,6 +3426,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if clamp_hit {
             self.done = true;
         }
+        self.cur.x += tail;
         let mut align = self.line_align(forced || self.final_flush);
         // A justified line without content to justify (only empty inline
         // boxes) is centered (as Blink).
@@ -3404,22 +3439,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // Complete open inline fragments in the same coordinates as closed
         // ones. Bidi mirroring must transform their full widths, before it
         // updates the cursor/open markers for the next line.
-        let line_end = self.cur.x;
-        // `box-decoration-break: clone` boxes end with their end edge on
-        // every line (inner boxes' edges inside outer ones').
-        let cw = self.content_w;
-        let mut ends: Vec<f32> = Vec::new();
-        if self.cur.open.iter().any(|o| self.items_clone(o.item)) {
-            let mut cloned_edges = 0.0;
-            ends = vec![line_end; self.cur.open.len()];
-            for idx in (0..self.cur.open.len()).rev() {
-                let st = self.style(self.cur.open[idx].item);
-                ends[idx] = line_end + cloned_edges;
-                if st.box_decoration_clone {
-                    cloned_edges += inline_edge(st, cw, self.cstyle.direction != Direction::Rtl).1;
-                }
-            }
-        }
+        let line_end = self.cur.x - tail;
         let closed = self.cur.bg.len();
         let mut inner_shift = 0.0;
         for idx in 0..self.cur.open.len() {
@@ -3432,20 +3452,20 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             let style = self.style(item);
             let clone = style.box_decoration_clone;
-            let edge = if clone { inline_edge(style, cw, self.cstyle.direction != Direction::Rtl).1 } else { 0.0 };
+            let (extra, end_margin) = ends.get(idx).copied().unwrap_or_default();
             let visible = needs_bg(style);
             let start_margin = self.cur.open[idx].start_margin;
-            if visible || start_margin {
+            if visible || start_margin || end_margin {
                 let mut bg = BgFrag {
                     x: start_x + inner_shift,
-                    w: (ends.get(idx).copied().unwrap_or(line_end) + edge - start_x).max(0.0),
+                    w: (line_end + extra - start_x).max(0.0),
                     item,
-                    left_edge: started_here,
+                    left_edge: started_here || clone,
                     right_edge: clone,
                     tail_space: false,
                     spacing_only: !visible,
                     start_margin,
-                    end_margin: false,
+                    end_margin,
                 };
                 inner_shift += self.orient_edges(&mut bg, closed, self.cur.open[idx].first_child);
                 self.cur.bg.push(bg);
