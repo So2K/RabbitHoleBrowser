@@ -55,21 +55,30 @@ pub(crate) fn enabled() -> bool {
     *ON.get_or_init(on)
 }
 
-/// The last canvas handed to the window, to compare the next one with.
+/// The last canvas pixels handed to the window, to compare the next canvas
+/// with. Only the regions the presenter samples are kept (in a tiled scene
+/// the chrome and the CPU-composed patches, a small part of a phone-sized
+/// window); a whole-canvas diff is one region the size of the canvas.
 #[derive(Default)]
 pub(crate) struct DamageTracker {
-    prev: Vec<u32>,
     size: (usize, usize),
     key: u64,
-    /// Only these regions were sampled from the previous canvas. Other
-    /// pixels may have changed without being copied or presented.
-    regions: Vec<DRect>,
+    /// A previous canvas is known (`regions` came from it).
+    valid: bool,
+    /// The pixels of each region sampled last time: its rows, `w` wide.
+    regions: Vec<(DRect, Vec<u32>)>,
 }
 
 impl DamageTracker {
     /// Forget the previous canvas: the next damage is the whole canvas.
     pub fn reset(&mut self) {
-        self.prev.clear();
+        self.valid = false;
+        self.regions = Vec::new();
+    }
+
+    /// Bytes of previous pixels the tracker holds.
+    pub fn retained_bytes(&self) -> usize {
+        self.regions.iter().map(|(_, p)| p.len() * 4).sum()
     }
 
     /// Compare `cur` (`w` x `h`) with the previous canvas, remember it, and
@@ -91,55 +100,69 @@ impl DamageTracker {
             self.reset();
             return None;
         }
-        let fresh = self.prev.len() != cur.len() || self.size != (w, h) || self.key != key;
+        let fresh = !self.valid || self.size != (w, h) || self.key != key;
         if fresh {
-            self.prev.clear();
-            self.prev.extend_from_slice(cur);
+            self.regions = Vec::new();
             self.size = (w, h);
             self.key = key;
+            self.valid = true;
         }
+        let mut old = std::mem::take(&mut self.regions);
+        let mut next: Vec<(DRect, Vec<u32>)> = Vec::new();
         let mut damage = DRect { x: 0, y: 0, w: 0, h: 0 };
-        for r in regions.clone() {
+        for r in regions {
             if r.x > w || r.w > w - r.x || r.y > h || r.h > h - r.y {
                 self.reset();
                 return None;
             }
-            if fresh || r.is_empty() { continue; }
-            let changed = if self.regions.contains(&r) {
-                let Some(changed) = self.diff_rect(cur, w, r) else { continue };
-                changed
-            } else {
-                r
+            if r.is_empty() || next.iter().any(|(o, _)| *o == r) { continue; }
+            let kept = old.iter().position(|(o, _)| *o == r).map(|p| old.swap_remove(p).1);
+            let pixels = match kept {
+                Some(mut prev) => {
+                    if let Some(changed) = diff_rect(&prev, cur, w, r) {
+                        for y in changed.y..changed.bottom() {
+                            let at = (y - r.y) * r.w + (changed.x - r.x);
+                            prev[at..at + changed.w].copy_from_slice(&cur[y * w + changed.x..y * w + changed.right()]);
+                        }
+                        damage = damage.union(changed);
+                    }
+                    prev
+                }
+                None => {
+                    if !fresh { damage = damage.union(r); }
+                    let mut prev = Vec::with_capacity(r.w * r.h);
+                    for y in r.y..r.bottom() {
+                        prev.extend_from_slice(&cur[y * w + r.x..y * w + r.right()]);
+                    }
+                    prev
+                }
             };
-            for y in changed.y..changed.bottom() {
-                let row = y * w + changed.x..y * w + changed.right();
-                self.prev[row.clone()].copy_from_slice(&cur[row]);
-            }
-            damage = damage.union(changed);
+            next.push((r, pixels));
         }
-        self.regions.clear();
-        self.regions.extend(regions);
+        self.regions = next;
         (!fresh).then_some(damage)
     }
+}
 
-    /// The bounding box of the changed pixels inside a known region.
-    fn diff_rect(&self, cur: &[u32], w: usize, r: DRect) -> Option<DRect> {
-        let row = |y| y * w + r.x..y * w + r.right();
-        let same = |y| self.prev[row(y)] == cur[row(y)];
-        let top = (r.y..r.bottom()).find(|&y| !same(y))?;
-        let bottom = (top..r.bottom()).rev().find(|&y| !same(y)).unwrap_or(top);
-        let (mut x0, mut x1) = (r.w, 0);
-        for y in top..=bottom {
-            let (a, b) = (&self.prev[row(y)], &cur[row(y)]);
-            if let Some(first) = a.iter().zip(b).position(|(p, c)| p != c) {
-                let last = a.iter().zip(b).rposition(|(p, c)| p != c).unwrap_or(first);
-                x0 = x0.min(first);
-                x1 = x1.max(last + 1);
-                if x0 == 0 && x1 == r.w { break; }
-            }
+/// The bounding box of the pixels of `cur` that differ from `prev` (the
+/// rows of region `r`, `r.w` wide), if any.
+fn diff_rect(prev: &[u32], cur: &[u32], w: usize, r: DRect) -> Option<DRect> {
+    let before = |y: usize| &prev[(y - r.y) * r.w..(y - r.y + 1) * r.w];
+    let now = |y: usize| &cur[y * w + r.x..y * w + r.right()];
+    let same = |y| before(y) == now(y);
+    let top = (r.y..r.bottom()).find(|&y| !same(y))?;
+    let bottom = (top..r.bottom()).rev().find(|&y| !same(y)).unwrap_or(top);
+    let (mut x0, mut x1) = (r.w, 0);
+    for y in top..=bottom {
+        let (a, b) = (before(y), now(y));
+        if let Some(first) = a.iter().zip(b).position(|(p, c)| p != c) {
+            let last = a.iter().zip(b).rposition(|(p, c)| p != c).unwrap_or(first);
+            x0 = x0.min(first);
+            x1 = x1.max(last + 1);
+            if x0 == 0 && x1 == r.w { break; }
         }
-        Some(DRect { x: r.x + x0, y: top, w: x1 - x0, h: bottom + 1 - top })
     }
+    Some(DRect { x: r.x + x0, y: top, w: x1 - x0, h: bottom + 1 - top })
 }
 
 /// Write `region` (window pixels: left, top, right, bottom) of an Android
@@ -252,6 +275,42 @@ mod tests {
         let bogus = DRect { x: 1, y: 0, w: usize::MAX, h: 1 };
         assert_eq!(tracker.diff_regions(&canvas, 4, 2, 0, std::iter::once(bogus)), None);
         assert_eq!(tracker.diff(&canvas, 4, 2, 0), None);
+    }
+
+    /// A tiled scene on a phone-sized window compares only the chrome and
+    /// the patches: the tracker holds those rows, not a second window.
+    #[test]
+    fn a_tiled_window_keeps_only_the_sampled_regions() {
+        let (w, h) = (1080, 2340);
+        let canvas = vec![7u32; w * h];
+        let regions = [DRect { x: 0, y: 0, w, h: 200 }, DRect { x: 0, y: h - 150, w, h: 150 }, DRect { x: 100, y: 900, w: 300, h: 200 }];
+        let mut tracker = DamageTracker::default();
+        tracker.diff_regions(&canvas, w, h, 0, regions.iter().copied());
+        tracker.diff_regions(&canvas, w, h, 0, regions.iter().copied());
+        let sampled: usize = regions.iter().map(|r| r.w * r.h * 4).sum();
+        assert_eq!(tracker.retained_bytes(), sampled);
+        assert!(tracker.retained_bytes() < w * h * 4 / 4, "{} of {}", tracker.retained_bytes(), w * h * 4);
+        // A whole-canvas frame keeps the whole canvas, and the tiled one frees it again.
+        tracker.diff(&canvas, w, h, 0);
+        assert_eq!(tracker.retained_bytes(), w * h * 4);
+        tracker.diff_regions(&canvas, w, h, 0, regions.iter().copied());
+        assert_eq!(tracker.retained_bytes(), sampled);
+    }
+
+    #[test]
+    fn overlapping_and_repeated_regions_are_compared_alone() {
+        let (w, h) = (16, 8);
+        let mut c = vec![1u32; w * h];
+        let a = DRect { x: 0, y: 0, w, h: 4 };
+        let b = DRect { x: 4, y: 2, w: 8, h: 4 };
+        let mut t = DamageTracker::default();
+        let regions = [a, b, a];
+        assert_eq!(t.diff_regions(&c, w, h, 0, regions.iter().copied()), None);
+        assert_eq!(t.diff_regions(&c, w, h, 0, regions.iter().copied()), Some(DRect { x: 0, y: 0, w: 0, h: 0 }));
+        c[3 * w + 5] = 2; // inside both
+        c[5 * w + 6] = 2; // inside b only
+        assert_eq!(t.diff_regions(&c, w, h, 0, regions.iter().copied()), Some(DRect { x: 5, y: 3, w: 2, h: 3 }));
+        assert_eq!(t.diff_regions(&c, w, h, 0, regions.iter().copied()), Some(DRect { x: 0, y: 0, w: 0, h: 0 }));
     }
 
     #[test]

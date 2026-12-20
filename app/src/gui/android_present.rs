@@ -519,9 +519,75 @@ impl Presenter {
 
 /// Install `buffer` as the canvas pixels, sized for the canvas (its old
 /// contents are painted over by the next frame).
-fn take_buffer(canvas: &mut Canvas, mut buffer: Vec<u32>) {
-    buffer.resize(canvas.width as usize * canvas.height as usize, 0xffffff);
+fn take_buffer(canvas: &mut Canvas, buffer: Vec<u32>) {
+    #[cfg(test)]
+    let lazy = super::gpu::enabled() || tests::LAZY.with(|l| l.get());
+    #[cfg(not(test))]
+    let lazy = super::gpu::enabled();
+    take_buffer_with(canvas, buffer, lazy);
+}
+
+/// With `lazy` (the GPU draws the page from tiles, so the page area of the
+/// canvas is never painted) a new buffer starts as untouched zero pages and
+/// only the rows the UI paints become resident.
+fn take_buffer_with(canvas: &mut Canvas, mut buffer: Vec<u32>, lazy: bool) {
+    let len = canvas.width as usize * canvas.height as usize;
+    if buffer.is_empty() && lazy {
+        canvas.data = lazy_zeroed(len);
+        return;
+    }
+    buffer.resize(len, 0xffffff);
     canvas.data = buffer;
+}
+
+/// Size the UI canvas for a `w` x `h` window. With `lazy` the pixels start
+/// as untouched zero pages (see [`take_buffer_with`]); otherwise white.
+pub(crate) fn resize_canvas(canvas: &mut Canvas, w: u32, h: u32, lazy: bool) {
+    if !lazy {
+        canvas.resize(w, h);
+        return;
+    }
+    canvas.resize(0, 0);
+    canvas.data = Vec::new();
+    canvas.width = w;
+    canvas.height = h;
+    canvas.data = lazy_zeroed(w as usize * h as usize);
+}
+
+/// `len` zero pixels whose pages are not resident until written: a canvas
+/// buffer of a phone-sized window is 10 MB, and the GPU path paints only
+/// the chrome rows and the patches of it.
+pub(crate) fn lazy_zeroed(len: usize) -> Vec<u32> {
+    let mut v = vec![0u32; len];
+    #[cfg(unix)]
+    {
+        // An allocator may hand out recycled (already resident) memory for a
+        // zeroed block; give any whole pages back (they read as zeros).
+        const PAGE: usize = 4096;
+        let start = v.as_mut_ptr() as usize;
+        let end = start + len * 4;
+        let (a, b) = ((start + PAGE - 1) & !(PAGE - 1), end & !(PAGE - 1));
+        if len * 4 >= 1 << 20 && b > a {
+            // SAFETY: the range lies inside the allocation `v` owns (private
+            // anonymous memory); DONTNEED discards it and it reads as zeros.
+            unsafe { libc::madvise(a as *mut c_void, b - a, libc::MADV_DONTNEED) };
+        }
+    }
+    v
+}
+
+/// Bytes of `pixels` whose pages are resident (Linux; for tests).
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn resident_bytes(pixels: &[u32]) -> usize {
+    let page = 4096usize;
+    let start = pixels.as_ptr() as usize & !(page - 1);
+    let end = pixels.as_ptr() as usize + pixels.len() * 4;
+    let n = (end - start).div_ceil(page);
+    let mut vec = vec![0u8; n];
+    // SAFETY: `vec` has one byte per page of the range.
+    let r = unsafe { libc::mincore(start as *mut c_void, n * page, vec.as_mut_ptr()) };
+    assert_eq!(r, 0);
+    vec.iter().filter(|b| **b & 1 != 0).count() * page
 }
 
 fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
@@ -572,6 +638,11 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    thread_local! {
+        /// Make new buffers lazy on this thread, as with the GPU on.
+        pub(super) static LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
 
     #[test]
     fn swizzle_orders_bytes_as_rgbx() {
@@ -700,5 +771,46 @@ mod tests {
         assert!(!p.take_failed());
         // Nothing is in flight: the UI paints right away.
         assert!(p.begin(&mut canvas, true, redraw));
+    }
+
+    /// The UI process holds two canvas buffers and a damage tracker for the
+    /// window. With the GPU drawing the page, only the rows the UI paints
+    /// (chrome bars, patches) may be resident, not three windows of pixels.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_gpu_window_keeps_only_the_painted_rows_resident() {
+        use super::present_damage::DRect;
+        set_gate(true);
+        LAZY.with(|l| l.set(true));
+        fn done(_: &Job) -> bool { true }
+        let (w, h) = (1080usize, 2340usize);
+        let window = w * h * 4;
+        let mut p = Presenter { present: Some(done), ..Default::default() };
+        let mut canvas = Canvas::new(1, 1);
+        resize_canvas(&mut canvas, w as u32, h as u32, true);
+        // The chrome bars and one patch: what the UI paints in GPU mode.
+        let regions = [DRect { x: 0, y: 0, w, h: 220 }, DRect { x: 0, y: h - 160, w, h: 160 }, DRect { x: 0, y: 1000, w, h: 300 }];
+        let paint_regions = |c: &mut Canvas, v: u32| {
+            for r in &regions { for y in r.y..r.bottom() { c.data[y * w + r.x..y * w + r.right()].fill(v); } }
+        };
+        let painted: usize = regions.iter().map(|r| r.w * r.h * 4).sum();
+        let mut resident = 0usize;
+        for i in 0..6u32 {
+            while !p.begin(&mut canvas, true, redraw) {
+                std::thread::yield_now();
+            }
+            paint_regions(&mut canvas, i + 1);
+            resident = resident_bytes(&canvas.data);
+            assert!(resident <= painted + 8 * 4096, "ui canvas {resident} of {window}");
+            let job_regions = regions.iter().copied();
+            p.tracker.diff_regions(&canvas.data, w, h, 1, job_regions);
+            assert!(p.queue(None, &mut canvas, (w, h), (0, 0), 0, redraw));
+        }
+        p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
+        let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(b)).sum();
+        let total = resident + spare + p.tracker.retained_bytes();
+        // Three window-sized buffers used to be resident (30 MB); now only the painted rows.
+        assert!(total <= 3 * painted + 24 * 4096, "{total} bytes resident, window is {window}");
+        assert!(total < window / 2, "{total} of {window}");
     }
 }

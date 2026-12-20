@@ -238,7 +238,8 @@ impl App {
     /// [`App::gpu_scene`] proved nothing else is painted over the page area.
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         if self.canvas.width != w || self.canvas.height != h {
-            self.canvas.resize(w, h);
+            // With the GPU the page area is never painted: do not make it resident.
+            super::android_present::resize_canvas(&mut self.canvas, w, h, gpu.is_some());
         }
         let idx = self.active;
         // Only the tab on show keeps the window's copy of its page.
