@@ -129,6 +129,41 @@ fn nested_scrollers_index_only_their_nonempty_paint_phases() {
     assert_eq!((outer.clip.w, inner.clip.w), (80., 160.));
 }
 
+
+#[test]
+fn unchanged_text_is_shared_but_layout_transforms_keep_distinct_bytes() {
+    use crate::{inline::Piece, tree::InlineItem};
+    use std::rc::Rc;
+    for (source, css, expected) in [
+        ("untouched", "", "untouched"),
+        ("Félix", "", "Félix"),
+        ("two words", "", "two words"),
+        ("lower", "text-transform:uppercase", "LOWER"),
+        ("a  b", "", "a b"),
+        ("a\u{ad}b", "", "ab"),
+        ("a\u{a0}b", "", "a b"),
+        ("a\tb", "white-space:pre", "a b"),
+    ] {
+        let fx = Fixture::new(&format!("<div>{source}</div>"), &format!("div{{{css}}}"));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        let InlineItem::Text { text: original, .. } = &b.items[0] else { panic!("{source}") };
+        assert_eq!(&**original, source);
+        assert_eq!(text_of(b), expected);
+        if let [Piece::Word { text, .. }] = b.pieces.as_deref().unwrap() {
+            assert_eq!(Rc::ptr_eq(text, original), &**text == source, "{source}");
+        }
+        let mut count = 0;
+        for f in &b.lines[0].fragments {
+            if let FragmentKind::Text { text, .. } = &f.kind {
+                assert_eq!(Rc::ptr_eq(text, original), &**text == source, "{source}");
+                count += 1;
+            }
+        }
+        assert!(count > 0);
+    }
+}
+
 #[test]
 fn negative_leading_keeps_the_baseline_above_the_next_row() {
     // DejaVu Sans Mono at 15px has rounded ascent/descent 14 and 4.

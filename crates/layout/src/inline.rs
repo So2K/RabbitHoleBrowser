@@ -219,18 +219,27 @@ fn has_inset(s: &ComputedStyle) -> bool {
 /// (a block decorating box insets its decorations per paragraph).
 const BLOCK_BOX: usize = usize::MAX - 1;
 
+/// The flattened text item already owns the whole string. Reuse it for
+/// an unchanged word or line, including a line that overflows its box.
+fn share_text(text: &str, item: Option<&InlineItem>) -> Rc<str> {
+    match item {
+        Some(InlineItem::Text { text: original, .. }) if &**original == text => original.clone(),
+        _ => Rc::from(text),
+    }
+}
+
 /// A fragment's text as painted: tabs and no-break spaces as spaces,
 /// without soft hyphens.
-fn paint_text(text: &str) -> Rc<str> {
+fn paint_text(text: &str, item: Option<&InlineItem>) -> Rc<str> {
     let b = text.as_bytes();
     if !b.iter().any(|&x| x == b'\t' || x == 0xC2) {
-        return Rc::from(text);
+        return share_text(text, item);
     }
     let tab = b.contains(&b'\t');
     let shy = text.contains('\u{ad}');
     let nbsp = text.contains('\u{a0}');
     match (tab, shy, nbsp) {
-        (false, false, false) => Rc::from(text),
+        (false, false, false) => share_text(text, item),
         (false, false, true) => Rc::from(text.replace('\u{a0}', " ")),
         _ => text.chars().filter(|c| *c != '\u{ad}').map(|c| if c == '\t' || c == '\u{a0}' { ' ' } else { c }).collect::<String>().into(),
     }
@@ -792,7 +801,7 @@ impl<'a> Layouter<'a> {
                                     // breaks at its own spaces.
                                     let bb = prev_break_opp || (wraps && continuation);
                                     pieces.push(Piece::Word {
-                                        text: Rc::from(part.as_str()),
+                                        text: share_text(&part, Some(item)),
                                         width,
                                         item: i,
                                         break_before: bb,
@@ -3670,7 +3679,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                                 Some(InlineItem::Text { node: Some(n), .. }) if item != MARKER_ITEM && *n < crate::tree::NO_SRC as NodeId => *n as u32,
                                 _ => crate::tree::NO_SRC,
                             },
-                            text: paint_text(&text),
+                            text: paint_text(&text, self.items.get(item)),
                             font: tm.font,
                             size: tm.size,
                             color: style.text_fill_color.unwrap_or(style.color),
