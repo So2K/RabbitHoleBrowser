@@ -204,6 +204,15 @@ pub(crate) struct TextLength {
     pub start: usize,
     pub end: usize,
     pub width: f32,
+    pub spacing: bool,
+}
+
+impl TextLength {
+    pub fn scale(&self, measured: f32) -> Option<f32> {
+        if measured <= 0.0 || !measured.is_finite() { return None; }
+        let factor = self.width / measured;
+        factor.is_finite().then_some(factor)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -238,20 +247,6 @@ impl TextNode {
         self.rotation().map_or(rect, |m| crate::units::transform_rect_bounds(&m, rect))
     }
 
-    /// Resolve textLength on the element, before positioning and
-    /// anchoring each run. Absolute coordinates are not advances.
-    pub fn adjust_lengths<T>(&self, items: &mut [T], width: impl Fn(&T) -> f32, scale: impl Fn(&mut T, f32)) {
-        for group in &self.lengths {
-            let span = &mut items[group.start..group.end];
-            let measured: f32 = span.iter().map(&width).sum();
-            if measured <= 0.0 || !measured.is_finite() { continue; }
-            let factor = group.width / measured;
-            if factor.is_finite() {
-                for item in span { scale(item, factor); }
-            }
-        }
-    }
-
     /// Rough bounding box (0.6em per character) for layer bounds.
     pub fn approx_bbox(&self) -> Option<Rect> {
         let mut x = 0.0f32;
@@ -265,7 +260,12 @@ impl TextNode {
         let mut widths = Vec::new();
         if !self.lengths.is_empty() {
             widths.extend(self.chunks.iter().map(width));
-            self.adjust_lengths(&mut widths, |&w| w, |w, factor| *w *= factor);
+            for group in &self.lengths {
+                let span = &mut widths[group.start..group.end];
+                if let Some(factor) = group.scale(span.iter().sum()) {
+                    for w in span { *w *= factor; }
+                }
+            }
         }
         for (i, c) in self.chunks.iter().enumerate() {
             let size = size(c);

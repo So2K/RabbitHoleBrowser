@@ -1664,3 +1664,27 @@ fn svg_text_ranges_follow_the_selected_cells_and_viewbox() {
     assert_eq!(selection, "180,40");
     assert_eq!(eval(&mut e, &mut p, "t.setAttribute('x','25 75'); box()"), "150,40");
 }
+
+#[test]
+fn svg_spacing_changes_positions_and_extents_without_stretching_the_glyphs() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="220" height="220"><text id="line" x="20" y="30" font-size="20"
+            textLength="180">X<tspan id="part">XX</tspan>X</text></svg>"#));
+    let initial = eval(&mut e, &mut p, r#"var t = document.getElementById('line'), s = document.getElementById('part');
+        function spacing(axis, base) {
+          const start = i => t.getStartPositionOfChar(i)[axis], end = i => t.getEndPositionOfChar(i)[axis];
+          const w = t.getSubStringLength(0, 1), d = (180 - w) / 3;
+          const same = (a,b) => Math.abs(a-b) < .001;
+          const hit = v => t.getCharNumAtPosition(axis === 'x' ? {x:v, y:28} : {x:20, y:v});
+          return [same(start(0),base), same(start(1),base+d), same(end(3),base+180),
+              same(s.getStartPositionOfChar(0)[axis],start(1)), same(s.getComputedTextLength(),2*w),
+              same(t.getComputedTextLength(),4*w), same(t.getBBox()[axis === 'x' ? 'width' : 'height'],180),
+              hit(base+d+w/2), hit(base+(d+w)/2)].join(',');
+        }
+        spacing('x', 20)"#);
+    assert_eq!(initial, "true,true,true,true,true,true,true,1,-1");
+    assert_eq!(eval(&mut e, &mut p, "t.style.writingMode = 'vertical-rl'; spacing('y', 30)"), initial);
+    assert_eq!(eval(&mut e, &mut p, "t.setAttribute('lengthAdjust','spacingAndGlyphs'); Math.round(t.getComputedTextLength())"), "180");
+    assert_eq!(eval(&mut e, &mut p, "t.removeAttribute('lengthAdjust'); t.setAttribute('textLength','35'); Math.round(t.getEndPositionOfChar(3).y)"), "65");
+}

@@ -48,7 +48,9 @@ impl crate::SvgTree {
             let start = result.count;
             result.count += utf16_len(&run.text);
             if range.is_empty() || range.end <= start || range.start >= result.count { continue; }
-            let fm = fonts.metrics(run.font, run.props.font_size);
+            let fm = fonts.metrics(run.style.font, run.style.props.font_size);
+            let prior_length = result.length;
+            let full = range.start <= start && range.end >= result.count;
             let mut include = |index, x, width| {
                 let x = run.x + x;
                 let cell = text.physical_bounds(Rect::new(x, run.y - fm.ascent, width, fm.ascent + fm.descent));
@@ -60,11 +62,13 @@ impl crate::SvgTree {
                 result.length += width;
                 if point.is_some_and(|p| cell.contains(p.x, p.y)) { result.hit = Some(index); }
             };
-            // Full lengths and bounding boxes need no per-glyph buffer.
-            if point.is_none() && range.start <= start && range.end >= result.count {
+            // Contiguous runs need no extra per-glyph buffer for a box.
+            if point.is_none() && run.gap == 0.0 && full {
                 include(start, 0.0, run.width);
             } else {
                 each_cluster(fonts, &run, start, &range, include);
+                // Keep kerning in the advance, excluding inserted gaps.
+                if full { result.length = prior_length + run.width; }
             }
         }
         Some(result)
@@ -77,10 +81,10 @@ fn utf16_len(s: &str) -> usize {
 
 /// Never shape a prefix in isolation. Characters forming a single
 /// ligature or a base and its marks address the same typographic cell.
-fn each_cluster(fonts: &FontContext, run: &TextRun, mut index: usize, range: &Range<usize>,
+pub(crate) fn each_cluster(fonts: &FontContext, run: &TextRun, mut index: usize, range: &Range<usize>,
     mut include: impl FnMut(usize, f32, f32))
 {
-    let mut glyphs = fonts.shape(run.font, run.props.font_size, &run.text, 0.0);
+    let mut glyphs = run.glyphs(fonts);
     // A shaper may emit clusters in visual order. Keep the pen positions
     // and walk them in text order for DOM indexing.
     if !glyphs.is_sorted_by_key(|g| g.byte_index) { glyphs.sort_unstable_by_key(|g| g.byte_index); }
