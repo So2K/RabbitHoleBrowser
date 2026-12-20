@@ -2291,11 +2291,73 @@ fn write_style(realm: &mut Realm, n: NodeRef, list: &DeclList) {
     set_attribute(realm, n, "style", Some(&text));
 }
 
+// CSSStyleDeclaration members are shared by inline, rule and computed
+// blocks. Keep inline receivers distinct from other wrappers holding a node
+// so e.g. setProperty.call(element, ...) cannot modify the attribute.
+struct InlineDeclaration(HeldNode);
+
+fn inline_declaration(realm: &Realm, v: &Value) -> Option<NodeRef> {
+    realm.host_data::<InlineDeclaration>(host_obj(realm, v)?)?.0.resolve(realm)
+}
+
 fn style_target(realm: &mut Realm, args: &[Value]) -> JsResult<NodeRef> {
-    match node_of(realm, &arg(args, 0)) {
-        Some(n) => Ok(n),
-        None => Err(realm.throw_type_error("Illegal invocation")),
+    inline_declaration(realm, &arg(args, 0)).ok_or_else(|| realm.throw_type_error("Illegal invocation"))
+}
+
+/// Rule declarations are maintained by cssom.js. Dispatch using the actual
+/// receiver so a borrowed method has exactly the same behavior as a direct call.
+fn other_declaration(realm: &mut Realm, this: Value, args: &[Value], op: &str, computed: rabbithole_js::NativeFn) -> JsResult<Value> {
+    if host_obj(realm, &this).is_some_and(|id| realm.host_data::<HeldComputedReference>(id).is_some()) {
+        return computed(realm, this, args);
     }
+    let factory = state().borrow().factories.get("cssDeclaration").cloned();
+    let Some(factory) = factory else { return Err(realm.throw_type_error("Illegal invocation")) };
+    let mut call = Vec::with_capacity(args.len().min(3) + 1);
+    call.push(Value::str(op));
+    call.extend(args.iter().take(3).cloned());
+    realm.call(factory, this, &call)
+}
+
+fn declaration_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, &[], "cssText", cs_empty);
+    };
+    Ok(Value::str(&if visible_style_attr(n).is_some() { parse_style(n).css_text() } else { String::new() }))
+}
+
+fn set_declaration_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "setCssText", cs_set);
+    };
+    let value = arg(args, 0);
+    let value = if value.is_null() { String::new() } else { realm.to_rust_string(value)? };
+    let list = parse_style_text(&value);
+    let text = if list.items.is_empty() { String::new() } else { list.css_text() };
+    set_attribute(realm, n, "style", Some(&text));
+    Ok(Value::Undefined)
+}
+
+fn declaration_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, &[], "length", cs_length);
+    };
+    Ok(Value::Number(parse_style(n).items.len() as f64))
+}
+
+fn declaration_parent(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    if inline_declaration(realm, &this).is_some() { return Ok(Value::Null); }
+    other_declaration(realm, this, &[], "parentRule", |_, _, _| Ok(Value::Null))
+}
+
+/// Prototype methods, built-in accessors and symbols must not turn into
+/// empty CSS values in the proxy, e.g. hasOwnProperty and constructor.
+fn declaration_member(realm: &mut Realm, args: &[Value]) -> JsResult<Option<Value>> {
+    let target = arg(args, 0);
+    let key = realm.to_property_key(arg(args, 1))?;
+    if let V::Object(id) = target.v() {
+        if realm.has_property(id, &key)? { return realm.get(target, key).map(Some); }
+    }
+    Ok(None)
 }
 
 fn key_of(realm: &mut Realm, args: &[Value]) -> Option<String> {
@@ -2310,22 +2372,9 @@ fn key_of(realm: &mut Realm, args: &[Value]) -> Option<String> {
 }
 
 fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(value) = declaration_member(realm, args)? { return Ok(value); }
+    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
     let n = style_target(realm, args)?;
-    let Some(key) = key_of(realm, args) else {
-        let key = realm.to_property_key(arg(args, 1))?;
-        return realm.get(arg(args, 0), key);
-    };
-    let target = arg(args, 0);
-    match key.as_str() {
-        // The serialized declarations (not the attribute's source text).
-        "cssText" => return Ok(Value::str(&if visible_style_attr(n).is_some() { parse_style(n).css_text() } else { String::new() })),
-        "length" => return Ok(Value::Number(parse_style(n).items.len() as f64)),
-        "parentRule" => return Ok(Value::Null),
-        "setProperty" | "getPropertyValue" | "removeProperty" | "getPropertyPriority" | "item" | "toString" => {
-            return realm.get_str(target, &key);
-        }
-        _ => {}
-    }
     if let Ok(i) = key.parse::<usize>() {
         return Ok(parse_style(n).items.get(i).map(|(k, _, _)| Value::str(k)).unwrap_or(Value::Undefined));
     }
@@ -2425,15 +2474,12 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
 fn style_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let n = style_target(realm, args)?;
     let Some(key) = key_of(realm, args) else { return Ok(Value::Bool(true)) };
-    let v = arg(args, 2);
-    let value = if v.is_null() { String::new() } else { realm.to_rust_string(v)? };
     if key == "cssText" {
-        // Parse, then set the attribute to the serialization.
-        let list = parse_style_text(&value);
-        let text = if list.items.is_empty() { String::new() } else { list.css_text() };
-        set_attribute(realm, n, "style", Some(&text));
+        set_declaration_text(realm, arg(args, 0), &[arg(args, 2)])?;
         return Ok(Value::Bool(true));
     }
+    let v = arg(args, 2);
+    let value = if v.is_null() { String::new() } else { realm.to_rust_string(v)? };
     let prop = camel_to_kebab(&key);
     set_style_prop(realm, n, &prop, &value, false);
     Ok(Value::Bool(true))
@@ -2460,8 +2506,10 @@ fn style_own_keys(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
 }
 
 fn style_set_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "setProperty")?;
-    if args.len() < 2 { return Err(realm.throw_type_error("setProperty requires a name and a value")); }
+    if args.len() < 2 { return Err(realm.throw_type_error("Missing setProperty argument")); }
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "setProperty", cs_set);
+    };
     let name = arg_str(realm, args, 0)?;
     let prop = prop_name(name.trim());
     let v = arg(args, 1);
@@ -2478,21 +2526,30 @@ fn style_set_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
 }
 
 fn style_get_property_value(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "getPropertyValue")?;
+    if args.is_empty() { return Err(realm.throw_type_error("Missing getPropertyValue argument")); }
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "getPropertyValue", cs_get_property_value);
+    };
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
     let list = parse_style(n);
     Ok(Value::str(&list.value(&prop).0))
 }
 
 fn style_get_property_priority(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "getPropertyPriority")?;
+    if args.is_empty() { return Err(realm.throw_type_error("Missing getPropertyPriority argument")); }
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "getPropertyPriority", cs_empty);
+    };
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
     let list = parse_style(n);
     Ok(Value::str(if list.value(&prop).1 { "important" } else { "" }))
 }
 
 fn style_remove_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "removeProperty")?;
+    if args.is_empty() { return Err(realm.throw_type_error("Missing removeProperty argument")); }
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "removeProperty", cs_set);
+    };
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
     let list = parse_style(n);
     let old = list.value(&prop).0;
@@ -2501,14 +2558,12 @@ fn style_remove_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
 }
 
 fn style_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "item")?;
-    let i = realm.to_number(arg(args, 0))?.max(0.0) as usize;
+    if args.is_empty() { return Err(realm.throw_type_error("Missing item argument")); }
+    let Some(n) = inline_declaration(realm, &this) else {
+        return other_declaration(realm, this, args, "item", cs_item);
+    };
+    let i = realm.to_uint32(arg(args, 0))? as usize;
     Ok(Value::str(parse_style(n).items.get(i).map(|(k, _, _)| k.as_str()).unwrap_or("")))
-}
-
-fn style_to_string(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "toString")?;
-    Ok(Value::str(&visible_style_attr(n).unwrap_or_default()))
 }
 
 /// The `element.style` proxy (cached on the wrapper).
@@ -2517,10 +2572,9 @@ pub(crate) fn style_object(realm: &mut Realm, wrapper: ObjectId, n: NodeRef) -> 
     if cached.is_object() {
         return cached;
     }
-    let p = proto("CSSStyleDeclaration");
+    let p = proto("CSSStyleProperties");
     let target = realm.new_object_with_proto(Some(p));
-    crate::host::hold_node(realm, target, n);
-    realm.set_class_name(target, "CSSStyleDeclaration");
+    realm.set_host_data(target, Box::new(InlineDeclaration(HeldNode::new(n))));
     let proxy = make_proxy(realm, target, &[("get", style_get), ("set", style_set), ("has", style_has), ("ownKeys", style_own_keys)]);
     set_hidden(realm, wrapper, "__style", proxy.clone());
     proxy
@@ -3842,6 +3896,7 @@ struct ComputedReference {
 }
 
 struct HeldComputedReference {
+    invalid: bool,
     node: crate::host::HeldNode,
     pseudo: Option<PseudoElement>,
 }
@@ -4016,21 +4071,9 @@ pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 }
 
 fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(value) = declaration_member(realm, args)? { return Ok(value); }
+    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
     let reference = computed_reference(realm, &arg(args, 0))?;
-    let Some(key) = key_of(realm, args) else {
-        // A symbol (`Symbol.iterator`): whatever the declaration's prototype has.
-        let key = realm.to_property_key(arg(args, 1))?;
-        return realm.get(arg(args, 0), key);
-    };
-    if key == "parentRule" {
-        return Ok(Value::Null);
-    }
-    match key.as_str() {
-        "getPropertyValue" | "getPropertyPriority" | "item" | "length" | "cssText" | "setProperty" | "removeProperty" | "toString" => {
-            return realm.get_str(arg(args, 0), &key);
-        }
-        _ => {}
-    }
     let prop = camel_to_kebab(&key);
     read_computed_value(realm, reference, &prop)
 }
@@ -4475,6 +4518,7 @@ fn computed_longhands() -> Vec<&'static str> {
 }
 
 fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    if invalid_computed_pseudo(realm, &this) { return Ok(Value::Number(0.0)); }
     // An element without a computed style (detached, outside the flat tree,
     // not rendered) lists nothing.
     let reference = computed_reference(realm, &this)?;
@@ -4483,12 +4527,14 @@ fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Number(if rendered.is_empty() { 0.0 } else { computed_longhands().len() as f64 }))
 }
 
-fn cs_item(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let i = realm.to_number(arg(args, 0))?;
-    if i < 0.0 || i.is_nan() {
-        return Ok(Value::str(""));
-    }
-    Ok(Value::str(computed_longhands().get(i as usize).copied().unwrap_or("")))
+fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
+    host_obj(realm, this).and_then(|id| realm.host_data::<HeldComputedReference>(id)).is_some_and(|s| s.invalid)
+}
+
+fn cs_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let i = realm.to_uint32(arg(args, 0))? as usize;
+    if invalid_computed_pseudo(realm, &this) { return Ok(Value::str("")); }
+    Ok(Value::str(computed_longhands().get(i).copied().unwrap_or("")))
 }
 
 fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -4510,7 +4556,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     let Some(n) = node_of(realm, &arg(args, 0)) else {
         return Err(realm.throw_type_error("Failed to execute 'getComputedStyle' on 'Window': parameter 1 is not of type 'Element'."));
     };
-    let p = proto("CSSStyleDeclaration");
+    let p = proto("CSSStyleProperties");
     let target = realm.new_object_with_proto(Some(p));
     let pseudo = if matches!(arg(args, 1).v(), V::Null | V::Undefined) {
         None
@@ -4532,21 +4578,7 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     // A pseudo-element argument this engine does not know has no style.
     let pseudo_invalid = pseudo.is_none() && !matches!(arg(args, 1).v(), V::Null | V::Undefined) && !arg_str(realm, args, 1)?.is_empty();
-    realm.set_host_data(target, Box::new(HeldComputedReference { node: crate::host::HeldNode::new(n), pseudo }));
-    realm.set_class_name(target, "CSSStyleDeclaration");
-    realm.define_method(target, "getPropertyValue", 1, cs_get_property_value);
-    realm.define_method(target, "getPropertyPriority", 1, cs_empty);
-    realm.define_method(target, "setProperty", 2, cs_set);
-    realm.define_method(target, "removeProperty", 1, cs_set);
-    if pseudo_invalid {
-        realm.define_method(target, "item", 1, cs_empty);
-        realm.define_property(target, "length", Value::Number(0.0), 0);
-    } else {
-        realm.define_method(target, "item", 1, cs_item);
-        realm.define_accessor(target, "length", Some(cs_length), None, 0);
-    }
-    realm.define_property(target, "cssText", Value::str(""), 0);
-    let _ = cs_zero;
+    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid }));
     Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
 }
 
@@ -4799,7 +4831,12 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(csd, "getPropertyPriority", 1, style_get_property_priority);
     realm.define_method(csd, "removeProperty", 1, style_remove_property);
     realm.define_method(csd, "item", 1, style_item);
-    realm.define_method(csd, "toString", 0, style_to_string);
+    let flags = rabbithole_js::ENUMERABLE | rabbithole_js::CONFIGURABLE;
+    realm.define_accessor(csd, "cssText", Some(declaration_text), Some(set_declaration_text), flags);
+    realm.define_accessor(csd, "length", Some(declaration_length), None, flags);
+    realm.define_accessor(csd, "parentRule", Some(declaration_parent), None, flags);
+    define_class(realm, "CSSStyleProperties", Some("CSSStyleDeclaration"), illegal_ctor);
+    define_class(realm, "CSSPageDescriptors", Some("CSSStyleDeclaration"), illegal_ctor);
     let mql = define_class(realm, "MediaQueryList", Some("EventTarget"), illegal_ctor);
     realm.define_method(mql, "addListener", 1, mql_add_listener);
     realm.define_method(mql, "removeListener", 1, mql_noop);

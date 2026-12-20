@@ -336,6 +336,13 @@
   // Declarations of a rule: a Proxy so `style.color = ...` works like the
   // element.style object (whose prototype, CSSStyleDeclaration, it shares).
   const counterDescriptors = new Set(['system', 'negative', 'prefix', 'suffix', 'range', 'pad', 'fallback', 'symbols', 'additive-symbols', 'speak-as']);
+  const ruleDeclarations = new WeakMap();
+  const declarationMethods = Function.call.bind(WeakMap.prototype.get);
+  N.setFactory('cssDeclaration', function (op, ...args) {
+    const methods = declarationMethods(ruleDeclarations, this);
+    if (!methods) throw new TypeError('Illegal invocation');
+    return methods[op](...args);
+  });
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -392,19 +399,24 @@
           set(p.startsWith('--') ? p : p.toLowerCase(), value, priority === 'important');
       },
       removeProperty: (p) => { p = String(p).toLowerCase(); const old = get(p); st.decls = dropDeclaration(st.decls,p); changed(); return old; },
-      item: (i) => (st.decls[i] ? st.decls[i][0] : ''),
-      toString: () => '[object CSSStyleDeclaration]',
+      item: (i) => (st.decls[i >>> 0] || [''])[0],
+      cssText,
+      setCssText(v) { st.decls = parseDecls(v === null ? '' : String(v), allowed, false, kind); changed(); },
+      length: () => st.decls.length,
+      parentRule: () => st.rule || null,
     };
     const prototype = allowed === functionDescriptors ? CSSFunctionDescriptors.prototype
-      : kind === 'face' ? CSSFontFaceDescriptors.prototype : allowed ? CSSPositionTryDescriptors.prototype : g.CSSStyleDeclaration?.prototype || Object.prototype;
+      : kind === 'face' ? CSSFontFaceDescriptors.prototype
+      : kind === 'page' ? CSSPageDescriptors.prototype
+      : allowed ? CSSPositionTryDescriptors.prototype : CSSStyleProperties.prototype;
     const target = Object.create(prototype);
-    for (const k in methods) hidden(target, k, methods[k]);
     hidden(target, S, st);
     const proxy = new Proxy(target, {
       get(t, k) {
         if (typeof k === 'symbol') return t[k];
         if (k === 'constructor') return t[k];
-        if (Object.prototype.hasOwnProperty.call(methods, k)) return methods[k];
+        if (k === 'item' || k === 'setProperty' || k === 'removeProperty'
+            || k === 'getPropertyValue' || k === 'getPropertyPriority') return t[k];
         if (k === 'cssText') return cssText();
         if (k === 'length') return st.decls.length;
         if (k === 'parentRule') return st.rule || null;
@@ -416,7 +428,7 @@
       },
       set(t, k, v) {
         if (typeof k === 'symbol') { t[k] = v; return true; }
-        if (k === 'cssText') { st.decls = parseDecls(String(v), allowed, false, kind); changed(); return true; }
+        if (k === 'cssText') { methods.setCssText(v); return true; }
         if (allowed && !allowed.has(kebab(k))) { t[k] = v; return true; }
         set(kebab(k), v, false);
         return true;
@@ -428,6 +440,7 @@
         return Object.getOwnPropertyDescriptor(t, k);
       },
     });
+    ruleDeclarations.set(proxy, methods);
     return proxy;
   }
 
@@ -1258,7 +1271,7 @@
           break;
         case 'page': {
           r = newRule(CSSPageRule, TYPES.PAGE_RULE, { selector: rest });
-          r[S].style = makeDecl(r, block);
+          r[S].style = makeDecl(r, block, undefined, null, 'page');
           r[S].text = () => `@page ${r[S].selector ? r[S].selector + ' ' : ''}${braced(r[S].style.cssText)}`;
           break;
         }

@@ -894,3 +894,58 @@ fn cssom_descriptors_have_named_accessors_and_check_the_receiver() {
     })()"#);
     assert_eq!(out, r#"6px|6px|"x"|1"#);
 }
+
+#[test]
+fn cssom_blocks_share_the_declaration_prototype_and_borrow_methods() {
+    let (e, mut page) = load("<style>#a { padding-left: 3px; }</style><div id=a style='margin: 2px'></div><svg id=b></svg>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const a = document.getElementById('a');
+        const rule = document.styleSheets[0].cssRules[0];
+        const styles = [a.style, document.getElementById('b').style, rule.style, getComputedStyle(a)];
+        const p = CSSStyleDeclaration.prototype;
+        for (const [i, s] of styles.entries()) {
+            if (Object.getPrototypeOf(s) !== CSSStyleProperties.prototype || s.constructor !== CSSStyleProperties)
+                return i + ': prototype';
+            if (String(s) !== '[object CSSStyleProperties]') return i + ': ' + String(s);
+            for (const k of ['item','getPropertyValue','getPropertyPriority','setProperty','removeProperty']) {
+                if (s.hasOwnProperty(k) || s[k] !== p[k]) return i + ': ' + k;
+            }
+            for (const k of ['parentRule','cssText','length']) {
+                const d = Object.getOwnPropertyDescriptor(p,k);
+                if (s.hasOwnProperty(k) || !d || d.get.call(s) !== s[k]) return i + ': ' + k;
+            }
+        }
+        const css = Object.getOwnPropertyDescriptor(p,'cssText');
+        css.set.call(rule.style, 'color: red; padding-left: 7px;');
+        rule.style.setProperty.call(a.style, 'padding-top', '8px');
+        if (p.item.call(rule.style, 1) !== 'padding-left' || rule.style.parentRule !== rule) return 'rule';
+        if (p.getPropertyValue.call(styles[3], 'padding-left') !== '7px' || styles[3].paddingTop !== '8px') return 'live';
+        if (p.removeProperty.call(rule.style, 'color') !== 'red') return 'remove';
+        try { css.set.call(styles[3], 'padding-left: 2px'); return 'immutable'; }
+        catch (e) { if (e.name !== 'NoModificationAllowedError') return e.name; }
+        return 'ok';
+    })()"#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn cssom_blocks_enforce_webidl_receivers_and_required_arguments() {
+    let (e, mut page) = load("<style>p { float:left }</style><p></p>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const p = CSSStyleDeclaration.prototype, b = document.body;
+        const fail = f => { try { f(); return false; } catch (e) { return e instanceof TypeError; } };
+        for (const k of ['item','getPropertyValue','getPropertyPriority','setProperty','removeProperty']) {
+            if (!fail(() => p[k].call(b, 'color', 'red'))) return k + ': node';
+            for (const style of [b.style, getComputedStyle(b), document.styleSheets[0].cssRules[0].style])
+                if (!fail(() => style[k]())) return k + ': arguments';
+        }
+        for (const k of ['parentRule','length','cssText']) {
+            const d = Object.getOwnPropertyDescriptor(p,k);
+            if (!d || !fail(() => d.get.call({})) || !fail(() => d.get.call(b))) return k;
+        }
+        if (b.hasAttribute('style')) return 'modified receiver';
+        b.style.cssFloat = 'right';
+        return [b.style.getPropertyValue('float'),b.style[0],b.style.item(-1) === ''].join('|');
+    })()"#);
+    assert_eq!(out, "right|float|true");
+}
