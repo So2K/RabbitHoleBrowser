@@ -618,3 +618,53 @@ fn svg_text_transform_precedes_measurement_and_keeps_source_chunk_positions() {
         assert!(render(attrs, input).rgba == reference.rgba, "{input}");
     }
 }
+
+#[test]
+fn svg_text_opacity_composites_the_whole_span_including_nested_content() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let s = format!(r#"<svg width="240" height="100">{body}</svg>"#);
+        SvgTree::parse(&s).unwrap().rasterize(&fonts, 240, 100)
+    };
+    // Two overlapping glyphs under one opacity must be composited once.
+    let pair = r#"<tspan x="30">O</tspan><tspan x="30">O</tspan>"#;
+    let reference = render(&format!(r#"<text y="75" font-size="60" fill="red" opacity=".5">{pair}</text>"#));
+    assert!(reference.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    let image = render(&format!(r#"<text y="75" font-size="60" fill="red"><a opacity=".5">{pair}</a></text>"#));
+    assert!(image.rgba == reference.rgba);
+    let nested = render(r#"<text x="15" y="75" font-size="60"><tspan opacity=".5"><tspan opacity=".5">H</tspan></tspan><tspan x="135">H</tspan></text>"#);
+    let max_alpha = |left, right| nested.rgba.chunks_exact(4).enumerate()
+        .filter(|(i, _)| (left..right).contains(&(i % 240))).map(|(_, p)| p[3]).max().unwrap();
+    assert!((62..=65).contains(&max_alpha(0, 100)));
+    assert_eq!(max_alpha(120, 240), 255);
+}
+
+#[test]
+fn svg_text_nested_opacity_matches_a_single_band_across_the_split() {
+    let fonts = fonts();
+    let mut body = "<tspan x='50'>H</tspan>".to_string();
+    for _ in 0..5 {
+        // Distinct ranges prevent merging the five nested groups.
+        body = format!("<tspan opacity='.75'>{body}<tspan x='550'>H</tspan></tspan>");
+    }
+    let render = |height, shift| {
+        let s = format!("<svg width='512' height='{height}'><g transform='translate(0 {shift})'>
+            <text y='470' font-size='220'>{body}</text></g></svg>");
+        SvgTree::parse(&s).unwrap().rasterize(&fonts, 512, height)
+    };
+    let whole = render(512, 0);
+    let slice = render(100, -360);
+    assert!(slice.rgba.chunks_exact(4).any(|p| p[3] > 45));
+    assert!(whole.rgba[360 * 512 * 4..460 * 512 * 4] == slice.rgba[..]);
+}
+
+#[test]
+fn svg_text_opacity_includes_strokes_outside_the_scaled_font_box() {
+    let fonts = fonts();
+    let svg = r#"<svg width="150" height="120"><text transform="translate(70 65) scale(.05)" font-size="100">
+        <tspan fill="none" stroke="red" stroke-width="40" vector-effect="non-scaling-stroke" opacity=".5">H</tspan>
+        </text></svg>"#;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts, 150, 120);
+    let alpha = image.rgba.chunks_exact(4).map(|p| p[3]).max().unwrap();
+    assert!((126..=129).contains(&alpha), "peak alpha {alpha}");
+}

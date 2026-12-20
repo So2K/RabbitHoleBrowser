@@ -17,9 +17,19 @@ pub struct Chunk {
     pub dom: Option<rabbithole_dom::NodeId>,
 }
 
+/// A span's opacity applies to the combined drawing of its descendants,
+/// including glyphs that overlap. The ranges follow document order.
 #[derive(Debug, Clone)]
+pub(crate) struct OpacityGroup {
+    pub start: usize,
+    pub end: usize,
+    pub opacity: f32,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct TextNode {
     pub chunks: Vec<Chunk>,
+    pub(crate) groups: Vec<OpacityGroup>,
 }
 
 impl TextNode {
