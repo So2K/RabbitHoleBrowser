@@ -59,6 +59,9 @@ pub struct Timer {
     pub callback: Value,
     pub args: Vec<Value>,
     pub interval: Option<f64>,
+    /// Host continuations share the task queue and its wakeups. They do
+    /// not participate in HTML timer nesting or expose a timer handle.
+    pub host_task: bool,
     /// Nesting of timers set from timer callbacks (`setInterval` counts each
     /// run); intensive throttling applies to long chains.
     pub chain: u32,

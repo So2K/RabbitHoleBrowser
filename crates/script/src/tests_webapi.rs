@@ -6681,3 +6681,27 @@ fn document_location_setter_forwards_to_href() {
     let out = run(&mut env, &mut host, "document.location = '#next'; console.log(location.hash, document.location.href === location.href);");
     assert_eq!(out, ["#next true"]);
 }
+
+#[test]
+fn web_crypto_tasks_yield_without_nesting_web_timers() {
+    let (mut env, mut host) = setup("<body>");
+    run(&mut env, &mut host, r#"
+        window.completed = false;
+        (async () => {
+          const s = crypto.subtle, e = new TextEncoder();
+          const k = await s.importKey('raw',e.encode('alpha'),'PBKDF2',false,['deriveBits']);
+          const params = {name:'PBKDF2',hash:'SHA-384',salt:e.encode('beta'),iterations:2057};
+          // Enough work to yield across more than six callbacks.
+          const output = await s.deriveBits(params,k,4096);
+          completed = output.byteLength === 512;
+        })();
+    "#);
+    assert_eq!(run(&mut env, &mut host, "console.log(completed)"), ["false"]);
+    // Guessing handles must not let page script cancel a host continuation.
+    run(&mut env, &mut host, "for (let i = 1; i < 10; ++i) clearTimeout(i)");
+    let now = env.now;
+    for _ in 0..24 {
+        if !host.run_timers(&mut env, now) { break; }
+    }
+    assert_eq!(run(&mut env, &mut host, "console.log(completed)"), ["true"]);
+}

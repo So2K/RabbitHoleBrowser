@@ -1498,7 +1498,7 @@ impl ScriptHost {
                     best.map(|i| {
                         let t = &mut st.timers[i];
                         let chain = t.chain;
-                        let item = (t.callback.clone(), t.args.clone(), t.interval, chain);
+                        let item = (t.callback.clone(), t.args.clone(), t.interval, chain, t.host_task);
                         match t.interval {
                             Some(iv) => {
                                 t.due = now_ms + iv;
@@ -1511,12 +1511,12 @@ impl ScriptHost {
                         item
                     })
                 };
-                let Some((cb, args, interval, chain)) = next else { break };
+                let Some((cb, args, interval, chain, host_task)) = next else { break };
                 ran = true;
                 timers_run += 1;
                 timer_ran = true;
                 chained_ran |= chain >= INTENSIVE_CHAIN;
-                state().borrow_mut().cur_chain = chain.saturating_add(1);
+                state().borrow_mut().cur_chain = if host_task { 0 } else { chain.saturating_add(1) };
                 realm.begin_task();
                 host::call_logged(realm, &cb, Value::Undefined, &args, "timer");
                 state().borrow_mut().cur_chain = 0;
