@@ -4624,3 +4624,63 @@ fn reverse_edges_only_move_their_own_children() {
         assert_eq!(tree.box_of(&fx.doc, id).unwrap().rect.x, x, "{name}");
     }
 }
+
+#[test]
+fn closing_inline_edges_travel_with_the_last_word_and_atomic_box() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for content in ["aaa bbb", "aaa <b></b>"] {
+                for (space, mode, margin, expected) in [
+                    ("normal", "slice", 40, 2), ("normal", "clone", 40, 2),
+                    ("normal", "slice", 0, 1), ("normal", "slice", -15, 1),
+                    ("nowrap", "slice", 40, 1),
+                ] {
+                    let fx = Fixture::new(&format!("<div><span><i>{content}</i></span></div>"), &format!(r#"
+                        body {{ margin:0 }} div {{ width:100px;direction:{direction};font:16px/24px monospace;white-space:{space} }}
+                        span {{ direction:{span};box-decoration-break:{mode};padding-inline-end:10px;margin-inline-end:{margin}px }}
+                        i {{ font:inherit }} b {{ display:inline-block;width:29px;height:12px }}"#));
+                    let tree = fx.layout();
+                    let b = fx.find(&tree, "div")[0];
+                    assert_eq!(b.lines.len(), expected, "{direction}/{span}/{space}/{mode}/{margin}/{content}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn closing_padding_does_not_reduce_the_space_for_earlier_clusters() {
+    let base = Fixture::new("<div>abcdefgh</div>", "div {font:18px/30px monospace}");
+    let tree = base.layout();
+    let width = base.find(&tree, "div")[0].lines[0].fragments[0].rect.w + 0.1;
+    let fx = Fixture::new("<div><span>abcdefgh</span></div>", &format!(r#"
+        body {{ margin:0 }} div {{ font:18px/30px monospace;width:{width}px;overflow-wrap:anywhere }}
+        span {{ padding-right:40px }}"#));
+    let tree = fx.layout();
+    let b = fx.find(&tree, "div")[0];
+    let last = b.lines.last().unwrap().fragments.iter().find_map(|f| match &f.kind {
+        FragmentKind::Text { text, .. } => Some(text.as_ref()),
+        _ => None,
+    });
+    assert_eq!(b.lines.len(), 2);
+    assert_eq!(last, Some("h"));
+}
+
+#[test]
+fn negative_closing_margins_do_not_fit_a_word_past_the_line_end() {
+    // A word has to fit before its closing edges are considered. An
+    // atomic box fits as one unit with its margins.
+    for direction in ["ltr", "rtl"] {
+        for mode in ["slice", "clone"] {
+            for (content, expected) in [("bbb", 2), ("<b></b>", 1)] {
+                let fx = Fixture::new(&format!("<div><span>aaa {content}</span></div>"), &format!(r#"
+                    body {{ margin:0 }} div {{ width:60px;direction:{direction};font:16px/24px monospace }}
+                    span {{ box-decoration-break:{mode};padding-inline-end:10px;margin-inline-end:-20px }}
+                    b {{ display:inline-block;width:29px;height:12px }}"#));
+                let tree = fx.layout();
+                let b = fx.find(&tree, "div")[0];
+                assert_eq!(b.lines.len(), expected, "{direction}/{mode}/{content}");
+            }
+        }
+    }
+}

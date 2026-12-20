@@ -1629,7 +1629,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
         }
         if let Some((text, width)) = marker {
-            self.place_word(text.clone(), *width, MARKER_ITEM, false);
+            self.place_word(text.clone(), *width, MARKER_ITEM, false, &[]);
         }
         // Flattening assigns child indices in logical order. Keep the
         // next one so an inline never has to scan past its own content.
@@ -1654,7 +1654,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     width,
                     item,
                     break_before,
-                } => self.place_word(text.clone(), *width, *item, *break_before),
+                } => self.place_word(text.clone(), *width, *item, *break_before, &pieces[i + 1..]),
                 Piece::Space { width, item } => {
                     if self.cur.has_content {
                         // Spaces only follow one another around a
@@ -1668,7 +1668,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 Piece::Open(i) => self.open(*i, next_child),
                 Piece::Close(i) => self.close(*i),
                 Piece::Atomic(c, before) => {
-                    self.place_atomic(*c, *before);
+                    self.place_atomic(*c, *before, self.closing_edges(&pieces[i + 1..]));
                     next_child = *c + 1;
                 }
                 Piece::Float(c) => self.place_float(*c),
@@ -1857,12 +1857,32 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| inline_edge(st, cw, self.cstyle.direction != Direction::Rtl).1).sum()
     }
 
+    /// Closing edges move with their last inline, including when a
+    /// descendant ends a stack of nested spans. Cloned decorations are
+    /// already reserved on every line, but their margins belong here.
+    fn closing_edges(&self, tail: &[Piece]) -> f32 {
+        let mut width = 0.0;
+        for piece in tail {
+            match piece {
+                Piece::Close(i) => {
+                    let style = self.style(*i);
+                    let (margin, edge) = inline_edge(style, self.content_w, !opening_right(style, self.cstyle));
+                    width += margin + if style.box_decoration_clone { 0.0 } else { edge };
+                }
+                Piece::Space { .. } | Piece::Abs(_) => {}
+                _ => break,
+            }
+        }
+        width
+    }
+
     fn pending_w(&self) -> f32 {
         self.cur.pending_space.map(|p| p.0).unwrap_or(0.0) + self.cur.pending_gap
     }
 
-    fn place_word(&mut self, text: Rc<str>, width: f32, item: usize, break_before: bool) {
+    fn place_word(&mut self, text: Rc<str>, width: f32, item: usize, break_before: bool, tail: &[Piece]) {
         let wraps = self.style(item).white_space.wraps();
+        let closing = if wraps || break_before { self.closing_edges(tail) } else { 0.0 };
         let mut policy = break_policy(self.style(item));
         // `auto-phrase` falls back to ordinary breaking only inside
         // ideographic text too long for a line.
@@ -1894,6 +1914,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 let style = self.style(item).clone();
                 width = self.lay.tab_width(self.cstyle, &style, pos);
             }
+            if !wraps && !break_before {
+                self.push_text(text, width, item, false);
+                return;
+            }
             // (The letter-spacing after the word is dropped at a line end.)
             let trailing_ls = if self.cstyle.line_height_tight { 0.0 } else { self.style(item).letter_spacing.max(0.0) };
             // Other space separators (U+3000...) at the end of a line hang
@@ -1906,11 +1930,16 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             } else {
                 0.0
             };
-            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + self.clone_end_w() <= self.cur.right + 0.01;
+            // The word must fit on its own. Negative end margins can
+            // compensate for decoration but cannot pull back a glyph
+            // already past the break. Atomic boxes fit as a whole.
+            let cloned = self.clone_end_w();
+            let end = (cloned + closing).max(0.0);
+            let fits = self.cur.x + self.pending_w() + width - trailing_ls - sep_hang + end <= self.cur.right + 0.01;
             // Preserved spaces at the end of a `pre-wrap` line hang: they
             // never move to the next line (CSS Text 3 §4.1.3).
             let hangs = wraps &&  !self.style(item).white_space.is_break_spaces() && self.cur.has_content && !text.is_empty() && text.chars().all(|c| c == ' ' || c == '\t');
-            if fits || hangs || (!wraps && !break_before) || guard > 10_000 {
+            if fits || hangs || guard > 10_000 {
                 self.push_text(text, width, item, break_before);
                 return;
             }
@@ -1947,8 +1976,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 return;
             }
             // Split the word by characters.
-            let avail = self.cur.right - self.cur.x - self.pending_w() - self.clone_end_w();
-            let (head, head_w, tail) = self.split_to_fit(&text, item, avail, !self.cur.has_content, policy == BreakPolicy::Anywhere);
+            let avail = self.cur.right - self.cur.x - self.pending_w() - cloned.max(0.0);
+            let (head, head_w, tail) = self.split_to_fit(&text, item, avail, end - cloned.max(0.0), !self.cur.has_content, policy == BreakPolicy::Anywhere);
             if head.is_empty() {
                 if self.cur.has_content {
                     if break_before || policy != BreakPolicy::Anywhere {
@@ -2029,7 +2058,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
 
     /// `opportunities`: cut only at the word's line break opportunities
     /// (`break-all`, `anywhere`), not between any characters.
-    fn split_to_fit(&mut self, text: &str, item: usize, avail: f32, force: bool, opportunities: bool) -> (String, f32, String) {
+    fn split_to_fit(&mut self, text: &str, item: usize, avail: f32, closing: f32, force: bool, opportunities: bool) -> (String, f32, String) {
         let style = self.style(item).clone();
         let font = self.lay.font_for(&style);
         let size = style.font_size;
@@ -2054,7 +2083,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
                 next_point += 1;
                 let w = self.lay.measurer.width(font, size, &text[..end]) + ls * count as f32;
-                if w <= avail + 0.01 || (force && best_end == 0) {
+                if w + (if end == text.len() { closing } else { 0.0 }) <= avail + 0.01 || (force && best_end == 0) {
                     best_end = end;
                     best_w = w;
                     continue;
@@ -2066,7 +2095,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 continue;
             }
             let w = self.lay.measurer.width(font, size, &text[..end]) + ls * count as f32;
-            if w <= avail + 0.01 || (force && best_end == 0) {
+            if w + (if end == text.len() { closing } else { 0.0 }) <= avail + 0.01 || (force && best_end == 0) {
                 best_end = end;
                 best_w = w;
             } else {
@@ -2158,7 +2187,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         self.cur.has_content = true;
     }
 
-    fn place_atomic(&mut self, c: usize, break_before: bool) {
+    fn place_atomic(&mut self, c: usize, break_before: bool, closing: f32) {
         let avail = self.content_w;
         let cb_h = self.cb_h;
         self.lay.layout_atomic(&mut self.children[c], avail, cb_h);
@@ -2166,7 +2195,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let mut guard = 0;
         loop {
             guard += 1;
-            let fits = self.cur.x + self.pending_w() + w <= self.cur.right + 0.01;
+            let fits = self.cur.x + self.pending_w() + w + self.clone_end_w() + closing <= self.cur.right + 0.01;
             if fits || !self.cur.has_content || guard > 100 {
                 break;
             }

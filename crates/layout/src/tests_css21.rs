@@ -823,10 +823,24 @@ fn cloned_inline_breaks_lines_with_its_end_edge_reserved() {
     let lines = |css: &str| {
         let fx = Fx::new("<div id=d><span>aaa bbb ccc ddd</span></div>", &format!("body {{ margin: 0 }} #d {{ width: 200px }} span {{ border-right: 150px solid blue; {css} }}"));
         let t = fx.layout();
-        box_of(&fx, &t, "d").lines.len()
+        box_of(&fx, &t, "d").lines.iter().map(|line| {
+            use crate::tree::FragmentKind;
+            let (border, end) = line.fragments.iter().find_map(|f| match &f.kind {
+                FragmentKind::InlineBox { right_edge, .. } => Some((f.rect.right(), *right_edge)),
+                _ => None,
+            }).unwrap();
+            let text = line.fragments.iter().rev().find(|f| matches!(f.kind, FragmentKind::Text { .. })).unwrap();
+            assert!(close(border - text.rect.right(), if end { 150. } else { 0. }), "{css}: {}", t.dump());
+            end
+        }).collect::<Vec<_>>()
     };
-    assert_eq!(lines(""), 1);
-    assert!(lines("box-decoration-break: clone") > 1);
+    // A sliced border travels with the final word, while every cloned
+    // fragment contributes its own border.
+    assert_eq!(lines(""), [false, true]);
+    let cloned = lines("box-decoration-break: clone");
+    assert!(cloned.len() > 1 && cloned.iter().all(|edge| *edge));
+    assert_eq!(lines("white-space: nowrap"), [true]);
+    assert_eq!(lines("white-space: nowrap; box-decoration-break: clone"), [true]);
 }
 
 #[test]
