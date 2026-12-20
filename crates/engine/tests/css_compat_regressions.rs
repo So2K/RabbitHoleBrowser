@@ -2713,3 +2713,22 @@ fn flex_item_svg_with_only_a_ratio_fills_the_space_left_by_its_margins() {
         <div id=c><svg id=s viewBox='0 0 200 200'><rect width='100%' height='100%' fill='green'/></svg></div>");
     assert_eq!(eval(&e, &mut page, "const r = s.getBoundingClientRect(); [r.width, r.height].join('x')"), "100x100");
 }
+
+#[test]
+fn computed_auto_minimum_size_is_a_keyword_only_for_flex_and_grid_items() {
+    // CSS Flexbox 1 section 4.5: the resolved `min-width: auto` is `auto` for a
+    // flex or grid item (through `display: contents`) and 0px otherwise.
+    let (e, mut page) = load("<!doctype html><style>.flex { display: flex } .grid { display: grid } .none { display: none } .contents { display: contents }
+        .m { min-width: auto; min-height: auto }</style>
+        <div class=flex><div class=m id=a></div></div>
+        <div class=none><div class=flex><div class=m id=b></div></div></div>
+        <div class=flex><div class=contents><div class=m id=c></div></div></div>
+        <div class=flex><div class='m none' id=d></div></div>
+        <div class=grid><div class=m id=e></div></div>
+        <div><div class=m id=f></div></div>
+        <div class=m id=g style='aspect-ratio: auto 0/1'></div><span class=m id=h style='aspect-ratio: 1/1'></span>
+        <div class=none><div class=m id=i style='aspect-ratio: 2/1'></div></div>");
+    // A box with a non-default `aspect-ratio` keeps `auto` too (csswg-drafts issue 11716), unless it has no box.
+    let js = "['a','b','c','d','e','f','g','h','i'].map(id => { const s = getComputedStyle(document.getElementById(id)); return s.minWidth + '/' + s.minHeight }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "auto/auto 0px/0px auto/auto 0px/0px auto/auto 0px/0px auto/auto auto/auto 0px/0px");
+}

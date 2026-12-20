@@ -3444,6 +3444,36 @@ fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
     Some(position_css(length))
 }
 
+/// Whether `min-width` / `min-height: auto` keeps the keyword as resolved
+/// value: the element generates a box (neither it nor an ancestor is
+/// `display: none`) and is a flex or grid item (its parent, looking through
+/// `display: contents` ones, is a flex or grid container) or has a
+/// non-default `aspect-ratio` (CSS Sizing 4, csswg-drafts issue 11716).
+fn preserves_auto_min_size(n: NodeRef, style: &ComputedStyle) -> bool {
+    if style.display == Display::None {
+        return false;
+    }
+    let mut parent = None;
+    let mut cur = with_doc(n.doc, |doc| doc.flat_parent(n.node));
+    while let Some(p) = cur {
+        if !with_doc(n.doc, |doc| doc.element(p).is_some()) {
+            break;
+        }
+        let Some(ps) = with_env(|env| env.computed_style(p)) else { break };
+        match ps.display {
+            Display::None => return false,
+            Display::Contents => {}
+            display => {
+                if parent.is_none() {
+                    parent = Some(matches!(display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid));
+                }
+            }
+        }
+        cur = with_doc(n.doc, |doc| doc.flat_parent(p));
+    }
+    parent == Some(true) || style.aspect_ratio_terms.is_some()
+}
+
 fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let prop = match prop {
         "-webkit-transform" => "transform",
@@ -3562,6 +3592,14 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     // that interleave style writes and reads don't force full layouts.
     let style = with_env(|env| env.computed_style(n.node))?;
     if prop == "content" { return Some(generated::computed(&style, Some(n))); }
+    // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
+    // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
+    // else (and without a box) it resolves to 0px.
+    if stage == ValueStage::Resolved && ((prop == "min-width" && style.min_width.is_auto()) || (prop == "min-height" && style.min_height.is_auto()))
+        && !preserves_auto_min_size(n, &style)
+    {
+        return Some("0px".into());
+    }
     // Anchor queries and the winning @position-try rule affect computed
     // values too. Ordinary percentages stay unresolved in Typed OM.
     let s = anchor_style(n, prop, None, style);
