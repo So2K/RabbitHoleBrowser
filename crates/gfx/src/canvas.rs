@@ -450,21 +450,10 @@ impl Canvas {
                         }
                     }
                 }
-                (None, None) => {
-                    for (i, (d, &c)) in dst.iter_mut().zip(covrow).enumerate() {
-                        if c == 0 {
-                            continue;
-                        }
-                        let color = shader.color_at(b.x0 + i as i32, y);
-                        if color.a == 0 {
-                            continue;
-                        }
-                        if c == 255 && color.a == 255 {
-                            *d = color.to_u32();
-                        } else {
-                            *d = blend(*d, color, (c as u32 * color.a as u32 + 127) / 255);
-                        }
-                    }
+                (None, None) => shader.composite_row(b.x0, y, dst, covrow, None),
+                (None, Some(mk)) if b.x0 >= mk.x0 && y >= mk.y0 && b.x1 <= mk.x0 + mk.width as i32 && y < mk.y0 + mk.height as i32 => {
+                    let offset = (y - mk.y0) as usize * mk.width as usize + (b.x0 - mk.x0) as usize;
+                    shader.composite_row(b.x0, y, dst, covrow, Some(&mk.data[offset..offset + covrow.len()]));
                 }
                 (_, Some(mk)) => {
                     for (i, (d, &c)) in dst.iter_mut().zip(covrow).enumerate() {
@@ -830,6 +819,43 @@ mod tests {
                     }
                 }
                 assert_ne!(a.data, Canvas::new(40, 32).data);
+            }
+        }
+    }
+
+    #[test]
+    fn gradient_rows_match_point_sampling_through_clips_and_tile_offsets() {
+        let stops = vec![
+            ColorStop { offset: -0.07, color: Color::rgba(30, 240, 20, 181) },
+            ColorStop { offset: 0.38, color: Color::BLACK },
+            ColorStop { offset: 0.38, color: Color::TRANSPARENT },
+            ColorStop { offset: 1.21, color: Color::rgba(71, 19, 208, 222) },
+        ];
+        let center = Point { x: 37.25, y: 29.5 };
+        let mask = Mask { x0: -4, y0: 2, width: 144, height: 75, data: (0..144*75).map(|i| (i * 13) as u8).collect() };
+        for repeat in [false, true] {
+            let line = Paint::Linear { start: center, end: Point { x: 74., y: 24.375 }, stops: stops.clone(), repeat };
+            let radial = Paint::Radial { center, rx: 39., ry: 14.5, stops: stops.clone(), repeat };
+            let tiled = Paint::Tiled { paint: Box::new(line.clone()), origin: center, size: (12., 28.), step: (19., 28.), repeat_x: true, repeat_y: true };
+            let tiled_radial = Paint::Tiled { paint: Box::new(radial.clone()), origin: center, size: (12., 28.), step: (19., 28.), repeat_x: false, repeat_y: true };
+            for paint in [line, radial, tiled, tiled_radial] {
+                for transform in [[1.25, 0., 0.125, 1., 1., -8.], [-1., 0.25, 0., 1.25, 30., -3.], IDENTITY] {
+                    for (shift, clip) in [((0, 0), false), ((0, 0), true), ((-17, 7), true)] {
+                        let shader = Shader::on_surface(&paint, &transform, shift);
+                        let mut cv = Canvas::new(122, 70);
+                        if clip { cv.push_clip_rounded(Rect::new(4.125, 3.75, 96.5, 65.125), [(12.5, 20.); 4]); }
+                        let clipped = cv.current_mask();
+                        cv.fill_mask(&mask, &shader);
+                        for y in 0..70 {
+                            for x in 0..122 {
+                                let color = shader.color_at(x, y);
+                                let mut a = (u32::from(mask.get(x, y)) * u32::from(color.a) + 127) / 255;
+                                if let Some(c) = &clipped { a = (a * u32::from(c.get(x, y)) + 127) / 255; }
+                                assert_eq!(cv.data[(y * 122 + x) as usize], blend(Color::WHITE.to_u32(), color, a), "at {x},{y}");
+                            }
+                        }
+                    }
+                }
             }
         }
     }

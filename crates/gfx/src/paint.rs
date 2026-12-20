@@ -177,6 +177,74 @@ impl Shader {
         }
     }
 
+    /// Composite one span of a gradient. Keep the shader dispatch, the
+    /// transform of the row and (for an axis-aligned ellipse) one squared
+    /// distance outside the inner loop. Evaluate each pixel independently,
+    /// with the same f64 operations as `color_at`, even across tile edges.
+    pub(crate) fn composite_row(&self, x: i32, y: i32, dst: &mut [u32], coverage: &[u8], clip: Option<&[u8]>) {
+        use crate::canvas::blend;
+        #[inline]
+        fn draw(dst: &mut [u32], coverage: &[u8], clip: Option<&[u8]>, sample: impl Fn(usize) -> Color) {
+            for (i, (out, &cov)) in dst.iter_mut().zip(coverage).enumerate() {
+                if cov == 0 { continue; }
+                let color = sample(i);
+                if color.a == 0 { continue; }
+                let mut a = (u32::from(cov) * u32::from(color.a) + 127) / 255;
+                if let Some(c) = clip { a = (a * u32::from(c[i]) + 127) / 255; }
+                *out = blend(*out, color, a);
+            }
+        }
+        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+        match self {
+            Self::Shifted(inner, sx, sy) => inner.composite_row(x + sx, y + sy, dst, coverage, clip),
+            Self::Linear { coef, lut, repeat } => {
+                let v = coef.1 * py;
+                draw(dst, coverage, clip, |i| lut.lookup(coef.0 * (px + i as f64) + v + coef.2, *repeat));
+            }
+            Self::Radial { inv, center, rx, ry, lut, repeat } if inv[1] == 0. => {
+                let dy = (inv[3] * py + inv[5] - center.1) / ry;
+                let v = inv[2] * py;
+                draw(dst, coverage, clip, |i| {
+                    let dx = (inv[0] * (px + i as f64) + v + inv[4] - center.0) / rx;
+                    lut.lookup((dx * dx + dy * dy).sqrt(), *repeat)
+                });
+            }
+            Self::Tiled { inv, inner, origin, size, step, repeat_x, repeat_y, .. }
+                if inv[1] == 0. && matches!(**inner, Self::Linear { .. } | Self::Radial { .. }) =>
+            {
+                // A background tile is often just slightly narrower than the
+                // painted border box. Only wrap coordinates outside its period.
+                let wrap = |v: f64, step, repeat| {
+                    if repeat && !(0. <= v && v < step) { v.rem_euclid(step) } else { v }
+                };
+                let y = wrap(inv[3] * py + inv[5] - origin.1, step.1, *repeat_y);
+                if y < 0. || y >= size.1 { return; }
+                let y = origin.1 + y;
+                let v = inv[2] * py;
+                let tile = |i| {
+                    let x = wrap(inv[0] * (px + i as f64) + v + inv[4] - origin.0, step.0, *repeat_x);
+                    if x < 0. || x >= size.0 { None } else { Some(origin.0 + x) }
+                };
+                match &**inner {
+                    Self::Linear { coef, lut, repeat } => {
+                        let vy = coef.1 * y;
+                        draw(dst, coverage, clip, |i| tile(i).map_or(Color::TRANSPARENT, |x|
+                            lut.lookup(coef.0 * x + vy + coef.2, *repeat)));
+                    }
+                    Self::Radial { center, rx, ry, lut, repeat, .. } => {
+                        let dy = (y - center.1) / ry;
+                        draw(dst, coverage, clip, |i| tile(i).map_or(Color::TRANSPARENT, |x| {
+                            let dx = (x - center.0) / rx;
+                            lut.lookup((dx * dx + dy * dy).sqrt(), *repeat)
+                        }));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            _ => draw(dst, coverage, clip, |i| self.color_at(x + i as i32, y)),
+        }
+    }
+
     /// Color at a point in the space the paint was built in (no device pixel
     /// centring), for asking what a paint puts at a point.
     pub fn color_at_point(&self, p: Point) -> Color {
