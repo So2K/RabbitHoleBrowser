@@ -1753,7 +1753,6 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (BackdropFilter, Val::Fl(f)) => {
             s.backdrop_filters = f.iter().cloned().map(clamp_filter).collect();
-            s.backdrop = !f.is_empty();
             if !f.is_empty() {
                 s.creates_stacking_context = true;
             }

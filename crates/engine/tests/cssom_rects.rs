@@ -586,3 +586,100 @@ fn empty_inline_boxes_move_with_embedded_latin_runs_in_rtl_lines() {
     })()"#);
     assert_eq!(result, "true,true,true");
 }
+
+#[test]
+fn opacity_filters_keep_their_own_computed_value_and_containing_block() {
+    for decl in ["opacity:.8;filter:opacity(50%)", "filter:opacity(.5);opacity:.8"] {
+        let (engine, mut page) = load(&format!(r#"
+            <div style="width:60px;height:40px;margin-left:20px;{decl}">
+              <div id=child style="position:fixed;left:8px;top:0;width:10px;height:10px"></div>
+            </div>"#));
+        let result = eval(&engine, &mut page, r#"(() => {
+            const c = document.getElementById('child'), p = c.parentNode;
+            function read() {
+                const s = getComputedStyle(p);
+                return [s.opacity, s.filter, c.offsetParent === p, c.getBoundingClientRect().left].join();
+            }
+            const a = read();
+            p.style.filter = 'opacity(1)';
+            const b = read();
+            p.style.filter = 'none';
+            return [a, b, read()].join('|');
+        })()"#);
+        assert_eq!(result, "0.8,opacity(0.5),true,28|0.8,opacity(1),true,28|0.8,none,false,8", "{decl}");
+    }
+}
+
+#[test]
+fn opacity_filters_use_a_single_opacity_group_in_both_declaration_orders() {
+    use rabbithole_engine::{gfx::Canvas, layout::DisplayItem};
+    fn paint(decl: &str) -> Vec<u32> {
+        let (engine, page) = load(&format!(r#"
+            <style>html {{ background:white }} .test {{ background:red; {decl} }}</style>
+            <div class=test style="width:50px;height:20px">
+              <div style="width:25px;height:20px;background:blue"></div>
+            </div>
+            <span class=test>XX</span>"#));
+        assert!(!page.display_list.items.iter().any(|i| matches!(i, DisplayItem::Filtered { .. })));
+        let mut canvas = Canvas::new(80, 48);
+        engine.render(&page, &mut canvas, 0.0, 0.0);
+        canvas.data
+    }
+    let reference = paint("opacity:.4");
+    assert_ne!(reference[3], reference[35]);
+    for decl in ["opacity:.8;filter:opacity(.5)", "filter:opacity(.5);opacity:.8", "filter:opacity(.8) opacity(.5)"] {
+        let actual = paint(decl);
+        assert_eq!(actual.iter().zip(&reference).filter(|(p, q)| p != q).count(), 0, "{decl}");
+    }
+}
+
+#[test]
+fn opacity_filters_are_applied_once_to_tables_with_captions_and_to_the_canvas() {
+    fn render(target: &str, rule: &str) -> Vec<u32> {
+        let (engine, page) = load(&format!(r#"
+            <style>
+              html {{ background:yellow }}
+              table {{ border-spacing:0; background:red }}
+              caption {{ background:blue; height:12px }}
+              {target} {{ {rule} }}
+            </style>
+            <table><caption></caption><tr><td style="width:60px;height:20px"></td></tr></table>"#));
+        let mut canvas = rabbithole_engine::gfx::Canvas::new(80, 48);
+        engine.render(&page, &mut canvas, 0.0, 0.0);
+        canvas.data
+    }
+    for target in ["html", "table"] {
+        let reference = render(target, "opacity:.5");
+        assert_ne!(reference[3], reference[80 * 20 + 3]);
+        let actual = render(target, "filter:opacity(.5)");
+        assert_eq!(actual.iter().zip(&reference).filter(|(p, q)| p != q).count(), 0, "{target}");
+    }
+}
+
+#[test]
+fn opacity_filters_preserve_hits_and_mixed_filter_order() {
+    use rabbithole_engine::layout::DisplayItem;
+    let (engine, mut page) = load(r#"
+        <div id=hit style="background:red;width:30px;height:30px;filter:opacity(0)"></div>
+        <div style="background:blue;width:30px;height:30px;filter:opacity(.5) blur(2px)"></div>"#);
+    assert_eq!(eval(&engine, &mut page, "document.elementFromPoint(10,10).id"), "hit");
+    assert_eq!(page.display_list.items.iter().filter(|i| matches!(i, DisplayItem::Filtered { filters, .. } if filters.len() == 2)).count(), 1);
+}
+
+#[test]
+fn root_filter_does_not_capture_fixed_or_absolute_descendants() {
+    let (engine, mut page) = load(r#"
+        <style>
+          html { margin:20px; border:3px solid transparent; filter:opacity(50%) }
+          div { position:fixed; left:8px; top:10px; width:12px; height:12px }
+        </style>
+        <div id=fixed></div><div id=abs style="position:absolute"></div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const f=document.getElementById('fixed'), a=document.getElementById('abs');
+        const read=()=>[f.offsetParent===null, f.getBoundingClientRect().left, a.getBoundingClientRect().left].join();
+        const before=read();
+        document.documentElement.style.transform='translateX(10px)';
+        return before+'|'+(f.offsetParent===document.documentElement);
+    })()"#);
+    assert_eq!(result, "true,8,8|true");
+}

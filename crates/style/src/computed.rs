@@ -2736,8 +2736,9 @@ pub struct ComputedStyle {
     /// `outline-offset: inset` (CSS UI 4): the outline is drawn inside the
     /// border edge (an offset of minus the outline width).
     pub outline_offset_inset: bool,
-    /// `filter: opacity()/blur()/grayscale()` — only opacity is applied (multiplied into `opacity`).
-    pub backdrop: bool,
+    /// The document element filters its canvas without becoming a
+    /// containing block for fixed or absolute descendants.
+    pub document_element: bool,
     /// SVG presentation properties declared for the element by the page
     /// (`fill`, `stroke`, ...), as specified tokens, for the SVG renderer.
     pub svg_props: Vec<(String, Vec<rabbithole_css::Token>)>,
@@ -3225,7 +3226,7 @@ impl ComputedStyle {
             outline_color: None,
             outline_offset: 0.0,
             outline_offset_inset: false,
-            backdrop: false,
+            document_element: false,
             svg_props: Vec::new(),
             filters: Vec::new(),
             backdrop_filters: Vec::new(),
@@ -3667,7 +3668,8 @@ impl ComputedStyle {
 
     /// A transformed or filtered ancestor contains even fixed descendants.
     pub fn establishes_fixed_containing_block(&self) -> bool {
-        self.will_change_cb || self.has_transform() || !self.filters.is_empty() || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
+        self.will_change_cb || self.has_transform() || (!self.document_element && !self.filters.is_empty())
+            || !self.backdrop_filters.is_empty() || self.perspective().is_some() || self.preserve_3d()
             // Layout and paint containment (CSS Contain 2 §3.2, §3.3), which
             // do not apply to inline boxes and internal table boxes but cells.
             || ((self.contain_layout || self.contain_paint)

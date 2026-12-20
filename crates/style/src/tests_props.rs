@@ -226,9 +226,15 @@ fn shadows_outline_filter() {
     assert_eq!(s.filters, vec![FilterOp::Brightness(3.0), FilterOp::Contrast(0.0), FilterOp::Grayscale(1.0), FilterOp::HueRotate(std::f32::consts::FRAC_PI_2)]);
     let s = one("box-shadow: color(srgb 0 0 0) 1px 1px, rgb(0 0 0) 1px 1px");
     assert!(s.box_shadow[0].wide && !s.box_shadow[1].wide);
-    // A lone opacity() is folded into opacity.
-    let s = one("opacity: 0.8; filter: opacity(0.5)");
-    assert!((s.opacity - 0.4).abs() < 1e-5 && s.filters.is_empty());
+    for css in ["opacity:0.8;filter:opacity(.5)", "filter:opacity(50%);opacity:0.8"] {
+        let s = one(css);
+        assert_eq!(s.opacity, 0.8);
+        assert_eq!(s.filters, vec![FilterOp::Opacity(0.5)]);
+        assert!(s.establishes_fixed_containing_block());
+    }
+    let s = one("opacity:.8;filter:opacity(.5);filter:none");
+    assert_eq!(s.opacity, 0.8);
+    assert!(s.filters.is_empty());
     let s = one("outline: none; box-shadow: none");
     assert_eq!(s.outline_style, BorderStyle::None);
     assert!(s.box_shadow.is_empty());
