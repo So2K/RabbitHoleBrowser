@@ -222,7 +222,10 @@ impl<'a> Painter<'a> {
             }
             Kind::Image { image, rect, par } => {
                 if props.visible && rect.w > 0.0 && rect.h > 0.0 {
-                    let dest = fit_image(image.width as f32, image.height as f32, *rect, *par);
+                    // The decoded raster need not have the same aspect
+                    // ratio as the source, e.g. after capping one axis.
+                    let (iw, ih) = image.natural_size();
+                    let dest = fit_image(iw, ih, *rect, *par);
                     let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
                     if par.slice {
                         self.canvas.push_clip(*rect);

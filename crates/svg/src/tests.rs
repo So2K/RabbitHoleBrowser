@@ -1179,3 +1179,28 @@ fn svg_text_spacing_cannot_move_a_new_absolute_anchor() {
         assert!((run.x + run.width - x).abs() < 0.001);
     }
 }
+
+#[test]
+fn nested_svg_caps_both_raster_axes_without_changing_the_fitted_ratio() {
+    fn build(width: f32, height: f32) -> SvgTree {
+        SvgTree::parse(&format!(r#"<svg width="100" height="1300">
+            <image width="100" height="1300"
+               href="data:image/svg+xml,%3Csvg width='{width}' height='{height}'%3E%3Crect width='100%25' height='100%25' fill='lime'/%3E%3C/svg%3E"/>
+        </svg>"#)).unwrap()
+    }
+    let tree = build(12.0, 1300.0);
+    for tree in [&tree, &build(0.25, 900.0), &build(1300.0, 12.0)] {
+        let image = tree.built.nodes.iter().find_map(|node| match &node.kind {
+            crate::parse::Kind::Image { image, .. } => Some(image),
+            _ => None,
+        }).unwrap();
+        assert!((1..=2048).contains(&image.width), "width: {}", image.width);
+        assert!((1..=2048).contains(&image.height), "height: {}", image.height);
+    }
+    // A tall resource with a 12:1300 aspect ratio in a centered 100:1300
+    // rectangle covers x=44..56 regardless of its sampling density.
+    let drawn = tree.rasterize(&fonts(), 100, 1300);
+    let alpha = |x: usize| drawn.rgba[(650 * 100 + x) * 4 + 3];
+    assert!(alpha(45) > 200 && alpha(54) > 200);
+    assert!(alpha(43) == 0 && alpha(56) == 0);
+}
