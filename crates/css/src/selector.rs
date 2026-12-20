@@ -156,11 +156,11 @@ enum PseudoParse {
 pub struct Compound {
     /// A required namespace URI. The empty URI selects unnamespaced elements.
     pub namespace: Option<Arc<str>>,
-    pub tag: Option<String>,
-    pub id: Option<String>,
-    pub classes: Vec<String>,
-    pub attrs: Vec<AttrSelector>,
-    pub pseudos: Vec<Pseudo>,
+    pub tag: Option<Arc<str>>,
+    pub id: Option<Box<str>>,
+    pub classes: Box<[Arc<str>]>,
+    pub attrs: Box<[AttrSelector]>,
+    pub pseudos: Box<[Pseudo]>,
     /// Set while parsing when a pseudo-element follows this compound; moved
     /// to `Selector::pseudo_element` (only valid on the last compound).
     pub pseudo_element: Option<PseudoElement>,
@@ -183,6 +183,51 @@ impl PartialEq for ClassMask {
     fn eq(&self, _: &Self) -> bool {
         true
     }
+}
+
+std::thread_local! {
+    static INTERN: std::cell::RefCell<Option<std::collections::HashSet<Arc<str>>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// While alive, class names and type names parsed on this thread are shared
+/// between selectors (a page repeats a few thousand names tens of
+/// thousands of times). Cleared when the outermost scope ends.
+pub(crate) struct InternScope(bool);
+
+impl InternScope {
+    pub(crate) fn new() -> Self {
+        INTERN.with(|i| {
+            let mut i = i.borrow_mut();
+            if i.is_some() {
+                InternScope(false)
+            } else {
+                *i = Some(Default::default());
+                InternScope(true)
+            }
+        })
+    }
+}
+
+impl Drop for InternScope {
+    fn drop(&mut self) {
+        if self.0 {
+            INTERN.with(|i| *i.borrow_mut() = None);
+        }
+    }
+}
+
+fn intern(s: &str) -> Arc<str> {
+    INTERN.with(|i| match i.borrow_mut().as_mut() {
+        Some(set) => match set.get(s) {
+            Some(a) => a.clone(),
+            None => {
+                let a: Arc<str> = Arc::from(s);
+                set.insert(a.clone());
+                a
+            }
+        },
+        None => Arc::from(s),
+    })
 }
 
 impl Compound {
@@ -349,7 +394,7 @@ fn add_compound_specificity(c: &Compound, s: &mut Specificity) {
     }
     s.1 += c.classes.len() as u32 + c.attrs.len() as u32;
     if let Some(t) = &c.tag {
-        if t != "*" {
+        if &**t != "*" {
             s.2 += 1;
         }
     }
@@ -451,7 +496,7 @@ impl<'a> SelectorParser<'a> {
                 Pseudo::Nesting(Arc::new(parent.iter().filter_map(Selector::in_has_context).collect()))
             } else { Pseudo::Nesting(parent.clone()) }
         })
-            .unwrap_or_else(|| Pseudo::Where(vec![Selector { compounds: vec![Compound { pseudos: vec![Pseudo::Scope], ..Compound::default() }], combinators: vec![], pseudo_element: None }]))
+            .unwrap_or_else(|| Pseudo::Where(vec![Selector { compounds: vec![Compound { pseudos: Box::new([Pseudo::Scope]), ..Compound::default() }], combinators: vec![], pseudo_element: None }]))
     }
 
     fn peek(&self) -> Option<&Token> {
@@ -495,7 +540,7 @@ impl<'a> SelectorParser<'a> {
             let leading = self.implicit_parent && matches!(self.peek(), Some(Token::Delim('>' | '+' | '~')));
             let mut sel = self.parse_complex()?;
             if self.implicit_parent && !leading && !self.toks[start..self.pos].contains(&Token::Delim('&')) {
-                sel.compounds.insert(0, Compound { pseudos: vec![self.nesting()], ..Compound::default() });
+                sel.compounds.insert(0, Compound { pseudos: Box::new([self.nesting()]), ..Compound::default() });
                 sel.combinators.insert(0, Combinator::Descendant);
             }
             list.push(sel);
@@ -515,7 +560,7 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_complex(&mut self) -> Option<Selector> {
         let leading = self.implicit_parent && matches!(self.peek(), Some(Token::Delim('>' | '+' | '~')));
-        let mut compounds = vec![if leading { Compound { pseudos: vec![self.nesting()], ..Compound::default() } } else { self.parse_compound()? }];
+        let mut compounds = vec![if leading { Compound { pseudos: Box::new([self.nesting()]), ..Compound::default() } } else { self.parse_compound()? }];
         let mut combinators = Vec::new();
         loop {
             let saw_ws = self.skip_ws();
@@ -570,17 +615,18 @@ impl<'a> SelectorParser<'a> {
 
     fn parse_compound(&mut self) -> Option<Compound> {
         let mut c = Compound::default();
+        let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
         let mut any = false;
         let prefix_start = self.pos;
         // Type / universal
         match self.peek() {
             Some(Token::Ident(name)) => {
-                c.tag = Some(name.to_ascii_lowercase());
+                c.tag = Some(intern(&name.to_ascii_lowercase()));
                 self.pos += 1;
                 any = true;
             }
             Some(Token::Delim('*')) => {
-                c.tag = Some("*".into());
+                c.tag = Some(intern("*"));
                 self.pos += 1;
                 any = true;
             }
@@ -596,8 +642,8 @@ impl<'a> SelectorParser<'a> {
             any = true;
             self.pos += 1;
             match self.bump() {
-                Some(Token::Ident(name)) => c.tag = Some(name.to_ascii_lowercase()),
-                Some(Token::Delim('*')) => c.tag = Some("*".into()),
+                Some(Token::Ident(name)) => c.tag = Some(intern(&name.to_ascii_lowercase())),
+                Some(Token::Delim('*')) => c.tag = Some(intern("*")),
                 _ => return None,
             }
         } else {
@@ -620,11 +666,11 @@ impl<'a> SelectorParser<'a> {
             }
             match self.peek() {
                 Some(Token::Delim('&')) => {
-                    c.pseudos.push(self.nesting());
+                    pseudos.push(self.nesting());
                     self.pos += 1;
                 }
                 Some(Token::Hash(id)) => {
-                    c.id = Some(id.clone());
+                    c.id = Some(id.as_str().into());
                     self.pos += 1;
                 }
                 Some(Token::Delim('.')) => {
@@ -632,17 +678,17 @@ impl<'a> SelectorParser<'a> {
                     let Some(Token::Ident(cls)) = self.bump().cloned() else { return None };
                     if cls.ends_with('-') && self.peek() == Some(&Token::Delim('*')) {
                         self.pos += 1;
-                        c.attrs.push(AttrSelector {
+                        attrs.push(AttrSelector {
                             any_namespace: false, namespace: None, name: "class".into(),
                             op: AttrOp::ClassPrefix, value: cls, case_insensitive: false, html_case_insensitive: false,
                         });
                     } else {
-                        c.classes.push(cls);
+                        classes.push(intern(&cls));
                     }
                 }
                 Some(Token::OpenBracket) => {
                     self.pos += 1;
-                    c.attrs.push(self.parse_attr()?);
+                    attrs.push(self.parse_attr()?);
                 }
                 Some(Token::Colon) => {
                     self.pos += 1;
@@ -667,7 +713,7 @@ impl<'a> SelectorParser<'a> {
                                 && matches!(p, Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin) {
                                 return None;
                             }
-                            c.pseudos.push(p);
+                            pseudos.push(p);
                         }
                         PseudoParse::Element(e) => {
                             if c.pseudo_element.is_some() {
@@ -685,9 +731,9 @@ impl<'a> SelectorParser<'a> {
             return None;
         }
         self.vt_last = vt != 0;
-        c.classes.shrink_to_fit();
-        c.attrs.shrink_to_fit();
-        c.pseudos.shrink_to_fit();
+        c.classes = classes.into_boxed_slice();
+        c.attrs = attrs.into_boxed_slice();
+        c.pseudos = pseudos.into_boxed_slice();
         Some(c)
     }
 
@@ -1817,7 +1863,7 @@ pub fn matches_slotted(sel: &Selector, doc: &Document, node: NodeId, slot: NodeI
     }
     let mut host_part = sel.clone();
     if let Some(c) = host_part.compounds.last_mut() {
-        c.pseudos.retain(|p| !matches!(p, Pseudo::Slotted(_)));
+        c.pseudos = c.pseudos.iter().filter(|p| !matches!(p, Pseudo::Slotted(_))).cloned().collect();
     }
     host_part.pseudo_element = None;
     matches_with(&host_part, doc, slot, state)
@@ -2015,12 +2061,12 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
     if let Some(t) = &c.tag {
         // Selectors are lower-cased; SVG / XML elements keep their case
         // (`linearGradient`, `Foo`), so compare without ASCII case.
-        if t != "*" && *t != el.tag && !el.tag.eq_ignore_ascii_case(t) {
+        if &**t != "*" && **t != *el.tag && !el.tag.eq_ignore_ascii_case(t) {
             return false;
         }
     }
     if let Some(id) = &c.id {
-        if el.id() != Some(id.as_str()) {
+        if el.id() != Some(&**id) {
             return false;
         }
     }
@@ -2036,7 +2082,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             return false;
         }
         for cls in &c.classes {
-            if !class_attr.split_ascii_whitespace().any(|x| x == cls) {
+            if !class_attr.split_ascii_whitespace().any(|x| x == &**cls) {
                 return false;
             }
         }

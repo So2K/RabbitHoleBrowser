@@ -244,12 +244,12 @@ impl Feature {
     /// The most selective feature of `c` (none for universal compounds).
     fn of(c: &Compound) -> Option<Feature> {
         if let Some(id) = &c.id {
-            return Some(Feature::Id(id.clone()));
+            return Some(Feature::Id(id.to_string()));
         }
         if let Some(cls) = c.classes.first() {
-            return Some(Feature::Class(cls.clone()));
+            return Some(Feature::Class(cls.to_string()));
         }
-        if let Some(t) = c.tag.as_ref().filter(|t| *t != "*") {
+        if let Some(t) = c.tag.as_ref().filter(|t| &***t != "*") {
             return Some(Feature::Tag(t.to_ascii_lowercase()));
         }
         let a = c.attrs.first()?;
@@ -279,9 +279,9 @@ impl Feature {
 /// A `:has()` whose result change restyles more than its subject.
 #[derive(Debug)]
 struct HasRule {
-    tag: Option<String>,
-    id: Option<String>,
-    classes: Vec<String>,
+    tag: Option<std::sync::Arc<str>>,
+    id: Option<Box<str>>,
+    classes: Box<[std::sync::Arc<str>]>,
     /// The rest of the compound (without its `:has()` pseudo-classes) and
     /// the compounds enclosing it through `:not()` / `:is()` / `:where()`
     /// that match the same element: where one does not match, the `:has()`
@@ -311,7 +311,7 @@ impl HasRule {
         }
         if !self.classes.is_empty() {
             let have = el.attr("class").unwrap_or("");
-            if !self.classes.iter().all(|c| have.split_ascii_whitespace().any(|h| h == c)) {
+            if !self.classes.iter().all(|c| have.split_ascii_whitespace().any(|h| h == &**c)) {
                 return false;
             }
         }
@@ -431,13 +431,13 @@ impl InvalidationMap {
         let nested_same: Vec<Compound> = if !nests {
             Vec::new()
         } else if constrains {
-            let plain = Compound { namespace: c.namespace.clone(), tag: c.tag.clone(), id: c.id.clone(), classes: c.classes.clone(), attrs: c.attrs.clone(), pseudos: Vec::new(), pseudo_element: None, class_mask: Default::default() };
+            let plain = Compound { namespace: c.namespace.clone(), tag: c.tag.clone(), id: c.id.clone(), classes: c.classes.clone(), attrs: c.attrs.clone(), pseudos: Box::new([]), pseudo_element: None, class_mask: Default::default() };
             same.iter().cloned().chain(std::iter::once(plain)).collect()
         } else {
             same.to_vec()
         };
         if in_has {
-            let tag = c.tag.as_ref().filter(|t| *t != "*");
+            let tag = c.tag.as_ref().filter(|t| &***t != "*");
             let nested = c.pseudos.iter().any(|p| matches!(p, Pseudo::Is(_) | Pseudo::Where(_) | Pseudo::Nesting(_)));
             if tag.is_none() && c.id.is_none() && c.classes.is_empty() && c.attrs.is_empty() && !nested {
                 self.has_any = true;
@@ -447,10 +447,10 @@ impl InvalidationMap {
                 tags.insert(t.to_ascii_lowercase());
             }
             if let Some(id) = &c.id {
-                ids.insert(id.clone());
+                ids.insert(id.to_string());
             }
             for cls in &c.classes {
-                classes.insert(cls.clone());
+                classes.insert(cls.to_string());
             }
             for a in &c.attrs {
                 attrs.insert(a.name.clone());
@@ -459,10 +459,10 @@ impl InvalidationMap {
         let subject = self.subject.clone();
         let subject = subject.as_ref();
         for cls in &c.classes {
-            self.classes.entry(cls.clone()).or_default().add(rel, subject);
+            self.classes.entry(cls.to_string()).or_default().add(rel, subject);
         }
         if let Some(id) = &c.id {
-            self.ids.entry(id.clone()).or_default().add(rel, subject);
+            self.ids.entry(id.to_string()).or_default().add(rel, subject);
         }
         for a in &c.attrs {
             let sels = self.attr_sels.entry(a.name.clone()).or_default();
@@ -645,7 +645,7 @@ fn auto_dir_ancestor(doc: &Document, mut node: NodeId) -> Option<NodeId> {
 /// over-approximates).
 #[derive(Default, Debug)]
 struct StateDeps {
-    deps: HashMap<(Option<String>, Option<String>, Vec<String>), Dep>,
+    deps: HashMap<(Option<std::sync::Arc<str>>, Option<Box<str>>, Box<[std::sync::Arc<str>]>), Dep>,
 }
 
 /// How a change of a feature (class, attribute, dynamic state) of an
@@ -711,7 +711,7 @@ impl Dep {
 
 impl StateDeps {
     fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
-        let tag = c.tag.clone().filter(|t| t != "*");
+        let tag = c.tag.clone().filter(|t| &**t != "*");
         self.deps.entry((tag, c.id.clone(), c.classes.clone())).or_default().add(rel, subject);
     }
 
@@ -726,7 +726,7 @@ impl StateDeps {
         self.deps
             .iter()
             .filter(|((tag, id, classes), d)| {
-                (d.desc_all || d.sib_all) && !tag.as_ref().is_some_and(|t| *t != el.tag) && !id.as_ref().is_some_and(|i| el.id() != Some(i.as_str())) && classes.iter().all(|c| el.has_class(c))
+                (d.desc_all || d.sib_all) && !tag.as_ref().is_some_and(|t| **t != *el.tag) && !id.as_ref().is_some_and(|i| el.id() != Some(&**i)) && classes.iter().all(|c| el.has_class(c))
             })
             .map(|((tag, id, classes), d)| format!("{}{}{} (desc_all {}, sib_all {})", tag.as_deref().unwrap_or("*"), id.as_ref().map(|i| format!("#{i}")).unwrap_or_default(), classes.iter().map(|c| format!(".{c}")).collect::<String>(), d.desc_all, d.sib_all))
             .collect()
@@ -737,7 +737,7 @@ impl StateDeps {
         let mut out = Dep::default();
         let Some(el) = doc.element(node) else { return out };
         for ((tag, id, classes), d) in &self.deps {
-            if tag.as_ref().is_some_and(|t| *t != el.tag) || id.as_ref().is_some_and(|i| el.id() != Some(i.as_str())) {
+            if tag.as_ref().is_some_and(|t| **t != *el.tag) || id.as_ref().is_some_and(|i| el.id() != Some(&**i)) {
                 continue;
             }
             if classes.iter().all(|c| el.has_class(c)) {

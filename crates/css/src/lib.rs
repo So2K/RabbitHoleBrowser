@@ -736,6 +736,7 @@ pub fn parse_stylesheet(src: &str) -> Stylesheet {
     };
     let toks = Tokenizer::tokenize(src);
     let mut p = Parser { toks: &toks, pos: 0, namespaces: None };
+    let _names = selector::InternScope::new();
     Stylesheet {
         rules: std::sync::Arc::new(p.parse_rules(true)),
         base_url: None,
@@ -1631,7 +1632,7 @@ mod tests {
         let env = MediaEnv { width: 100., height: 100., screen: true, scripting: true };
         let mut rules = Vec::new(); sheet.active_rules(&env, &mut rules);
         assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].selectors[0].compounds[0].classes, vec!["safe"]);
+        assert_eq!(rules[0].selectors[0].compounds[0].classes.iter().map(|c| &**c).collect::<Vec<_>>(), vec!["safe"]);
     }
 
     #[test]

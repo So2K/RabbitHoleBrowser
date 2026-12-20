@@ -145,11 +145,14 @@ fn selectors_heap(sels: &[rabbithole_css::Selector], cap: usize, seen: &mut Hash
     use rabbithole_css::selector::{Compound, Combinator, Pseudo};
     fn compound(c: &Compound, seen: &mut HashSet<usize>) -> usize {
         let strings = |v: &[String]| v.iter().map(String::capacity).sum::<usize>();
-        let mut b = c.tag.as_ref().map_or(0, String::capacity) + c.id.as_ref().map_or(0, String::capacity);
-        b += c.classes.capacity() * size_of::<String>() + strings(&c.classes);
-        b += c.attrs.capacity() * size_of::<rabbithole_css::selector::AttrSelector>();
+        // Class and type names are shared between selectors (`Arc<str>`): the
+        // allocation (two counters and the text) is counted once.
+        let mut shared = |a: &Arc<str>, seen: &mut HashSet<usize>| if seen.insert(Arc::as_ptr(a) as *const u8 as usize) { 16 + a.len() } else { 0 };
+        let mut b = c.tag.as_ref().map_or(0, |t| shared(t, seen)) + c.id.as_ref().map_or(0, |i| i.len());
+        b += c.classes.len() * size_of::<Arc<str>>() + c.classes.iter().map(|k| shared(k, seen)).sum::<usize>();
+        b += c.attrs.len() * size_of::<rabbithole_css::selector::AttrSelector>();
         b += c.attrs.iter().map(|a| a.name.capacity() + a.value.capacity()).sum::<usize>();
-        b += c.pseudos.capacity() * size_of::<Pseudo>();
+        b += c.pseudos.len() * size_of::<Pseudo>();
         for p in &c.pseudos {
             b += match p {
                 Pseudo::NthChildOf(_, _, l) | Pseudo::NthLastChildOf(_, _, l) | Pseudo::Not(l) | Pseudo::Is(l) | Pseudo::Where(l) | Pseudo::Host(l) | Pseudo::HostContext(l) | Pseudo::Slotted(l) => list(l, l.capacity(), seen),
