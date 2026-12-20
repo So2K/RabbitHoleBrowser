@@ -248,6 +248,7 @@ pub(crate) fn kebab_to_camel(name: &str) -> String {
 
 struct DeclList {
     items: Vec<(String, String, bool)>,
+    typed: u8,
 }
 
 fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
@@ -1165,6 +1166,7 @@ impl DeclList {
     }
 
     fn remove(&mut self, prop: &str) {
+        if self.typed != 0 { self.typed &= !typed_bit(prop); }
         if let Some(group) = corner_groups::shorthand(prop) {
             self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
             return;
@@ -1323,6 +1325,11 @@ fn alpha_bit(name: &str) -> u8 {
         "flood-opacity" => 16,
         _ => 0,
     }
+}
+
+const PAINT_KEYWORD: u8 = 1 << 5;
+fn typed_bit(name: &str) -> u8 {
+    if name == "paint-order" { PAINT_KEYWORD } else { alpha_bit(name) }
 }
 
 fn checked_property(name: &str) -> bool {
@@ -2447,24 +2454,24 @@ pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value])
 }
 
 fn parse_style(n: NodeRef) -> DeclList {
-    // Read text and unit information together. A CSP-refused attribute
+    // Read text and type information together. A CSP-refused attribute
     // remains invisible to CSSOM, including its typed declarations.
     let (text, bits) = with_doc(n.doc, |d| {
         if d.csp_blocked_style_attrs.contains(&n.node) {
             return (String::new(), 0);
         }
         let text = d.attr(n.node, "style").unwrap_or_default().to_owned();
-        (text, d.typed_style_percentages(n.node))
+        (text, d.typed_style_flags(n.node))
     });
     parse_style_text(&text, bits)
 }
 
 /// The declarations of a style attribute value.
-fn parse_style_text(text: &str, percentages: u8) -> DeclList {
+fn parse_style_text(text: &str, typed: u8) -> DeclList {
     let decls: Vec<Declaration> = parse_declaration_list(text);
-    let mut list = DeclList { items: Vec::with_capacity(decls.len()) };
+    let mut list = DeclList { items: Vec::with_capacity(decls.len()), typed };
     for d in decls {
-        if percentages != 0 && percentages & alpha_bit(&d.name) != 0 && matches!(d.value.as_slice(), [Token::Percentage(_)]) {
+        if typed != 0 && typed & alpha_bit(&d.name) != 0 && matches!(d.value.as_slice(), [Token::Percentage(_)]) {
             list.push(d.name, tokens_to_css(&d.value), d.important);
         } else if let Some(value) = specified_value(&d.name, &d.value) {
             // (Only color functions can keep their text: other declarations
@@ -2485,10 +2492,7 @@ fn write_style(realm: &mut Realm, n: NodeRef, list: &DeclList) {
         return;
     }
     let text = list.css_text();
-    let bits = if text.contains('%') {
-        list.items.iter().filter(|(_, v, _)| v.ends_with('%')).fold(0, |mask, (k, _, _)| mask | alpha_bit(k))
-    } else { 0 };
-    crate::element::set_style_declarations(realm, n, &text, bits);
+    crate::element::set_style_declarations(realm, n, &text, list.typed);
 }
 
 // A declaration's private owner slot is its Web IDL brand and a traced
@@ -2553,7 +2557,9 @@ fn set_declaration_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     let value = if value.is_null() { String::new() } else { realm.to_rust_string(value)? };
     let list = parse_style_text(&value, 0);
     let text = if list.items.is_empty() { String::new() } else { list.css_text() };
-    set_attribute(realm, n, "style", Some(&text));
+    // Assigning cssText reparses declarations even if the resulting
+    // attribute text is identical to the previous serialization.
+    crate::element::set_style_declarations(realm, n, &text, 0);
     Ok(Value::Undefined)
 }
 
@@ -2675,24 +2681,35 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
     } else { value };
-    replace_style_prop(realm, n, prop, value, important);
+    replace_style_prop(realm, n, prop, value, important, false);
 }
 
 // Like a proxy trap, the Typed OM setter receives the declaration first.
-pub(crate) const CSSOM_TYPED_PERCENTAGE: rabbithole_js::NativeFn = style_trap!(set_typed_percentage);
+pub(crate) const CSSOM_TYPED_WRITE: rabbithole_js::NativeFn = style_trap!(set_typed_value);
+pub(crate) const CSSOM_PAINT_KEYWORD: rabbithole_js::NativeFn = style_trap!(paint_keyword);
 
-fn set_typed_percentage(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+fn paint_keyword(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = style_target(realm, args)?;
+    Ok(Value::Bool(with_doc(n.doc, |d| d.typed_style_flags(n.node) & PAINT_KEYWORD != 0
+        && !d.csp_blocked_style_attrs.contains(&n.node))))
+}
+
+fn set_typed_value(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let n = style_target(realm, args)?;
     let prop = arg_str(realm, args, 1)?;
     let text = arg_str(realm, args, 2)?;
     let tokens = rabbithole_css::Tokenizer::tokenize(&text);
     if alpha_bit(&prop) != 0 && matches!(tokens.as_slice(), [Token::Percentage(_)]) {
-        replace_style_prop(realm, n, &prop, &text, false);
+        replace_style_prop(realm, n, &prop, &text, false, true);
+    } else if prop == "paint-order" && matches!(tokens.as_slice(), [Token::Ident(_)]) {
+        if let Some((keyword, _)) = rabbithole_style::cascade::svg_paint_order(&tokens) {
+            replace_style_prop(realm, n, &prop, keyword, false, true);
+        }
     }
     Ok(Value::Undefined)
 }
 
-fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
+fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool, typed: bool) {
     let mut list = parse_style(n);
     // Updating a declaration that is already present keeps its index, so a
     // script that walks `style[i]` while re-setting each property (consent
@@ -2702,6 +2719,7 @@ fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, im
     list.remove(prop);
     if !value.is_empty() {
         list.push(prop.to_string(), value.to_string(), important);
+        if typed { list.typed |= typed_bit(prop); }
         if let Some(i) = old_index {
             if list.items.len() == old_len && list.items.last().is_some_and(|(k, _, _)| k == prop) {
                 let item = list.items.pop().unwrap();

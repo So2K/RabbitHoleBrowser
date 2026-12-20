@@ -447,13 +447,16 @@
   // descriptor is invalid in an ordinary rule, even before the first
   // property read forces parsing. Share this check with lazyStyle.
   const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?|corner[-a-z]*|border-(?:[a-z-]+-)?radius|(?:fill-|stroke-|flood-|stop-)?opacity)\s*:/i.test(text);
-  function replaceDeclaration(st, p, v, imp) {
+  function replaceDeclaration(st, p, v, imp, keyword = false) {
     // Setting a declaration to the value it already has changes nothing
     // (and keeps its place in the block).
     if (v !== '') {
       const name = canonicalPropertyName(p);
       const same = st.decls.filter(([k]) => k === name);
-      if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
+      if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) {
+        if (!!same[0][3] !== keyword) same[0][3] = keyword;
+        return;
+      }
     }
     // A declaration that is set again keeps its index, so a script walking
     // style[i] while re-setting each property reaches every declaration.
@@ -461,15 +464,18 @@
     const count = st.decls.length;
     st.decls = dropDeclaration(st.decls,p);
     if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
+    if (keyword) st.decls[st.decls.length - 1][3] = true;
     if (index >= 0 && st.decls.length === count && st.decls[count - 1][0] === canonicalPropertyName(p)) {
       st.decls.splice(index, 0, st.decls.pop());
     }
     if (st.rule) touch(st.rule);
   }
-  hidden(N, 'writeTypedPercentage', (declaration, p, text) => {
-    if (declarationMethods(ruleDeclarations, declaration)) replaceDeclaration(declaration[S], p, text, false);
-    else N.cssomTypedPercentage(declaration, p, text);
+  hidden(N, 'writeTypedValue', (declaration, p, text) => {
+    if (declarationMethods(ruleDeclarations, declaration)) replaceDeclaration(declaration[S], p, text, false, p === 'paint-order');
+    else N.cssomTypedWrite(declaration, p, text);
   });
+  hidden(N, 'hasPaintKeyword', (declaration) => declarationMethods(ruleDeclarations, declaration)
+    ? !!declarationValue(declaration[S].decls, 'paint-order')[3] : N.cssomPaintKeyword(declaration));
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
