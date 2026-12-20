@@ -109,11 +109,12 @@ pub struct Painter<'a> {
     active_markers: Vec<usize>,
     contexts: Vec<Context>,
     marker_budget: usize,
+    pub selection: Option<&'a crate::TextSelection<'a>>,
 }
 
 impl<'a> Painter<'a> {
     pub fn new(tree: &'a Built, canvas: &'a mut Canvas, fonts: &'a FontContext, viewport: (f32, f32), host: rabbithole_gfx::Matrix) -> Self {
-        Painter { tree, canvas, fonts, viewport, host, use_depth: 0, active_markers: Vec::new(), contexts: Vec::new(), marker_budget: MAX_MARKER_VISITS }
+        Painter { tree, canvas, fonts, viewport, host, use_depth: 0, active_markers: Vec::new(), contexts: Vec::new(), marker_budget: MAX_MARKER_VISITS, selection: None }
     }
 
     fn diag(&self) -> f32 {
@@ -915,7 +916,7 @@ impl<'a> Painter<'a> {
             let p = &r.style.props;
             let size = p.font_size.max(1.0);
             let mut pad = size;
-            if p.stroke != PaintSpec::None && p.stroke_width > 0.0 {
+            if (p.stroke != PaintSpec::None || self.selection.is_some()) && p.stroke_width > 0.0 {
                 let mut stroke = p.stroke_width * p.stroke_miterlimit.max(2.0) / 2.0;
                 if p.non_scaling_stroke {
                     stroke *= *host_radius.get_or_insert_with(|| {
@@ -934,8 +935,32 @@ impl<'a> Painter<'a> {
 
     fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
         let runs = layout_text(self.fonts, text, base, self.diag());
+        let selection = self.selection.filter(|_| self.use_depth == 0 && self.active_markers.is_empty());
+        // Usually no boundary falls inside this text. Only align the
+        // chunks of a source when a selection actually divides it.
+        let mut partial = Vec::new();
+        if let Some(selected) = selection {
+            let mut first = 0;
+            for group in text.chunks.chunk_by(|a, b| a.source == b.source) {
+                let source = group[0].source;
+                if let Some(range) = selected.sources.get(&source).and_then(|s| s.range) {
+                    let shown: Vec<&str> = runs[first..first + group.len()].iter().map(|r| r.text.as_ref()).collect();
+                    partial.push((first, (selected.offsets)(source, &shown, range)));
+                }
+                first += group.len();
+            }
+        }
+        let draw = |painter: &mut Self, run: &TextRun| {
+            let ink = selection.and_then(|s| s.sources.get(&text.chunks[run.chunk].source));
+            if let Some(ink) = ink {
+                let range = partial.iter().find_map(|(first, offsets)| offsets.get(run.chunk.checked_sub(*first)?)?.as_ref());
+                painter.paint_selected_run(run, ink, range);
+            } else {
+                painter.paint_text_run(run, None);
+            }
+        };
         if text.groups.is_empty() {
-            for run in &runs { self.paint_text_run(run); }
+            for run in &runs { draw(self, run); }
             return;
         }
         // Keep the combined temporary storage of nested spans bounded
@@ -957,7 +982,7 @@ impl<'a> Painter<'a> {
                     painter.canvas.begin_layer(painter.text_bounds(&runs[group.start..group.end]));
                     active.push(group);
                 }
-                painter.paint_text_run(run);
+                draw(painter, run);
                 while active.last().is_some_and(|g| g.end == run.chunk + 1) {
                     painter.canvas.end_layer(active.pop().unwrap().opacity);
                 }
@@ -980,14 +1005,45 @@ impl<'a> Painter<'a> {
         }
     }
 
-    fn paint_text_run(&mut self, run: &TextRun) {
+    fn paint_selected_run(&mut self, run: &TextRun, ink: &crate::SelectedText,
+        range: Option<&std::ops::Range<usize>>)
+    {
+        if ink.range.is_none() {
+            return self.paint_text_run(run, Some(ink));
+        }
+        let Some(range) = range else { return self.paint_text_run(run, None) };
+        let full_end = range.end == run.text.encode_utf16().count();
+        if range.start == 0 && full_end {
+            return self.paint_text_run(run, Some(ink));
+        }
+        // Keep shaping, kerning and anchoring intact on both sides of
+        // the range. A partial cluster selects the entire glyph cell.
+        let (mut left, mut right) = (f32::INFINITY, f32::NEG_INFINITY);
+        crate::measure::each_cluster(self.fonts, run, 0, range, |_, x, width| {
+            left = left.min(run.x + x);
+            right = right.max(run.x + x + width);
+        });
+        if left >= right { return self.paint_text_run(run, None); }
+        let bounds = self.text_bounds(std::slice::from_ref(run));
+        if range.start == 0 { left = bounds.x; }
+        if full_end { right = bounds.right(); }
+        for (start, end, select) in [(bounds.x, left, None), (left, right, Some(ink)), (right, bounds.right(), None)] {
+            if end <= start { continue; }
+            self.canvas.push_clip(Rect::new(start, bounds.y, end - start, bounds.h));
+            self.paint_text_run(run, select);
+            self.canvas.pop_clip();
+        }
+    }
+
+    fn paint_text_run(&mut self, run: &TextRun, ink: Option<&crate::SelectedText>) {
         let p = &run.style.props;
         if !p.visible || run.text.is_empty() || run.scale_x == 0.0 { return; }
         if run.scale_x != 1.0 {
             self.canvas.push_transform([run.scale_x, 0.0, 0.0, 1.0, run.x * (1.0 - run.scale_x), 0.0]);
         }
         let fill = |painter: &mut Self| {
-            if let Some(color) = painter.text_color(p) {
+            let fill = ink.and_then(|s| s.fill).map(|c| c.scale_alpha(p.fill_opacity));
+            if let Some(color) = fill.or_else(|| painter.text_color(p)) {
                 if run.scale_x != 1.0 || run.gap != 0.0 {
                     // Use the same spaced outlines as the clip. This also
                     // avoids a square intermediate bitmap for stretched
@@ -1005,9 +1061,11 @@ impl<'a> Painter<'a> {
             }
         };
         if !p.paint_order_stroke_first { fill(self); }
-        if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
+        let selected = ink.and_then(|s| s.stroke).map(PaintSpec::Color);
+        let source = selected.as_ref().unwrap_or(&p.stroke);
+        if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && source != &PaintSpec::None {
             let bbox = Rect::new(run.x, run.y - p.font_size, run.advance() / run.scale_x, p.font_size);
-            let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
+            let (spec, space) = self.source(source, self.space(p, bbox));
             if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
                 self.stroke_text(run, &stroke, &space.transform);
             }

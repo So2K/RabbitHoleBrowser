@@ -35,6 +35,7 @@ pub mod touch;
 pub mod reader;
 mod resources;
 mod svg_filters;
+mod svg_selection;
 mod present;
 pub mod reftest;
 pub mod tile_golden;
@@ -3042,6 +3043,7 @@ impl Engine {
         // Highlight styles, only while something is selected or
         // highlighted.
         let highlights = highlight_styles(doc, styles, incr, state, page_base);
+        svg_selection::update(doc, styles, incr, images, highlights.as_ref().and_then(|h| h.selection.as_ref()));
         let filters = svg_filters::Resolver {
             loader: &self.loader, page_url: url, inherited_origin: frame_origin.as_deref(),
             document: url, base: page_base, referrer_policy: *referrer_policy, cache: svg_filters,

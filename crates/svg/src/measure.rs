@@ -44,7 +44,7 @@ impl crate::SvgTree {
             if run.chunk == 0 || chunk.x.is_some() || chunk.breaks > 0 {
                 shift = run.baseline_shift(fonts, text);
             }
-            if !chunk.dom.is_some_and(|id| id == node || doc.is_ancestor(node, id)) { continue; }
+            if chunk.dom != node && !doc.is_ancestor(node, chunk.dom) { continue; }
             let start = result.count;
             result.count += utf16_len(&run.text);
             if range.is_empty() || range.end <= start || range.start >= result.count { continue; }

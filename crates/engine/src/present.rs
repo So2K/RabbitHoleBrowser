@@ -138,14 +138,18 @@ impl PendingSvg {
                 if w > 0.0 && h > 0.0 { kind = SvgRaster::for_viewport(w, h, b.style.effective_zoom); }
             }
         }
+        let offsets = |source, shown: &[&str], range| crate::svg_selection::offsets(&page.doc, source, shown, range);
+        let selection = page.incr.svg_selection.as_ref().and_then(|roots| roots.get(&self.node))
+            .map(|sources| rabbithole_svg::TextSelection { sources, offsets: &offsets });
         let img = match kind {
             // Keep the pixel size across redraws: boxes and display items
             // still refer to the original raster, even after a resize.
             SvgRaster::Viewport(w, h, zoom) => {
-                let img = tree.rasterize_viewport_px(&page.fonts, w / zoom, h / zoom, self.placeholder.width, self.placeholder.height);
+                let img = tree.rasterize_with_selection(&page.fonts, self.placeholder.width, self.placeholder.height,
+                    Some((w / zoom, h / zoom)), selection.as_ref());
                 img.with_natural_size(self.placeholder.natural_width, self.placeholder.natural_height)
             }
-            SvgRaster::Fixed(w, h) => tree.rasterize(&page.fonts, w, h),
+            SvgRaster::Fixed(w, h) => tree.rasterize_with_selection(&page.fonts, w, h, None, selection.as_ref()),
         };
         Some((tree, kind, img))
     }

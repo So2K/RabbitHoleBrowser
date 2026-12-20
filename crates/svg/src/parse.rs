@@ -1160,7 +1160,7 @@ impl<'a> Builder<'a> {
                         }
                         let (x, y, dx, dy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
                         first = false;
-                        out.chunks.push(Chunk { x, y, dx, dy, text, spec: spec.clone(), dom: Some(n), flow, breaks });
+                        out.chunks.push(Chunk { x, y, dx, dy, text, spec: spec.clone(), dom: n, source: c, flow, breaks });
                     });
                 }
                 NodeData::Element(el) => {
