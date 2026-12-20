@@ -1490,3 +1490,28 @@ fn column_flex_items_align_by_baseline_at_their_line_left_border_edge() {
     assert_near!(fx.by_id(&t, "ra").rect.x, 75.0);
     assert_near!(fx.by_id(&t, "rb").rect.x, 75.0);
 }
+
+#[test]
+fn flex_item_radio_button_does_not_shrink_below_its_default_size() {
+    // CSS Flexbox 1 section 4.5: the automatic minimum size of a replaced-like
+    // control is its default size.
+    let fx = Fx::new(
+        "<div id=c><input type=radio id=r><div id=w>Text</div></div>",
+        "body { margin: 0 } #c { display: flex; width: 500px } #w { width: 600px; flex: none }",
+    );
+    let t = fx.layout();
+    let w = fx.by_id(&t, "r").rect.w;
+    assert!(w > 8.0, "radio shrank to {w}");
+}
+
+#[test]
+fn flex_item_checkbox_with_a_percentage_width_still_shrinks_to_make_room() {
+    // Only its default size bounds a control from below: the 100% width is the
+    // specified size, which caps the automatic minimum size (section 4.5).
+    let fx = Fx::new(
+        "<div id=c><input type=checkbox id=k style='width: 100%'><div id=s style='width: 40px; height: 20px'></div></div>",
+        "body { margin: 0 } #c { display: flex; width: 200px }",
+    );
+    let t = fx.layout();
+    assert!(fx.by_id(&t, "k").rect.w < 200.0 && fx.by_id(&t, "s").rect.w > 0.0);
+}

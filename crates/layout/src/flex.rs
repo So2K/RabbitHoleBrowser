@@ -981,6 +981,18 @@ impl<'a> Layouter<'a> {
         let basis = resolve_main(used_basis);
         // Content size along the main axis (also the automatic minimum).
         let (mut content_min, mut content_max) = self.flex_content_sizes(b, idx, axis, cbw, cbh, stretched_cross, stretch_like);
+        // A checkbox or radio button is a replaced-like control: its content
+        // size is its default size (13px in the UA style sheet), whatever the
+        // author sets, so it does not shrink below it (§4.5).
+        if axis == Axis::Row && child_style.appearance != rabbithole_style::Appearance::None {
+            if let Some(node) = b.children[idx].abs_node() {
+                if self.ctx.doc.tag(node) == Some("input") && matches!(crate::build::input_type(self.ctx.doc, node).as_str(), "checkbox" | "radio") {
+                    let default = 13.0 * child_style.effective_zoom;
+                    content_min = content_min.max(default);
+                    content_max = content_max.max(default);
+                }
+            }
+        }
         if let Some(t) = transferred {
             // A replaced item's contents are its ratio; other boxes keep at
             // least their min-content contents.
