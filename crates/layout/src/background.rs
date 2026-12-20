@@ -114,6 +114,24 @@ pub(crate) fn round_corners(style: &ComputedStyle, mut radii: Radii) -> Radii {
     radii
 }
 
+/// The rounded-box fast path also covers a shape on a square (zero-radius)
+/// corner. Only an actual shaped curve needs the more general hit geometry.
+pub(crate) fn shaped_corners(style: &ComputedStyle, radii: Radii) -> bool {
+    radii.into_iter().zip(style.corner_shape).any(|((rx, ry), shape)| {
+        rx > 0.0 && ry > 0.0 && shape != rabbithole_style::CornerShape::Round
+    })
+}
+
+pub(crate) fn inside_border(style: &ComputedStyle, rect: Rect, radii: Radii, x: f32, y: f32) -> bool {
+    if shaped_corners(style, radii) {
+        let path = rabbithole_style::shapes::corner_shaped_path(rect, radii, style.corner_shape);
+        let poly = rabbithole_gfx::path::flatten(&path, &rabbithole_gfx::IDENTITY, 0.1);
+        crate::clip_path::contains(&poly, rabbithole_gfx::FillRule::NonZero, x, y)
+    } else {
+        inside_corners(rect, radii, x, y)
+    }
+}
+
 /// Test the corner ellipses after a successful rectangle test. One
 /// asymmetric radius can extend beyond the midpoint of a side, so the
 /// point's quadrant alone cannot identify the relevant corner.

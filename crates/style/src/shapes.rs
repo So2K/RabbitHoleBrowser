@@ -296,8 +296,6 @@ fn shape_fn_path(from: (Length, Length), cmds: &[ShapeCommand], rb: Rect) -> Vec
 }
 
 
-/// The outline of a box whose rounded corners have `corner-shape`s (CSS
-/// Borders 4 §5.2), clockwise from the top-left corner's end.
 /// Bézier approximation constant for a quarter ellipse.
 const KAPPA: f32 = 0.552_284_8;
 
@@ -372,8 +370,9 @@ fn superellipse_corner(p: &mut Vec<PathSeg>, s: Point, e: Point, o: Point, k: f3
     }
 }
 
+/// The outer edge of a box with shaped corners, clockwise from the
+/// top-left corner's end.
 pub fn corner_shaped_path(rect: Rect, radii: Radii, shapes: [crate::computed::CornerShape; 4]) -> Vec<PathSeg> {
-    use crate::computed::CornerShape;
     let r = clamp_radii(rect, radii);
     let (x0, y0, x1, y1) = (rect.x, rect.y, rect.right(), rect.bottom());
     // (start, corner, end) of each corner, clockwise.
@@ -383,12 +382,101 @@ pub fn corner_shaped_path(rect: Rect, radii: Radii, shapes: [crate::computed::Co
         (Point::new(x1, y1 - r[2].1), Point::new(x1, y1), Point::new(x1 - r[2].0, y1)),
         (Point::new(x0 + r[3].0, y1), Point::new(x0, y1), Point::new(x0, y1 - r[3].1)),
     ];
+    corner_path(corners, shapes)
+}
+
+/// Offset each shaped corner along the normals of its two endpoints
+/// (CSS Borders 4, "Creating a corner path"). Simply subtracting insets
+/// from the radii moves a concave edge in the wrong direction.
+pub fn inset_corner_path(border: Rect, radii: Radii, target: Rect, shapes: [crate::CornerShape; 4]) -> Vec<PathSeg> {
+    if target.is_empty() { return Vec::new(); }
+    let r = clamp_radii(border, radii);
+    let corners = [0, 1, 2, 3].map(|i| {
+        // Work in inward distances from the original corner. The first
+        // endpoint is on a horizontal side, the second on a vertical one.
+        let (x, sx, ix) = if i == 0 || i == 3 {
+            (border.x, 1.0, target.x - border.x)
+        } else {
+            (border.right(), -1.0, border.right() - target.right())
+        };
+        let (y, sy, iy) = if i < 2 {
+            (border.y, 1.0, target.y - border.y)
+        } else {
+            (border.bottom(), -1.0, border.bottom() - target.bottom())
+        };
+        let map = |u: f32, v: f32| Point::new(x + sx * u, y + sy * v);
+        let plain = map(ix, iy);
+        let (rx, ry) = r[i];
+        let k = shapes[i].parameter();
+        if rx <= 0.0 || ry <= 0.0 || k == f32::INFINITY { return (plain, plain, plain); }
+        let diff = (ix - iy).clamp(-ry, rx);
+        if k <= 0.0 && (diff == -ry || diff == rx) { return (plain, plain, plain); }
+
+        let half = 0.5_f32.powf((-k.abs()).exp2());
+        let half = if k < 0.0 { 1.0 - half } else { half };
+        let control = (half / (std::f32::consts::SQRT_2 - 1.0) - std::f32::consts::FRAC_1_SQRT_2).clamp(0.0, 1.0);
+        let mut start = control;
+        if diff != 0.0 {
+            let root = (rx * rx + ry * ry - diff * diff).max(0.0).sqrt();
+            let nx = rx * diff + ry * root;
+            let ny = -ry * diff + rx * root;
+            let bevel = (ry * ny) / (ry * ny + rx * nx);
+            start = if k < 0.0 { bevel * 2.0 * control } else { 1.0 - (1.0 - bevel) * 2.0 * (1.0 - control) };
+        }
+        let end = 2.0 * control - start;
+        let normal = |a: f32, b: f32| {
+            let len = a.hypot(b);
+            (a / len, b / len)
+        };
+        let (ax, ay) = normal((1.0 - start) * ry, start * rx);
+        let (bx, by) = normal(end * ry, (1.0 - end) * rx);
+        let (u, v) = (rx + iy * ax, iy * ay);
+        let (w, z) = (ix * bx, ry + ix * by);
+        if !(u > w && z > v) { return (plain, plain, plain); }
+        let (s, c, e) = (map(u, v), map(w, v), map(w, z));
+        if i == 0 || i == 2 { (e, c, s) } else { (s, c, e) }
+    });
+    let path = corner_path(corners, shapes);
+    // Endpoints can extend beyond the new sides, e.g. for bevels and
+    // scoops. Intersect the actual segments, without clamping their ends.
+    let flat = rabbithole_gfx::path::flatten(&path, &rabbithole_gfx::IDENTITY, 0.05);
+    let Some(contour) = flat.contours.into_iter().next() else { return Vec::new(); };
+    let mut points = contour.points;
+    let mut clipped = Vec::with_capacity(points.len() + 4);
+    for (a, b, d) in [(1.0, 0.0, target.x), (-1.0, 0.0, -target.right()),
+                      (0.0, 1.0, target.y), (0.0, -1.0, -target.bottom())] {
+        let distance = |p: Point| a * p.x + b * p.y - d;
+        let Some(mut prev) = points.last().copied() else { return Vec::new(); };
+        let mut from = distance(prev);
+        clipped.clear();
+        for &p in &points {
+            let to = distance(p);
+            if (from >= 0.0) != (to >= 0.0) {
+                let t = from / (from - to);
+                clipped.push(Point::new(prev.x + (p.x - prev.x) * t, prev.y + (p.y - prev.y) * t));
+            }
+            if to >= 0.0 { clipped.push(p); }
+            prev = p;
+            from = to;
+        }
+        std::mem::swap(&mut points, &mut clipped);
+    }
+    let Some((first, rest)) = points.split_first() else { return Vec::new(); };
+    let mut result = Vec::with_capacity(points.len() + 1);
+    result.push(PathSeg::MoveTo(*first));
+    result.extend(rest.iter().copied().map(PathSeg::LineTo));
+    result.push(PathSeg::Close);
+    result
+}
+
+fn corner_path(corners: [(Point, Point, Point); 4], shapes: [crate::CornerShape; 4]) -> Vec<PathSeg> {
+    use crate::computed::CornerShape;
     let lerp = |a: Point, b: Point, t: f32| Point::new(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
     let mut p = vec![PathSeg::MoveTo(corners[0].2)];
     for i in [1, 2, 3, 0] {
         let (s, c, e) = corners[i];
         p.push(PathSeg::LineTo(s));
-        if r[i].0 <= 0.0 || r[i].1 <= 0.0 {
+        if s == c || e == c {
             p.push(PathSeg::LineTo(c));
             p.push(PathSeg::LineTo(e));
             continue;

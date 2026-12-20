@@ -1168,7 +1168,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
-    fn record_rounded_hit(&mut self, rect: Rect, node: Option<NodeId>, radii: Radii) {
+    fn record_rounded_hit(&mut self, rect: Rect, node: Option<NodeId>, radii: Radii, style: &rabbithole_style::ComputedStyle) {
+        if node.is_some() && !rect.is_empty() && background::shaped_corners(style, radii) {
+            let path = rabbithole_style::shapes::corner_shaped_path(rect, radii, style.corner_shape);
+            let poly = rabbithole_gfx::path::flatten(&path, &rabbithole_gfx::IDENTITY, 0.1);
+            let index = self.hits.shapes.len() as u32;
+            self.hits.shapes.push(HitClip::Path(poly, FillRule::NonZero));
+            // Only clip this hit entry. A visible child can overflow the edge.
+            let previous = self.push_scope(HitScope::Shape { index, bounds: rect });
+            self.record_hit(rect, node);
+            self.scope = previous;
+            return;
+        }
         let index = self.hits.entries.len();
         self.record_hit(rect, node);
         if self.hits.entries.len() != index && background::has_radii(&radii) {
@@ -1178,7 +1189,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     fn record_box_hit(&mut self, rect: Rect, b: &LayoutBox, radii: Radii) {
         let entry = self.hits.entries.len();
-        self.record_rounded_hit(rect, b.node, radii);
+        self.record_rounded_hit(rect, b.node, radii, &b.style);
         if self.hits.entries.len() == entry {
             return;
         }
@@ -2598,7 +2609,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if hit {
             // The border edge limits the box itself, not overflowing
             // descendants. Their padding-edge clip is recorded separately.
-            self.record_box_hit(rect, b, if style.border_shape.is_none() { radii } else { [(0.0, 0.0); 4] });
+            self.record_box_hit(rect, b, if style.border_shape.is_none() { shaped_radii } else { [(0.0, 0.0); 4] });
         }
         if !visible {
             return;
@@ -2908,7 +2919,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     /// Clip the box's own painting to its `border-shape` or shaped corners
-    /// (paint only: hit testing keeps the box).
+    /// (the hit region of a shaped corner is recorded separately).
     /// `corners`: also shaped corners (`corner-shape`), not only
     /// `border-shape`.
     fn push_border_shape(&mut self, b: &LayoutBox, radii: Radii, corners: bool) -> bool {
@@ -3532,8 +3543,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         }
                         let radii = background::inline_radii(style, f.rect, *left_edge, *right_edge);
                         if !f.inert {
-                            self.record_rounded_hit(f.rect, f.node, radii);
+                            self.record_rounded_hit(f.rect, f.node, radii, style);
                         }
+                        let shaped = background::shaped_corners(style, radii);
+                        let shaped_radii = radii;
+                        let radii = background::round_corners(style, radii);
                         let bw = style.border_width;
                         let widths = [bw.top, if *right_edge { bw.right } else { 0.0 }, bw.bottom, if *left_edge { bw.left } else { 0.0 }];
                         let geom = BoxGeometry {
@@ -3546,6 +3560,13 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         };
                         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
                         background::paint_box_shadows(self.list, &geom, &style.box_shadow, false);
+                        if shaped {
+                            let path = rabbithole_style::shapes::corner_shaped_path(f.rect, shaped_radii, style.corner_shape);
+                            self.list.push(DisplayItem::PushClipPath {
+                                bounds: f.rect, clip: PaintClip::path(path, FillRule::NonZero, None),
+                                anchor: Point::new(f.rect.x, f.rect.y),
+                            });
+                        }
                         if style.background_layers.iter().any(|l| l.clip_text) {
                             // `background-clip: text` on an inline box: the
                             // masked layers show only through the glyphs of
@@ -3571,6 +3592,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                 styles: [bs.top, bs.right, bs.bottom, bs.left],
                                 radii,
                             });
+                        }
+                        if shaped {
+                            self.list.push(DisplayItem::PopClip);
                         }
                     }
                     FragmentKind::Text {
