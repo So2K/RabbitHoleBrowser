@@ -457,7 +457,7 @@ discrete_props![
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
     "row-rule-visibility-items", "rule-overlap", "font-palette",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
-    "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
+    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style", "display",
@@ -500,7 +500,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "outline" => &["outline-style"],
         "position-try" => &["position-try-order", "position-try-fallbacks"],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
-        "background" => &["background-image", "background-clip", "background-origin"],
+        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
         _ => &[],
@@ -1123,10 +1123,10 @@ fn get_rare(s: &ComputedStyle, p: Prop) -> Val {
         },
         HyphenateLimitChars => Val::Chars(s.rare.as_ref().map_or([rabbithole_style::HYPHENATE_AUTO; 3], |r| r.hyphenate_limit_chars())),
         HyphenateLimitLines => Val::Int(s.rare.as_ref().and_then(|r| r.hyphenate_limit_lines()).map(|n| n.min(i32::MAX as u32) as i32)),
-        BackgroundSize => Val::Sizes(if s.background_layers.is_empty() {
-            vec![rabbithole_style::BackgroundSize::Auto]
-        } else {
-            s.background_layers.iter().map(|l| l.size).collect()
+        // (The lists as written: their length does not follow the image count.)
+        BackgroundSize => Val::Sizes(match s.background_spec.as_deref().and_then(|b| b.size.as_ref()).filter(|v| !v.is_empty()) {
+            Some(list) => list.clone(),
+            None => vec![s.background_layers.first().map_or(rabbithole_style::BackgroundSize::Auto, |l| l.size)],
         }),
         _ => unreachable!("not a rare property"),
     }
@@ -1469,10 +1469,13 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         TextDecorationColor => Val::OptColor(s.text_decoration_color),
         TextEmphasisColor => Val::OptColor(s.text_emphasis_color),
         CaretColor => Val::OptColor(s.rare.as_ref().and_then(|r| r.caret_color)),
-        BackgroundPosition => Val::Positions(if s.background_layers.is_empty() {
-            vec![(Length::Percent(0.0), Length::Percent(0.0))]
-        } else {
-            s.background_layers.iter().map(|l| l.position).collect()
+        BackgroundPosition => Val::Positions(match s.background_spec.as_deref().filter(|b| b.pos_x.is_some() || b.pos_y.is_some()) {
+            Some(b) => {
+                let zero = vec![Length::Percent(0.0)];
+                let (x, y) = (b.pos_x.as_ref().filter(|v| !v.is_empty()).unwrap_or(&zero), b.pos_y.as_ref().filter(|v| !v.is_empty()).unwrap_or(&zero));
+                (0..x.len().max(y.len())).map(|i| (x[i % x.len()], y[i % y.len()])).collect()
+            }
+            None => vec![s.background_layers.first().map_or((Length::Percent(0.0), Length::Percent(0.0)), |l| l.position)],
         }),
         Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), display: name == "display" }),
     }
@@ -1637,6 +1640,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             for (i, layer) in s.background_layers.iter_mut().enumerate() {
                 layer.size = list[i % list.len()];
             }
+            rabbithole_style::props::background::record_sizes(s, list);
         }
         (BackgroundPosition, Val::Positions(list)) if !list.is_empty() => {
             if s.background_layers.is_empty() {
@@ -1645,6 +1649,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             for (i, layer) in s.background_layers.iter_mut().enumerate() {
                 layer.position = list[i % list.len()];
             }
+            rabbithole_style::props::background::record_positions(s, list);
         }
         (FlexBasis, Val::Basis(l, content)) => {
             s.flex_basis_content = *content;
@@ -3937,11 +3942,16 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette` interpolates, so it transitions without that.)
+        // (`font-palette` and `background-image` interpolate, the latter by
+        // switching halfway between two images, so they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
-            if all || t.property.split(',').any(|n| n.trim().eq_ignore_ascii_case("font-palette")) {
+            let names = |wanted: &[&str]| t.property.split(',').any(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
+            if all || names(&["font-palette"]) {
                 discrete.push(Prop::Discrete("font-palette"));
+            }
+            if all || names(&["background-image", "background"]) {
+                discrete.push(Prop::Discrete("background-image"));
             }
         }
         for t in after.transitions.iter().filter(|t| t.allow_discrete) {
@@ -5773,7 +5783,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
-        (Val::Discrete(x), Val::Discrete(y)) => x.name == "font-palette" && y.name == "font-palette",
+        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
