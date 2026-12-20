@@ -36,6 +36,7 @@ mod touch;
 mod tiled_base;
 mod tiled_transport;
 mod layer_tiles;
+mod hidden_release;
 mod gpu_anim;
 mod scroller_tiles;
 mod video_press;

@@ -370,6 +370,31 @@ pub(crate) static PARTIAL_PAINTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(test)]
 pub(crate) static TEST_LOOP_TURNS: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 
+/// Whether a tab that is hidden releases its raster memory: on the isolated
+/// Android browser (it keeps a snapshot of the last frame and copies every
+/// tile it takes). Elsewhere the browser may still show the renderer's shared
+/// tile slots and a desktop tab switch should stay instant, so the pixels stay.
+fn release_hidden_raster_on(tab: u64) -> bool {
+    #[cfg(test)]
+    if TEST_RELEASE_HIDDEN.lock().unwrap().contains(&tab) {
+        return true;
+    }
+    #[cfg(target_os = "android")]
+    return crate::lab::isolated_browser();
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = tab;
+        false
+    }
+}
+
+/// Tests: the tabs that release as an isolated Android tab does, and what the worker still
+/// held after it did: (tab, tile pool bytes before, tile pool bytes after, layer tile bytes after).
+#[cfg(test)]
+pub(crate) static TEST_RELEASE_HIDDEN: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+pub(crate) static TEST_RETAINED: std::sync::Mutex<Vec<(u64, usize, usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
 pub(crate) static TEST_PAINT_STATS: std::sync::Mutex<Vec<(u64, PaintStats)>> = std::sync::Mutex::new(Vec::new());
 
 /// What the last frame sent to the UI looked like, to recognise a paint that
@@ -1324,10 +1349,20 @@ impl Worker {
                 }
                 // The Android browser already owns a snapshot of the last
                 // frame. Keep the document alive, but not a second raster
-                // cache in each hidden process. SetActive(true) repaints.
-                #[cfg(target_os = "android")]
-                if !active && crate::lab::isolated_browser() {
-                    self.drop_paint_cache();
+                // cache (paint canvas, tile pool, layer tiles) in each hidden
+                // process. SetActive(true) repaints everything.
+                if !active && release_hidden_raster_on(self.tab_id) {
+                    #[cfg(test)]
+                    let held = self.tiles.bytes();
+                    self.release_raster();
+                    #[cfg(test)]
+                    {
+                        let mut all = TEST_RETAINED.lock().unwrap();
+                        all.retain(|e| e.0 != self.tab_id);
+                        all.push((self.tab_id, held, self.tiles.bytes(), self.layer_tiles.pixel_bytes()));
+                    }
+                    // The freed pages go back to the OS a moment from now, off this thread.
+                    crate::gui::memlog::purge_later();
                 }
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
@@ -1845,6 +1880,22 @@ impl Worker {
         self.image_counts.clear();
     }
 
+    /// Forget what this tab rastered: the paint caches, the base tile pool,
+    /// the tiles of the raster layers and the engine's record of the last
+    /// canvas. Nothing here is shared with the browser: a frame already sent
+    /// owns its own `Arc`s of the pixels (freed when it is dropped) and the
+    /// browser shows its own snapshot. The page is dirty, the engine has no
+    /// canvas to patch and the tile stores are empty, so the next paint
+    /// rasters everything from the display list.
+    fn release_raster(&mut self) {
+        self.drop_paint_cache();
+        self.tiles.reset();
+        self.layer_tiles.reset();
+        if let Some(page) = self.page.as_mut() {
+            page.incr.forget_canvas();
+        }
+    }
+
     fn drop_paint_cache(&mut self) {
         self.anim_follow = None;
         self.reset_scale_tracking();
@@ -1863,14 +1914,9 @@ impl Worker {
         self.teardown_more = false;
         self.post_navigation_due = None;
         let image_trim = Instant::now();
-        self.drop_paint_cache();
         // A tab switch can reuse layer runs. On a trim release the worker's
         // previous display items before checking image ownership.
-        self.tiles.reset();
-        self.layer_tiles.reset();
-        if let Some(page) = self.page.as_mut() {
-            page.incr.forget_canvas();
-        }
+        self.release_raster();
         let freed_images = self.engine.loader.trim_image_cache(true);
         let image_trim_us = image_trim.elapsed().as_micros();
         self.engine.loader.trim_caches(true);
