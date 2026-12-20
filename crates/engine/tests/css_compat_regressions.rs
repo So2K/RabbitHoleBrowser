@@ -949,3 +949,72 @@ fn cssom_blocks_enforce_webidl_receivers_and_required_arguments() {
     })()"#);
     assert_eq!(out, "right|float|true");
 }
+
+#[test]
+fn css_page_rules_separate_the_declaration_block_and_margin_children() {
+    let (e, mut page) = load(r#"<style>@page :left {
+        margin: 1em 2em 3em 4em;
+        color: red;
+        @bottom-left { content: "@page"; margin: inherit; }
+        @sideways { color: red; }
+        @top-right junk { color: blue; }
+        @media print { p { color: red } }
+        @right-middle { font-size: 15px; }
+        color: inherit;
+        size: a5;
+    }</style>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const page = document.styleSheets[0].cssRules[0];
+        const list = page.cssRules, s = page.style;
+        if (!(s instanceof CSSPageDescriptors) || s.cssFloat !== undefined) return 'descriptors';
+        if (s.length !== 6 || s.marginLeft !== '4em' || s.color !== 'inherit' || s.size !== 'a5') return 'declarations:' + s.cssText;
+        if (list.length !== 2) return 'children:' + list.length;
+        const first = list[0];
+        if (first.name !== 'bottom-left' || first.parentRule !== page || first.parentStyleSheet !== page.parentStyleSheet) return 'parent';
+        if (!(first.style instanceof CSSStyleProperties) || first.style.marginTop !== 'inherit') return 'margin block';
+        if (list[1].name !== 'right-middle' || list[1].style.fontSize !== '15px') return 'second';
+        page.style = 'size: landscape; margin: 8px 10px';
+        first.style = 'content: "footer"';
+        if (page.style !== s || s.marginRight !== '10px' || list.length !== 2) return 'forwards';
+        if (!page.cssText.includes('@bottom-left') || !page.cssText.includes('footer')) return page.cssText;
+        return 'ok';
+    })()"#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn css_page_rules_validate_margin_names_context_and_insertions() {
+    let (e, mut page) = load("<style>@page {}</style>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const sheet = document.styleSheets[0], page = sheet.cssRules[0];
+        page.insertRule('@top-center { content: "Title"; }');
+        page.insertRule('@bottom-left-corner { }', 1);
+        for (const [where,text] of [[sheet,'@top-left {}'],[page,'@top-middle {}'],[page,'@right-center {}'],
+            [page,'@top-left x {}'],[page,'@left-top;'],[page,'div {}'],[page,'@media print {}'],[page,'@page {}']]) {
+            try { where.insertRule(text); return 'accepted ' + text; }
+            catch (e) { if (e.name !== 'SyntaxError' && e.name !== 'HierarchyRequestError') return e.name; }
+        }
+        page.deleteRule(0);
+        return [page.cssRules.length, page.cssRules[0].name, sheet.cssRules.length].join('|');
+    })()"#);
+    assert_eq!(out, "1|bottom-left-corner|1");
+}
+
+#[test]
+fn css_page_rules_and_style_rules_handle_box_shorthands_and_priorities() {
+    let (e, mut page) = load("<style>@page { margin-left: 2px; } div { margin: 1px 2px; padding: 3px; }</style>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const [page, rule] = document.styleSheets[0].cssRules;
+        const s = rule.style;
+        if (s.marginRight !== '2px' || s.margin !== '1px 2px' || s.paddingBottom !== '3px') return 'expand:' + s.cssText;
+        s.setProperty('margin-top', '8px', 'important');
+        if (s.margin !== '' || s.getPropertyPriority('margin') !== '') return 'mixed';
+        s.setProperty('margin', '3px 4px 3px 4px', 'important');
+        if (s.length !== 8 || s.margin !== '3px 4px' || s.getPropertyPriority('margin') !== 'important') return 'combine:' + s.cssText;
+        if (s.removeProperty('margin') !== '3px 4px' || s.length !== 4) return 'remove';
+        page.style.margin = 'auto';
+        if (page.style.marginLeft !== 'auto' || page.style.length !== 4) return 'replace';
+        return 'ok';
+    })()"#);
+    assert_eq!(out, "ok");
+}
