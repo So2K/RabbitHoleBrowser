@@ -1,7 +1,7 @@
 //! Min-content / max-content width computation (for shrink-to-fit sizing).
 
 use crate::block::{horizontal_extras, Layouter};
-use crate::inline::{item_style, Piece};
+use crate::inline::{inline_edge, item_style, Piece};
 use crate::tree::{BoxKind, Flow, Formatting, LayoutBox};
 use rabbithole_style::{BoxSizing, Clear, Length};
 
@@ -559,11 +559,9 @@ impl<'a> Layouter<'a> {
                 }
                 Piece::Open(i) | Piece::Close(i) => {
                     let s = item_style(&b.items, &cstyle, *i);
-                    let e = if matches!(p, Piece::Open(_)) {
-                        px(s.margin.left) + s.border_width.left + px(s.padding.left)
-                    } else {
-                        px(s.margin.right) + s.border_width.right + px(s.padding.right)
-                    };
+                    let right = matches!(p, Piece::Open(_)) == (cstyle.direction == rabbithole_style::Direction::Rtl);
+                    let (margin, decoration) = inline_edge(s, 0.0, right);
+                    let e = margin + decoration;
                     line += e;
                     run += e;
                 }

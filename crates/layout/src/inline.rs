@@ -60,6 +60,18 @@ fn break_policy(style: &ComputedStyle) -> BreakPolicy {
 /// Pseudo item index for the list marker rendered inside.
 pub(crate) const MARKER_ITEM: usize = usize::MAX;
 
+/// Margin and decoration at one physical edge. Inline coordinates are
+/// laid out forward and the entire line is then mirrored for RTL, so the
+/// right edge opens a box on an RTL line, even in a bidi isolate.
+pub(crate) fn inline_edge(s: &ComputedStyle, width: f32, right: bool) -> (f32, f32) {
+    let (margin, border, padding) = if right {
+        (s.margin.right, s.border_width.right, s.padding.right)
+    } else {
+        (s.margin.left, s.border_width.left, s.padding.left)
+    };
+    (margin.resolve_or_zero(width), border + padding.resolve_or_zero(width))
+}
+
 /// A measured piece of inline content.
 #[derive(Debug, Clone)]
 pub(crate) enum Piece {
@@ -870,6 +882,7 @@ impl<'a> Layouter<'a> {
     pub(crate) fn layout_inline(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc) -> f32 {
         self.ensure_pieces(b);
         let pieces = b.pieces.as_deref().unwrap_or_default();
+        b.inline_end_overflow = 0.0;
         let items = std::mem::take(&mut b.items);
         let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
@@ -974,6 +987,7 @@ impl<'a> Layouter<'a> {
                 join_next: false,
                 indent,
                 ellipsis,
+                end_overflow: 0.0,
                 max_lines,
                 ellipsize_final,
                 final_flush: false,
@@ -996,6 +1010,7 @@ impl<'a> Layouter<'a> {
             il.resolve_insets();
             group_stats = std::mem::take(&mut il.group_stats);
             clamped = il.done;
+            b.inline_end_overflow = il.end_overflow;
             h
         };
         if passes > 0 {
@@ -1168,6 +1183,8 @@ struct OpenInline {
     item: usize,
     start_x: f32,
     started_here: bool,
+    /// Cloning the decoration on a continuation does not repeat the margin.
+    start_margin: bool,
     /// Where the box's start margin begins (the line position when it
     /// opened).
     origin_x: f32,
@@ -1175,6 +1192,15 @@ struct OpenInline {
     /// moves the box's start once placed (dropped at a line end, it does
     /// not).
     pending: f32,
+}
+
+/// Original text interval, with the margin and decoration at each side.
+struct InlineEdges {
+    index: usize,
+    a: usize,
+    z: usize,
+    start: (f32, f32),
+    end: (f32, f32),
 }
 
 #[derive(Debug, Clone)]
@@ -1187,6 +1213,10 @@ struct BgFrag {
     /// A collapsible space of the box's own text is pending at its end: the
     /// box takes it in if it is placed (not at a line end).
     tail_space: bool,
+    /// Margin-only boxes need a temporary position while resolving bidi.
+    spacing_only: bool,
+    start_margin: bool,
+    end_margin: bool,
 }
 
 #[derive(Debug, Default)]
@@ -1254,6 +1284,7 @@ struct InlineLayout<'l, 'a> {
     indent: f32,
     /// `text-overflow: ellipsis` applies (overflow clipped).
     ellipsis: bool,
+    end_overflow: f32,
     /// `line-clamp`: lines that may be shown.
     max_lines: Option<usize>,
     /// Ellipsize the clamp line even when it ends the paragraph.
@@ -1445,6 +1476,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         for o in &mut self.cur.open {
             o.start_x = x;
             o.started_here = false;
+            o.start_margin = false;
             o.pending = 0.0;
         }
         // `box-decoration-break: clone` boxes start every line with their
@@ -1458,7 +1490,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 self.cur.open[i].origin_x = x;
                 if st.box_decoration_clone {
                     self.cur.open[i].started_here = true;
-                    x += st.border_width.left + st.padding.left.resolve_or_zero(cw);
+                    x += inline_edge(&st, cw, self.cstyle.direction == Direction::Rtl).1;
                 }
             }
             self.cur.x = x;
@@ -1569,9 +1601,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     fn open(&mut self, i: usize) {
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let ml = style.margin.left.resolve_or_zero(cw);
-        let left = ml + style.border_width.left + style.padding.left.resolve_or_zero(cw);
-        if left != 0.0 {
+        let (margin, decoration) = inline_edge(&style, cw, self.cstyle.direction == Direction::Rtl);
+        let start = margin + decoration;
+        if start != 0.0 {
             self.cur.boxed = true;
         }
         // The box (its border edge) starts after its margin, and after the
@@ -1580,12 +1612,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let pending = if self.cur.has_content { self.pending_w() } else { 0.0 };
         self.cur.open.push(OpenInline {
             item: i,
-            start_x: self.cur.x + ml,
+            start_x: self.cur.x + margin,
             started_here: true,
+            start_margin: margin != 0.0,
             origin_x: self.cur.x,
             pending,
         });
-        self.cur.x += left;
+        self.cur.x += start;
     }
 
     fn close(&mut self, i: usize) {
@@ -1596,11 +1629,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let o = self.cur.open.remove(pos);
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let mr = style.margin.right.resolve_or_zero(cw);
-        let end = self.cur.x + style.border_width.right + style.padding.right.resolve_or_zero(cw);
+        let (margin, decoration) = inline_edge(&style, cw, self.cstyle.direction != Direction::Rtl);
+        let end = self.cur.x + decoration;
         // (Only a box that started on the line: the end of one continued
         // from the previous line, after a forced break, makes no line.)
-        if (end != self.cur.x || mr != 0.0) && o.started_here {
+        if (end != self.cur.x || margin != 0.0) && o.started_here {
             self.cur.boxed = true;
         }
         if o.started_here && style.vertical_align == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
@@ -1609,8 +1642,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // An empty inline on a real line has a zero-width box, even
         // without decoration. Record it here, before bidi and alignment,
         // so its offsets track the text. Do not make a line for it.
-        if needs_bg(&style) || (o.started_here && end == o.start_x && item_elem(self.items, i).is_some()) {
-            let tail_space = end == self.cur.x && mr == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
+        // The child's outer margin belongs to this inline's border
+        // box even when neither box paints a background.
+        let nested_margin = self.cur.bg.last().is_some_and(|b| b.item > i && (b.start_margin || b.end_margin));
+        let visible = needs_bg(&style) || nested_margin || (o.started_here && end == o.start_x && item_elem(self.items, i).is_some());
+        if visible || margin != 0.0 || o.start_margin {
+            let tail_space = end == self.cur.x && margin == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
             self.cur.bg.push(BgFrag {
                 x: o.start_x,
                 w: (end - o.start_x).max(0.0),
@@ -1618,9 +1655,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 left_edge: o.started_here,
                 right_edge: true,
                 tail_space,
+                spacing_only: !visible,
+                start_margin: o.start_margin,
+                end_margin: margin != 0.0,
             });
         }
-        self.cur.x = end + mr;
+        self.cur.x = end + margin;
     }
 
     /// Distance from the content box's start edge to the line's start
@@ -1645,7 +1685,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     /// `box-decoration-break: clone` boxes: room kept at the line's end.
     fn clone_end_w(&self) -> f32 {
         let cw = self.content_w;
-        self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| st.border_width.right + st.padding.right.resolve_or_zero(cw)).sum()
+        self.cur.open.iter().map(|o| self.style(o.item)).filter(|st| st.box_decoration_clone).map(|st| inline_edge(st, cw, self.cstyle.direction != Direction::Rtl).1).sum()
     }
 
     fn pending_w(&self) -> f32 {
@@ -2634,7 +2674,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     let strong = |k: usize| matches!(class(cs[k].1), BidiClass::R | BidiClass::AL);
                     if let (Some(a), Some(b)) = ((i..j).find(|&k| strong(k)), (i..j).rev().find(|&k| strong(k))) {
                         cuts.push(a);
-                        cuts.push(b + 1);
+                        // Keep trailing combining marks with their base for
+                        // shaping and visual positioning (UAX #9, L3).
+                        let mut end = b + 1;
+                        while end < j && class(cs[end].1) == BidiClass::NSM {
+                            end += 1;
+                        }
+                        cuts.push(end);
                     }
                 }
                 cuts.push(j);
@@ -2677,58 +2723,156 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 x += width;
             }
         }
-        // L2: reverse runs of level ≥ k, highest k first. A whole-line
-        // reversal (right-to-left paragraphs) mirrors the line box.
+        // L2: reverse runs of level >= k, highest k first. In an RTL
+        // paragraph the final reversal mirrors the whole line.
         let max = units.iter().map(|u| u.1).max().unwrap_or(0);
-        // Zero-width boxes have no bidi unit. Keep their positions
-        // ordered so each level visits them at most once.
-        let mut empty: Vec<usize> = self.cur.bg.iter().enumerate().filter_map(|(i, b)| (b.w == 0.0).then_some(i)).collect();
-        empty.sort_unstable_by(|&a, &b| self.cur.bg[a].x.total_cmp(&self.cur.bg[b].x));
-        let mut k = max;
-        while k >= 1 {
-            if k == 1 && base_rtl {
-                self.cur.frags = units.iter().map(|u| u.0.clone()).collect();
-                self.mirror_line();
-                for (u, f) in units.iter_mut().zip(self.cur.frags.iter()) {
-                    u.0.x = f.x;
+        let base = u8::from(base_rtl);
+        if max > base {
+            let edges = self.detach_inline_edges(&mut units, base_rtl);
+            // Zero-width boxes have no bidi unit. Keep their positions
+            // ordered so each level visits them at most once.
+            let mut empty: Vec<usize> = self.cur.bg.iter().enumerate().filter_map(|(i, b)| (b.w == 0.0).then_some(i)).collect();
+            empty.sort_unstable_by(|&a, &b| self.cur.bg[a].x.total_cmp(&self.cur.bg[b].x));
+            let mut idx: Vec<_> = (0..units.len()).collect();
+            for k in (base + 1..=max).rev() {
+                idx.sort_by(|&a, &b| units[a].0.x.total_cmp(&units[b].0.x));
+                let mut i = 0;
+                let mut next_empty = 0;
+                while i < idx.len() {
+                    if units[idx[i]].1 < k {
+                        i += 1;
+                        continue;
+                    }
+                    let mut j = i + 1;
+                    while j < idx.len() && units[idx[j]].1 >= k {
+                        j += 1;
+                    }
+                    let s = units[idx[i]].0.x;
+                    let e = units[idx[j - 1]].0.x + units[idx[j - 1]].0.w;
+                    // Reverse only stops strictly inside the directional run.
+                    while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x <= s {
+                        next_empty += 1;
+                    }
+                    let first = next_empty;
+                    while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x < e {
+                        let bg = &mut self.cur.bg[empty[next_empty]];
+                        bg.x = s + e - bg.x;
+                        next_empty += 1;
+                    }
+                    empty[first..next_empty].reverse();
+                    for &u in &idx[i..j] {
+                        let f = &mut units[u].0;
+                        f.x = s + e - (f.x + f.w);
+                    }
+                    i = j;
                 }
-                break;
             }
-            let mut idx: Vec<usize> = (0..units.len()).collect();
-            idx.sort_by(|&a, &b| units[a].0.x.total_cmp(&units[b].0.x));
-            let mut i = 0;
-            let mut next_empty = 0;
-            while i < idx.len() {
-                if units[idx[i]].1 < k {
-                    i += 1;
-                    continue;
-                }
-                let mut j = i;
-                while j < idx.len() && units[idx[j]].1 >= k {
-                    j += 1;
-                }
-                let s = units[idx[i]].0.x;
-                let e = units[idx[j - 1]].0.x + units[idx[j - 1]].0.w;
-                // Reverse only stops strictly inside the directional run.
-                while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x <= s {
-                    next_empty += 1;
-                }
-                let first = next_empty;
-                while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x < e {
-                    let bg = &mut self.cur.bg[empty[next_empty]];
-                    bg.x = s + e - bg.x;
-                    next_empty += 1;
-                }
-                empty[first..next_empty].reverse();
-                for &u in &idx[i..j] {
-                    let f = &mut units[u].0;
-                    f.x = s + e - (f.x + f.w);
-                }
-                i = j;
+            if !edges.is_empty() {
+                self.restore_inline_edges(&mut units, &mut idx, edges, &empty);
             }
-            k -= 1;
         }
         self.cur.frags = units.into_iter().map(|u| u.0).collect();
+        if base_rtl { self.mirror_line(); }
+    }
+
+    /// The physical sides of an inline belong to its outermost visual
+    /// pieces, even when the bidi algorithm separates its text into
+    /// several runs (CSS Writing Modes §2.4). Reorder the glyph advances
+    /// first, without dragging any margin or decoration through a word.
+    fn detach_inline_edges(&mut self, units: &mut [(PF, u8)], rtl: bool) -> Vec<InlineEdges> {
+        let mut edges = Vec::new();
+        if self.cur.bg.is_empty() || units.windows(2).any(|p| p[0].0.x + p[0].0.w > p[1].0.x + 0.01) {
+            return edges;
+        }
+        for (index, b) in self.cur.bg.iter().enumerate() {
+            if b.w <= 0.0 { continue; }
+            let style = self.style(b.item);
+            let edge = |right: bool, side: bool, margin: bool| {
+                if !side { return (0.0, 0.0); }
+                let (m, d) = inline_edge(style, self.content_w, right);
+                (if margin { m } else { 0.0 }, d)
+            };
+            let start = edge(rtl, b.left_edge, b.start_margin);
+            let end = edge(!rtl, b.right_edge, b.end_margin);
+            let a = units.partition_point(|(f, _)| f.x + f.w <= b.x + start.1 + 0.01);
+            let z = units.partition_point(|(f, _)| f.x < b.x + b.w - end.1 - 0.01);
+            if a < z && start.0 + start.1 >= 0.0 && end.0 + end.1 >= 0.0 {
+                edges.push(InlineEdges { index, a, z, start, end });
+            }
+        }
+        if edges.is_empty() { return edges; }
+        let mut offsets = vec![0.0; units.len() + 1];
+        for e in &edges {
+            offsets[e.a] += e.start.0 + e.start.1;
+            offsets[e.z] += e.end.0 + e.end.1;
+        }
+        for i in 1..offsets.len() { offsets[i] += offsets[i - 1]; }
+        for b in self.cur.bg.iter_mut().filter(|b| b.w == 0.0) {
+            let at = units.partition_point(|(f, _)| f.x + f.w <= b.x + 0.01);
+            b.x -= offsets[at];
+            if at > 0 {
+                let f = &units[at - 1].0;
+                b.x = b.x.max(f.x + f.w - offsets[at - 1]);
+            }
+        }
+        for ((f, _), dx) in units.iter_mut().zip(offsets) { f.x -= dx; }
+        edges
+    }
+
+    /// Split each box at gaps between its visual runs. At a shared
+    /// boundary close descendants first, then open ancestors first.
+    fn restore_inline_edges(&mut self, units: &mut [(PF, u8)], order: &mut [usize], edges: Vec<InlineEdges>, empty: &[usize]) {
+        order.sort_by(|&a, &b| units[a].0.x.total_cmp(&units[b].0.x));
+        let mut ranks = vec![0; units.len()];
+        for (i, &u) in order.iter().enumerate() { ranks[u] = i; }
+        let mut events = Vec::with_capacity(edges.len() * 2);
+        let mut spans = Vec::new();
+        for edge in edges {
+            spans.clear();
+            spans.extend_from_slice(&ranks[edge.a..edge.z]);
+            spans.sort_unstable();
+            let original = self.cur.bg[edge.index].clone();
+            let mut i = 0;
+            while i < spans.len() {
+                let mut j = i + 1;
+                while j < spans.len() && spans[j] == spans[j - 1] + 1 { j += 1; }
+                let (a, z) = (spans[i], spans[j - 1] + 1);
+                let idx = if i == 0 { edge.index } else {
+                    self.cur.bg.push(original.clone());
+                    self.cur.bg.len() - 1
+                };
+                let b = &mut self.cur.bg[idx];
+                b.left_edge &= i == 0;
+                b.right_edge &= j == spans.len();
+                let start = if i == 0 { edge.start } else { (0.0, 0.0) };
+                let end = if j == spans.len() { edge.end } else { (0.0, 0.0) };
+                let first = &units[order[a]].0;
+                let last = &units[order[z - 1]].0;
+                events.push((a, true, b.item, idx, first.x, start));
+                events.push((z, false, usize::MAX - b.item, idx, last.x + last.w, end));
+                i = j;
+            }
+        }
+        events.sort_unstable_by_key(|e| (e.0, e.1, e.2));
+        let mut delta = vec![0.0; order.len() + 1];
+        let mut advance = 0.0;
+        for (at, open, _, idx, x, (margin, decoration)) in events {
+            let b = &mut self.cur.bg[idx];
+            if open {
+                b.x = x + advance + margin;
+            } else {
+                b.w = (x + advance + decoration - b.x).max(0.0);
+            }
+            advance += margin + decoration;
+            delta[at] += margin + decoration;
+        }
+        for i in 1..delta.len() { delta[i] += delta[i - 1]; }
+        for &i in empty {
+            let b = &mut self.cur.bg[i];
+            let at = order.partition_point(|&u| units[u].0.x + units[u].0.w <= b.x + 0.01);
+            b.x += delta[at];
+        }
+        for (&i, dx) in order.iter().zip(delta) { units[i].0.x += dx; }
     }
 
     /// The static positions of the line's inline-level absolutes, moved
@@ -2758,6 +2902,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         for bg in &mut self.cur.bg {
             bg.x = mirror(bg.x, bg.w);
+            std::mem::swap(&mut bg.left_edge, &mut bg.right_edge);
         }
         for o in &mut self.cur.open {
             if o.start_x <= self.cur.x + 0.01 {
@@ -3107,6 +3252,12 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let more_follows = !self.final_flush || self.ellipsize_final;
         let clamp_hit = matches!(self.max_lines, Some(n) if self.lines.len() + 1 >= n) && more_follows;
         let overflows = self.cur.x > self.cur.right + 0.5;
+        // A line can end in an inline margin, outside the last glyph or
+        // the inline border box. Count the final advance, not each margin
+        // separately: a negative margin can pull a later inline back.
+        if overflows && self.cur.frags.last().is_some_and(|f| f.x + f.w < self.cur.x) {
+            self.end_overflow = self.end_overflow.max(self.cur.x - self.content_x - self.content_w);
+        }
         let block_ellipsis = clamp_hit && self.cstyle.block_ellipsis.is_some();
         if block_ellipsis {
             self.ellipsize(true);
@@ -3140,7 +3291,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 let st = self.style(self.cur.open[idx].item);
                 ends[idx] = line_end + cloned_edges;
                 if st.box_decoration_clone {
-                    cloned_edges += st.border_width.right + st.padding.right.resolve_or_zero(cw);
+                    cloned_edges += inline_edge(st, cw, self.cstyle.direction != Direction::Rtl).1;
                 }
             }
         }
@@ -3154,8 +3305,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             let style = self.style(item);
             let clone = style.box_decoration_clone;
-            let edge = if clone { style.border_width.right + style.padding.right.resolve_or_zero(cw) } else { 0.0 };
-            if needs_bg(style) {
+            let edge = if clone { inline_edge(style, cw, self.cstyle.direction != Direction::Rtl).1 } else { 0.0 };
+            let visible = needs_bg(style);
+            let start_margin = self.cur.open[idx].start_margin;
+            if visible || start_margin {
                 self.cur.bg.push(BgFrag {
                     x: start_x,
                     w: (ends.get(idx).copied().unwrap_or(line_end) + edge - start_x).max(0.0),
@@ -3163,11 +3316,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     left_edge: started_here,
                     right_edge: clone,
                     tail_space: false,
+                    spacing_only: !visible,
+                    start_margin,
+                    end_margin: false,
                 });
             }
             self.cur.open[idx].started_here = false;
         }
         self.bidi_line();
+        self.cur.bg.retain(|b| !b.spacing_only);
 
         // Vertical metrics.
         #[derive(Clone, Copy)]
@@ -3622,6 +3779,10 @@ fn needs_bg(style: &ComputedStyle) -> bool {
         || !style.filters.is_empty()
         || !style.backdrop_filters.is_empty()
         || !style.background_color.is_transparent()
+        // A transparent padded inline still has a border box. It anchors
+        // CSSOM rects and contributes to hit testing and overflow.
+        || style.padding.left != rabbithole_style::Length::ZERO
+        || style.padding.right != rabbithole_style::Length::ZERO
         || style.has_visible_border()
         || style.background_image.is_some()
         || !style.background_layers.is_empty()

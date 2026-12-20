@@ -449,6 +449,9 @@ pub struct LayoutBox {
     /// After the clamp point of a `line-clamp` container: not painted.
     pub clamped: bool,
     pub(crate) pieces: Option<Box<[crate::inline::Piece]>>,
+    /// Advance beyond the content edge contributed by trailing inline
+    /// margins, which are outside the fragment border boxes.
+    pub(crate) inline_end_overflow: f32,
     pub(crate) intrinsic_cache: Option<(f32, f32)>,
     /// A flex item's row-axis content sizes measured without its own
     /// width and min/max-width (see `flex_content_sizes`), cached like
@@ -599,6 +602,7 @@ impl LayoutBox {
             pseudo: None,
             clamped: false,
             pieces: None,
+            inline_end_overflow: 0.0,
             intrinsic_cache: None,
             flex_content_cache: None,
             layout_cache: None,

@@ -3969,6 +3969,9 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
             bounds.add(line.rect, padding);
         }
     }
+    if b.scroll_container && b.inline_end_overflow > 0.0 {
+        bounds.size.0 = bounds.size.0.max(pr.w + b.inline_end_overflow);
+    }
     bounds.finish(b)
 }
 
