@@ -3083,3 +3083,160 @@ fn rejection_target_matches_the_rejecting_global_across_frame_removal() {
     settle(&e, &mut page);
     assert_eq!(eval(&e, &mut page, "rejections.join(',')"), "top:true:active:unhandledrejection");
 }
+
+#[test]
+fn inline_style_held_before_adoption_keeps_its_identity_and_mutates_the_current_owner() {
+    for shared in [false, true] {
+        let mut e = engine();
+        e.shared_frame_agents = shared;
+        let mut page = load(&mut e, "<body><section><i style='width:15px'></i></section>");
+        let out = eval(&e, &mut page, r#"(() => {
+            const parent = document.querySelector('section'), b = parent.firstChild;
+            const declaration = b.style;
+            const other = document.implementation.createHTMLDocument('');
+            other.body.appendChild(parent);
+            b.setAttribute('style', 'width: 25px;');
+            const during = declaration.width;
+            declaration.height = '35px';
+            const wrote = b.getAttribute('style').includes('height: 35px');
+            document.body.appendChild(parent);
+            b.style.setProperty('width', '45px');
+            return [during, wrote, declaration === b.style, declaration.width, declaration.height,
+                getComputedStyle(b).width, b.ownerDocument === document].join('/');
+        })()"#);
+        assert_eq!(out, "25px/true/true/45px/35px/45px/true", "shared={shared}");
+    }
+}
+
+#[test]
+fn shared_inline_style_follows_the_adopted_element_across_frame_retirement() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body></body>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        const win = f.contentWindow;
+        win.eval("var el=document.createElement('b'), held=el.style; el.style.width='10px'; document.body.appendChild(el)");
+        const b = win.el, declaration = win.held, lazy = win.document.createElement('i');
+        document.body.appendChild(document.adoptNode(b));
+        document.body.appendChild(document.adoptNode(lazy));
+        const active = win.document.createElement('span');
+        document.body.appendChild(document.adoptNode(active));
+        const life = active.style;
+        life.width = '13px';
+        b.setAttribute('style', 'width: 20px;');
+        const read = win.eval("held.width");
+        win.eval("held.height='30px'");
+        const wrote = b.getAttribute('style').includes('height: 30px');
+        declaration.setProperty('width', '40px');
+        const readAgain = win.eval("el.style.width");
+        f.remove();
+        b.setAttribute('style', 'width: 50px;');
+        declaration.height = '60px';
+        declaration.setProperty('top', '70px', 'important');
+        const text = declaration.cssText, indexed = declaration.item(1) === declaration[1];
+        lazy.style = 'width: 80px';
+        lazy.style.height = '90px';
+        return [declaration === b.style, read, wrote, readAgain, declaration.width,
+            declaration.getPropertyValue('height'), b.getAttribute('style').includes('height: 60px'),
+            declaration.length, indexed, '2' in declaration, declaration.getPropertyPriority('top'),
+            text.includes('top: 70px !important'), declaration.removeProperty('top'),
+            lazy.style.width, lazy.style.height, life.width, life === active.style].join('/');
+    })()"#);
+    assert_eq!(out, "true/20px/true/40px/50px/60px/true/3/true/true/important/true/70px/80px/90px/13px/true");
+}
+
+#[test]
+fn inline_style_and_attributes_follow_readoption_after_the_frame_is_reused() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body></body>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const f = document.createElement('iframe');
+        document.body.appendChild(f);
+        const first = f.contentDocument, b = first.createElement('b'), style = b.style;
+        first.body.appendChild(b);
+        document.body.appendChild(b);
+        f.remove();
+        document.body.appendChild(f);
+        const next = f.contentDocument, control = next.createElement('b');
+        next.body.appendChild(control);
+        control.style.width = '13px';
+        b.id = 'moved';
+        b.className = 'primary';
+        b.setAttribute('data-a', 'a');
+        b.setAttributeNS('urn:example', 'x:test', 'b');
+        b.toggleAttribute('data-enabled');
+        const read = b.getAttribute('data-a') + b.getAttributeNS('urn:example','test');
+        const enabled = b.toggleAttribute('data-enabled');
+        b.removeAttribute('data-a');
+        b.removeAttributeNS('urn:example','test');
+        const absent = !b.hasAttribute('data-a') && !b.hasAttributeNS('urn:example','test');
+        next.body.appendChild(next.adoptNode(b));
+        style.cssText = 'width: 25px;';
+        const there = b.ownerDocument === next && b.getAttribute('style').includes('25px');
+        document.body.appendChild(document.adoptNode(b));
+        f.remove();
+        b.style.setProperty('height', '40px');
+        return [next !== first, b.id, b.className, read, enabled, absent, there,
+            style === b.style, style.width, style.height, control.style.width,
+            b.ownerDocument === document].join('/');
+    })()"#);
+    assert_eq!(out, "true/moved/primary/ab/false/true/true/true/25px/40px/13px/true");
+}
+
+#[test]
+fn retained_inline_style_keeps_the_adopted_document_across_collection() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body><iframe id=f></iframe></body>");
+    let out = eval(&e, &mut page, r#"
+        const frame = document.getElementById('f');
+        const retained = (() => {
+            const b = document.createElement('b');
+            b.__style = 'expando';
+            const style = b.style;
+            style.width = '27px';
+            frame.contentDocument.body.appendChild(b);
+            frame.remove();
+            document.body.appendChild(frame);
+            const fresh = frame.contentDocument.createElement('b');
+            fresh.style.width = '43px';
+            frame.contentDocument.body.appendChild(fresh);
+            return style;
+        })();
+        retained.width
+    "#);
+    assert_eq!(out, "27px");
+    page.script.host.as_mut().unwrap().gc();
+    assert_eq!(eval(&e, &mut page, r#"
+        retained.setProperty('height', '57px');
+        const fresh = frame.contentDocument.body.firstChild;
+        [retained.width, retained.height, fresh.style.width, fresh.style.height,
+         Reflect.ownKeys(retained).includes('height')].join('/')
+    "#), "27px/57px/43px//true");
+}
+
+#[test]
+fn typed_percentage_units_follow_the_element_after_its_frame_retires() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body><iframe id=f></iframe></body>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const f = document.getElementById('f'), w = f.contentWindow;
+        w.eval("var b=document.createElement('i'), map=b.attributeStyleMap, value=CSS.percent(75); map.set('opacity',CSS.percent(25))");
+        const b = w.b, map = w.map, value = w.value;
+        document.body.appendChild(b);
+        const first = b.style.opacity;
+        w.eval("map.set('fill-opacity',CSS.percent(50))");
+        const second = b.style.fillOpacity;
+        f.remove();
+        map.set('opacity', value);
+        const after = b.style.opacity;
+        b.style.fillOpacity = '10%';
+        return [first, second, after, b.attributeStyleMap === map, map.get('fill-opacity').unit,
+            b.style.fillOpacity, b.getAttribute('style').includes('75%')].join('/');
+    })()"#);
+    assert_eq!(out, "25%/50%/75%/true/number/0.1/true");
+}

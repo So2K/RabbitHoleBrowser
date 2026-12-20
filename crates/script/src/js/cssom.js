@@ -135,7 +135,9 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const alphaProperties = new Set(['opacity', 'fill-opacity', 'stroke-opacity', 'flood-opacity', 'stop-opacity']);
+  hidden(N, 'isAlphaProperty', (name) => alphaProperties.has(name));
+  const checkedProperties = new Set([...alphaProperties, 'page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
@@ -436,7 +438,30 @@
   // Some blocks cannot be returned as raw text. In particular a page
   // descriptor is invalid in an ordinary rule, even before the first
   // property read forces parsing. Share this check with lazyStyle.
-  const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?|corner[-a-z]*|border-(?:[a-z-]+-)?radius)\s*:/i.test(text);
+  const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?|corner[-a-z]*|border-(?:[a-z-]+-)?radius|(?:fill-|stroke-|flood-|stop-)?opacity)\s*:/i.test(text);
+  function replaceDeclaration(st, p, v, imp) {
+    // Setting a declaration to the value it already has changes nothing
+    // (and keeps its place in the block).
+    if (v !== '') {
+      const name = canonicalPropertyName(p);
+      const same = st.decls.filter(([k]) => k === name);
+      if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
+    }
+    // A declaration that is set again keeps its index, so a script walking
+    // style[i] while re-setting each property reaches every declaration.
+    const index = v !== '' ? st.decls.findIndex(([k]) => k === canonicalPropertyName(p)) : -1;
+    const count = st.decls.length;
+    st.decls = dropDeclaration(st.decls,p);
+    if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
+    if (index >= 0 && st.decls.length === count && st.decls[count - 1][0] === canonicalPropertyName(p)) {
+      st.decls.splice(index, 0, st.decls.pop());
+    }
+    if (st.rule) touch(st.rule);
+  }
+  hidden(N, 'writeTypedPercentage', (declaration, p, text) => {
+    if (declarationMethods(ruleDeclarations, declaration)) replaceDeclaration(declaration[S], p, text, false);
+    else N.cssomTypedPercentage(declaration, p, text);
+  });
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -458,23 +483,7 @@
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
-      // Setting a declaration to the value it already has changes nothing
-      // (and keeps its place in the block).
-      if (v !== '') {
-        const name = canonicalPropertyName(p);
-        const same = st.decls.filter(([k]) => k === name);
-        if (same.length === 1 && same[0][1] === v && !!same[0][2] === !!imp && !pairedLonghands.has(name)) return;
-      }
-      // A declaration that is set again keeps its index, so a script walking
-      // style[i] while re-setting each property reaches every declaration.
-      const index = v !== '' ? st.decls.findIndex(([k]) => k === canonicalPropertyName(p)) : -1;
-      const count = st.decls.length;
-      st.decls = dropDeclaration(st.decls,p);
-      if (v !== '') appendDeclaration(st.decls,p,v,!!imp);
-      if (index >= 0 && st.decls.length === count && st.decls[count - 1][0] === canonicalPropertyName(p)) {
-        st.decls.splice(index, 0, st.decls.pop());
-      }
-      changed();
+      replaceDeclaration(st, p, v, imp);
     };
     const cssText = () => {
       if (allowed || st.parsed || kind) return declarationText(st.decls, allowed === functionDescriptors);

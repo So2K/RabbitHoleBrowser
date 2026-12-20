@@ -1198,6 +1198,10 @@
     cssText = String(cssText).trim();
     if (!property.startsWith('--') && !g.CSS.supports(property, 'initial')) throw new TypeError(`Unknown property '${property}'`);
     if (!property.startsWith('--') && !g.CSS.supports(property, cssText)) throw new TypeError(`'${cssText}' is not a valid value for '${property}'`);
+    if (N.isAlphaProperty(property)) {
+      cssText = N.cssomSpecifiedValue(property, cssText);
+      if (cssText === null) throw new TypeError('Invalid alpha value');
+    }
     const values = reify(property, cssText);
     return all ? values : values.slice(0, 1);
   }
@@ -1287,7 +1291,11 @@
     set(property, ...values) {
       property = normalizeProperty(property);
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
-      this[S].write(property, valuesText(property, values));
+      const text = valuesText(property, values);
+      // A typed percentage retains its unit. Parsing CSS text instead
+      // produces a numeric alpha, even for the same percentage.
+      const typedPercentage = N.isAlphaProperty(property) && values[0] instanceof CSSUnitValue && values[0].unit === 'percent';
+      this[S].write(property, text, typedPercentage);
     }
     append(property, ...values) {
       property = normalizeProperty(property);
@@ -1312,7 +1320,12 @@
     const map = new StylePropertyMap(INTERNAL);
     map[S] = {
       read: (p) => getDecl().getPropertyValue(p),
-      write: (p, text) => { if (text) getDecl().setProperty(p, text); else getDecl().removeProperty(p); },
+      write: (p, text, typedPercentage) => {
+        const d = getDecl();
+        if (typedPercentage) N.writeTypedPercentage(d, p, text);
+        else if (text) d.setProperty(p, text);
+        else d.removeProperty(p);
+      },
       names: () => {
         const d = getDecl();
         const names = new Set();

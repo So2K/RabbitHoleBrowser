@@ -400,6 +400,9 @@ pub struct Document {
     /// Elements whose `style` attribute a CSP `style-src-attr` refused. Any
     /// write to the attribute clears the flag; CSP-aware callers re-add it.
     pub csp_blocked_style_attrs: std::collections::HashSet<NodeId>,
+    // Inline Typed OM can retain percentage units that parsing the same
+    // attribute as CSS text converts to numbers. Only mark such elements.
+    typed_style_percentages: Option<Box<HashMap<NodeId, u8>>>,
     /// `<style>` / `<link>` elements whose sheet was refused (CSP or SRI).
     pub blocked_sheets: std::collections::HashSet<NodeId>,
     custom_element_registries: HashMap<NodeId, CustomElementRegistry>,
@@ -611,6 +614,7 @@ impl Document {
             pending_srcdoc: Default::default(),
             pending_iframe_src: Default::default(),
             csp_blocked_style_attrs: Default::default(),
+            typed_style_percentages: None,
             blocked_sheets: Default::default(),
             frame_owners: None,
             pending_details_toggles: Vec::new(),
@@ -1020,6 +1024,10 @@ impl Document {
         let target = src.pi_target(from).map(|s| s.to_string());
         let started = !src.script_started.is_empty() && src.script_started.contains(&from);
         let registry = src.custom_element_registries.get(&from).copied();
+        let percentages = src.typed_style_percentages(from);
+        if percentages != 0 {
+            self.set_style_percentages(to, percentages);
+        }
         if let Some(registry) = registry {
             self.set_custom_element_registry(to, registry);
         }
@@ -1943,8 +1951,28 @@ impl Document {
         }
     }
 
+    /// Opaque property bits for percentages assigned through Typed OM.
+    pub fn typed_style_percentages(&self, id: NodeId) -> u8 {
+        self.typed_style_percentages.as_ref().and_then(|map| map.get(&id)).copied().unwrap_or(0)
+    }
+
+    fn set_style_percentages(&mut self, id: NodeId, bits: u8) {
+        if bits != 0 {
+            self.typed_style_percentages.get_or_insert_with(Default::default).insert(id, bits);
+        } else if let Some(map) = self.typed_style_percentages.as_mut() {
+            map.remove(&id);
+            if map.is_empty() {
+                self.typed_style_percentages = None;
+            }
+        }
+    }
+
+    pub fn set_style_declarations(&mut self, id: NodeId, text: &str, percentages: u8) {
+        self.set_attr_inner(id, "style", Some(text), false, Some(percentages));
+    }
+
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
-        self.set_attr_inner(id, name, value, false);
+        self.set_attr_inner(id, name, value, false, None);
     }
 
     pub fn has_pending_details_toggles(&self) -> bool {
@@ -1958,10 +1986,10 @@ impl Document {
     /// Script delivers the popover's closing events after committing the
     /// attribute mutation, with the old top-layer state still available.
     pub fn set_popover_attribute(&mut self, id: NodeId, value: Option<&str>) {
-        self.set_attr_inner(id, "popover", value, true);
+        self.set_attr_inner(id, "popover", value, true, None);
     }
 
-    fn set_attr_inner(&mut self, id: NodeId, name: &str, value: Option<&str>, keep_popover_open: bool) {
+    fn set_attr_inner(&mut self, id: NodeId, name: &str, value: Option<&str>, keep_popover_open: bool, percentages: Option<u8>) {
         // Names are lower-cased for HTML elements in HTML documents only
         // (SVG keeps `viewBox`).
         let is_html = self.is_html;
@@ -1983,6 +2011,11 @@ impl Document {
                     if slot.1 == v {
                         if name == "srcdoc" && el.tag == "iframe" && el.ns == Namespace::Html {
                             self.pending_srcdoc.insert(id);
+                        }
+                        // Typed OM can change the units while keeping
+                        // the exact serialized text. A raw write cannot.
+                        if let Some(bits) = percentages {
+                            self.set_style_percentages(id, bits);
                         }
                         return; // unchanged: nothing to restyle
                     }
@@ -2008,6 +2041,10 @@ impl Document {
                 None => return,
             },
         };
+        // A replacement or removal discards the previous units.
+        if name == "style" {
+            self.set_style_percentages(id, percentages.unwrap_or(0));
+        }
         if !keep_popover_open && name == "popover" && self.popover_open(id)
             && old.as_deref().map(Self::popover_mode) != value.map(Self::popover_mode) {
             self.set_popover_open(id, false);
@@ -2866,6 +2903,35 @@ impl Iterator for Descendants<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_style_units_move_with_the_declaration_and_leave_no_old_marker() {
+        let mut a = Document::new();
+        let mut b = Document::new();
+        let host = a.create_element("section", vec![]);
+        let child = a.create_element("span", vec![]);
+        a.append_child(host, child);
+        let text = "opacity: 10%; stroke-opacity: 60%;";
+        a.set_attr(child, "style", Some(text));
+        assert!(a.typed_style_percentages.is_none());
+        a.set_style_declarations(child, text, 5);
+        a.set_attr(child, "style", Some(text));
+        assert_eq!(a.typed_style_percentages(child), 5);
+        let tree = b.adopt_detached_from(&mut a, host);
+        assert!(a.typed_style_percentages.is_none());
+        let moved = b.children(tree.root).next().unwrap();
+        assert_eq!(b.typed_style_percentages(moved), 5);
+        let copy = b.clone_dom_tree(moved, false);
+        b.set_attr(moved, "style", Some(&format!("{text} ")));
+        assert_eq!(b.typed_style_percentages(moved), 0);
+        assert_eq!(b.typed_style_percentages(copy), 5);
+        let snapshot = b.snapshot_adoption(copy);
+        assert!(b.typed_style_percentages.is_none());
+        let target = a.receive_adoption(snapshot).root;
+        assert_eq!(a.typed_style_percentages(target), 5);
+        a.set_attr(target, "style", None);
+        assert!(a.typed_style_percentages.is_none());
+    }
 
     /// The text of a raw-text element is serialized as is by both
     /// `outerHTML` and `innerHTML` (Backbone / Underscore templates live in

@@ -85,6 +85,14 @@ fn attr_name_for(n: NodeRef, name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>) {
+    set_attribute_inner(realm, n, name, value, None);
+}
+
+pub(crate) fn set_style_declarations(realm: &mut Realm, n: NodeRef, text: &str, percentages: u8) {
+    set_attribute_inner(realm, n, "style", Some(text), Some(percentages));
+}
+
+fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>, percentages: Option<u8>) {
     let name = attr_name_for(n, name);
     let (old, close_popover, aria, changed_selection) = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
@@ -100,6 +108,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
             && old.as_deref().map(Document::popover_mode) != value.map(Document::popover_mode);
         if close_popover {
             doc.set_popover_attribute(n.node, value);
+        } else if let Some(bits) = percentages {
+            // Publish units before any attribute reaction can read them.
+            doc.set_style_declarations(n.node, value.unwrap_or_default(), bits);
         } else {
             doc.set_attr(n.node, &name, value);
         }
@@ -2596,9 +2607,9 @@ fn e_get_animations(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Va
 }
 
 fn e_style(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
-    let n = this_node(realm, &this, "style")?;
+    this_node(realm, &this, "style")?;
     let V::Object(w) = this.v() else { unreachable!() };
-    Ok(crate::cssom::style_object(realm, w, n))
+    Ok(crate::cssom::style_object(realm, w))
 }
 
 fn e_style_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -3935,8 +3946,8 @@ pub(crate) fn install(realm: &mut Realm) {
     acc(realm, "localName", node_read!(e_local_name), None);
     acc(realm, "namespaceURI", node_read!(e_namespace_uri), None);
     acc(realm, "prefix", node_read!(e_prefix), None);
-    acc(realm, "id", node_read!(e_id_get), Some(id_set));
-    acc(realm, "className", node_read!(e_class_name_get), Some(e_class_name_set));
+    acc(realm, "id", node_read!(e_id_get), Some(node_read!(id_set)));
+    acc(realm, "className", node_read!(e_class_name_get), Some(node_read!(e_class_name_set)));
     acc(realm, "classList", e_class_list, Some(e_class_list_set));
     acc(realm, "part", e_part, Some(e_part_set));
     acc(realm, "attributes", node_read!(e_attributes), None);
@@ -3956,17 +3967,17 @@ pub(crate) fn install(realm: &mut Realm) {
     };
     m(realm, "getAttribute", 1, node_read!(e_get_attribute));
     m(realm, "getAttributeNS", 2, node_read!(e_get_attribute_ns));
-    m(realm, "setAttribute", 2, e_set_attribute);
-    m(realm, "setAttributeNS", 3, e_set_attribute_ns);
-    m(realm, "removeAttribute", 1, e_remove_attribute);
-    m(realm, "removeAttributeNS", 2, e_remove_attribute_ns);
+    m(realm, "setAttribute", 2, node_read!(e_set_attribute));
+    m(realm, "setAttributeNS", 3, node_read!(e_set_attribute_ns));
+    m(realm, "removeAttribute", 1, node_read!(e_remove_attribute));
+    m(realm, "removeAttributeNS", 2, node_read!(e_remove_attribute_ns));
     m(realm, "hasAttribute", 1, node_read!(e_has_attribute));
     m(realm, "hasAttributeNS", 2, node_read!(e_has_attribute_ns));
     m(realm, "hasAttributes", 0, node_read!(e_has_attributes));
     m(realm, "getAttributeNames", 0, node_read!(e_get_attribute_names));
-    m(realm, "toggleAttribute", 1, e_toggle_attribute);
-    m(realm, "getAttributeNode", 1, e_get_attribute_node);
-    m(realm, "setAttributeNode", 1, e_set_attribute_node);
+    m(realm, "toggleAttribute", 1, node_read!(e_toggle_attribute));
+    m(realm, "getAttributeNode", 1, node_read!(e_get_attribute_node));
+    m(realm, "setAttributeNode", 1, node_read!(e_set_attribute_node));
     m(realm, "matches", 1, e_matches);
     m(realm, "webkitMatchesSelector", 1, e_matches);
     m(realm, "msMatchesSelector", 1, e_matches);
@@ -4044,7 +4055,7 @@ pub(crate) fn install(realm: &mut Realm) {
     hacc(realm, "innerText", e_inner_text_get, Some(e_inner_text_set));
     hacc(realm, "outerText", e_inner_text_get, Some(e_outer_text_set));
     hacc(realm, "dataset", e_dataset, None);
-    hacc(realm, "style", e_style, Some(e_style_set));
+    hacc(realm, "style", node_read!(e_style), Some(node_read!(e_style_set)));
     hacc(realm, "hidden", e_hidden_get, Some(e_hidden_set));
     hacc(realm, "tabIndex", e_tab_index_get, Some(e_tab_index_set));
     hacc(realm, "contentEditable", e_content_editable_get, Some(e_content_editable_set));
@@ -4387,7 +4398,7 @@ pub(crate) fn install(realm: &mut Realm) {
     // HTMLOrSVGElement and ElementCSSInlineStyle.
     let mathml = define_class(realm, "MathMLElement", Some("Element"), illegal_ctor);
     realm.define_accessor(mathml, "tabIndex", Some(e_tab_index_get), Some(e_tab_index_set), ACC);
-    realm.define_accessor(mathml, "style", Some(e_style), Some(e_style_set), ACC);
+    realm.define_accessor(mathml, "style", Some(node_read!(e_style)), Some(node_read!(e_style_set)), ACC);
     realm.define_accessor(mathml, "dataset", Some(e_dataset), None, ACC);
     realm.define_method(mathml, "focus", 0, e_focus);
     realm.define_method(mathml, "blur", 0, e_blur);
@@ -4408,7 +4419,7 @@ pub(crate) fn install(realm: &mut Realm) {
     }
     realm.define_accessor(svg, "tabIndex", Some(e_tab_index_get), Some(e_tab_index_set), ACC);
     realm.define_accessor(svg, "ownerSVGElement", Some(svg_owner), None, ACC);
-    realm.define_accessor(svg, "style", Some(e_style), Some(e_style_set), ACC);
+    realm.define_accessor(svg, "style", Some(node_read!(e_style)), Some(node_read!(e_style_set)), ACC);
     realm.define_accessor(svg, "dataset", Some(e_dataset), None, ACC);
     realm.define_method(svg, "getBBox", 0, svg_get_bbox);
     realm.define_method(svg, "getScreenCTM", 0, node_null);
