@@ -170,7 +170,7 @@
     ['place-content',['align-content','justify-content']]
   ]);
   const cssWide = new Set(['initial','inherit','unset','revert','revert-layer','revert-rule']);
-  const typedValue = (value) => /anchor(?:-size)?\(|--[\w-]+\(|(?:cross-origin|integrity|referrer-policy|calc|calc-size|calc-mix|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
+  const typedValue = (value) => /random(?:-item)?\(|anchor(?:-size)?\(|--[\w-]+\(|(?:cross-origin|integrity|referrer-policy|calc|calc-size|calc-mix|min|max|clamp|round|mod|rem|abs|sign|sin|cos|tan|asin|acos|atan2?|pow|sqrt|hypot|log|exp|progress)\(/i.test(value);
   const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name === 'font-width' ? 'font-stretch' : name;
   const cornerCandidate = name => name.startsWith('corner') ||
       (name.startsWith('border-') && name.endsWith('-radius'));

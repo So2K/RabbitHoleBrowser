@@ -197,8 +197,8 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str, family: &dyn Fn() -> Strin
             if variant != "normal" {
                 parts.push(variant.into());
             }
-            if s.font_weight != 400 {
-                parts.push(s.font_weight.to_string());
+            if s.computed_font_weight() != 400.0 {
+                parts.push(s.computed_font_weight().to_string());
             }
             if stretch != "normal" {
                 parts.push(stretch.into());

@@ -238,7 +238,7 @@ pub fn evaluate_property(name: &str, value: &[Token]) -> bool {
         return false;
     }
     // Value functions we do not implement anywhere.
-    if values.iter().any(|v| matches!(v.as_str(), "if(" | "random(" | "progress(")) {
+    if values.iter().any(|v| matches!(v.as_str(), "if(" | "progress(") || (v == "random(" && VALIDATOR.get().is_none())) {
         return false;
     }
     // Vendor-prefixed properties of other engines.

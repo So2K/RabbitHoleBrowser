@@ -107,6 +107,14 @@ pub fn unbrace(tokens: &[Token]) -> &[Token] {
 pub fn valid_calls(value: &[Token]) -> bool {
     value.iter().enumerate().all(|(index, token)| {
         let Token::Function(name) = token else { return true };
+        if name.eq_ignore_ascii_case("random-item") {
+            let Some((inner, _)) = function_contents(&value[index + 1..]) else { return false };
+            let args = arguments(inner);
+            // The key is parsed after substitution. Each choice may be
+            // empty and wrapping the whole choice allows internal commas.
+            return args.len() >= 2 && !args[0].is_empty()
+                && args.iter().all(|arg| arg.is_empty() || valid_argument(arg));
+        }
         if name.eq_ignore_ascii_case("ident") {
             // The individual pieces are checked after substitution, e.g.
             // the comma inside rgb() is not an argument separator here.
@@ -192,7 +200,7 @@ impl Signature {
                 if value.iter().any(|t| matches!(t, Token::Delim('!') | Token::Semicolon)) {
                     return None;
                 }
-                let dynamic = value.iter().any(|t| matches!(t, Token::Function(n) if n.starts_with("--") || matches!(n.to_ascii_lowercase().as_str(), "var" | "attr" | "env" | "if")));
+                let dynamic = value.iter().any(|t| matches!(t, Token::Function(n) if n.starts_with("--") || matches!(n.to_ascii_lowercase().as_str(), "var" | "attr" | "env" | "if" | "random" | "random-item")));
                 if !dynamic && wide_keyword(value).is_none() && !syntax.matches(unbrace(value)) {
                     return None;
                 }

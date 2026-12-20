@@ -360,6 +360,7 @@ fn next_sheet_gen() -> u64 {
 #[derive(Clone)]
 pub struct Document {
     identity: DocumentIdentity,
+    style_samples: std::collections::hash_map::RandomState,
     // Live range slots survive document.open(), which resets the history
     // incarnation while retaining the DOM arena.
     live_point_identity: Option<DocumentIdentity>,
@@ -576,6 +577,7 @@ impl Document {
     pub fn new() -> Self {
         Document {
             identity: DocumentIdentity::new(),
+            style_samples: std::collections::hash_map::RandomState::new(),
             live_point_identity: None,
             history: history::History::default(),
             nodes: vec![Node {
@@ -661,6 +663,14 @@ impl Document {
     }
 
     // ------------------------------------------------------- change tracking
+
+    /// One repeatable CSS draw per key for the document's lifetime.
+    /// Rendering snapshots clone the state. No per-element cache is needed.
+    pub fn style_sample(&self, key: impl std::hash::Hash) -> f64 {
+        use std::hash::BuildHasher;
+        let bits = self.style_samples.hash_one(key) >> 11;
+        bits as f64 / ((1u64 << 53) as f64)
+    }
 
     /// Mutation counter: changes whenever the tree, an attribute or text
     /// changes through this API.

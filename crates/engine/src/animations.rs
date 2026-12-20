@@ -1409,7 +1409,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ObjectPosition => Val::Pair(s.object_position),
         TransformOrigin => Val::Origin(s.transform_origin, s.transform3d.as_ref().map_or(0.0, |t| t.origin_z)),
         PerspectiveOrigin => Val::Pair(s.transform3d.as_ref().map_or((Length::Percent(50.0), Length::Percent(50.0)), |t| t.perspective_origin)),
-        FontWeight => Val::F(f32::from(s.font_weight)),
+        FontWeight => Val::F(s.computed_font_weight()),
         FontStretch => Val::F(s.font_stretch),
         FontSizeAdjust => Val::Adjust(s.font_size_adjust),
         FontVariationSettings => Val::Axes(axes_of(&s.font_variation_settings)),
@@ -1739,7 +1739,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 s.transform3d_mut().perspective_origin = *p;
             }
         }
-        (FontWeight, Val::F(w)) => s.font_weight = w.round().clamp(1.0, 1000.0) as u16,
+        (FontWeight, Val::F(w)) => s.set_font_weight(*w),
         (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
         (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
         (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
@@ -4305,6 +4305,12 @@ impl Engine {
             .map(|f| {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
+                // Script keyframes have no originating stylesheet. Resolve
+                // element-dependent functions in the target's tree scope.
+                let decls = page.incr.style_engine().map_or_else(
+                    || std::borrow::Cow::Borrowed(decls.as_slice()),
+                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, page.doc.containing_shadow_root(node), &decls),
+                );
                 let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, None, raw));
                 let mut declared: Vec<Prop> = Vec::new();
