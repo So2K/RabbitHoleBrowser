@@ -841,6 +841,160 @@ fn quotes_nest() {
 }
 
 #[test]
+fn bidi_splits_inline_decorations_and_keeps_margins_outside_the_visual_runs() {
+    fn positions(margin: u32) -> Vec<i32> {
+        let fx = Fixture::new("<div id=p>ab<span id=q>cd אבג ef</span>gh</div>",
+            &format!("body{{margin:0}} div{{direction:rtl;font:20px/24px monospace;white-space:pre;text-align:left}} span{{background:green;margin-left:{margin}px;padding-left:6px;border-right:2px solid}}"));
+        let tree = fx.layout();
+        let p = fx.doc.element_by_id("p").unwrap();
+        let q = fx.doc.element_by_id("q").unwrap();
+        let fragments = &fx.find(&tree, "div")[0].lines[0].fragments;
+        let mut boxes = Vec::new();
+        let mut words = Vec::new();
+        for f in fragments {
+            match &f.kind {
+                FragmentKind::InlineBox { left_edge, right_edge, .. } => boxes.push((f.rect.x, *left_edge, *right_edge)),
+                FragmentKind::Text { text, .. } => {
+                    let s = text.trim_start_matches(['\u{202D}', '\u{202E}']).trim();
+                    if !s.is_empty() {
+                        let owner = if matches!(s, "ab" | "gh") { p } else { q };
+                        assert_eq!(tree.node_at(f.rect.x + f.rect.w / 2., 12.), Some(owner), "{s}");
+                        words.push((f.rect.x, s));
+                    }
+                }
+                _ => {}
+            }
+        }
+        boxes.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(boxes.iter().map(|&(_, l, r)| (l, r)).collect::<Vec<_>>(), [(true, false), (false, false), (false, true)]);
+        assert!((boxes[0].0 - margin as f32).abs() < 0.1);
+        words.sort_by(|a, b| a.0.total_cmp(&b.0));
+        assert_eq!(words.iter().map(|&(_, text)| text).collect::<Vec<_>>(), ["ef", "gh", "אבג", "ab", "cd"]);
+        words.into_iter().map(|(x, _)| ((x - margin as f32) * 10.).round() as i32).collect()
+    }
+    assert_eq!(positions(0), positions(40));
+}
+
+#[test]
+fn a_transparent_inline_contains_the_margin_after_its_last_child() {
+    for dir in ["ltr", "rtl"] {
+        let fx = Fixture::new("<div>First <span id=q>second <i id=t>third</i></span> last</div>",
+            &format!("div{{font:20px/24px monospace;direction:{dir};text-align:left}} i{{font:inherit;padding-left:7px;margin-right:12px}}"));
+        let tree = fx.layout();
+        let parent = tree.inline_rect(&fx.doc, fx.doc.element_by_id("q").unwrap()).unwrap();
+        let child = tree.inline_rect(&fx.doc, fx.doc.element_by_id("t").unwrap()).unwrap();
+        assert!((parent.right() - child.right() - 12.).abs() < 0.1, "{dir}: {parent:?} {child:?}");
+    }
+}
+
+#[test]
+fn bidi_keeps_trailing_marks_with_their_letter_inside_visual_margins() {
+    for s in ["ג\u{05b0}", "ع\u{064e}\u{0651}"] {
+        let fx = Fixture::new(&format!("<div>ab<span>{s}</span>cd</div>"),
+            "body{margin:0} div{font:20px/24px monospace} span{margin-left:7px;margin-right:13px}");
+        let tree = fx.layout();
+        let runs: Vec<_> = fx.find(&tree, "div")[0].lines[0].fragments.iter().filter_map(|f| match &f.kind {
+            FragmentKind::Text { text, .. } => Some((text.trim_start_matches('\u{202e}'), f.rect)),
+            _ => None,
+        }).collect();
+        assert_eq!(runs.iter().map(|r| r.0).collect::<Vec<_>>(), ["ab", s, "cd"]);
+        assert!((runs[1].1.x - runs[0].1.right() - 7.).abs() < 0.1);
+        assert!((runs[2].1.x - runs[1].1.right() - 13.).abs() < 0.1);
+    }
+}
+
+#[test]
+fn directional_runs_move_inline_spacing_with_the_owning_word() {
+    fn geometry(dir: &str, content: &str, edges: &str) -> Vec<(String, i32)> {
+        let fx = Fixture::new(&format!("<div>{content}</div>"), &format!("body{{margin:0}} div{{direction:{dir};font:20px/24px monospace;text-align:left;width:400px}} {edges}"));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        let mut words = b.lines[0].fragments.iter().filter_map(|f| match &f.kind {
+            FragmentKind::Text { text, .. } => Some((text.to_string(), (f.rect.x * 10.).round() as i32)),
+            FragmentKind::InlineBox { .. } => Some((format!("box {}", (f.rect.w * 10.).round()), (f.rect.x * 10.).round() as i32)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        words.sort_by_key(|w| w.1);
+        words
+    }
+    for text in ["First <span>Second</span>", "First <span>Second</span> third",
+        "First <span><i>second</i> third</span>", "First <span>second <i>third</i></span> last"] {
+        for edges in ["span{margin-left:40px}", "span{padding-right:40px}", "span{padding-left:30px;margin-right:10px}i{margin-left:20px;padding-right:15px}"] {
+            assert_eq!(geometry("rtl", text, edges), geometry("ltr", text, edges), "{text}/{edges}");
+        }
+    }
+}
+
+#[test]
+fn inline_edges_follow_the_line_direction_around_mixed_text() {
+    fn geometry(mode: &str, dir: &str, content: &str, style: &str, edge: &str) -> (f32, f32, f32) {
+        let fx = Fixture::new(&format!("<div id=p><span>{content}</span></div>"), &format!(r#"
+            body {{ margin:0 }} div {{ writing-mode:{mode};direction:{dir};width:48px;height:48px;
+            font:20px/1 monospace;white-space:pre;overflow:hidden }} span {{ {style};{edge} }}"#));
+        let t = fx.layout();
+        let p = fx.doc.element_by_id("p").unwrap();
+        let (b, _, _) = t.scrollport(&fx.doc, p).unwrap();
+        let mut left = f32::INFINITY;
+        let mut right = f32::NEG_INFINITY;
+        for f in &b.lines[0].fragments {
+            if matches!(f.kind, FragmentKind::Text { .. }) {
+                left = left.min(f.rect.x);
+                right = right.max(f.rect.right());
+            }
+        }
+        (left - b.content_rect.x, right - left, b.scroll_width)
+    }
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+        for dir in ["ltr", "rtl"] {
+            for (text, style, span_dir) in [
+                ("abc de f", "", dir),
+                ("ab אבג cd", "", dir),
+                ("abc de f", "unicode-bidi:isolate;direction:ltr", "ltr"),
+                ("abc de f", "unicode-bidi:bidi-override;direction:rtl", "rtl"),
+            ] {
+                let (x, width, area) = geometry(mode, dir, text, style, "");
+                for (edge, start) in [("padding-inline-start:48px", true), ("padding-inline-end:48px", false),
+                    ("margin-inline-start:48px", true), ("border-inline-start:48px solid", true)] {
+                    let (left, w, scroll) = geometry(mode, dir, text, style, edge);
+                    let step = if dir == "rtl" { -48. } else { 48. };
+                    let want = if start == (dir == span_dir) { x + step } else { x };
+                    assert!((left - want).abs() < 0.1 && (w - width).abs() < 0.1 && (scroll - area - 48.).abs() < 0.1,
+                        "{mode}/{dir}/{style}/{text}/{edge}: ({left}, {w}, {scroll}) from ({x}, {width}, {area}), expected x={want}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn rtl_slices_and_clones_paint_the_physical_start_and_end_edges() {
+    for (mode, edges) in [("slice", [(false,true), (true,false)]), ("clone", [(true,true), (true,true)])] {
+        let fx = Fixture::new("<div><span>ab<br>cd</span></div>", &format!("div{{direction:rtl}} span{{box-decoration-break:{mode};border-right:4px solid;border-left:7px solid}}"));
+        let t = fx.layout();
+        let b = fx.find(&t, "div")[0];
+        let got: Vec<_> = b.lines.iter().flat_map(|l| &l.fragments).filter_map(|f| {
+            if let FragmentKind::InlineBox { left_edge, right_edge, .. } = &f.kind {
+                Some((*left_edge, *right_edge))
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(got, edges, "{mode}");
+    }
+}
+
+#[test]
+fn transparent_inline_padding_is_in_the_border_box_and_accepts_pointer_hits() {
+    for (dir, x) in [("ltr", 4.), ("rtl", 96.)] {
+        let fx = Fixture::new("<div><span id=q>abc</span></div>", &format!("body{{margin:0}} div{{width:100px;direction:{dir};font:16px/24px monospace}} span{{padding-inline-start:20px}}"));
+        let t = fx.layout();
+        let id = fx.doc.element_by_id("q").unwrap();
+        assert!(t.inline_rect(&fx.doc, id).unwrap().contains(x, 12.), "{dir}");
+        assert_eq!(t.node_at(x, 12.), Some(id), "{dir}");
+    }
+}
+
+#[test]
 fn text_overflow_ellipsis() {
     let html = "<div style='width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>This is a fairly long sentence that cannot fit</div>";
     let fx = Fixture::new(html, "");
