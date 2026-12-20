@@ -1137,6 +1137,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingDocumentIdentity", 2, editing_document_identity);
     realm.define_method(o, "computedValue", 2, crate::cssom::computed_value_native);
     realm.define_method(o, "exSize", 1, crate::cssom::ex_size_native);
+    realm.define_method(o, "svgStyleSize", 1, crate::cssom::svg_style_size);
     realm.define_method(o, "mediaList", 1, crate::cssom::media_list_native);
     realm.define_method(o, "mediaSerialize", 1, crate::cssom::media_serialize_native);
     realm.define_method(o, "containerParse", 1, crate::cssom::container_parse_native);

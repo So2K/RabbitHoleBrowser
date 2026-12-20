@@ -104,6 +104,8 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
+    /// Nearest rendered SVG viewport in user units, for geometry lengths.
+    fn svg_viewport(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// Border box of the generated box of `::before` (else `::after`) of a
     /// node, in document coordinates.
     fn pseudo_rect(&mut self, _node: NodeId, _after: bool) -> Option<Rect> {

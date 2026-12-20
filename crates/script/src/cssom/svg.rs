@@ -156,6 +156,35 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
     }
 }
 
+/// Only the outer SVG has a CSS layout box.
+pub(super) fn interior(doc: &rabbithole_dom::Document, node: rabbithole_dom::NodeId) -> bool {
+    let svg = |n| doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);
+    svg(node) && doc.parent(node).is_some_and(svg)
+}
+
+/// Resolve geometry lengths against the nearest SVG viewport. A hidden
+/// shape, a non-sizing element or a Typed OM read keeps the computed value.
+pub(super) fn size(
+    node: rabbithole_dom::NodeId, tag: &str, prop: &str, attr: Option<&str>, s: &ComputedStyle, stage: super::ValueStage,
+) -> String {
+    use rabbithole_style::{Display, Length};
+    let applies = matches!(tag, "rect" | "image" | "foreignObject");
+    let length = s.svg_dimension(prop).or_else(|| {
+        if !applies && !matches!(tag, "symbol" | "use") { return None; }
+        let tokens = rabbithole_css::Tokenizer::tokenize(attr?.trim());
+        if !matches!(tokens.as_slice(), [Token::Number(..) | Token::Dimension(..) | Token::Percentage(_)]) { return None; }
+        let ctx = values::LengthContext { font_size: s.unzoomed_font_size(), zoom: 1.0, ..values::calc_context() };
+        let l = values::parse_length_opts(&tokens, true)?.resolve(&ctx);
+        matches!(l, Length::Px(v) | Length::Percent(v) if v.is_finite() && v >= 0.0).then_some(l)
+    }).unwrap_or(Length::Auto);
+    if !matches!(length, Length::Px(_)) && applies && stage == super::ValueStage::Resolved && !matches!(s.display, Display::None | Display::Contents) {
+        if let Some((w, h)) = super::with_env(|env| env.svg_viewport(node)) {
+            return super::px(length.resolve_or_zero(if prop == "width" { w } else { h }).max(0.0));
+        }
+    }
+    super::position_css(&length)
+}
+
 /// The geometry properties and `transform`, mapped from the presentation
 /// attributes of the SVG elements they apply to (the cascade leaves them
 /// to the renderer): the attribute's value when no CSS value is set.

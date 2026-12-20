@@ -878,6 +878,17 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn svg_viewport(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        let page = &self.page;
+        // A hidden ancestor suppresses the used value. The ancestor box
+        // alone is not the geometry of the element.
+        page.layout_rect_of(node)?;
+        rabbithole_svg::element_viewport(&page.doc, node, |root| {
+            let content = page.layout.box_of(&page.doc, root)?.content_rect;
+            Some((content.w, content.h))
+        })
+    }
     fn pseudo_rect(&mut self, node: NodeId, after: bool) -> Option<Rect> {
         self.ensure_layout();
         let pseudo = if after { rabbithole_css::PseudoElement::After } else { rabbithole_css::PseudoElement::Before };

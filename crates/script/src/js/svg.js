@@ -94,7 +94,12 @@
   const refresh = (st) => { if (st.owner) st.owner.refresh(); };
   function lenRead(l) {
     const st = l[S];
-    if (st.attr) return parseLength(st.el.getAttribute(st.attr)) || st.def || { unit: 1, num: 0 };
+    if (st.attr) {
+      const length = parseLength(st.el.getAttribute(st.attr));
+      if (length && length.num < 0 && (st.attr === 'width' || st.attr === 'height') &&
+          ['rect', 'image', 'foreignObject'].includes(st.el.localName)) return { unit: 1, num: 0 };
+      return length || st.def || { unit: 1, num: 0 };
+    }
     refresh(st);
     return st;
   }
@@ -688,12 +693,19 @@
 
   // -------------------------------------------------------------- geometry
   const len = (el, attr, dir) => { const r = parseLength(el.getAttribute(attr)); return r ? r.num * unitFactor(r.unit, el, dir) : 0; };
+  // Shape geometry follows the cascade. SVGAnimatedLength.baseVal
+  // continues to expose the attribute, including while CSS overrides it.
+  function geometrySize(el) {
+    const css = N.svgStyleSize(el);
+    return [css?.[0] ?? len(el, 'width', 'x'), css?.[1] ?? len(el, 'height', 'y')];
+  }
   function geometryPath(el) {
     switch (el.localName) {
       // (Path data up to its first error, re-serialized.)
       case 'path': return parsePathData(el.getAttribute('d')).map((sg) => sg.type + ' ' + sg.values.join(' ')).join(' ');
       case 'rect': {
-        const x = len(el, 'x', 'x'), y = len(el, 'y', 'y'), w = len(el, 'width', 'x'), h = len(el, 'height', 'y');
+        const x = len(el, 'x', 'x'), y = len(el, 'y', 'y');
+        const [w, h] = geometrySize(el);
         if (w <= 0 || h <= 0) return '';
         let rx = el.hasAttribute('rx') ? len(el, 'rx', 'x') : null, ry = el.hasAttribute('ry') ? len(el, 'ry', 'y') : null;
         if (rx === null) rx = ry || 0;
@@ -1027,7 +1039,7 @@
     }
     if (name === 'image' || name === 'foreignObject' || name === 'foreignobject') {
       // (An empty one has no bounding box and adds nothing to its parent's.)
-      const w = len(el, 'width', 'x'), h = len(el, 'height', 'y');
+      const [w, h] = geometrySize(el);
       return w > 0 && h > 0 ? { x: len(el, 'x', 'x'), y: len(el, 'y', 'y'), width: w, height: h } : null;
     }
     if (name === 'use') {

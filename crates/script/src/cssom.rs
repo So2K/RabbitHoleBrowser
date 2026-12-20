@@ -2748,8 +2748,8 @@ fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let svg_declared = n.doc == 0
         && (svg::handles(prop)
             || matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y")
-            || (matches!(prop, "width" | "height")
-                && with_doc(0, |doc| doc.element(n.node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg))));
+            || (matches!(prop, "width" | "height" | "inline-size" | "block-size")
+                && with_doc(0, |doc| svg::interior(doc, n.node))));
     Some(match style {
         Some(s) if s.effective_zoom != 1.0 && !svg_declared => unzoom_css(&value, s.effective_zoom),
         _ => value,
@@ -2834,10 +2834,13 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     if n.doc == 0 && matches!(prop, "cx" | "cy" | "r" | "rx" | "ry" | "x" | "y" | "width" | "height" | "transform") {
         let names = [prop, "gradientTransform", "patternTransform"];
         let element = with_doc(0, |doc| doc.element(n.node).filter(|e| e.ns == rabbithole_dom::Namespace::Svg)
-            .map(|e| (e.tag.clone(), names.map(|k| e.attr(k).map(str::to_string)))));
-        if let Some((tag, values)) = element {
+            .map(|e| (e.tag.clone(), names.map(|k| e.attr(k).map(str::to_string)), svg::interior(doc, n.node))));
+        if let Some((tag, values, interior)) = element {
             if let Some(s) = with_env(|env| env.computed_style(n.node)) {
                 let attr = |name: &str| names.iter().position(|k| *k == name).and_then(|i| values[i].clone());
+                if interior && matches!(prop, "width" | "height") {
+                    return Some(svg::size(n.node, &tag, prop, values[0].as_deref(), &s, stage));
+                }
                 if let Some(v) = svg::geometry_attribute(&tag, prop, &attr, &s) {
                     return Some(v);
                 }
@@ -3945,6 +3948,25 @@ pub(crate) fn computed_value_native(realm: &mut Realm, _: Value, args: &[Value])
     let prop = arg_str(realm, args, 1)?;
     let stage = if args.get(2).is_some_and(|v| realm.to_boolean(v)) { ValueStage::Computed } else { ValueStage::Resolved };
     read_style_value(realm, ComputedReference { node: n, pseudo: None }, &prop, stage)
+}
+
+/// SVG geometry uses unrounded CSS dimensions. Leave plain attributes
+/// to SVGLength, including its double-precision absolute unit conversions.
+pub(crate) fn svg_style_size(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Undefined) };
+    let Some(s) = with_env(|env| env.computed_style(n.node)) else { return Ok(Value::Undefined) };
+    let sizes = [s.svg_dimension("width"), s.svg_dimension("height")];
+    if sizes == [None, None] { return Ok(Value::Undefined); }
+    let viewport = if sizes.iter().flatten().any(|l| l.has_percent()) {
+        with_env(|env| env.svg_viewport(n.node))
+    } else { None };
+    let values = sizes.into_iter().enumerate().map(|(axis, size)| {
+        let Some(length) = size else { return Value::Undefined };
+        if length.is_auto() { return Value::Number(0.0); }
+        let base = viewport.map(|(w, h)| if axis == 0 { w } else { h });
+        length.resolve_definite(base).map_or(Value::Undefined, |v| Value::Number(v.max(0.0) as f64))
+    }).collect();
+    Ok(realm.new_array_value(values))
 }
 
 /// `exSize(element)`: the x-height of the element's font in px (what an

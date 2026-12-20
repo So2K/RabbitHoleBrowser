@@ -13,6 +13,7 @@ mod hit;
 mod paint;
 mod parse;
 mod style;
+pub use parse::element_viewport;
 pub use style::tokens_to_string;
 mod text;
 mod units;

@@ -3476,9 +3476,9 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             },
             // `width` / `height` of shapes and images are CSS properties
             // (SVG 2 §8); the root keeps its attributes.
-            "width" | "height" if node != n => match if prop == "width" { s.width } else { s.height } {
-                rabbithole_style::Length::Px(v) => Some(format!("{v}px")),
-                rabbithole_style::Length::Percent(p) => Some(format!("{p}%")),
+            "width" | "height" if node != n => match s.svg_dimension(prop)? {
+                l @ (rabbithole_style::Length::Px(_) | rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..)) => Some(svg_length_text(&l)),
+                rabbithole_style::Length::Auto => Some("auto".into()),
                 _ => None,
             },
             // Likewise the page's font family list.

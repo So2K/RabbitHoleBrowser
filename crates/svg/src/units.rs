@@ -356,9 +356,9 @@ mod tests {
     }
 }
 
-/// A length of the CSS transform text the engine passes (`Npx`, `N%`,
-/// `Apx+B%`, unitless numbers as px) against `reference`.
-fn css_len(s: &str, reference: f32) -> Option<f32> {
+/// A length of the CSS geometry or transform text the engine passes
+/// (`Npx`, `N%`, `Apx+B%`, unitless numbers as px) against `reference`.
+pub(crate) fn css_len(s: &str, reference: f32) -> Option<f32> {
     let s = s.trim();
     if let Some((a, b)) = s.split_once("px+") {
         return Some(a.trim().parse::<f32>().ok()? + b.trim().trim_end_matches('%').parse::<f32>().ok()? / 100.0 * reference);
