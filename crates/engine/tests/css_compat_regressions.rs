@@ -2648,3 +2648,24 @@ fn css_animation_applies_a_changed_delay_to_the_running_animation() {
     })()"#);
     assert!(out.starts_with("true|true|"), "{out}");
 }
+
+#[test]
+fn sizing_properties_drop_invalid_values_and_keep_computed_percentages() {
+    // CSS Sizing 3 grammar: `none` is not a `width`/`min-*` value, `auto` is not a `max-*` value,
+    // negative lengths and unitless numbers are invalid, and a zero length serializes with its unit.
+    let (e, mut page) = load("<!doctype html><div id=d style='width: 100px; height: 50px'></div>");
+    let js = "const d = document.getElementById('d'); const out = [];
+        for (const [p, v] of [['width','none'],['width','min-content max-content'],['width','-10%'],['width','60'],['height','none'],
+                              ['min-width','none'],['min-height','none'],['min-width','-0.5em'],['max-width','auto'],['max-height','auto'],
+                              ['max-width','-10%'],['min-width','available'],['contain-intrinsic-size','legacy'],['contain-intrinsic-size','1px 1px auto'],
+                              ['contain-intrinsic-size','auto']]) {
+          d.style.cssText = ''; d.style.setProperty(p, v); out.push(d.style.getPropertyValue(p) === '' ? 'ok' : p + ':' + v);
+        }
+        for (const p of ['width','min-width','max-height']) { d.style.cssText = ''; d.style.setProperty(p, '0'); out.push(d.style.getPropertyValue(p)); }
+        d.style.cssText = ''; d.style.setProperty('max-width', 'none'); out.push(d.style.getPropertyValue('max-width'));
+        d.style.cssText = ''; d.style.setProperty('contain-intrinsic-size', 'auto 10px 20px'); out.push(d.style.getPropertyValue('contain-intrinsic-size') !== '');
+        d.style.cssText = 'min-height: 20%; max-height: calc(10% + 40px); min-width: fit-content(30px)';
+        const c = getComputedStyle(d); out.push(c.minHeight, c.maxHeight, c.minWidth);
+        out.join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok 0px 0px 0px none true 20% calc(10% + 40px) fit-content(30px)");
+}

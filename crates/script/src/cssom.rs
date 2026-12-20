@@ -1346,6 +1346,7 @@ fn checked_property(name: &str) -> bool {
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
+        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size")
         || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
@@ -1700,6 +1701,16 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)) { return Some(tokens_to_css(tokens)); }
         }
         return match intrinsic_size_value(&parts)? { (v, []) => Some(v), _ => None };
+    }
+    if name == "contain-intrinsic-size" {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)) { return Some(tokens_to_css(tokens)); }
+        }
+        if rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
+        // `[auto? [none | <length [0,inf]>]]{1,2}`
+        let (_, rest) = intrinsic_size_value(&parts)?;
+        if !rest.is_empty() && !matches!(intrinsic_size_value(rest)?, (_, [])) { return None; }
     }
     if matches!(name, "row-gap" | "column-gap") && rabbithole_style::values::components(tokens).len() != 1 {
         return None;
@@ -2079,6 +2090,20 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if let Some(result) = rabbithole_style::specified_math::specified(name, tokens, &tokens_to_css) {
         return result;
+    }
+    {
+        let physical = logical_validation(name).map_or(name, |(p, _)| p);
+        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")
+            && !rabbithole_style::specified_math::pending_substitution(tokens)
+        {
+            let parts = rabbithole_style::values::components(tokens);
+            let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+            if !wide {
+                if rabbithole_style::cascade::sizing_value_valid(physical, tokens) == Some(false) { return None; }
+                // A zero length serializes with its unit.
+                if matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) { return Some("0px".into()); }
+            }
+        }
     }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
@@ -2895,6 +2920,7 @@ fn computed_length_css(l: &Length) -> String {
         Length::Calc(v, p) if *p == 0.0 => px(*v),
         Length::Calc(v, p) if *v == 0.0 => format!("{}%", images::number(*p)),
         Length::Calc(v, p) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        Length::Math(id) => rabbithole_style::computed::math_node(*id).map_or_else(|| length_css(l, 0.0), |n| n.to_css()),
         l => length_css(l, 0.0),
     }
 }
@@ -3349,10 +3375,9 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         "padding-right" => pct(&s.padding.right),
         "padding-bottom" => pct(&s.padding.bottom),
         "padding-left" => pct(&s.padding.left),
-        "min-width" => pct(&s.min_width),
-        "max-width" => pct(&s.max_width),
-        "min-height" => pct(&s.min_height),
-        "max-height" => pct(&s.max_height),
+        // (The computed value of the minimum and maximum sizes is not
+        // resolved against the containing block: CSSOM only resolves the
+        // properties it lists.)
         _ => false,
     };
     let s = if needs_box {
@@ -3938,10 +3963,10 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
         "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" | "mask-composite" | "mask-mode" => mask_layers_css(&s.mask_layers, prop),
-        "min-width" => length_css(&s.min_width, cb.w),
-        "max-width" => if s.max_width.is_auto() { "none".into() } else { length_css(&s.max_width, cb.w) },
-        "min-height" => length_css(&s.min_height, cb.h),
-        "max-height" => if s.max_height.is_auto() { "none".into() } else { length_css(&s.max_height, cb.h) },
+        "min-width" => computed_length_css(&s.min_width),
+        "max-width" => if s.max_width.is_auto() { "none".into() } else { computed_length_css(&s.max_width) },
+        "min-height" => computed_length_css(&s.min_height),
+        "max-height" => if s.max_height.is_auto() { "none".into() } else { computed_length_css(&s.max_height) },
         "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
         "text-indent" => {
             // (A mix of a percentage and no length is the percentage.)

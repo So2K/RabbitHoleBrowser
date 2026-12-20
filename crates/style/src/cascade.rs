@@ -5953,14 +5953,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 return;
             }
             let l = if let Some(kw) = values::ident(c0) {
-                match kw.as_str() {
-                    "auto" => Length::Auto,
-                    "max-content" | "-webkit-max-content" | "-moz-max-content" => Length::MaxContent,
-                    "min-content" | "-webkit-min-content" | "-moz-min-content" => Length::MinContent,
-                    "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => Length::FitContent,
-                    "-webkit-fill-available" | "-moz-available" | "fill-available" | "stretch" => stretch_length(),
-                    _ => return,
-                }
+                let Some(l) = sizing_keyword(&kw, false) else { return };
+                l
             } else if props::fn_name(c0).as_deref() == Some("fit-content") {
                 fit_content_fn(c0, ctx, name.ends_with("width")).unwrap_or(Length::FitContent)
             } else {
@@ -5981,14 +5975,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 return;
             }
             let l = if let Some(kw) = values::ident(c0) {
-                match kw.as_str() {
-                    "none" => Length::Auto,
-                    "-webkit-fill-available" | "-moz-available" | "fill-available" | "stretch" => stretch_length(),
-                    "max-content" | "-webkit-max-content" | "-moz-max-content" => Length::MaxContent,
-                    "min-content" | "-webkit-min-content" | "-moz-min-content" => Length::MinContent,
-                    "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => Length::FitContent,
-                    _ => return,
-                }
+                let Some(l) = sizing_keyword(&kw, true) else { return };
+                l
             } else if props::fn_name(c0).as_deref() == Some("fit-content") {
                 fit_content_fn(c0, ctx, name == "max-width").unwrap_or(Length::FitContent)
             } else {
@@ -6590,6 +6578,43 @@ fn clear_font_oblique(style: &mut ComputedStyle) {
     if style.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
         style.rare_mut().set_more(|m| m.font_oblique = None);
     }
+}
+
+/// The keyword values of the sizing properties: `auto` for `width`,
+/// `height`, `min-width` and `min-height`, `none` for `max-width` and
+/// `max-height` (`max`), and the intrinsic and `stretch` keywords of both.
+fn sizing_keyword(kw: &str, max: bool) -> Option<Length> {
+    Some(match kw {
+        "auto" if !max => Length::Auto,
+        "none" if max => Length::Auto,
+        "max-content" | "-webkit-max-content" | "-moz-max-content" => Length::MaxContent,
+        "min-content" | "-webkit-min-content" | "-moz-min-content" => Length::MinContent,
+        "fit-content" | "-webkit-fit-content" | "-moz-fit-content" => Length::FitContent,
+        "-webkit-fill-available" | "-moz-available" | "fill-available" | "stretch" => stretch_length(),
+        _ => return None,
+    })
+}
+
+/// Whether `value` is valid for the physical sizing property `name`
+/// (`width`, `height`, `min-*`, `max-*`): `Some(false)` when the
+/// declaration would be dropped, `None` for other properties or values
+/// that use functions (checked by the math serializer instead).
+pub fn sizing_value_valid(name: &str, value: &[Token]) -> Option<bool> {
+    let max = match name {
+        "width" | "height" | "min-width" | "min-height" => false,
+        "max-width" | "max-height" => true,
+        _ => return None,
+    };
+    if value.iter().any(|t| matches!(t, Token::Function(_))) {
+        return None;
+    }
+    let comps = values::components(value);
+    let [c0] = comps.as_slice() else { return Some(false) };
+    if let Some(kw) = values::ident(c0) {
+        return Some(sizing_keyword(&kw, max).is_some());
+    }
+    let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+    Some(nonnegative_box_length(c0, &ctx, true).is_some())
 }
 
 /// Reuse the property parsers when validating specified integers. Doing
