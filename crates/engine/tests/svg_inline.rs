@@ -1116,3 +1116,25 @@ fn svg_image_zoom_applies_to_single_and_repeated_background_tiles() {
     }
     assert_eq!(rgb(&e, &p, 125, 150), (255, 0, 0));
 }
+
+#[test]
+fn svg_text_visibility_reacts_to_page_css_on_individual_spans() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.hidden {{ visibility:hidden }} .show {{ visibility:visible }}</style>
+        <svg id="s" width="300" height="90">
+          <text x="10" y="65" font-size="54" class="hidden">H<tspan id="part" class="show" x="125">H</tspan></text>
+        </svg>"#));
+    let dark = |e: &Engine, p: &Page| e.snapshot(p).rgba.chunks_exact(4).filter(|px| px[0] == 0).count();
+    let hit = |e: &mut Engine, p: &mut Page| eval(e, p, "[20,135].map(x => document.elementFromPoint(x,50).id).join('/')");
+    assert_eq!(hit(&mut e, &mut p), "s/part");
+    assert!(dark(&e, &p) > 20);
+    eval(&mut e, &mut p, "var part = document.getElementById('part'); part.classList.remove('show')");
+    e.present(&mut p);
+    assert_eq!(hit(&mut e, &mut p), "s/s");
+    assert_eq!(dark(&e, &p), 0);
+    eval(&mut e, &mut p, "part.classList.add('show')");
+    e.present(&mut p);
+    assert_eq!(hit(&mut e, &mut p), "s/part");
+    assert!(dark(&e, &p) > 20);
+}

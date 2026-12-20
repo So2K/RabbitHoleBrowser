@@ -141,9 +141,9 @@ impl<'a, 'f> Resolver<'a, 'f> {
                 self.charge_path(path.len())?;
                 ClipShape::Path(path.as_slice().into(), m, rule)
             }
-            Kind::Text(t) if visible => {
+            Kind::Text(t) => {
                 let diag = self.viewport.w.hypot(self.viewport.h) / std::f32::consts::SQRT_2;
-                let props = Props::default().inherit(&node.spec, diag);
+                let props = Props { visible, ..Props::default() }.inherit(&node.spec, diag);
                 let mut path = Vec::new();
                 for run in crate::paint::layout_text(self.fonts, t, &props, diag) {
                     if !run.props.visible { continue; }

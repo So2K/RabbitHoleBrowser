@@ -1034,6 +1034,9 @@ impl<'a> Builder<'a> {
             return;
         }
         let own = if is_text_root { Specified::default() } else { self.specified(n) };
+        // A hidden span still advances the pen. A removed one has no
+        // characters or positions, even if a descendant is visible.
+        if own.display_none { return; }
         let spec = merge_specified(inherited, &own);
         let first_len = |name: &str, basis: f32| {
             let v = self.attr(n, name)?;

@@ -577,3 +577,23 @@ fn svg_paint_expressions_reject_bad_components_and_deep_nesting() {
     let deep = format!("{}currentColor{}", "color-mix(in srgb, blue, ".repeat(512), ")".repeat(512));
     assert!(parse_paint(&deep).is_none());
 }
+
+#[test]
+fn svg_text_visibility_keeps_advance_and_allows_descendant_overrides() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let s = format!(r#"<svg width="300" height="80">{body}</svg>"#);
+        SvgTree::parse(&s).unwrap().rasterize(&fonts, 300, 80)
+    };
+    let expected = render(r#"<text x="5" y="60" font-size="54" fill="transparent">A<tspan>B<tspan fill="green">O</tspan></tspan>C</text>"#);
+    assert!(expected.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    let image = render(r#"<text x="5" y="60" font-size="54" fill="green" visibility="hidden">A<tspan display="none">ZZ</tspan><tspan>B<tspan visibility="visible">O</tspan></tspan>C</text>"#);
+    assert!(image.rgba == expected.rgba);
+
+    let clip = |visibility: &str| render(&format!(r##"<clipPath id="hole">
+        <text {visibility} x="5" y="60" font-size="54"><tspan visibility="visible">O</tspan></text>
+        </clipPath><rect width="300" height="80" fill="green" clip-path="url(#hole)"/>"##));
+    let visible = clip("");
+    assert!(visible.rgba.chunks_exact(4).any(|p| p[3] > 0));
+    assert!(visible.rgba == clip(r#"visibility="hidden""#).rgba);
+}

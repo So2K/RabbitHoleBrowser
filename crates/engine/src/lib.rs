@@ -3459,6 +3459,10 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
             "display" if s.display.is_none() => Some("none".into()),
             "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
+            // A visible descendant can override a hidden ancestor even
+            // when only the page stylesheet supplied the declaration.
+            "visibility" if doc.parent(node).and_then(|p| styles.get(p))
+                .is_some_and(|p| p.visibility == rabbithole_style::Visibility::Hidden) => Some("visible".into()),
             "pointer-events" if s.pointer_events != rabbithole_style::PointerEvents::Auto => Some(s.pointer_events.as_str().into()),
             // The page's font size where it differs from what the drawing
             // inherits (the root starts from the renderer's 16px), so the

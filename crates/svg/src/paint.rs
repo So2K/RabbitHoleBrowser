@@ -214,11 +214,9 @@ impl<'a> Painter<'a> {
                     self.paint_shape(path, props, bbox, *markable);
                 }
             }
-            Kind::Text(text) => {
-                if props.visible {
-                    self.paint_text(text, props);
-                }
-            }
+            // Visibility is resolved per span, including overrides in
+            // descendants of a hidden text element.
+            Kind::Text(text) => self.paint_text(text, props),
             Kind::Image { image, rect, par } => {
                 if props.visible && rect.w > 0.0 && rect.h > 0.0 {
                     let dest = fit_image(image.width as f32, image.height as f32, *rect, *par);
