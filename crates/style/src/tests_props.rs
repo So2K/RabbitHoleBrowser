@@ -463,6 +463,7 @@ fn font_faces_collected_and_resolved() {
     assert_eq!(t.font_faces[1].family, "Other");
     assert_eq!(t.font_faces[1].stretch, (100, 100));
     assert_eq!(t.keyframes_for(&doc, None, "spin").map(|(_, frames)| frames.len()), Some(2));
+    assert_eq!(t.keyframe_base(None, "spin"), Some("https://cdn.example/css/site.css"));
     assert_eq!(t.root_font_size, 16.0);
 }
 

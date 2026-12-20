@@ -2010,11 +2010,8 @@ impl Builder<'_> {
             ListStyleType::Square => return Some((Rc::from("▪"), false)),
             ListStyleType::Str => return Some((Rc::from(style.list_style_name().map_or("", |n| &**n)), true)),
             ListStyleType::Named if style.list_style_name().is_some_and(|n| n.starts_with('\0')) => {
-                let name = style.list_style_name().expect("name");
-                let mut parts = name[1..].split('\u{1}');
-                let system = parts.next().unwrap_or("symbolic");
-                let symbols: Vec<String> = parts.map(str::to_string).collect();
-                let body = rabbithole_style::counter_style::symbols_text(system, &symbols, number).unwrap_or_default();
+                let CounterStyleRef::Symbols(system, symbols) = style.list_style_ref() else { return None };
+                let body = rabbithole_style::counter_style::symbols_text(&system, &symbols, number).unwrap_or_default();
                 (body, false)
             }
             ListStyleType::Named => rabbithole_style::counter_style::styled_marker_text(style.list_style_name().map_or("decimal", |n| &**n), number, authored, Some(style)),

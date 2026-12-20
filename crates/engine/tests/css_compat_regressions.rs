@@ -745,3 +745,68 @@ fn canvas_extreme_lightness_does_not_keep_high_chroma() {
         Array.from(ctx.getImageData(0,0,3,1).data).join(',')"#),
         "255,255,255,255,0,0,0,255,200,100,50,255");
 }
+
+#[test]
+fn list_marker_declarations_preserve_previous_valid_values() {
+    let (e, mut page) = load("<ul><li id=t>Text</li></ul>");
+    assert_eq!(eval(&e, &mut page, r#"const s = t.style;
+        s.listStyle = 'square inside';
+        s.listStyleType = 'symbols(numeric "a")';
+        s.listStyleImage = 'auto';
+        s.listStylePosition = 'inherit none';
+        s.listStyle = 'decimal square';
+        s.quotes = 'Auto';
+        s.quotes = '"a" "b" "c"';
+        [s.listStyle,s.listStyleType,s.listStylePosition,s.listStyleImage,s.quotes,
+         CSS.supports('list-style-type','symbols("a" fixed)'),CSS.supports('quotes','auto none')].join('|')"#),
+        "inside square|square|inside|none|auto|false|false");
+}
+
+#[test]
+fn list_marker_symbols_and_keywords_round_trip_without_internal_names() {
+    let (e, mut page) = load("<ul><li id=t>Text</li></ul>");
+    assert_eq!(eval(&e, &mut page, r#"const s = t.style;
+        s.listStyle = 'symbols(symbolic "a" "b") inside';
+        const a = [s.listStyle, getComputedStyle(t).listStyleType, getComputedStyle(t).listStyle];
+        s.listStyleType = 'lower-latin';
+        a.push(getComputedStyle(t).listStyleType);
+        s.listStyle = 'outside outside';
+        a.push(s.listStyle, s.listStyleType, getComputedStyle(t).listStyle);
+        s.listStyle = 'inside none none';
+        a.push(getComputedStyle(t).listStyle, getComputedStyle(t).listStyleImage);
+        a.join('|')"#),
+        r#"inside symbols("a" "b")|symbols("a" "b")|inside symbols("a" "b")|lower-latin|outside outside|outside|outside outside|inside none|none"#);
+}
+
+#[test]
+fn list_marker_images_use_the_computed_gradient_and_resolve_urls() {
+    let (e, mut page) = load("<ul><li id=t>Text</li></ul>");
+    assert_eq!(eval(&e, &mut page, r#"const s = t.style;
+        s.listStyle = 'square linear-gradient(red,blue) inside';
+        const a = [s.listStyle,getComputedStyle(t).listStyleImage];
+        s.listStyleImage = 'url(mark.png)';
+        a.push(getComputedStyle(t).listStyleImage);
+        a.join('|')"#),
+        r#"inside linear-gradient(red, blue) square|linear-gradient(rgb(255, 0, 0), rgb(0, 0, 255))|url("https://example.test/mark.png")"#);
+}
+
+#[test]
+fn list_marker_animation_switches_images_and_clamps_computed_radii() {
+    let (e, mut page) = load("<ul><li id=t style='font-size:40px'>Text</li></ul>");
+    assert_eq!(eval(&e, &mut page, r#"const s = t.style;
+        s.listStyle = 'disc radial-gradient(circle, #006, #00a 90%, white 100%) inside';
+        const a = [s.listStyle];
+        s.listStyleImage = 'radial-gradient(circle calc(-0.5em + 10px) at -5px 15px, red, blue)';
+        s.listStyleImage = 'radial-gradient(circle -20px, red, blue)';
+        a.push(getComputedStyle(t).listStyleImage);
+        const anim = t.animate({listStyleImage:['url(first.png)','url(second.png)']}, 1000);
+        anim.pause();
+        for (const time of [499,500,0]) {
+            anim.currentTime = time;
+            a.push(getComputedStyle(t).listStyleImage);
+        }
+        a.join('|')"#),
+        concat!(r#"inside radial-gradient(circle, rgb(0, 0, 102), rgb(0, 0, 170) 90%, white 100%)|"#,
+            r#"radial-gradient(0px at -5px 15px, rgb(255, 0, 0), rgb(0, 0, 255))|"#,
+            r#"url("https://example.test/first.png")|url("https://example.test/second.png")|url("https://example.test/first.png")"#));
+}

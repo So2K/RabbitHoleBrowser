@@ -1485,10 +1485,13 @@ impl StyleEngine {
             }
             let mut kf = Vec::new();
             sheet.keyframes(&mut kf);
+            let base_url: Option<Rc<str>> = if kf.is_empty() { None } else { sheet.base_url.as_deref().map(Rc::from) };
             for (name, frames) in kf {
                 let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
                 for scope in scopes {
-                    tree.keyframes.entry(*scope).or_default().insert(name.into(), frames.clone());
+                    tree.keyframes.entry(*scope).or_default().insert(name.into(), crate::Keyframes {
+                        frames: frames.clone(), base_url: base_url.clone(),
+                    });
                 }
             }
         }

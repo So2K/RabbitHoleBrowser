@@ -139,7 +139,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "quotes" => match s.rare().quotes {
             1 => "none".into(),
             2 => "match-parent".into(),
-            3 => s.quotes.iter().flat_map(|(a, b)| [a, b]).map(|q| format!("\"{}\"", q.replace('\\', "\\\\").replace('"', "\\\""))).collect::<Vec<_>>().join(" "),
+            3 => s.quotes.iter().flat_map(|(a, b)| [a, b]).map(|q| super::css_string(q)).collect::<Vec<_>>().join(" "),
             _ => "auto".into(),
         },
         "font-synthesis" => {

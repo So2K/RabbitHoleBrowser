@@ -4,12 +4,97 @@ use super::ApplyCtx;
 use crate::computed::*;
 use crate::values;
 use rabbithole_css::Token;
+use std::rc::Rc;
+
+/// In a list marker, a string and the keyword none are also allowed.
+/// NUL cannot occur in a CSS token, so it delimits the fields of an
+/// anonymous style without conflating escaped control characters.
+pub fn marker_type(c: &[Token]) -> Option<(ListStyleType, Option<Rc<str>>)> {
+    if values::is_ident(c, "none") {
+        return Some((ListStyleType::None, None));
+    }
+    if let [Token::String(s)] = c {
+        return Some((ListStyleType::Str, Some(Rc::from(s.as_str()))));
+    }
+    Some(match counter_style(c)? {
+        CounterStyleRef::Type(t) => (t, None),
+        CounterStyleRef::Named(n) => {
+            let t = crate::cascade::list_style_type(&n).unwrap_or(ListStyleType::Named);
+            (t, Some(Rc::from(n)))
+        }
+        CounterStyleRef::Symbols(system, symbols) => {
+            let id = format!("\0{system}\0{}", symbols.join("\0"));
+            (ListStyleType::Named, Some(Rc::from(id)))
+        }
+    })
+}
+
+/// The three longhands in the list-style shorthand. The source tokens
+/// of the image are kept for specified-value serialization.
+pub struct ListStyle<'a> {
+    pub position: ListStylePosition,
+    pub marker: (ListStyleType, Option<Rc<str>>),
+    pub image: Option<(&'a [Token], BackgroundImage)>,
+}
+
+pub fn specified_list_style<'a>(parts: &[&'a [Token]]) -> Option<ListStyle<'a>> {
+    let ctx = ApplyCtx { len: values::calc_context(), pseudo: false, base: None, document_base: "", resolve: &|_, url| Some(url.into()) };
+    parse_list_style(parts, rabbithole_gfx::Color::BLACK, &ctx)
+}
+
+pub(crate) fn parse_list_style<'a>(parts: &[&'a [Token]], color: rabbithole_gfx::Color, ctx: &ApplyCtx) -> Option<ListStyle<'a>> {
+    if !(1..=3).contains(&parts.len()) {
+        return None;
+    }
+    let (mut position, mut marker, mut image, mut none) = (None, None, None, 0);
+    for &part in parts {
+        // The second inside/outside can name a user-defined counter style.
+        if position.is_none() && values::is_ident(part, "inside") {
+            position = Some(ListStylePosition::Inside);
+        } else if position.is_none() && values::is_ident(part, "outside") {
+            position = Some(ListStylePosition::Outside);
+        } else if values::is_ident(part, "none") {
+            none += 1;
+        } else if let Some(t) = marker_type(part) {
+            if marker.replace(t).is_some() { return None; }
+        } else if image.is_none() {
+            image = Some((part, super::background::parse_image(part, color, ctx)?));
+        } else {
+            return None;
+        }
+    }
+    if none + usize::from(marker.is_some()) + usize::from(image.is_some()) > 2 {
+        return None;
+    }
+    let default = if none > 0 { ListStyleType::None } else { ListStyleType::Disc };
+    Some(ListStyle {
+        position: position.unwrap_or(ListStylePosition::Outside),
+        marker: marker.unwrap_or((default, None)),
+        image,
+    })
+}
+
+pub fn valid_marker_property(name: &str, parts: &[&[Token]]) -> bool {
+    match (name, parts) {
+        ("quotes", [c]) => matches!(values::ident(c).as_deref(), Some("auto" | "none" | "match-parent")),
+        ("quotes", pairs) => !pairs.is_empty() && pairs.len() % 2 == 0 && pairs.iter().all(|p| matches!(p, [Token::String(_)])),
+        ("list-style-position", [c]) => values::is_ident(c, "inside") || values::is_ident(c, "outside"),
+        ("list-style-type", [c]) => marker_type(c).is_some(),
+        ("list-style-image", [c]) => values::is_ident(c, "none") || specified_list_style(parts).is_some_and(|s| s.image.is_some()),
+        ("list-style", _) => specified_list_style(parts).is_some(),
+        _ => false,
+    }
+}
 
 /// The counter style argument of `counter()` / `counters()`: a name or
 /// `symbols()`.
 fn counter_style_arg(arg: Option<&Vec<&[Token]>>) -> Option<CounterStyleRef> {
     let Some(arg) = arg else { return Some(CounterStyleRef::Type(ListStyleType::Decimal)) };
     let [c] = arg.as_slice() else { return None };
+    counter_style(c)
+}
+
+fn counter_style(c: &[Token]) -> Option<CounterStyleRef> {
     match c {
         [Token::Ident(k)] => {
             if !counter_name(k) {

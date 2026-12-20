@@ -2317,13 +2317,21 @@ pub(crate) fn resolve_keyframe_functions(
 /// on top, as the cascade would apply them after the element's own
 /// declarations. `var()` references are left unresolved (dropped).
 pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) -> ComputedStyle {
+    apply_over_resolving(base, parent, decls, root_font_size, viewport, &|raw| Some(raw.to_string()))
+}
+
+/// Apply animation declarations using the URL resolver for their origin.
+/// Script effects use the document base, CSS rules their stylesheet.
+pub fn apply_over_resolving(
+    base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration],
+    root_font_size: f32, viewport: (f32, f32), resolve: &dyn Fn(&str) -> Option<String>,
+) -> ComputedStyle {
     let mut style = base.clone();
     let (ch, ex, ic) = crate::values::font_units(base);
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
     let len = LengthContext { zoom: base.effective_zoom, font_size: base.font_size, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(base) };
-    let keep = |_: &str, raw: &str| Some(raw.to_string());
-    let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &keep };
+    let ctx = ApplyCtx { len, pseudo: false, base: None, document_base: "", resolve: &|_, url| resolve(url) };
     crate::values::set_calc_context(len);
     for d in decls {
         if d.name.starts_with("--") || d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
@@ -6023,100 +6031,22 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "list-style" => {
-            let mut ty = None;
-            let mut pos = None;
-            let mut none_seen = 0;
-            let mut image = None;
-            for c in &comps {
-                if values::ident(c).is_none() && image.is_none() {
-                    match props::background::parse_image(c, style.color, ctx) {
-                        Some(i) if i != BackgroundImage::None => {
-                            image = Some(i);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(kw) = values::ident(c) {
-                    match kw.as_str() {
-                        "none" => none_seen += 1,
-                        "inside" | "outside" => {
-                            if pos.is_some() {
-                                return;
-                            }
-                            pos = Some(if kw == "inside" { ListStylePosition::Inside } else { ListStylePosition::Outside });
-                        }
-                        k => {
-                            if ty.is_some() {
-                                return;
-                            }
-                            // Any other identifier names a counter style.
-                            if !counter_style_name_ok(k) {
-                                return;
-                            }
-                            ty = Some(match list_style_type(k) {
-                                Some(t) => (t, None),
-                                None => {
-                                    let raw = match c {
-                                        [Token::Ident(raw)] => raw.as_str(),
-                                        _ => k,
-                                    };
-                                    (ListStyleType::Named, Some(std::rc::Rc::from(raw)))
-                                }
-                            });
-                        }
-                    }
-                } else if let [Token::String(text)] = c {
-                    if ty.is_some() {
-                        return;
-                    }
-                    ty = Some((ListStyleType::Str, Some(std::rc::Rc::from(text.as_str()))));
-                } else if (url_of(c).is_none() && !matches!(c, [Token::String(_)]) && props::fn_name(c).is_none()) || (image.is_some() && (url_of(c).is_some() || props::fn_name(c).is_some())) {
-                    return;
-                }
+            if let Some(list) = props::content::parse_list_style(&comps, style.color, ctx) {
+                style.set_list_style_type(list.marker.0, list.marker.1);
+                style.list_style_position = list.position;
+                style.list_style_image = list.image.map(|(_, image)| std::rc::Rc::new(image));
             }
-            // Each `none` fills the type or the image: at most two components
-            // among them, so a third is invalid.
-            if none_seen + usize::from(ty.is_some()) + usize::from(image.is_some()) > 2 {
-                return;
-            }
-            // `none` sets the type when an image is given, else the type
-            // when another `none` or the type is missing.
-            let (t, name) = ty.unwrap_or((if none_seen > 0 { ListStyleType::None } else { ListStyleType::Disc }, None));
-            style.set_list_style_type(t, name);
-            style.list_style_position = pos.unwrap_or(ListStylePosition::Outside);
-            style.list_style_image = image.map(std::rc::Rc::new);
         }
-        "list-style-image" => {
+        "list-style-image" if comps.len() == 1 => {
             match props::background::parse_image(c0, style.color, ctx) {
                 Some(BackgroundImage::None) => style.list_style_image = None,
-                Some(i) if comps.len() == 1 => style.list_style_image = Some(std::rc::Rc::new(i)),
-                _ => {}
+                Some(i) => style.list_style_image = Some(std::rc::Rc::new(i)),
+                None => {}
             }
         }
-        "list-style-type" => {
-            if comps.len() != 1 {
-                return;
-            }
-            if let Some(kw) = values::ident(c0) {
-                if !counter_style_name_ok(&kw) {
-                    return;
-                }
-                match list_style_type(&kw) {
-                    Some(t) => style.set_list_style_type(t, None),
-                    None => {
-                        let raw = match c0 {
-                            [Token::Ident(raw)] => raw.as_str(),
-                            _ => kw.as_str(),
-                        };
-                        style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(raw)));
-                    }
-                }
-            } else if let [Token::String(text)] = c0 {
-                style.set_list_style_type(ListStyleType::Str, Some(std::rc::Rc::from(text.as_str())));
-            } else if let Some((system, syms)) = props::content::parse_symbols(c0) {
-                // An anonymous style, named by its definition.
-                style.set_list_style_type(ListStyleType::Named, Some(std::rc::Rc::from(format!("\0{system}\u{1}{}", syms.join("\u{1}")).as_str())));
+        "list-style-type" if comps.len() == 1 => {
+            if let Some((t, name)) = props::content::marker_type(c0) {
+                style.set_list_style_type(t, name);
             }
         }
         "list-style-position" => {
@@ -6336,6 +6266,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if wide_keyword(value).is_some() {
         return Some(recognizes_property(name));
+    }
+    if matches!(name, "quotes" | "list-style" | "list-style-position" | "list-style-image" | "list-style-type") {
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::content::valid_marker_property(name, &values::components(value)));
     }
     if name == "content" {
         return Some(props::content::pending(value).unwrap_or_else(|| props::content::specified(&values::components(value)).is_some()));
@@ -6581,12 +6515,6 @@ fn overflow_of(c: &[Token]) -> Option<Overflow> {
         "clip" => Overflow::Clip,
         _ => return None,
     })
-}
-
-/// A `<counter-style-name>`: not `none` (handled by the caller) nor a
-/// CSS-wide keyword.
-fn counter_style_name_ok(k: &str) -> bool {
-    !["inherit", "initial", "unset", "revert", "revert-layer", "default"].iter().any(|w| k.eq_ignore_ascii_case(w))
 }
 
 pub(crate) fn list_style_type(kw: &str) -> Option<ListStyleType> {

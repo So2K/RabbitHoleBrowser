@@ -1765,7 +1765,7 @@ impl RareProps {
         self.own.as_ref().map_or(0.0, |o| o.shape_image_threshold)
     }
 
-    /// The name or string of a `Named` / `Str` `list-style-type`.
+    /// The counter name, alias, anonymous definition or literal marker text.
     pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
         self.more.as_ref()?.list_style_name.as_ref()
     }
@@ -1832,14 +1832,24 @@ impl ComputedStyle {
         }
     }
 
-    /// The name or string of a `Named` / `Str` `list-style-type`.
+    /// The counter name, alias, anonymous definition or literal marker text.
     pub fn list_style_name(&self) -> Option<&std::rc::Rc<str>> {
         self.rare.as_ref()?.list_style_name()
+    }
+
+    /// Decode a marker name starting with NUL (an anonymous symbols() style).
+    pub fn anonymous_symbols(name: &str) -> (&str, impl Iterator<Item = &str>) {
+        let mut fields = name.trim_start_matches('\0').split('\0');
+        (fields.next().unwrap_or("symbolic"), fields)
     }
 
     /// The `list-style-type` as a counter style reference.
     pub fn list_style_ref(&self) -> CounterStyleRef {
         match (self.list_style_type, self.list_style_name()) {
+            (ListStyleType::Named, Some(n)) if n.starts_with('\0') => {
+                let (system, symbols) = Self::anonymous_symbols(n);
+                CounterStyleRef::Symbols(system.to_string(), symbols.map(str::to_string).collect())
+            }
             (ListStyleType::Named, Some(n)) => CounterStyleRef::Named(n.to_string()),
             (t, _) => CounterStyleRef::Type(t),
         }
