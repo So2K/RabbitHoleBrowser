@@ -1751,7 +1751,13 @@ fn shape_mask(shape: &RoundedBox, region: Rect) -> Mask {
             continue;
         }
         let row = (y - y0) as usize * w;
-        for x in x0..x1 {
+        let (lo, hi) = shape.arc_span(y, false).unwrap_or((x0, x1));
+        let (lo, hi) = (lo.max(x0).max(r.x.floor() as i32), hi.min(x1).min(r.right().ceil() as i32));
+        if hi <= lo { continue; }
+        let (a, b) = shape.solid_span(y).unwrap_or((hi, hi));
+        let (a, b) = (a.clamp(lo, hi), b.clamp(lo, hi));
+        data[row + (a - x0) as usize..row + (b - x0) as usize].fill(255);
+        for x in (lo..a).chain(b..hi) {
             if (x as f32 + 1.0) <= r.x || (x as f32) >= r.right() {
                 continue;
             }
@@ -1768,8 +1774,13 @@ fn knock_out(mask: &mut Mask, shape: &RoundedBox) {
     let y0 = (r.y.floor() as i32).max(mask.y0);
     let x1 = (r.right().ceil() as i32).min(mask.x0 + mask.width as i32);
     let y1 = (r.bottom().ceil() as i32).min(mask.y0 + mask.height as i32);
+    if x1 <= x0 { return; }
     for y in y0..y1 {
-        for x in x0..x1 {
+        let row = (y - mask.y0) as usize * mask.width as usize;
+        let (a, b) = shape.solid_span(y).unwrap_or((x1, x1));
+        let (a, b) = (a.clamp(x0, x1), b.clamp(x0, x1));
+        mask.data[row + (a - mask.x0) as usize..row + (b - mask.x0) as usize].fill(0);
+        for x in (x0..a).chain(b..x1) {
             let i = (y - mask.y0) as usize * mask.width as usize + (x - mask.x0) as usize;
             if mask.data[i] == 0 {
                 continue;
@@ -2081,6 +2092,31 @@ impl Drop for SampleReuse {
     fn drop(&mut self) {
         if self.owner {
             SAMPLES.with(|s| *s.borrow_mut() = None);
+        }
+    }
+}
+
+#[test]
+fn shadow_rows_match_individual_coverage_and_knockout() {
+    let area = Rect::new(-22.0, -30.0, 202.0, 189.0);
+    for radii in [[(0., 0.); 4], [(8., 10.); 4], [(99., 120.); 4],
+                  [(5., 30.), (23., 14.), (25., 0.), (89., 35.)]] {
+        for (x, y, w, h) in [(-9., 7., 104., 93.), (0.25, 3.125, 70.5, 65.625),
+                (5.75, -16.33, 141.375, 109.23), (22.5, 35., 0.6, 14.5), (-61.2, 45., 100., 160.)] {
+            let shape = RoundedBox::new(Rect::new(x, y, w, h), radii);
+            let coverage = shape_mask(&shape, area);
+            let mut punched = coverage.clone();
+            punched.data.fill(179);
+            knock_out(&mut punched, &shape);
+            let actual = shape.mask((-22, -30, 180, 159));
+            for (i, (&a, &b)) in coverage.data.iter().zip(&punched.data).enumerate() {
+                let px = coverage.x0 + (i % coverage.width as usize) as i32;
+                let py = coverage.y0 + (i / coverage.width as usize) as i32;
+                let c = shape.coverage(px, py);
+                assert_eq!(a, (c * 255.0 + 0.5) as u8, "coverage ({px},{py})");
+                assert_eq!(b, (179.0 * (1.0 - c) + 0.5) as u8, "knockout ({px},{py})");
+                assert_eq!(actual.get(px, py), a, "mask ({px},{py})");
+            }
         }
     }
 }
