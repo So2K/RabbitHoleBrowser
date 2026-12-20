@@ -1500,3 +1500,22 @@ fn typed_percentage_units_are_ready_during_attribute_reactions() {
         var b=document.getElementById('box');b.attributeStyleMap.set('fill-opacity',CSS.percent(60));
         seen.join('/')+' '+b.style.fillOpacity"),"60%/0.4 0.4");
 }
+
+#[test]
+fn svg_text_line_breaks_react_to_cascade_changes_in_paint_and_hit_testing() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.lines {{white-space:pre-line;line-height:60px}}</style>
+        <svg width="300" height="160"><text id="line" x="10" y="40" class="lines" font-size="32">Ab
+            Cd</text></svg>"#));
+    let image = e.snapshot(&p);
+    let hit = "document.elementFromPoint(16, 90).id";
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    eval(&mut e, &mut p, "var el = document.getElementById('line'); el.removeAttribute('class')");
+    assert_ne!(eval(&mut e, &mut p, hit), "line");
+    assert!(image.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "el.style.whiteSpace='pre-line'; el.style.lineHeight='60px'");
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    assert!(image.rgba == e.snapshot(&p).rgba);
+    assert_eq!(eval(&mut e, &mut p, "el.textContent.includes('\\n')"), "true");
+}

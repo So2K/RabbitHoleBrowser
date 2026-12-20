@@ -5,6 +5,7 @@ use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FontContext, Paint, PathSeg, Point, Rect};
 use std::borrow::Cow;
+use std::rc::Rc;
 
 const MAX_USE_DEPTH: usize = 16;
 // Markers multiply the definition's cost by the vertex count, and can
@@ -1064,13 +1065,13 @@ pub(crate) struct TextRun<'a> {
     pub x: f32,
     pub y: f32,
     pub width: f32,
-    pub props: Props,
+    pub props: Rc<Props>,
     pub font: rabbithole_gfx::FontId,
 }
 
 /// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
 pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun<'a>> {
-    let mut out = Vec::with_capacity(text.chunks.len());
+    let mut out: Vec<TextRun> = Vec::with_capacity(text.chunks.len());
     let mut cursor_x = 0.0f32;
     let mut cursor_y = 0.0f32;
     let mut i = 0;
@@ -1079,16 +1080,25 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
     while i < chunks.len() {
         // A positioned run: this chunk and the following ones without an explicit x.
         let mut j = i + 1;
-        while j < chunks.len() && chunks[j].x.is_none() {
+        while j < chunks.len() && chunks[j].x.is_none() && chunks[j].breaks == 0 {
             j += 1;
         }
         let run = &chunks[i..j];
+        if run[0].breaks > 0 { mid_word = false; }
         // Build each run once. Advance, anchoring, outlines and hit cells
         // must all use the same transformed and shaped text.
         let mut total = 0.0;
         for (k, c) in run.iter().enumerate() {
-            let props = base.inherit(&c.spec, diag);
-            let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
+            // Splitting one span into lines must not duplicate its dash
+            // array, font list and other owned properties for each line.
+            let (props, font) = if i + k > 0 && std::sync::Arc::ptr_eq(&chunks[i + k - 1].spec, &c.spec) {
+                let previous = &out[i + k - 1];
+                (previous.props.clone(), previous.font)
+            } else {
+                let props = base.inherit(&c.spec, diag);
+                let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
+                (Rc::new(props), font)
+            };
             let (case, extra) = props.text_transform;
             let text = if case == rabbithole_style::TextTransform::None && extra == 0 {
                 Cow::Borrowed(c.text.as_str())
@@ -1103,20 +1113,16 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
             out.push(TextRun { chunk: i + k, text, x: 0.0, y: 0.0, width, props, font });
         }
         let placed = &mut out[i..j];
-        if let Some(x) = run[0].x {
-            cursor_x = x;
-        }
-        if let Some(y) = run[0].y {
-            cursor_y = y;
-        }
+        let size = placed[0].props.font_size;
+        run[0].position(chunks[0].x.unwrap_or(0.0), &mut cursor_x, &mut cursor_y, size,
+            || fonts.normal_line_height(placed[0].font, size));
         let anchor_shift = match placed[0].props.text_anchor {
             TextAnchor::Start => 0.0,
             TextAnchor::Middle => total / 2.0,
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
-        let fm = fonts.metrics(placed[0].font, placed[0].props.font_size);
-        let size = placed[0].props.font_size;
+        let fm = fonts.metrics(placed[0].font, size);
         // The alignment point of the run: the baseline moves by the distance
         // from it to the chosen baseline.
         let baseline_shift = match placed[0].props.dominant_baseline {

@@ -1,7 +1,128 @@
 //! `<text>` content model: positioned chunks.
 
 use crate::style::Specified;
+use crate::units::{parse_length, parse_number, Length};
 use rabbithole_gfx::Rect;
+use std::sync::Arc;
+
+/// Inherited whitespace and line spacing are only needed while collecting
+/// text. Keep them out of the style stored on every shape in the tree.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TextFlow {
+    space: Space,
+    height: Option<Length>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Space {
+    #[default]
+    Collapse,
+    XmlPreserve,
+    PreserveBreaks,
+    Preserve,
+}
+
+impl TextFlow {
+    pub fn apply(&mut self, name: &str, value: &str) {
+        match name {
+            "xml:space" => match value {
+                "preserve" => self.space = Space::XmlPreserve,
+                "default" => self.space = Space::Collapse,
+                _ => {}
+            },
+            "white-space" | "white-space-collapse" => {
+                let shorthand = name == "white-space";
+                self.space = match value.trim().to_ascii_lowercase().as_str() {
+                    "pre-line" if shorthand => Space::PreserveBreaks,
+                    "pre" | "pre-wrap" if shorthand => Space::Preserve,
+                    "nowrap" | "normal" | "wrap" if shorthand => Space::Collapse,
+                    "preserve-breaks" => Space::PreserveBreaks,
+                    "preserve" | "break-spaces" => Space::Preserve,
+                    "preserve-spaces" if !shorthand => Space::XmlPreserve,
+                    "initial" | "collapse" => Space::Collapse,
+                    _ => return,
+                };
+            }
+            "line-height" => {
+                let value = value.trim().to_ascii_lowercase();
+                if matches!(value.as_str(), "normal" | "initial") {
+                    self.height = None;
+                } else if let Some(h) = parse_number(value.strip_suffix("em").unwrap_or(&value))
+                    .map(|v| Length::Percent(v * 100.0)).or_else(|| parse_length(&value))
+                {
+                    if h.resolve(1.0) >= 0.0 { self.height = Some(h); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn apply_page(&mut self, style: &rabbithole_style::ComputedStyle) {
+        self.space = match style.ws_collapse {
+            2 => Space::PreserveBreaks,
+            1 | 3 => Space::Preserve,
+            5 => Space::XmlPreserve,
+            _ if self.space == Space::XmlPreserve => Space::XmlPreserve,
+            _ => Space::Collapse,
+        };
+        self.height = style.line_height_number.map(|v| Length::Percent(v * 100.0))
+            .or_else(|| style.line_height.map(Length::Px));
+    }
+
+    pub fn trims_edges(self) -> bool {
+        matches!(self.space, Space::Collapse | Space::PreserveBreaks)
+    }
+
+    /// Keep a count across text nodes and span boundaries. Blank lines
+    /// take no runs, and a final newline adds no ink or hit region.
+    pub fn split(self, text: &str, pending: &mut u32, mut emit: impl FnMut(String, u32)) {
+        if matches!(self.space, Space::Collapse | Space::XmlPreserve) {
+            let mut line = if self.trims_edges() {
+                collapse_ws(text)
+            } else {
+                text.replace(['\n', '\r', '\t'], " ")
+            };
+            if *pending != 0 && self.trims_edges() && line.starts_with(' ') { line.remove(0); }
+            if !line.is_empty() { emit(line, std::mem::take(pending)); }
+            return;
+        }
+        let normalized;
+        let text = if text.contains('\r') {
+            normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            &normalized
+        } else {
+            text
+        };
+        for part in text.split_inclusive('\n') {
+            let end = part.ends_with('\n');
+            let part = if end { &part[..part.len() - 1] } else { part };
+            let mut line = if self.trims_edges() { collapse_ws(part) } else { part.replace('\t', " ") };
+            if self.trims_edges() {
+                if end && line.ends_with(' ') { line.pop(); }
+                if *pending != 0 && line.starts_with(' ') { line.remove(0); }
+            }
+            if !line.is_empty() { emit(line, std::mem::take(pending)); }
+            if end { *pending = pending.saturating_add(1); }
+        }
+    }
+}
+
+fn collapse_ws(t: &str) -> String {
+    let mut out = String::with_capacity(t.len());
+    let mut prev_space = false;
+    for c in t.chars() {
+        if matches!(c, ' ' | '\n' | '\r' | '\t') {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(c);
+            prev_space = false;
+        }
+    }
+    out
+}
 
 /// A run of characters with its own position/style (from `<tspan>`s).
 #[derive(Debug, Clone)]
@@ -12,9 +133,25 @@ pub struct Chunk {
     pub dx: f32,
     pub dy: f32,
     pub text: String,
-    pub spec: Specified,
+    /// Lines of one span share its paint, fonts and other properties.
+    pub spec: Arc<Specified>,
+    pub(crate) flow: TextFlow,
+    pub(crate) breaks: u32,
     /// The `<text>` or `<tspan>` holding the characters (hit testing).
     pub dom: Option<rabbithole_dom::NodeId>,
+}
+
+impl Chunk {
+    /// A forced break starts a new anchored run at the text origin.
+    pub fn position(&self, origin: f32, x: &mut f32, y: &mut f32, size: f32, normal: impl FnOnce() -> f32) {
+        if self.breaks > 0 { *x = origin; }
+        if let Some(cx) = self.x { *x = cx; }
+        if let Some(cy) = self.y { *y = cy; }
+        if self.breaks > 0 {
+            let step = self.flow.height.map(|h| h.resolve(size)).unwrap_or_else(normal);
+            *y += self.breaks as f32 * step;
+        }
+    }
 }
 
 /// A span's opacity applies to the combined drawing of its descendants,
@@ -39,18 +176,13 @@ impl TextNode {
         let mut y = 0.0f32;
         let mut bbox: Option<Rect> = None;
         for c in &self.chunks {
-            if let Some(cx) = c.x {
-                x = cx;
-            }
-            if let Some(cy) = c.y {
-                y = cy;
-            }
-            x += c.dx;
-            y += c.dy;
             let size = match c.spec.font_size {
                 Some(crate::units::Length::Px(v)) => v,
                 _ => 16.0,
             };
+            c.position(self.chunks[0].x.unwrap_or(0.0), &mut x, &mut y, size, || size * 1.2);
+            x += c.dx;
+            y += c.dy;
             let w = c.text.chars().count() as f32 * size * 0.6;
             let r = Rect::new(x - w, y - size, w * 3.0, size * 1.5);
             bbox = Some(match bbox {

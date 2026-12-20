@@ -1,7 +1,7 @@
 //! Builds the renderable tree from a DOM subtree rooted at an `<svg>`.
 
 use crate::style::{tokens_to_string, Specified, PRESENTATION_ATTRS};
-use crate::text::{Chunk, TextNode};
+use crate::text::{Chunk, TextFlow, TextNode};
 use crate::units::{
     length_or, multiply, parse_aspect_ratio, parse_length, parse_number, parse_transform, parse_viewbox,
     transform_rect_bounds, AspectRatio, Length, ViewBox,
@@ -333,7 +333,7 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     let (vw, vh) = view.root(viewport);
 
     let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
-    let root_idx = b.build_node(root, 0, true)?;
+    let root_idx = b.build_node(root, 0, true, TextFlow::default())?;
     b.resolve_filters();
     b.resolve_gradients();
     b.resolve_patterns();
@@ -467,21 +467,30 @@ impl<'a> Builder<'a> {
 
     /// Collect the specified presentation properties of an element.
     fn specified(&self, n: NodeId) -> Specified {
-        self.specified_values(n, None, None)
+        self.specified_values(n, None, None, None)
     }
 
     fn specified_values(
         &self, n: NodeId, mut path: Option<&mut StyledPath>, mut server_transform: Option<&mut Option<Matrix>>,
+        mut flow: Option<&mut TextFlow>,
     ) -> Specified {
         let mut spec = Specified::default();
         // 1. presentation attributes
         if let Some(el) = self.doc.element(n) {
+            let mut white_space = None;
             for (k, v) in &el.attrs {
-                if k.eq_ignore_ascii_case("pathLength") {
+                if k == "xml:space" {
+                    if let Some(flow) = flow.as_deref_mut() { flow.apply("xml:space", v); }
+                } else if k == "white-space" {
+                    white_space = Some(v);
+                } else if k.eq_ignore_ascii_case("pathLength") {
                     spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
                 } else if !matches!(k.as_str(), "path-length" | "d" | "fill-color" | "stroke-color") && PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
+            }
+            if let (Some(flow), Some(ws)) = (flow.as_deref_mut(), white_space) {
+                flow.apply("white-space", ws);
             }
         }
         // The page cascade already validated the winning path, including
@@ -496,6 +505,7 @@ impl<'a> Builder<'a> {
         }
         let is_path = path.is_some();
         let mut apply = |name: &str, value: &str| {
+            if let Some(flow) = flow.as_deref_mut() { flow.apply(name, value); }
             if name == "d" {
                 if let Some(path) = path.as_deref_mut() { path.apply(value); }
             } else if name == "transform" {
@@ -577,6 +587,7 @@ impl<'a> Builder<'a> {
         // A page may set the transform outside this SVG or through
         // variables. Preserve explicit resets inside transformed text.
         if let Some(style) = self.styles.and_then(|tree| tree.get(n)) {
+            if let Some(flow) = flow { flow.apply_page(style); }
             let value = (style.text_transform, style.text_transform_extra);
             if value != (rabbithole_style::TextTransform::None, 0) || spec.text_transform.is_some()
                 || self.doc.parent(n).and_then(|p| self.styles?.get(p))
@@ -606,10 +617,10 @@ impl<'a> Builder<'a> {
         self.doc.child_elements(n).collect()
     }
 
-    fn build_children(&mut self, n: NodeId, depth: usize) -> Vec<usize> {
+    fn build_children(&mut self, n: NodeId, depth: usize, flow: TextFlow) -> Vec<usize> {
         let mut out = Vec::new();
         for c in self.element_children(n) {
-            if let Some(i) = self.build_node(c, depth + 1, false) {
+            if let Some(i) = self.build_node(c, depth + 1, false, flow) {
                 out.push(i);
             }
         }
@@ -618,7 +629,7 @@ impl<'a> Builder<'a> {
 
     /// Build one element (and its subtree). Returns None for elements we
     /// skip entirely.
-    fn build_node(&mut self, n: NodeId, depth: usize, is_root: bool) -> Option<usize> {
+    fn build_node(&mut self, n: NodeId, depth: usize, is_root: bool, mut flow: TextFlow) -> Option<usize> {
         if depth > MAX_DEPTH {
             return None;
         }
@@ -638,7 +649,7 @@ impl<'a> Builder<'a> {
         };
         let mut server_transform = server_attr.and_then(|name| self.attr(n, name)).and_then(crate::units::parse_transform_strict);
         let spec = self.specified_values(n, (tag == "path").then_some(&mut data),
-            (server_attr.is_some() && self.styles.is_none()).then_some(&mut server_transform));
+            (server_attr.is_some() && self.styles.is_none()).then_some(&mut server_transform), Some(&mut flow));
         let transform = self.attr(n, "transform").map(parse_transform).unwrap_or(IDENTITY);
         let id = self.attr(n, "id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let (vw, vh) = self.viewport;
@@ -666,7 +677,7 @@ impl<'a> Builder<'a> {
         let node = match tag.as_str() {
             "svg" => {
                 if is_root {
-                    let children = self.build_children(n, depth);
+                    let children = self.build_children(n, depth, flow);
                     mk(Kind::Root, children)
                 } else {
                     let x = self.geo(n, "x", vw).unwrap_or(0.0);
@@ -677,21 +688,21 @@ impl<'a> Builder<'a> {
                     let saved = self.viewport;
                     let ((w, h), child_view) = view.nested(saved);
                     self.viewport = child_view;
-                    let children = self.build_children(n, depth);
+                    let children = self.build_children(n, depth, flow);
                     self.viewport = saved;
                     let overflow_visible = spec.overflow_visible.unwrap_or(false);
                     mk(Kind::Svg { rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), viewbox, par, overflow_visible }, children)
                 }
             }
             "g" | "a" => {
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 mk(Kind::Group, children)
             }
             "switch" => {
                 // First renderable child wins.
                 let mut children = Vec::new();
                 for c in self.element_children(n) {
-                    if let Some(i) = self.build_node(c, depth + 1, false) {
+                    if let Some(i) = self.build_node(c, depth + 1, false, flow) {
                         children.push(i);
                         break;
                     }
@@ -699,14 +710,14 @@ impl<'a> Builder<'a> {
                 mk(Kind::Group, children)
             }
             "defs" => {
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 mk(Kind::Defs, children)
             }
             "marker" => {
                 let marker = crate::marker::Marker::parse(|name| self.attr(n, name), self.viewport)?;
                 let saved = self.viewport;
                 self.viewport = marker.size();
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 self.viewport = saved;
                 mk(Kind::Marker(Box::new(marker)), children)
             }
@@ -719,7 +730,7 @@ impl<'a> Builder<'a> {
                 if let Some(v) = viewbox.filter(|v| !v.is_empty()) {
                     self.viewport = (v.w, v.h);
                 }
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 self.viewport = saved;
                 let overflow_visible = spec.overflow_visible.unwrap_or(false);
                 mk(Kind::Symbol { viewbox, par, width, height, overflow_visible }, children)
@@ -738,7 +749,7 @@ impl<'a> Builder<'a> {
                 if !self.ids.contains_key(&href) {
                     if let Some(target) = self.doc.element_by_id(&href) {
                         if !self.doc.descendants(target).any(|d| d == n) {
-                            let _ = self.build_node(target, depth + 1, false);
+                            let _ = self.build_node(target, depth + 1, false, flow);
                         }
                     }
                 }
@@ -751,7 +762,7 @@ impl<'a> Builder<'a> {
                 while matches!(data, StyledPath::Inherit) {
                     source = self.doc.parent(source)?;
                     data = StyledPath::Attribute;
-                    self.specified_values(source, Some(&mut data), None);
+                    self.specified_values(source, Some(&mut data), None, None);
                 }
                 let path = match data {
                     StyledPath::Data(path) => path,
@@ -825,7 +836,7 @@ impl<'a> Builder<'a> {
                 mk(Kind::Shape { path, markable: true }, Vec::new())
             }
             "text" => {
-                let text = self.build_text(n);
+                let text = self.build_text(n, flow);
                 mk(Kind::Text(text), Vec::new())
             }
             "image" => {
@@ -845,7 +856,7 @@ impl<'a> Builder<'a> {
             }
             "clippath" => {
                 let units_bbox = self.attr(n, "clippathunits").map(|u| u.eq_ignore_ascii_case("objectBoundingBox")).unwrap_or(false);
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 mk(Kind::ClipPath { units_bbox }, children)
             }
             "mask" => {
@@ -853,7 +864,7 @@ impl<'a> Builder<'a> {
                 let content_bbox = self.attr(n, "maskcontentunits").is_some_and(|u| u.trim().eq_ignore_ascii_case("objectBoundingBox"));
                 let l = |name: &str| self.attr(n, name).and_then(parse_length);
                 let (x, y, width, height) = (l("x"), l("y"), l("width"), l("height"));
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 mk(Kind::Mask { units_bbox, content_bbox, x, y, width, height }, children)
             }
             "pattern" => {
@@ -870,7 +881,7 @@ impl<'a> Builder<'a> {
                     par: self.attr(n, "preserveaspectratio").map(|p| parse_aspect_ratio(Some(p))),
                     href: self.reference_id(n),
                 };
-                let children = self.build_children(n, depth);
+                let children = self.build_children(n, depth, flow);
                 mk(Kind::Pattern(pat), children)
             }
             "filter" => {
@@ -1072,24 +1083,26 @@ impl<'a> Builder<'a> {
     }
 
     /// Flatten `<text>` with its `<tspan>` children into positioned chunks.
-    fn build_text(&self, n: NodeId) -> TextNode {
+    fn build_text(&self, n: NodeId, flow: TextFlow) -> TextNode {
         let (vw, vh) = self.viewport;
-        let preserve = self.attr(n, "xml:space").map(|s| s == "preserve").unwrap_or(false);
+        let mut pending = 0;
         let mut text = TextNode::default();
-        self.collect_text(n, &Specified::default(), true, preserve, &mut text, vw, vh, 0);
-        // Only the two edge chunks can become empty when trimming.
-        if !preserve {
+        self.collect_text(n, &Specified::default(), true, flow, &mut text, &mut pending, vw, vh, 0);
+        // Drop only empty edges. An internal span may have lost its
+        // final space at a forced break. Its slot still anchors ranges.
+        {
             let chunks = &mut text.chunks;
-            if let Some(first) = chunks.first_mut() {
-                let trim = first.text.len() - first.text.trim_start().len();
+            if let Some(first) = chunks.first_mut().filter(|c| c.flow.trims_edges()) {
+                let trim = first.text.len() - first.text.trim_start_matches(' ').len();
                 first.text.drain(..trim);
             }
-            if let Some(last) = chunks.last_mut() {
-                last.text.truncate(last.text.trim_end().len());
+            if let Some(last) = chunks.last_mut().filter(|c| c.flow.trims_edges()) {
+                last.text.truncate(last.text.trim_end_matches(' ').len());
             }
             let keep = |c: &Chunk| !c.text.is_empty() || c.x.is_some() || c.y.is_some();
             let shift = usize::from(chunks.first().is_some_and(|c| !keep(c)));
-            chunks.retain(keep);
+            if shift != 0 { chunks.remove(0); }
+            if chunks.last().is_some_and(|c| !keep(c)) { chunks.pop(); }
             text.groups.retain_mut(|g| {
                 g.start = g.start.saturating_sub(shift);
                 g.end = g.end.saturating_sub(shift).min(chunks.len());
@@ -1100,11 +1113,12 @@ impl<'a> Builder<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn collect_text(&self, n: NodeId, inherited: &Specified, is_text_root: bool, preserve: bool, out: &mut TextNode, vw: f32, vh: f32, depth: usize) {
+    fn collect_text(&self, n: NodeId, inherited: &Specified, is_text_root: bool, mut flow: TextFlow,
+        out: &mut TextNode, pending: &mut u32, vw: f32, vh: f32, depth: usize) {
         if depth > 16 {
             return;
         }
-        let own = if is_text_root { Specified::default() } else { self.specified(n) };
+        let own = if is_text_root { Specified::default() } else { self.specified_values(n, None, None, Some(&mut flow)) };
         // A hidden span still advances the pen. A removed one has no
         // characters or positions, even if a descendant is visible.
         if own.display_none { return; }
@@ -1114,7 +1128,13 @@ impl<'a> Builder<'a> {
             out.groups.push(crate::text::OpacityGroup { start: out.chunks.len(), end: 0, opacity });
             i
         });
-        let spec = merge_specified(inherited, &own);
+        // Adjacent positioned spans often share all their properties.
+        // Keep their source nodes and positions separate for hit testing.
+        let merged = merge_specified(inherited, &own);
+        let spec = match out.chunks.last() {
+            Some(last) if *last.spec == merged => last.spec.clone(),
+            _ => std::sync::Arc::new(merged),
+        };
         let first_len = |name: &str, basis: f32| {
             let v = self.attr(n, name)?;
             let first = v.split([',', ' ', '\t', '\n', '\r']).find(|t| !t.is_empty())?;
@@ -1128,18 +1148,22 @@ impl<'a> Builder<'a> {
         for c in self.doc.children(n) {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => {
-                    let text = if preserve { t.replace(['\n', '\r', '\t'], " ") } else { collapse_ws(t) };
-                    if text.is_empty() {
-                        continue;
-                    }
-                    let (cx, cy, cdx, cdy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
-                    first = false;
-                    out.chunks.push(Chunk { x: cx, y: cy, dx: cdx, dy: cdy, text, spec: spec.clone(), dom: Some(n) });
+                    flow.split(t, pending, |text, breaks| {
+                        if breaks > 0 {
+                            // A line can end just outside its last styled span.
+                            if let Some(last) = out.chunks.last_mut().filter(|c| c.flow.trims_edges() && c.text.ends_with(' ')) {
+                                last.text.pop();
+                            }
+                        }
+                        let (x, y, dx, dy) = if first { (x, y, dx, dy) } else { (None, None, 0.0, 0.0) };
+                        first = false;
+                        out.chunks.push(Chunk { x, y, dx, dy, text, spec: spec.clone(), dom: Some(n), flow, breaks });
+                    });
                 }
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
                         let before = out.chunks.len();
-                        self.collect_text(c, &spec, false, preserve, out, vw, vh, depth + 1);
+                        self.collect_text(c, &spec, false, flow, out, pending, vw, vh, depth + 1);
                         if first && out.chunks.len() > before {
                             // Apply the text element's own position to the first chunk.
                             let ch = &mut out.chunks[before];
@@ -1188,23 +1212,6 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
     if let Some(v) = &own.stroke { s.set_paint(false, v, own.stroke_color_only); }
     s.display_none = base.display_none || own.display_none;
     s
-}
-
-fn collapse_ws(t: &str) -> String {
-    let mut out = String::with_capacity(t.len());
-    let mut prev_space = false;
-    for c in t.chars() {
-        if c.is_whitespace() {
-            if !prev_space {
-                out.push(' ');
-            }
-            prev_space = true;
-        } else {
-            out.push(c);
-            prev_space = false;
-        }
-    }
-    out
 }
 
 /// Rounded-rect path with elliptical corners (rx, ry).
