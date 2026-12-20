@@ -11,7 +11,8 @@
   const accessError = (msg) => err('InvalidAccessError', msg || 'The requested operation is not valid for the provided key');
   const syntaxError = (msg) => err('SyntaxError', msg || 'Cannot create a key using the specified key usages');
   const notSupported = (msg) => err('NotSupportedError', msg || 'The operation is not supported');
-  const defer = g.setTimeout;
+  // Yield between work chunks without nesting page timers.
+  const defer = N.deferTask;
 
   // ---------------------------------------------------------------- bytes
   const bytesOf = (data) => new Uint8Array(N.cryptoCopyBuffer(data));

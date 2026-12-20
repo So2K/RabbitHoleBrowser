@@ -1010,6 +1010,26 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
 }
 
 pub(crate) fn add_timer(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Value>, repeat: bool) -> u32 {
+    schedule(realm, cb, delay, args, if repeat { Task::Interval } else { Task::Timeout })
+}
+
+pub(crate) fn defer_host_task(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let cb = arg(args, 0);
+    if !realm.is_callable(&cb) {
+        return Err(realm.throw_type_error("The callback provided as parameter 1 is not a function."));
+    }
+    let delay = realm.to_number(arg(args, 1))?.max(0.0);
+    schedule(realm, cb, delay, Vec::new(), Task::Host);
+    Ok(Value::Undefined)
+}
+
+enum Task {
+    Timeout,
+    Interval,
+    Host,
+}
+
+fn schedule(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Value>, task: Task) -> u32 {
     let now = with_env(|env| env.now_ms());
     root_value(realm, &cb);
     for a in &args {
@@ -1019,18 +1039,20 @@ pub(crate) fn add_timer(realm: &mut Realm, cb: Value, delay: f64, args: Vec<Valu
     let mut st = st.borrow_mut();
     let id = st.next_timer_id;
     st.next_timer_id += 1;
-    let chain = st.cur_chain;
-    st.timers.push(Timer { id, due: now + delay, callback: cb, args, interval: if repeat { Some(delay.max(4.0)) } else { None }, chain });
+    let host_task = matches!(task, Task::Host);
+    let chain = if host_task { 0 } else { st.cur_chain };
+    let interval = matches!(task, Task::Interval).then_some(delay.max(4.0));
+    st.timers.push(Timer { id, due: now + delay, callback: cb, args, interval, host_task, chain });
     id
 }
 
-/// Queue a task on the event loop (a zero-delay timer running native `f`).
+/// Queue a task on the event loop to run native `f`.
 pub(crate) fn queue_task(realm: &mut Realm, name: &str, f: rabbithole_js::NativeFn) {
     let cb = realm.new_native_function(name, 0, f);
     // These tasks only dispatch events: they hold Rust values and node ids, and the dispatch roots what it
     // creates, exactly as when the host loop runs it at top level. The collector may run inside the listeners.
     realm.set_gc_safe(cb);
-    add_timer(realm, Value::Object(cb), 0.0, Vec::new(), false);
+    schedule(realm, Value::Object(cb), 0.0, Vec::new(), Task::Host);
 }
 
 fn set_timeout(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
@@ -1047,7 +1069,7 @@ pub(crate) fn clear_timer(realm: &mut Realm, id: u32) {
     let removed = {
         let st = state();
         let mut st = st.borrow_mut();
-        let pos = st.timers.iter().position(|t| t.id == id);
+        let pos = st.timers.iter().position(|t| !t.host_task && t.id == id);
         pos.map(|p| st.timers.remove(p))
     };
     if let Some(t) = removed {

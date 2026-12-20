@@ -1046,6 +1046,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "codecNew", 2, crate::compression::codec_new);
     realm.define_method(o, "codecPush", 2, crate::compression::codec_push);
     realm.define_method(o, "codecFinish", 1, crate::compression::codec_finish);
+    realm.define_method(o, "deferTask", 2, crate::window::defer_host_task);
     crate::webcrypto::install(realm, o);
     crate::sockets::install(realm, o);
     crate::rtc::install(realm, o);
