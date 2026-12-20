@@ -5203,6 +5203,8 @@ fn svg_stroke_terms(
     if name == "path-length" {
         let [c] = parts.as_slice() else { return None };
         if values::negative_literal(c) || c.iter().any(|t| matches!(t, Token::Percentage(_))) { return None; }
+        // Unitless zero is a length only as a literal, never a calculation.
+        if matches!(c.first(), Some(Token::Function(_))) && values::number(c).is_some() { return None; }
         let Length::Px(px) = resolve_len_no_auto(c, ctx)? else { return None };
         emit(c, Length::Px((px / ctx.zoom).max(0.0)), false);
         return Some(());

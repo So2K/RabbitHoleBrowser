@@ -468,7 +468,7 @@ fn css_path_length_overrides_the_svg_attribute_and_resolves_lengths() {
     let length = |e: &mut Engine, p: &mut Page| eval(e, p, "getComputedStyle(document.getElementById('p')).getPropertyValue('path-length')");
     assert_eq!(length(&mut e, &mut p), "100px");
     let valid = "['none','0','12px','2em','calc(2px + 3px)','calc(-2px)'].every(v => CSS.supports('path-length',v))";
-    let invalid = "['10','1e2','-1px','10%','calc(1px + 5%)','auto'].some(v => CSS.supports('path-length',v))";
+    let invalid = "['10','1e2','-1px','10%','calc(1px + 5%)','calc(infinity)','calc(0)','auto'].some(v => CSS.supports('path-length',v))";
     assert_eq!(eval(&mut e, &mut p, valid), "true");
     assert_eq!(eval(&mut e, &mut p, invalid), "false");
     assert_eq!(rgb(&e, &p, 17, 15), (255, 255, 255));
