@@ -18,6 +18,27 @@ fn mul(t: u32, c: u32) -> u32 {
     (v + (v >> 8)) >> 8
 }
 
+/// [`mul`] on two 16-bit lanes at once (`x` holds two channels, one per lane, each below 256): a lane of
+/// `t * c + 128` is at most 65153 and the lane sum `v + (v >> 8)` at most 65407, so nothing carries
+/// across lanes. `swar_matches_mul` checks every pair.
+fn mul2(t: u32, x: u32) -> u32 {
+    const LANES: u32 = 0x00ff_00ff;
+    let v = x * t + 0x0080_0080;
+    let v = v + ((v >> 8) & LANES);
+    (v >> 8) & LANES
+}
+
+/// `K + t * c` clamped to 255 for the three colour channels of `c` (alpha is dropped), two lanes a time:
+/// `k_rb` and `k_ga` are K's red/blue and green lanes (same layout as the lanes of `c & 0x00ff00ff`
+/// and `(c >> 8) & 0x00ff00ff`).
+fn k_plus_t_times(k_rb: u32, k_ga: u32, t: u32, c: u32) -> u32 {
+    const LANES: u32 = 0x00ff_00ff;
+    let clamp = |s: u32| (s | ((s >> 8) & 0x0001_0001) * 255) & LANES;
+    let rb = clamp(mul2(t, c & LANES) + k_rb);
+    let ga = clamp(mul2(t, (c >> 8) & LANES) + k_ga);
+    rb | ((ga << 8) & 0x0000_ff00)
+}
+
 fn channels(rgb: u32) -> [u32; 3] { [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255] }
 
 fn pack([r, g, b]: [u32; 3]) -> u32 { (r.min(255) << 16) | (g.min(255) << 8) | b.min(255) }
@@ -304,8 +325,6 @@ impl Surface {
         let general = planar || record;
         // Dense rows of the matte, and the run of the matte the previous row ended in.
         let (mut mbuf, mut tbuf, mut run): (Vec<u32>, Vec<u32>, usize) = (Vec::new(), Vec::new(), 0);
-        // mul(tt, c) for the last uniform matte's tt (256: none yet).
-        let mut lut = ([0u8; 256], 256u32);
         let (mut any, mut seen, mut recorded) = (false, false, false);
         for dy in y0..y1 {
             let srow = (if scaled { sample(dy - y, src.height, size.1) } else { (dy - y) as usize }) * src.width as usize;
@@ -417,7 +436,7 @@ impl Surface {
                 seen |= owned | owned_tail;
                 let (mut hit, mut tagged) = (false, false);
                 if trow.is_some() {
-                    (hit, tagged) = matte_run(&mut pixels[ms..me], &mut tags[ms..me], &crow[ms..me], mrow, trow, &occ[ms..me], m, owner, token, &mut lut);
+                    (hit, tagged) = matte_run(&mut pixels[ms..me], &mut tags[ms..me], &crow[ms..me], mrow, trow, &occ[ms..me], m, owner, token);
                 } else if let Some(mt) = row_matte {
                     // Run by run: a dimmer is one run, a fractional edge adds a few short ones.
                     let runs = mt.pixels.runs();
@@ -427,7 +446,7 @@ impl Surface {
                         let (stop, word) = runs[run];
                         let to = (stop as usize).min(end);
                         let (a, b) = (ms + at - from, ms + to - from);
-                        let (h, t) = const_run(&mut pixels[a..b], &mut tags[a..b], &crow[a..b], &occ[a..b], word, m, owner, token, &mut lut);
+                        let (h, t) = const_run(&mut pixels[a..b], &mut tags[a..b], &crow[a..b], &occ[a..b], word, m, owner, token);
                         hit |= h;
                         tagged |= t;
                         at = to;
@@ -628,87 +647,70 @@ fn marker_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], marker: u32, o
     any
 }
 
-/// `matte_run` for one non-zero word with `tt` as every channel's transmittance (`table[c] = mul(tt, c)`).
-/// Branch-free per pixel so the compiler can keep the run in registers.
+/// `matte_run` for one non-zero word `(K, tt)`: `K + tt * child` per channel. The run goes in
+/// chunks: a chunk whose pixels are all exactly what the owner composed, owned and not under an
+/// occluder (nearly every chunk of a dimmer) is checked with a few folds and written with plain
+/// integer arithmetic that vectorizes; any other chunk takes the per-pixel rule with its tolerance.
 #[allow(clippy::too_many_arguments)]
-fn uniform_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], occ: &[u8], word: u32, m: [u32; 3], owner: u8, token: u8, table: &[u8; 256]) -> (bool, bool) {
+fn uniform_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], occ: &[u8], word: u32, m: [u32; 3], owner: u8, token: u8) -> (bool, bool) {
+    const CHUNK: usize = 64;
     let tt = word >> 24;
     let k = [(word >> 16) & 255, (word >> 8) & 255, word & 255];
     let want = [0, 1, 2].map(|q| (k[q] + mul(tt, m[q])).min(255));
-    // The common case: every pixel is exactly what the owner composed, owned, and
-    // not under an occluder. Then there is nothing to decide per pixel.
     let want_px = (want[0] << 16) | (want[1] << 8) | want[2];
-    if !pixels.is_empty()
-        && pixels.iter().fold(0, |acc, &p| acc | ((p & 0x00ff_ffff) ^ want_px)) == 0
-        && tags.iter().fold(0, |acc, &t| acc | (t ^ owner)) == 0
-        && occ.iter().fold(0, |acc, &o| acc | o) == 0
-    {
-        if k == [0; 3] {
-            // `table` never exceeds 255: no clamp.
-            for (p, &c) in pixels.iter_mut().zip(child) {
-                let (r, g, b) = (table[((c >> 16) & 255) as usize], table[((c >> 8) & 255) as usize], table[(c & 255) as usize]);
-                *p = (*p & 0xff00_0000) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-            }
-        } else {
-            for (p, &c) in pixels.iter_mut().zip(child) {
-                let r = (k[0] + u32::from(table[((c >> 16) & 255) as usize])).min(255);
-                let g = (k[1] + u32::from(table[((c >> 8) & 255) as usize])).min(255);
-                let b = (k[2] + u32::from(table[(c & 255) as usize])).min(255);
-                *p = (*p & 0xff00_0000) | (r << 16) | (g << 8) | b;
-            }
-        }
-        tags.fill(token);
-        return (true, true);
-    }
+    let (k_rb, k_ga) = ((k[0] << 16) | k[2], k[1]);
     let (mut seen, mut tagged) = (false, false);
-    for (((p, t), &c), &o) in pixels.iter_mut().zip(tags.iter_mut()).zip(child).zip(occ) {
-        let d = *p;
-        let (dr, dg, db) = ((d >> 16) & 255, (d >> 8) & 255, d & 255);
-        let ok = (*t == owner)
-            & (dr.abs_diff(want[0]) <= MATTE_TOLERANCE) & (dg.abs_diff(want[1]) <= MATTE_TOLERANCE) & (db.abs_diff(want[2]) <= MATTE_TOLERANCE);
-        let r = (k[0] + u32::from(table[((c >> 16) & 255) as usize])).min(255);
-        let g = (k[1] + u32::from(table[((c >> 8) & 255) as usize])).min(255);
-        let b = (k[2] + u32::from(table[(c & 255) as usize])).min(255);
-        let set = ok & (o == 0);
-        *p = if ok { (d & 0xff00_0000) | (r << 16) | (g << 8) | b } else { d };
-        *t = if set { token } else { *t };
-        seen |= ok;
-        tagged |= set;
+    let chunks = pixels.chunks_mut(CHUNK).zip(tags.chunks_mut(CHUNK)).zip(child.chunks(CHUNK)).zip(occ.chunks(CHUNK));
+    for (((p, t), c), o) in chunks {
+        // Nearly every chunk of a dimmer is exact: the owner's colour, owned, no occluder. A separate
+        // check pass and a store pass each vectorize; fusing them into one loop does not (measured).
+        let exact = p.iter().fold(0, |acc, &d| acc | ((d & 0x00ff_ffff) ^ want_px)) == 0
+            && t.iter().fold(0, |acc, &g| acc | (g ^ owner)) == 0
+            && o.iter().fold(0, |acc, &g| acc | g) == 0;
+        if exact {
+            for (d, &c) in p.iter_mut().zip(c) { *d = (*d & 0xff00_0000) | k_plus_t_times(k_rb, k_ga, tt, c); }
+            t.fill(token);
+            (seen, tagged) = (true, true);
+            continue;
+        }
+        for (((d, g), &c), &o) in p.iter_mut().zip(t.iter_mut()).zip(c).zip(o) {
+            let have = *d;
+            let (dr, dg, db) = ((have >> 16) & 255, (have >> 8) & 255, have & 255);
+            let ok = (*g == owner)
+                & (dr.abs_diff(want[0]) <= MATTE_TOLERANCE) & (dg.abs_diff(want[1]) <= MATTE_TOLERANCE) & (db.abs_diff(want[2]) <= MATTE_TOLERANCE);
+            let r = (k[0] + mul(tt, (c >> 16) & 255)).min(255);
+            let gg = (k[1] + mul(tt, (c >> 8) & 255)).min(255);
+            let b = (k[2] + mul(tt, c & 255)).min(255);
+            let set = ok & (o == 0);
+            *d = if ok { (have & 0xff00_0000) | (r << 16) | (gg << 8) | b } else { have };
+            *g = if set { token } else { *g };
+            seen |= ok;
+            tagged |= set;
+        }
     }
     (seen, tagged)
 }
 
 /// The matte rule over a run without recorded planes. Returns (composed any, tagged any).
 #[allow(clippy::too_many_arguments)]
-fn matte_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], matte: &[u32], tint: Option<&[u32]>, occ: &[u8], m: [u32; 3], owner: u8, token: u8, lut: &mut ([u8; 256], u32)) -> (bool, bool) {
-    // A dimmer is one word over the whole run: no per-pixel matte reads, a table for the child.
+fn matte_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], matte: &[u32], tint: Option<&[u32]>, occ: &[u8], m: [u32; 3], owner: u8, token: u8) -> (bool, bool) {
+    // A dimmer is one word over the whole run: no per-pixel matte reads.
     if let (Some(&first), None) = (matte.first(), tint) {
         if matte.iter().all(|&w| w == first) {
             let tt = first >> 24;
             if tt == 0 { return (false, false); }
-            if lut.1 != tt {
-                for (c, v) in lut.0.iter_mut().enumerate() { *v = mul(tt, c as u32) as u8; }
-                lut.1 = tt;
-            }
-            return uniform_run(pixels, tags, child, occ, first, m, owner, token, &lut.0);
+            return uniform_run(pixels, tags, child, occ, first, m, owner, token);
         }
     }
     matte_pixels(pixels, tags, child, matte, tint, occ, m, owner, token)
 }
 
-/// `matte_pixels` over a run of one word: through the table for a long run, directly for a short one
-/// (a table costs a pass over 256 entries to build).
+/// `matte_pixels` over a run of one word: chunked for a long run, directly for a short one.
 #[allow(clippy::too_many_arguments)]
-fn const_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], occ: &[u8], word: u32, m: [u32; 3], owner: u8, token: u8, lut: &mut ([u8; 256], u32)) -> (bool, bool) {
+fn const_run(pixels: &mut [u32], tags: &mut [u8], child: &[u32], occ: &[u8], word: u32, m: [u32; 3], owner: u8, token: u8) -> (bool, bool) {
     let tt = word >> 24;
     if tt == 0 { return (false, false); }
-    if pixels.len() >= 32 {
-        if lut.1 != tt {
-            for (c, v) in lut.0.iter_mut().enumerate() { *v = mul(tt, c as u32) as u8; }
-            lut.1 = tt;
-        }
-        return uniform_run(pixels, tags, child, occ, word, m, owner, token, &lut.0);
-    }
+    if pixels.len() >= 32 { return uniform_run(pixels, tags, child, occ, word, m, owner, token); }
     let words = [word; 32];
     matte_pixels(pixels, tags, child, &words[..pixels.len()], None, occ, m, owner, token)
 }
@@ -1252,6 +1254,53 @@ mod tests {
     // ---- the optimized composition against a straightforward per-pixel reference
 
     fn mul_ref(t: u32, c: u32) -> u32 { (t * c + 127) / 255 }
+
+    /// Long rows go through the chunked uniform path (64 pixels at a time): stale pixels, foreign
+    /// owners and occluders in the middle of a chunk, and a K that makes `K + T * c` clamp.
+    #[test]
+    fn wide_runs_equal_the_per_pixel_reference() {
+        let mut r = Rng(0x71de_5eed);
+        let mut composed = 0;
+        for round in 0..200 {
+            let quiet = round % 2 == 0;
+            let (w, h) = (40 + r.below(200), 2 + r.below(4));
+            let tt = match r.below(4) { 0 => 255, 1 => 1 + r.below(40), _ => 1 + r.below(255) };
+            let k = match r.below(3) { 0 => 0, 1 => 0x00ff_ffff & r.next(), _ => 0x00f0_f0f0 };
+            let word = (tt << 24) | k;
+            let band = r.below(2) == 0;
+            let pixels: Vec<u32> = (0..w * h).map(|i| if band && (i % w < 3 || i % w + 3 >= w) { (r.below(256) << 24) | (r.next() & 0x00ff_ffff) } else { word }).collect();
+            let occluders = (0..r.below(3)).map(|_| (r.range(0, w as i32), r.range(0, h as i32), r.below(w), r.below(h))).collect();
+            let m = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: pixels.into(), tint: None, occluders, xform: None, through: Default::default() };
+            let child = noisy_owner(&mut r, w, h, None, (0, 0), false);
+            let da0 = noisy_owner(&mut r, w, h, Some(&m), (0, 0), quiet);
+            let (mut da, mut db) = (Canvas::new(w, h), Canvas::new(w, h));
+            da.data.copy_from_slice(&da0.data);
+            db.data.copy_from_slice(&da0.data);
+            let (mut a, mut b) = (Surface::default(), Surface::default());
+            assert!(a.reset(&da) && b.reset(&db));
+            let clip = Rect::new(0.0, 0.0, w as f32, h as f32);
+            let ra = a.put_composed(&mut da, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1, Some(&m), false);
+            let rb = b.put_composed_reference(&mut db, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1, Some(&m), false);
+            assert_eq!(ra, rb, "round {round}");
+            same(&a, &b, &da, &db, &format!("round {round}"));
+            composed += usize::from(ra.1);
+        }
+        assert!(composed > 150, "composed {composed}");
+    }
+
+    #[test]
+    fn swar_matches_mul() {
+        for t in 0..256u32 {
+            for c in (0..256u32).step_by(1) {
+                let x = mul2(t, c | (((c * 7 + 3) & 255) << 16));
+                assert_eq!((x & 255, x >> 16), (mul(t, c), mul(t, (c * 7 + 3) & 255)), "t {t} c {c}");
+            }
+        }
+        for (k, t, c) in [(0xff00ff, 200, 0xffffff), (0x102030, 255, 0xff80ff), (0xf0f0f0, 128, 0x00ffff00)] {
+            let want = pack([0, 1, 2].map(|q| channels(k)[q] + mul(t, channels(c)[q])));
+            assert_eq!(k_plus_t_times((k >> 16) << 16 | (k & 255), (k >> 8) & 255, t, c), want);
+        }
+    }
 
     #[test]
     fn mul_matches_the_division() {
