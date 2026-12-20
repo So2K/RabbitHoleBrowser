@@ -2563,3 +2563,25 @@ fn explicit_zoom_matches_computing_compound_lengths_at_the_target_scale() {
         assert_eq!(normal.zoomed(3.0).background_layers[0].image, scaled.background_layers[0].image, "{value}");
     }
 }
+
+#[test]
+fn inherited_background_images_keep_the_childs_other_longhands() {
+    let (doc, t) = styled(
+        "<div><p>x</p></div>",
+        "div { background-image: url(a.png), url(b.png); background-size: 0 0; background-repeat: no-repeat }
+         p { background-size: 16px 8px; background-position: 7px 3px; background-image: inherit }",
+    );
+    let child = style_of(&doc, &t, "p");
+    assert_eq!(child.background_layers.len(), 2);
+    assert_eq!(child.background_image.as_deref(), Some("a.png"));
+    for (layer, name) in child.background_layers.iter().zip(["a.png", "b.png"]) {
+        assert_eq!(layer.image, BackgroundImage::Url(name.into()));
+        assert_eq!(layer.size, BackgroundSize::Explicit(Length::Px(16.0), Length::Px(8.0)));
+        assert_eq!(layer.position, (Length::Px(7.0), Length::Px(3.0)));
+        assert_eq!(layer.repeat, (BackgroundRepeat::Repeat, BackgroundRepeat::Repeat));
+    }
+    let initial = one("background-size: 20px 10px; background-image: url(x.png); background-image: initial");
+    assert_eq!(initial.background_image, None);
+    assert_eq!(initial.background_layers[0].image, BackgroundImage::None);
+    assert_eq!(initial.background_layers[0].size, BackgroundSize::Explicit(Length::Px(20.0), Length::Px(10.0)));
+}
