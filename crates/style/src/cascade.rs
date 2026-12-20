@@ -2287,9 +2287,16 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
             UnderlineOffset::Px(v) => Some(v),
             UnderlineOffset::Percent(p) => Some(fs * p / 100.0),
         };
+        // The used currentColor follows the ink of the decorating box.
+        // Its computed text-decoration-color remains the foreground color.
+        let color = style.text_decoration_color.unwrap_or_else(|| {
+            let stroke = style.text_stroke();
+            stroke.color.filter(|c| stroke.width > 0.0 && !c.is_transparent())
+                .or(style.text_fill_color).unwrap_or(style.color)
+        });
         style.applied_decorations.push(AppliedDecoration {
             lines: style.text_decoration,
-            color: style.text_decoration_color.unwrap_or(style.color),
+            color,
             style: style.text_decoration_style,
             thickness: style.text_decoration_thickness,
             from_font: style.text_decoration_thickness_from_font,

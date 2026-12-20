@@ -115,3 +115,43 @@ fn highlight_between_words_preserves_the_neighbors_overhanging_outlines() {
     let diff = marked.rgba.chunks_exact(4).zip(separate.rgba.chunks_exact(4)).filter(|(a,b)| a != b).count();
     assert_eq!(diff, 0);
 }
+
+/// Compare a used decoration color to the same explicitly colored line.
+/// A transparent line is the negative control even for a sparse font.
+fn check_decoration_ink(owner: &str, css: &str, expected: &str) {
+    let (mut e, mut p) = page(&format!("div{{color:black}} {owner}{{text-decoration:underline;
+        text-decoration-thickness:4px;text-underline-offset:6px;text-decoration-skip-ink:none}} {css}"));
+    let initial = e.snapshot(&p);
+    let color = eval(&mut e, &mut p, &format!("var el=document.querySelector('{owner}'),s=el.style;
+        getComputedStyle(el).textDecorationColor"));
+    assert_eq!(color, "rgb(0, 0, 0)");
+    eval(&mut e, &mut p, "s.textDecorationColor='currentColor'");
+    let current = e.snapshot(&p);
+    eval(&mut e, &mut p, "s.textDecorationColor='transparent'");
+    let none = e.snapshot(&p);
+    eval(&mut e, &mut p, &format!("s.textDecorationColor='{expected}'"));
+    let explicit = e.snapshot(&p);
+    assert!(none.rgba != explicit.rgba, "invisible control for {css}");
+    assert!(initial.rgba == explicit.rgba, "initial color for {css}");
+    assert!(current.rgba == explicit.rgba, "currentColor for {css}");
+}
+
+#[test]
+fn decoration_currentcolor_uses_the_text_stroke_of_the_decorating_box() {
+    check_decoration_ink("span", "span{-webkit-text-stroke:thin red}", "red");
+    check_decoration_ink("span", "div{-webkit-text-stroke:thin red}", "red");
+    check_decoration_ink("div", "div{-webkit-text-stroke:thin red}span{-webkit-text-stroke-color:blue}", "red");
+    check_decoration_ink("div", "span{-webkit-text-stroke:thin red}", "black");
+}
+
+#[test]
+fn decoration_currentcolor_falls_back_to_the_fill_without_a_visible_stroke_color() {
+    for selector in ["span", "div"] {
+        for (stroke, expected) in [
+            ("0 red", "lime"), ("thin transparent", "lime"),
+            ("thin currentColor", "lime"), ("thin red", "red"),
+        ] {
+            check_decoration_ink("span", &format!("{selector}{{-webkit-text-fill-color:lime;-webkit-text-stroke:{stroke}}}"), expected);
+        }
+    }
+}
