@@ -468,6 +468,11 @@ const MATTE_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;backgroun
 const WARP_CHILD: &str = r#"<!doctype html><style>html,body{margin:0;height:100%}
 #l,#r{position:absolute;top:0;bottom:0;width:50%}#l{left:0;background:#cc2222}#r{right:0;background:#2222cc}</style>
 <body onclick="parent.postMessage('at:'+Math.round(event.clientX/5)+','+Math.round(event.clientY/5),'$A')"><div id="l"></div><div id="r"></div>"#;
+// A same-origin (local) middle document whose own child is cross-origin: the
+// cross-origin frame is painted inside the middle document's raster.
+const MATTE_LOCAL_MIDDLE: &str = r#"<!doctype html><style>html,body{margin:0;background:#ffcc00;height:100%}</style>
+<script>addEventListener('message', e => { if (e.origin === '$B' && e.data === 'clicked') parent.childClicks++; });</script>
+<body><iframe src="$B/matte-child" style="position:absolute;left:20px;top:20px;width:200px;height:100px;border:0"></iframe>"#;
 
 const MATTE_LEAF: &str = r#"<!doctype html><style>html,body{margin:0;background:#33bb33;height:100%}</style><body>"#;
 
@@ -484,6 +489,10 @@ fn matte_page(path: &str) -> Option<String> {
         "/warp-rotate" => matte_owner("#box{transform:rotate(90deg)}", &format!(r#"{}<script>window.lastAt='';addEventListener('message',e=>{{if(typeof e.data==='string'&&e.data.startsWith('at:'))window.lastAt=e.data.slice(3)}})</script>"#, frame.replace("matte-child", "warp-child"))),
         "/warp-scale" => matte_owner("#box{transform:scale(1.5);transform-origin:0 0}", &format!(r#"{}<script>window.lastAt='';addEventListener('message',e=>{{if(typeof e.data==='string'&&e.data.startsWith('at:'))window.lastAt=e.data.slice(3)}})</script>"#, frame.replace("matte-child", "warp-child"))),
         "/warp-child" => WARP_CHILD.into(),
+        "/matte-local" => matte_owner(".dim{background:rgba(0,0,0,.2)}", r#"<div id="box"><iframe src="$A/matte-local-middle"></iframe></div><div class="dim"></div>"#),
+        "/matte-local-pass" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:none}", r#"<div id="box"><iframe src="$A/matte-local-middle"></iframe></div><div class="dim" onclick="window.ownerClicks++"></div>"#),
+        "/matte-local-block" => matte_owner(".dim{background:rgba(0,0,0,.2);pointer-events:auto}", r#"<div id="box"><iframe src="$A/matte-local-middle"></iframe></div><div class="dim" onclick="window.ownerClicks++"></div>"#),
+        "/matte-local-middle" => MATTE_LOCAL_MIDDLE.into(),
         "/matte-child" => MATTE_CHILD.into(),
         "/matte-middle" => MATTE_MIDDLE.into(),
         "/matte-leaf" => MATTE_LEAF.into(),
@@ -1244,6 +1253,34 @@ fn desktop_nested_frames_compose_under_an_owner_overlay() {
     });
     assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
     assert_eq!(requests.iter().filter(|r| r.path == "/matte-leaf").count(), 1, "{requests:?}");
+}
+
+#[test]
+fn desktop_cross_origin_frame_inside_a_local_frame_composes_under_an_owner_overlay() {
+    let script = "open $A/matte-local\nwait-load 20\nexpect-frames 1 20\nwait 1\nshot matte";
+    let (report, _, requests) = loopback_session(script, 12, |dir| {
+        let shot = image::open(dir.join("matte.png")).unwrap().into_rgb8();
+        let top = matte_top(&shot);
+        // The local document's yellow page, and the cross-origin frame's white page at (60, 60), both dimmed.
+        let page = shot.get_pixel(300, top + 200).0;
+        assert!(near(page, [204, 163, 0]), "local page is {page:?}");
+        for (x, y) in [(70, 70), (160, 110), (250, 150)] {
+            let p = shot.get_pixel(x, top + y).0;
+            assert!(near(p, [204; 3]), "({x}, {y}) is {p:?}");
+        }
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    assert_eq!(requests.iter().filter(|r| r.path == "/matte-child").count(), 1, "{requests:?}");
+}
+
+#[test]
+fn desktop_clicks_reach_a_cross_origin_frame_in_a_local_frame_unless_the_owner_layer_takes_them() {
+    let pass = "open $A/matte-local-pass\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 160 110\nwait-eval window.childClicks 1\nexpect-eval window.ownerClicks 0";
+    let (report, _, _) = loopback_session(pass, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    let block = "open $A/matte-local-block\nwait-load 20\nexpect-frames 1 20\nwait 1\nclick 160 110\nwait-eval window.ownerClicks 1\nwait 1\nexpect-eval window.childClicks 0";
+    let (report, _, _) = loopback_session(block, 12, |_| {});
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
 }
 
 #[test]

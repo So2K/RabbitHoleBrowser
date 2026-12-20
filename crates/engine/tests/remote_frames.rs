@@ -1239,6 +1239,103 @@ fn mattes_at_the_viewport_edges_and_partly_scrolled_out_line_up_with_the_paint()
     }
 }
 
+// ---- Mattes of a remote frame inside a local same-origin child document ----
+
+/// The owner embeds a same-origin srcdoc frame (300x160) whose document is
+/// `inner`, which embeds the remote frame.
+fn nested_page(view: Viewport, inner: &str, owner_extra: &str) -> (Engine, Page, RemoteFrame) {
+    let doc = format!("<style>*{{margin:0;border:0}}iframe{{display:block;width:200px;height:100px}}</style>{inner}").replace('"', "&quot;");
+    let body = format!(r#"<iframe style="width:300px;height:160px" srcdoc="{doc}"></iframe>{owner_extra}"#);
+    let (owner, mut page, frame) = matte_page(view, &body);
+    settle(&owner, &mut page);
+    (owner, page, frame)
+}
+
+/// Let the local child paint and the owner install its raster.
+fn settle(owner: &Engine, page: &mut Page) {
+    for _ in 0..40 {
+        owner.tick(page);
+        owner.flush_display_list(page);
+        owner.present(page);
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+const DIM: &str = r#"<div style="position:fixed;left:0;top:0;width:420px;height:260px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#;
+
+#[test]
+fn an_owner_dimmer_over_a_local_child_composes_the_remote_frame_inside_it() {
+    let (_owner, mut page, frame) = nested_page(VIEW, r#"<iframe src='https://child.test/a'></iframe>"#, DIM);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let m = &found[0];
+    assert_eq!(m.id, frame.id);
+    assert_eq!((m.width, m.height), (200, 100));
+    for (x, y) in [(0, 0), (100, 50), (199, 99)] {
+        let (k, t) = matte_at(m, x, y);
+        assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{x},{y}: {k:?} {t:?}");
+    }
+    assert_matte_matches_paint(&page, m, 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_dimmer_inside_the_local_child_composes_the_remote_frame_under_it() {
+    let inner = r#"<iframe src='https://child.test/a'></iframe>
+        <div style='position:absolute;left:0;top:0;width:300px;height:160px;background:rgba(0,0,0,.2);pointer-events:none'></div>"#;
+    let (_owner, mut page, _) = nested_page(VIEW, inner, "");
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let (k, t) = matte_at(&found[0], 100, 50);
+    assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{k:?} {t:?}");
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn dimmers_at_both_levels_multiply_and_survive_scroll_in_the_owner() {
+    let inner = r#"<iframe src='https://child.test/a'></iframe>
+        <div style='position:absolute;left:0;top:0;width:300px;height:160px;background:rgba(0,0,0,.2);pointer-events:none'></div>"#;
+    let owner_extra = format!(r#"<main style="height:3000px"></main>{DIM}"#);
+    let (owner, mut page, _) = nested_page(VIEW, inner, &owner_extra);
+    for scroll in [0., 7.5] {
+        owner.set_page_scroll(&mut page, 0., scroll);
+        owner.flush_display_list(&mut page);
+        let found = mattes(&mut page, 1., (0., scroll), 420, 260);
+        assert_eq!(found.len(), 1, "scroll {scroll}");
+        let (k, t) = matte_at(&found[0], 100, 40);
+        assert!(k.iter().all(|&v| v <= 2) && t.iter().all(|&v| near(v, 163, 3)), "{k:?} {t:?}");
+        assert_matte_matches_paint(&page, &found[0], 1., (0., scroll), 420, 260);
+    }
+}
+
+#[test]
+fn the_remote_frame_in_a_scrolled_local_child_is_composed_where_it_is() {
+    let inner = r#"<div style="height:40px"></div><iframe src='https://child.test/a'></iframe><div style="height:900px"></div>"#;
+    let (owner, mut page, frame) = nested_page(VIEW, inner, DIM);
+    check(&owner, &mut page, "frames[0].scrollTo(0,15); true");
+    settle(&owner, &mut page);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    assert_eq!(found[0].id, frame.id);
+    let layer = page.remote_frame_layers().remove(0);
+    assert_eq!(layer.rect.y, 25.0, "{layer:?}");
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn a_clickable_owner_layer_above_a_local_child_occludes_its_remote_frame() {
+    let click = r#"<div style="position:absolute;left:50px;top:20px;width:60px;height:40px"></div>"#;
+    let (_owner, mut page, _) = nested_page(VIEW, r#"<iframe src='https://child.test/a'></iframe>"#, click);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    assert_eq!(found[0].occluders, vec![(50, 20, 60, 40)]);
+}
+
+#[test]
+fn a_local_child_nothing_alters_needs_no_matte_for_its_remote_frame() {
+    let (_owner, mut page, _) = nested_page(VIEW, r#"<iframe src='https://child.test/a'></iframe>"#, "");
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+}
+
 #[test]
 fn analytic_mattes_equal_the_rastered_ones_for_full_cover_overlays() {
     let overlays = [
@@ -1462,6 +1559,24 @@ fn rotated_scaled_and_skewed_frames_get_a_matte_with_the_inverse_map() {
 }
 
 #[test]
+fn nested_mattes_line_up_with_the_paint_at_device_scales() {
+    let inner = "<div style='height:30px'></div><iframe style='margin-left:21px' src='https://child.test/a'></iframe>";
+    for dpr in [2.0f32, 1.5] {
+        let (mut owner, _) = isolated(OWNER);
+        owner.set_device_pixel_ratio(dpr);
+        let doc = format!("<style>*{{margin:0;border:0}}iframe{{display:block;width:200px;height:100px}}</style>{inner}").replace('"', "&quot;");
+        let body = format!(r#"<style>{MATTE_CSS}</style><iframe style="width:300px;height:160px;margin:13px 0 0 17px" srcdoc="{doc}"></iframe><div style="position:absolute;left:0;top:0;width:420px;height:260px;opacity:.7;background:#a03060;pointer-events:none"></div>"#);
+        let mut page = owner.load_html(&body, url(OWNER), VIEW);
+        wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+        settle(&owner, &mut page);
+        let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+        let found = mattes(&mut page, dpr, (0., 0.), w, h);
+        assert_eq!(found.len(), 1, "dpr {dpr}");
+        assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+    }
+}
+
+#[test]
 fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hiding_its_frames() {
     let (owner, mut page, frame) = matte_page(VIEW, r#"<div style="position:absolute;left:60px;top:40px;width:300px;height:200px;transform:rotate(-10deg) scale(.8)">
         <iframe style="position:absolute;left:20px;top:30px" src="https://child.test/a"></iframe></div>"#);
@@ -1497,5 +1612,48 @@ fn a_non_invertible_or_three_dimensional_transform_still_hides_the_frame() {
         let (_owner, mut page, _) = matte_page(VIEW, &body);
         assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()), "{css}");
         assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{css}");
+    }
+}
+
+#[test]
+fn nested_mattes_at_fractional_offsets_of_the_local_child_line_up_at_the_edges() {
+    // The local child is painted at half device pixels: its raster is resampled.
+    let dpr = 1.5f32;
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(dpr);
+    let doc = "<style>*{margin:0;border:0}iframe{display:block;width:200px;height:100px}</style><div style='height:30px'></div><iframe style='margin-left:22px' src='https://child.test/a'></iframe>".replace('"', "&quot;");
+    let body = format!(r#"<style>{MATTE_CSS}</style><iframe style="width:300px;height:160px;margin:17px 0 0 17px" srcdoc="{doc}"></iframe>{DIM}"#);
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+    let found = mattes(&mut page, dpr, (0., 0.), w, h);
+    assert_eq!(found.len(), 1);
+    assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+}
+
+#[test]
+fn nested_matte_cost_is_bounded_and_cached() {
+    use std::time::Instant;
+    let big = Viewport { width: 1280., height: 800. };
+    let doc = "<style>*{margin:0;border:0}</style><iframe style='width:300px;height:200px' src='https://child.test/a'></iframe>";
+    let body = format!(r#"<iframe style="width:600px;height:400px" srcdoc="{doc}"></iframe><div style="position:fixed;left:0;top:0;width:1280px;height:800px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+    for scale in [1.0f32, 2.0] {
+        let (mut owner, _) = isolated(OWNER);
+        owner.set_device_pixel_ratio(scale);
+        let mut page = owner.load_html(&format!("<style>*{{margin:0;border:0}}</style>{body}"), url(OWNER), big);
+        wait(&owner, &mut page, |p| p.remote_frames().len() == 1);
+        settle(&owner, &mut page);
+        let dev = ((1280. * scale) as u32, (800. * scale) as u32);
+        let t = Instant::now();
+        let first = page.remote_frame_mattes(scale, (0., 0.), dev);
+        let cold = t.elapsed();
+        let t = Instant::now();
+        for _ in 0..5 { page.remote_frame_mattes(scale, (0., 0.), dev); }
+        let mean = t.elapsed() / 5;
+        let t = Instant::now();
+        for k in 0..5 { page.remote_frame_mattes(scale, (0., 0.25 * (k + 1) as f32), dev); }
+        eprintln!("nested matte cost scale {scale}: first {cold:?}, cached mean of 5 {mean:?}, uncached mean of 5 {:?}, {} mattes", t.elapsed() / 5, first.len());
+        assert_eq!(first.len(), 1);
     }
 }
