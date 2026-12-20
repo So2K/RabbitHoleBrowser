@@ -743,3 +743,39 @@ fn svg_paint_server_styles_override_attributes_in_standalone_images() {
     assert_eq!(image.pixel(75, 25), [0, 255, 0, 255]);
     assert_eq!(image.pixel(75, 75), [255, 0, 0, 255]);
 }
+
+#[test]
+fn svg_local_paint_fragments_decode_once_before_id_lookup() {
+    let svg = r##"<svg width="200" height="50">
+        <linearGradient id="a.b"><stop stop-color="lime"/></linearGradient>
+        <linearGradient id="café" href="#a%2eb"/>
+        <linearGradient id="%61"><stop stop-color="blue"/></linearGradient>
+        <rect width="50" height="50" fill="url(#%61.b) red"/>
+        <rect x="50" width="50" height="50" fill="url('#caf%C3%A9') red"/>
+        <rect x="100" width="50" height="50" fill="url(#%2561) red"/>
+        <rect x="155" y="5" width="40" height="40" fill="url('#%欠') lime"
+              stroke="url(#%61%2eb) red" stroke-width="8"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 200, 50);
+    for x in [25, 75, 155, 175] {
+        assert_eq!(image.pixel(x, 25), [0, 255, 0, 255], "x={x}");
+    }
+    assert_eq!(image.pixel(125, 25), [0, 0, 255, 255]);
+}
+
+#[test]
+fn svg_local_use_and_marker_fragments_preserve_literal_plus_signs() {
+    let svg = r##"<svg width="100" height="50">
+        <defs>
+            <rect id="a+b" width="50" height="50" fill="lime"/>
+            <marker id="m+n" markerWidth="10" markerHeight="10">
+                <rect width="10" height="10" fill="blue"/>
+            </marker>
+        </defs>
+        <use href="#%61+b"/>
+        <path d="M75 20H90" marker-start="url(#m+%6e)"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 50);
+    assert_eq!(image.pixel(25, 25), [0, 255, 0, 255]);
+    assert_eq!(image.pixel(80, 25), [0, 0, 255, 255]);
+}
