@@ -9,7 +9,10 @@ use std::borrow::Cow;
 /// Produce the outline polygons of stroking `poly` with `style`.
 pub fn stroke_polylines(poly: &Polylines, style: &StrokeStyle) -> Polylines {
     let mut out = Polylines::default();
-    let hw = (style.width / 2.0).max(0.05);
+    // The outline is in stroke space. Even a small fraction of a
+    // user unit can span several device pixels after the transform.
+    let hw = style.width / 2.0;
+    if !hw.is_finite() || hw <= 0.0 { return out; }
     // A transform can stretch even a short path to billions of dashes.
     // Bound the extra pieces per stroke and fall back to a solid contour
     // when the pattern cannot be represented within the budget.
