@@ -2703,3 +2703,13 @@ fn flex_flow_is_a_shorthand_and_flex_keywords_are_validated() {
     assert_eq!(eval(&e, &mut page, js),
         "column/column/nowrap|column/column/nowrap|row-reverse wrap/row-reverse/wrap|row/row/nowrap|row/row/nowrap|wrap/row/wrap|wrap/row/wrap|wrap|wrap|wrap|[]|[]|flex: inherit;|flex-flow: inherit;|order: inherit;|align-self: inherit;|justify-content: inherit;|column wrap/column/wrap/flex-flow: column wrap;");
 }
+
+#[test]
+fn flex_item_svg_with_only_a_ratio_fills_the_space_left_by_its_margins() {
+    // CSS Flexbox 1 section 9.2 part E and CSS 2 section 10.3.2: the content
+    // size of a replaced item with a ratio but no intrinsic size is the
+    // available width less its margins.
+    let (e, mut page) = load("<!doctype html><style>body { margin: 0 } #c { display: flex; width: 150px } #s { margin-right: 50px; flex: 1 0 auto }</style>
+        <div id=c><svg id=s viewBox='0 0 200 200'><rect width='100%' height='100%' fill='green'/></svg></div>");
+    assert_eq!(eval(&e, &mut page, "const r = s.getBoundingClientRect(); [r.width, r.height].join('x')"), "100x100");
+}

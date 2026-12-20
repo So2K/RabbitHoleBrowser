@@ -1152,8 +1152,16 @@ impl<'a> Layouter<'a> {
             Axis::Row => {
                 if child.kind == BoxKind::Image {
                     let pb = child.style.padding.left.resolve_or_zero(cbw) + child.style.padding.right.resolve_or_zero(cbw) + child.style.border_width.left + child.style.border_width.right;
+                    // A replaced item with only an intrinsic ratio and an
+                    // automatic width fills the space left by its margins
+                    // (CSS 2 §10.3.2, Flexbox §9.2 part E).
+                    let fill = if child.style.width == Length::Auto {
+                        cbw - child.style.margin.left.resolve_or_zero(cbw) - child.style.margin.right.resolve_or_zero(cbw)
+                    } else {
+                        cbw
+                    };
                     // The content size ignores the item's own min/max-width.
-                    let (w, _) = self.replaced_size_with(child, Some(cbw), cbh, pb, false);
+                    let (w, _) = self.replaced_size_with(child, Some(fill), cbh, pb, false);
                     (w, w)
                 } else {
                     self.intrinsic_forced_h = forced_h;
