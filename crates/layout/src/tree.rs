@@ -241,9 +241,7 @@ pub struct Marker {
     /// Absolute baseline y.
     pub baseline: f32,
     pub width: f32,
-    /// A `list-style-image` marker: the image, drawn `width` x `height`
-    /// with its bottom on the baseline (`text` is then empty).
-    pub image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
+    /// Height of an image marker, drawn with its bottom on the baseline.
     pub height: f32,
 }
 
@@ -345,8 +343,8 @@ pub struct LayoutBox {
     /// The marker text is exact (`::marker { content }` or a string
     /// `list-style-type`): no gap or space is added after it.
     pub marker_raw: bool,
-    /// Outside `list-style-image` marker (loaded) of a list item.
-    pub marker_image: Option<std::sync::Arc<rabbithole_gfx::Image>>,
+    /// Concrete CSS size of an outside `list-style-image` marker.
+    pub marker_image: Option<(f32, f32)>,
     /// Baseline offset from `rect.y` (for inline-block alignment), if known.
     pub baseline: Option<f32>,
     /// The children whose baselines are a flex or grid container's (first,

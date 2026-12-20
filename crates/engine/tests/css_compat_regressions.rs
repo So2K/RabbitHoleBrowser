@@ -710,3 +710,62 @@ fn list_marker_animation_switches_images_and_clamps_computed_radii() {
             r#"radial-gradient(0px at -5px 15px, rgb(255, 0, 0), rgb(0, 0, 255))|"#,
             r#"url("https://example.test/first.png")|url("https://example.test/second.png")|url("https://example.test/first.png")"#));
 }
+
+#[test]
+fn list_marker_gradients_use_one_em_even_with_no_text_marker() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      html,body { margin: 0 }
+      div { display:list-item; margin-left:80px; font:20px/40px monospace;
+            list-style: none linear-gradient(blue,blue); }
+      .inside { list-style-position:inside }
+      </style><div id=a>first</div><div class=inside id=b>second</div>"#);
+    let mut canvas = rabbithole_engine::gfx::Canvas::new(800, 600);
+    let count = |c: &rabbithole_engine::gfx::Canvas, color: u32| c.data.iter().filter(|p| **p & 0xffffff == color).count();
+    e.render(&mut page, &mut canvas, 0.0, 0.0);
+    assert_eq!(count(&canvas, 0x0000ff), 800);
+    eval(&e, &mut page, r#"
+        a.style.listStyleImage = "none";
+        b.style.listStyleImage = "radial-gradient(red, red)";
+        b.style.fontSize = "24px";
+        b.offsetWidth
+    "#);
+    e.render(&mut page, &mut canvas, 0.0, 0.0);
+    assert_eq!(count(&canvas, 0x0000ff), 0);
+    assert_eq!(count(&canvas, 0xff0000), 576);
+}
+
+#[test]
+fn list_marker_images_transition_when_discrete_transitions_are_enabled() {
+    let (e, mut page) = load("<ul><li id=t style='transition:list-style-image 10s linear'>Text</li></ul>");
+    let js = r#"
+        const t = document.getElementById('t');
+        t.offsetWidth;
+        t.style.listStyleImage = 'url(a.png)';
+        const result = [getComputedStyle(t).listStyleImage, t.getAnimations().length];
+        t.style.transitionBehavior = 'allow-discrete';
+        t.style.listStyleImage = 'url(b.png)';
+        t.offsetWidth;
+        const tr = t.getAnimations()[0];
+        tr.pause();
+        for (const time of [4999,5000,0]) {
+            tr.currentTime = time;
+            result.push(getComputedStyle(t).listStyleImage);
+        }
+        result.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js),
+        r#"url("https://example.test/a.png")|0|url("https://example.test/a.png")|url("https://example.test/b.png")|url("https://example.test/a.png")"#);
+}
+
+#[test]
+fn light_dark_none_selects_an_image_without_exposing_a_text_marker() {
+    let (e, mut page) = load(r#"<!doctype html><ul>
+      <li id=a style="color-scheme:light;list-style-image:light-dark(none,linear-gradient(red,red))"></li>
+      <li id=b style="color-scheme:dark;list-style-image:light-dark(linear-gradient(red,red),none)"></li>
+      <li id=c style="list-style-image:none"></li></ul>"#);
+    let js = r#"
+        const image = t => getComputedStyle(t).listStyleImage;
+        [image(a), image(b), image(c)].join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "image(rgba(0, 0, 0, 0))|image(rgba(0, 0, 0, 0))|none");
+}

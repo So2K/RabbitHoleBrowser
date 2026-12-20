@@ -408,6 +408,22 @@ fn raster_fade(image: &LayerImage, tw: f32, th: f32, images: &HashMap<String, Ar
     Some(Arc::new(Image::new(w, h, rgba)))
 }
 
+/// CSS Lists 3 §3.1: use the default sizing algorithm, with a square
+/// one em on a side when an image has no intrinsic dimensions.
+pub(crate) fn marker_size(style: &ComputedStyle, images: &HashMap<String, Arc<Image>>) -> Option<(f32, f32)> {
+    let image = layer_image(style.list_style_image.as_deref()?, images, style)?;
+    let natural = layer_natural(&image, images, style);
+    Some(concrete_size((None, None), natural, (style.font_size, style.font_size)))
+}
+
+pub(crate) fn paint_marker(list: &mut DisplayList, rect: Rect, style: &ComputedStyle, image: &BackgroundImage, images: &HashMap<String, Arc<Image>>) {
+    let geom = BoxGeometry {
+        border: rect, padding: rect, content: rect, radii: [(0.0, 0.0); 4],
+        border_width: Edges::all(0.0), scrolled: None,
+    };
+    paint_generated_image(list, &geom, style, image, images);
+}
+
 /// Generated images paint in front of the element's own background and
 /// within the content box. Gradients have no intrinsic size and need no
 /// temporary bitmap. Composite images use the existing layer machinery.
@@ -420,8 +436,15 @@ pub(crate) fn paint_replacement(list: &mut DisplayList, b: &LayoutBox, image: &B
         border_width: b.style.border_width,
         scrolled: None,
     };
+    paint_generated_image(list, &geom, &b.style, image, images);
+}
+
+fn paint_generated_image(list: &mut DisplayList, geom: &BoxGeometry, style: &ComputedStyle, image: &BackgroundImage, images: &HashMap<String, Arc<Image>>) {
+    if geom.content.is_empty() {
+        return;
+    }
     if let Some(paint) = gradient_paint(image, geom.content) {
-        let radii = area_radii(&geom, BoxArea::ContentBox);
+        let radii = area_radii(geom, BoxArea::ContentBox);
         list.items.push(DisplayItem::RectRadii { rect: geom.content, radii, paint });
     } else {
         let layer = BackgroundLayer {
@@ -432,7 +455,7 @@ pub(crate) fn paint_replacement(list: &mut DisplayList, b: &LayoutBox, image: &B
             size: BackgroundSize::Explicit(Length::Percent(100.0), Length::Percent(100.0)),
             ..Default::default()
         };
-        paint_layer(list, &geom, &layer, images, b.content_rect, &b.style, None);
+        paint_layer(list, geom, &layer, images, geom.content, style, None);
     }
 }
 

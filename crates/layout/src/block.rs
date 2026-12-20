@@ -3407,8 +3407,8 @@ impl<'a> Layouter<'a> {
         // The marker of a previous layout must not place this one (the
         // first baseline of a box without lines is its marker's).
         b.marker = None;
-        if let Some(img) = b.marker_image.clone() {
-            return self.place_image_marker(b, img, bfc);
+        if let Some(size) = b.marker_image {
+            return self.place_image_marker(b, size, bfc);
         }
         let text = match &b.marker_text {
             Some(t) => t.clone(),
@@ -3457,18 +3457,16 @@ impl<'a> Layouter<'a> {
             x: line_x - width - gap,
             baseline,
             width,
-            image: None,
             height: 0.0,
         });
     }
 
-    /// An outside `list-style-image` marker: the image at its natural size
+    /// An outside `list-style-image` marker: the image at its concrete size
     /// before the first line, its bottom on the first baseline.
-    fn place_image_marker(&mut self, b: &mut LayoutBox, img: std::sync::Arc<rabbithole_gfx::Image>, bfc: &Bfc) {
+    fn place_image_marker(&mut self, b: &mut LayoutBox, (w, h): (f32, f32), bfc: &Bfc) {
         let style = b.style.clone();
         let font = self.font_for(&style);
         let size = style.font_size;
-        let (w, h) = img.natural_size();
         let baseline = b.first_baseline().unwrap_or_else(|| {
             let m = self.ctx.fonts.line_metrics(font, size);
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
@@ -3476,7 +3474,7 @@ impl<'a> Layouter<'a> {
         });
         let gap = size * 0.45;
         let line_x = b.lines.first().map(|l| l.rect.x).unwrap_or_else(|| marker_line_x(b, bfc, size));
-        b.marker = Some(Marker { text: std::rc::Rc::from(""), font, size, color: style.color, x: line_x - w - gap, baseline, width: w, image: Some(img), height: h });
+        b.marker = Some(Marker { text: std::rc::Rc::from(""), font, size, color: style.color, x: line_x - w - gap, baseline, width: w, height: h });
     }
 }
 

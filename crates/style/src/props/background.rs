@@ -377,7 +377,13 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
             let [light, dark] = args.as_slice() else { return None };
             let ([light], [dark]) = (light.as_slice(), dark.as_slice()) else { return None };
             let (light, dark) = (parse_image_value(light, current, ctx)?, parse_image_value(dark, current, ctx)?);
-            return Some(if crate::values::scheme_dark() { dark } else { light });
+            // CSS Color 5: a selected `none` is a transparent image
+            // with no natural size. It still replaces a list's text marker.
+            let chosen = if crate::values::scheme_dark() { dark } else { light };
+            return Some(match chosen {
+                BackgroundImage::None => BackgroundImage::Fallback(vec![BackgroundImage::Solid(Color::TRANSPARENT, None)]),
+                image => image,
+            });
         }
         if f == "image" {
             // image(<image-src>#?, <color>?): the first image that loads,
