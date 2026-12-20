@@ -597,3 +597,24 @@ fn svg_text_visibility_keeps_advance_and_allows_descendant_overrides() {
     assert!(visible.rgba.chunks_exact(4).any(|p| p[3] > 0));
     assert!(visible.rgba == clip(r#"visibility="hidden""#).rgba);
 }
+
+#[test]
+fn svg_text_transform_precedes_measurement_and_keeps_source_chunk_positions() {
+    let fonts = fonts();
+    let render = |attrs: &str, body: &str| {
+        let s = format!(r#"<svg width="320" height="80"><g {attrs}>
+            <text x="150" y="55" font-size="40" text-anchor="middle">{body}</text>
+        </g></svg>"#);
+        SvgTree::parse(&s).unwrap().rasterize(&fonts, 320, 80)
+    };
+    let cases = [
+        (r#"style="text-transform:uppercase""#, r#"ßﬃ<tspan x="272">a</tspan>"#, r#"SSFFI<tspan x="272">A</tspan>"#),
+        (r#"style="text-transform:capitalize""#, "hel<tspan>lo wo</tspan>rld", "Hel<tspan>lo Wo</tspan>rld"),
+        (r#"style="text-transform:uppercase" lang="tr""#, r#"i<tspan style="text-transform:none">b</tspan>i"#, "İ<tspan>b</tspan>İ"),
+    ];
+    for (attrs, input, expected) in cases {
+        let reference = render("", expected);
+        assert!(reference.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(render(attrs, input).rgba == reference.rgba, "{input}");
+    }
+}

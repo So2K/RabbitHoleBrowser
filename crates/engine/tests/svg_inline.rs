@@ -1138,3 +1138,22 @@ fn svg_text_visibility_reacts_to_page_css_on_individual_spans() {
     assert_eq!(hit(&mut e, &mut p), "s/part");
     assert!(dark(&e, &p) > 20);
 }
+
+#[test]
+fn svg_text_transform_follows_page_css_without_changing_the_dom_or_the_next_span() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.upper {{ text-transform: uppercase }}</style>
+        <svg width="320" height="90">
+          <text id="line" x="5" y="65" font-size="54" class="upper"><tspan id="one">ßﬃ</tspan><tspan id="two" x="240">a</tspan></text>
+        </svg>"#));
+    let image = e.snapshot(&p);
+    assert_eq!(eval(&mut e, &mut p, "var line = document.getElementById('line'); line.textContent"), "ßﬃa");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(248,52).id"), "two");
+    eval(&mut e, &mut p, "line.style.textTransform='none'");
+    e.present(&mut p);
+    assert!(image.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "document.getElementById('one').textContent='SSFFI'; document.getElementById('two').textContent='A'");
+    e.present(&mut p);
+    assert!(image.rgba == e.snapshot(&p).rgba);
+}

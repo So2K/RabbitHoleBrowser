@@ -86,6 +86,8 @@ pub struct Specified {
     pub font_weight: Option<u16>,
     pub font_italic: Option<bool>,
     pub text_anchor: Option<TextAnchor>,
+    pub text_transform: Option<(rabbithole_style::TextTransform, u8)>,
+    pub lang: Option<u8>,
     pub dominant_baseline: Option<DominantBaseline>,
     pub visibility: Option<bool>,
     pub display_none: bool,
@@ -98,7 +100,7 @@ pub struct Specified {
     pub stop_opacity: Option<f32>,
     pub overflow_visible: Option<bool>,
     /// `mask: url(#id)` (the id).
-    pub mask: Option<String>,
+    pub mask: Option<Box<str>>,
     /// `filter` (`Some(empty)`: `none`).
     pub filter: Option<Vec<crate::filter::FilterItem>>,
     pub flood_color: Option<ColorSpec>,
@@ -130,6 +132,8 @@ pub struct Props {
     pub font_weight: u16,
     pub font_italic: bool,
     pub text_anchor: TextAnchor,
+    pub text_transform: (rabbithole_style::TextTransform, u8),
+    pub lang: u8,
     pub dominant_baseline: DominantBaseline,
     pub visible: bool,
     pub paint_order_stroke_first: bool,
@@ -160,6 +164,8 @@ impl Default for Props {
             font_weight: 400,
             font_italic: false,
             text_anchor: TextAnchor::Start,
+            text_transform: (rabbithole_style::TextTransform::None, 0),
+            lang: 0,
             dominant_baseline: DominantBaseline::Alphabetic,
             visible: true,
             paint_order_stroke_first: false,
@@ -229,6 +235,12 @@ impl Props {
         }
         if let Some(v) = spec.font_italic {
             p.font_italic = v;
+        }
+        if let Some(v) = spec.text_transform {
+            p.text_transform = v;
+        }
+        if let Some(v) = spec.lang {
+            p.lang = v;
         }
         if let Some(v) = spec.text_anchor {
             p.text_anchor = v;
@@ -557,6 +569,13 @@ impl Specified {
                     _ => None,
                 }
             }
+            "text-transform" => {
+                let tokens = rabbithole_css::Tokenizer::tokenize(v);
+                let comps = rabbithole_style::values::components(&tokens);
+                if let Some(value) = rabbithole_style::text_transform::parse(&comps) {
+                    self.text_transform = Some(value);
+                }
+            }
             "text-anchor" => {
                 self.text_anchor = match v.to_ascii_lowercase().as_str() {
                     "start" => Some(TextAnchor::Start),
@@ -616,7 +635,7 @@ impl Specified {
                     if let Some(close) = rest.find(')') {
                         let id = rest[..close].trim().trim_matches(|c| c == '"' || c == '\'');
                         if let Some((_, frag)) = id.rsplit_once('#') {
-                            self.mask = Some(frag.to_string());
+                            self.mask = Some(frag.into());
                         }
                     }
                 }

@@ -149,7 +149,7 @@ impl<'a, 'f> Resolver<'a, 'f> {
                     if !run.props.visible { continue; }
                     let size = run.props.font_size;
                     let origin = Point::new(run.x, run.y);
-                    let text = &t.chunks[run.chunk].text;
+                    let text = &run.text;
                     for glyph in self.fonts.shape(run.font, size, text, 0.0) {
                         if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, self.segments) {
                             self.parts = 0;

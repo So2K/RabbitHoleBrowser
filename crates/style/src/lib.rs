@@ -9,6 +9,7 @@ pub mod computed;
 pub mod props;
 pub mod restyle;
 pub mod shapes;
+pub mod text_transform;
 #[cfg(test)]
 mod tests_props;
 #[cfg(test)]
