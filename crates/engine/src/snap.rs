@@ -41,9 +41,19 @@ impl AreaAxis {
     }
 }
 
+/// The last geometry checked for an active snap container. A script
+/// can observe one container before the next page-wide check at paint.
+/// Entries are sorted by node so unrelated offset reads never scan them all.
+#[derive(Clone, Copy)]
+pub(crate) struct SnapSignature {
+    node: Option<NodeId>,
+    hash: u64,
+    layout: u64,
+}
+
 /// `scroll-snap-type` of a style: (snaps x, snaps y, mandatory).
 pub(crate) fn snap_type(style: &ComputedStyle) -> Option<(bool, bool, bool)> {
-    let text = keyword_props::computed(style, "scroll-snap-type")?;
+    let text = keyword_props::declared(style, "scroll-snap-type")?;
     let mut words = text.split_whitespace();
     let axis = words.next()?;
     if axis == "none" {
@@ -74,7 +84,7 @@ fn align_word(w: &str) -> Align {
 /// The two keywords select the container's block and inline axes.
 /// Start and end are resolved only once the snap area's size is known.
 fn snap_align(style: &ComputedStyle, vertical: bool) -> (Align, Align) {
-    let Some(text) = keyword_props::computed(style, "scroll-snap-align") else { return (Align::None, Align::None) };
+    let Some(text) = keyword_props::declared(style, "scroll-snap-align") else { return (Align::None, Align::None) };
     let mut words = text.split_whitespace();
     let block = align_word(words.next().unwrap_or("none"));
     let inline = words.next().map_or(block, align_word);
@@ -161,6 +171,53 @@ impl crate::Engine {
         self.snap_compute(page, node, to, from).map_or(to, |(_, pos)| pos)
     }
 
+    /// Script can read scrollLeft/Top between a layout change and paint.
+    /// Check only this element, without measuring its whole scrolling area
+    /// on ordinary reads. Repeated reads must not pull back a user scroll.
+    pub(crate) fn read_element_offset(&self, page: &mut Page, node: NodeId) -> Option<(f32, f32)> {
+        let (b, _, axes) = page.layout.scrollport(&page.doc, node)?;
+        let current = b.scroll_offset;
+        let offset = if b.scroll_container { axes.to_physical(current) } else { (0.0, 0.0) };
+        let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        if page.snapping || page.snap_layouts == layouts {
+            return Some(offset);
+        }
+        let key = Some(node);
+        let index = page.snap_sigs.binary_search_by_key(&key, |s| s.node);
+        let known = index.ok().map(|i| page.snap_sigs[i]);
+        if known.is_some_and(|s| s.layout == layouts) {
+            return Some(offset);
+        }
+        let mandatory = b.scroll_container && b.style.rare.is_some() && snap_type(&b.style).is_some_and(|t| t.2);
+        let next = if mandatory { self.snap_compute(page, key, current, None) } else { None };
+        let Some((hash, to)) = next else {
+            // Switching off snap and then enabling it again must re-snap
+            // even if the resulting set of positions is unchanged.
+            if let Ok(i) = index {
+                page.snap_sigs.remove(i);
+            }
+            return Some(offset);
+        };
+        let moved = known.is_none_or(|s| s.hash != hash) && to != current;
+        if moved {
+            page.snapping = true;
+            self.apply_scroll_offset(page, node, to);
+            page.snapping = false;
+        }
+        let layout = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        let signature = SnapSignature { node: key, hash, layout };
+        match index {
+            Ok(i) => page.snap_sigs[i] = signature,
+            Err(i) => page.snap_sigs.insert(i, signature),
+        }
+        if moved {
+            let (b, _, axes) = page.layout.scrollport(&page.doc, node)?;
+            Some(axes.to_physical(b.scroll_offset))
+        } else {
+            Some(offset)
+        }
+    }
+
     /// Re-snap the mandatory snap containers whose snap positions changed
     /// since the last layout checked (a resize, content added): their
     /// offset moves to the closest new snap position. Scrolling alone does
@@ -187,7 +244,7 @@ impl crate::Engine {
             containers.push(None);
         }
         collect_containers(&page.layout.root, &mut containers);
-        let mut seen: Vec<(Option<NodeId>, u64)> = Vec::new();
+        let mut seen = Vec::new();
         for c in containers {
             let cur = match c {
                 None => page.page_scroll,
@@ -197,8 +254,8 @@ impl crate::Engine {
                 },
             };
             let Some((sig, pos)) = self.snap_compute(page, c, cur, None) else { continue };
-            let known = page.snap_sigs.iter().find(|(k, _)| *k == c).map(|(_, v)| *v);
-            seen.push((c, sig));
+            let known = page.snap_sigs.binary_search_by_key(&c, |s| s.node).ok().map(|i| page.snap_sigs[i].hash);
+            seen.push(SnapSignature { node: c, hash: sig, layout: layouts });
             if known == Some(sig) || pos == cur {
                 continue;
             }
@@ -213,6 +270,7 @@ impl crate::Engine {
                 Some(n) => self.apply_scroll_offset(page, n, pos),
             }
         }
+        seen.sort_unstable_by_key(|s| s.node);
         page.snap_sigs = seen;
     }
 
@@ -260,15 +318,12 @@ impl crate::Engine {
             if st.position == Position::Fixed {
                 continue;
             }
-            let stop = keyword_props::computed(st, "scroll-snap-stop").is_some_and(|v| v == "always");
             let (ax, ay) = snap_align(st, vertical);
             if ax == Align::None && ay == Align::None {
                 continue;
             }
-            if nearest_container(page, html, d) != node {
-                continue;
-            }
-            let Some(r) = page.layout_rect_of(d) else { continue };
+            let Some(r) = snap_area(page, html, node, d, st) else { continue };
+            let stop = keyword_props::declared(st, "scroll-snap-stop") == Some("always");
             let m = st.rare.as_ref().and_then(|r| r.scroll()).map(|e| e.margin).unwrap_or([0.0; 4]);
             // CSS Scroll Snap §5.2: resolve oversized areas in their
             // own writing mode, independently on each axis.
@@ -281,6 +336,7 @@ impl crate::Engine {
             areas.push((x, y));
         }
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        (snap_x, snap_y).hash(&mut hasher);
         for v in [port_w, port_h, pl, pt, max.0, max.1] {
             v.to_bits().hash(&mut hasher);
         }
@@ -334,27 +390,36 @@ fn collect_containers(b: &rabbithole_layout::LayoutBox, out: &mut Vec<Option<Nod
     }
 }
 
-/// The scroll container whose scrolling area holds `d`'s box: the nearest
-/// scrolling ancestor, skipping those an absolutely positioned box escapes.
-/// `None` is the viewport.
-fn nearest_container(page: &Page, html: NodeId, d: NodeId) -> Option<NodeId> {
-    let mut escaping = page.styles.get(d).is_some_and(|s| s.position == Position::Absolute);
+/// A snap target belongs to its nearest scrolling ancestor, skipping
+/// boxes escaped by absolute positioning. Check for transforms on this
+/// walk so an ordinary target needs no matrix work or extra traversal.
+fn snap_area(page: &Page, html: NodeId, port: Option<NodeId>, d: NodeId, style: &ComputedStyle) -> Option<rabbithole_gfx::Rect> {
+    let mut escaping = style.position == Position::Absolute;
+    let mut transformed = style.has_transform();
+    let mut container = None;
     let mut cur = page.doc.flat_parent(d);
     while let Some(a) = cur {
-        if a == html {
-            return None;
-        }
         if let Some(st) = page.styles.get(a) {
-            if escaping && st.position != Position::Static {
+            transformed |= st.transform3d.is_some();
+            if escaping && st.establishes_abs_containing_block() {
                 escaping = false;
             }
-            if !escaping && page.layout.box_of(&page.doc, a).is_some_and(|b| b.scroll_container) {
-                return Some(a);
+            if a != html && !escaping && page.layout.box_of(&page.doc, a).is_some_and(|b| b.scroll_container) {
+                container = Some(a);
+                break;
             }
+            transformed |= st.has_transform();
+        }
+        if a == html {
+            break;
         }
         cur = page.doc.flat_parent(a);
     }
-    None
+    if container != port {
+        return None;
+    }
+    let r = page.layout_rect_of(d)?;
+    if transformed { crate::geometry::transformed_snap_area(page, d, port, r) } else { Some(r) }
 }
 
 #[cfg(test)]

@@ -97,7 +97,7 @@ const MIN_W: f64 = 1.0 / 64.0;
 
 /// Bounds of a 2D rect's image under a 4×4 matrix (the part in front of
 /// the viewer).
-fn project_rect(m: &Mat4, r: Rect) -> Option<Rect> {
+pub fn project_rect(m: &Mat4, r: Rect) -> Option<Rect> {
     let poly = clip_poly(&rect_poly(r), m[12], m[13], m[15] - MIN_W);
     let pts: Vec<(f64, f64)> = poly
         .iter()

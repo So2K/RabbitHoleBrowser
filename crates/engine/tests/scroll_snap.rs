@@ -463,3 +463,168 @@ fn an_invalid_scroll_into_view_container_is_rejected_before_moving_the_target() 
     })()"#);
     assert_eq!(at, "block,container,TypeError,0");
 }
+
+#[test]
+fn synchronous_reads_see_mandatory_areas_appear_and_disappear() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="position:relative;width:120px;height:120px;overflow:hidden;scroll-snap-type:both mandatory">
+          <div style="width:640px;height:640px"></div>
+        </div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p');
+        const read=()=>[p.scrollLeft,p.scrollTop].join();
+        const add=(x,y)=>{
+            const a=document.createElement('div');
+            a.style.cssText='position:absolute;width:60px;height:60px;scroll-snap-align:start;left:'+x+'px;top:'+y+'px';
+            p.appendChild(a);
+            return a;
+        };
+        const before=read();
+        const first=add(100,120);
+        const one=read();
+        add(300,330);
+        first.remove();
+        const two=read();
+        return [before,one,two,read()].join('|');
+    })()"#);
+    assert_eq!(at, "0,0|100,120|300,330|300,330");
+}
+
+#[test]
+fn synchronous_reads_notice_a_change_of_snap_axis_and_reactivation() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="position:relative;width:120px;height:120px;overflow:auto">
+          <div style="width:640px;height:640px"></div>
+          <div style="position:absolute;left:100px;top:120px;width:60px;height:60px;scroll-snap-align:start"></div>
+        </div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p');
+        const to=mode=>{
+            p.style.scrollSnapType=mode;
+            return [p.scrollLeft,p.scrollTop].join();
+        };
+        const first=[to('x mandatory'),to('y mandatory'),to('none')];
+        p.scrollTo(0,0);
+        return [...first,to('y mandatory')].join('|');
+    })()"#);
+    assert_eq!(at, "100,0|100,120|100,120|0,120");
+}
+
+#[test]
+fn synchronous_reads_preserve_manual_motion_when_the_snap_positions_are_unchanged() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="position:relative;width:120px;height:120px;overflow:auto;scroll-snap-type:x mandatory">
+          <div style="width:640px;height:640px"></div>
+          <div style="position:absolute;left:100px;top:10px;width:60px;height:60px;scroll-snap-align:start"></div>
+        </div><div id=other></div>"#);
+    engine.flush_display_list(&mut page);
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('p').scrollLeft"), "100");
+    assert!(engine.scroll_at(&mut page, 20., 20., 12., 0.));
+    let at = eval(&engine, &mut page, r#"(() => {
+        document.getElementById('other').style.height='90px';
+        const p=document.getElementById('p');
+        const x=p.scrollLeft;
+        for(let i=0;i<20;i++) if (p.scrollLeft!==x) return 'unstable';
+        return x;
+    })()"#);
+    assert_eq!(at, "112");
+    engine.flush_display_list(&mut page);
+    assert_eq!(eval(&engine, &mut page, "document.getElementById('p').scrollLeft"), "112");
+}
+
+#[test]
+fn synchronous_reads_do_not_mark_other_containers_as_already_checked() {
+    let (engine, mut page) = load(r#"
+        <style>
+            .port { width:80px;height:80px;overflow:hidden;position:relative }
+            .tile { height:20px;scroll-snap-align:start }
+            .space { height:300px }
+        </style>
+        <div class=port id=a><div class=tile></div><div class=space></div></div>
+        <div class=port id=b><div class=tile></div><div class=space></div></div>
+        <div class=port id=c><div class=tile></div><div class=space></div></div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const [a,b,c]=document.querySelectorAll('.port');
+        const read=()=>[c.scrollTop,a.scrollTop,b.scrollTop].join();
+        [a,b,c].forEach((e,i)=>{
+            e.style.scrollSnapType='y mandatory';
+            e.firstElementChild.style.marginTop=30*(i+1)+'px';
+        });
+        const on=read();
+        b.style.scrollSnapType='none';
+        b.scrollTop=5;
+        const off=read();
+        b.style.scrollSnapType='y mandatory';
+        return [on,off,read()].join('|');
+    })()"#);
+    assert_eq!(at, "90,30,60|90,30,5|90,30,60");
+    engine.flush_display_list(&mut page);
+    assert_eq!(eval(&engine, &mut page, "Array.from(document.querySelectorAll('.port'),e=>e.scrollTop).join()"), "30,60,90");
+}
+
+#[test]
+fn snap_uses_the_transformed_target_and_tracks_compensating_layout_changes() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="position:relative;width:120px;height:120px;overflow:hidden;scroll-snap-type:both mandatory">
+          <div style="width:800px;height:800px"></div>
+          <div id=a style="position:absolute;left:100px;top:100px;width:40px;height:40px;scroll-snap-align:start"></div>
+        </div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p'), a=document.getElementById('a');
+        const read=()=>[p.scrollLeft,p.scrollTop].join();
+        const original=read();
+        a.style.transform='translate(75px,100px)';
+        const transformed=read();
+        a.style.top='240px';
+        a.style.transform='translate(75px,-40px)';
+        const same=read();
+        a.style.transform='none';
+        return [original,transformed,same,read()].join('|');
+    })()"#);
+    assert_eq!(at, "100,100|175,200|175,200|100,240");
+}
+
+#[test]
+fn snap_projects_each_corner_through_ancestors_but_not_the_scroll_box() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="transform:translate(100px,50px) scale(1.5);transform-origin:0 0;
+            position:relative;width:120px;height:120px;overflow:hidden;scroll-snap-type:both mandatory">
+          <div style="width:800px;height:800px"></div>
+          <div style="position:absolute;left:320px;top:150px;transform-origin:0 0;transform:rotate(90deg)">
+            <div style="position:absolute;left:40px;top:30px;width:60px;height:20px;
+                scroll-snap-align:start;scroll-margin-left:10px;scroll-margin-top:15px"></div>
+          </div>
+        </div>"#);
+    // Rotation sends the bottom left to (270, 190). Margins apply after
+    // projection, in the unscaled coordinates of the scrollport.
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p');
+        p.scrollTo(0,0);
+        return [p.scrollLeft,p.scrollTop].map(Math.round).join();
+    })()"#);
+    assert_eq!(at, "260,175");
+}
+
+#[test]
+fn snap_uses_perspective_before_flattening_and_skips_a_box_behind_the_eye() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="position:relative;width:120px;height:120px;overflow:hidden;scroll-snap-type:both mandatory">
+          <div style="width:800px;height:800px"></div>
+          <div style="position:absolute;left:50px;top:80px;width:500px;height:500px;
+               perspective:500px;perspective-origin:0 0">
+            <div id=a style="position:absolute;left:100px;top:50px;width:40px;height:30px;
+                 transform:translateZ(250px);scroll-snap-align:start"></div>
+          </div>
+        </div>"#);
+    // The projected offsets within the perspective parent are doubled.
+    let at = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p'), a=document.getElementById('a');
+        const read=()=>[p.scrollLeft,p.scrollTop].map(Math.round).join();
+        p.scrollTo(0,0);
+        const first=read();
+        a.style.transform='translateZ(750px)';
+        p.scrollTo(45,55);
+        return [first,read()].join('|');
+    })()"#);
+    assert_eq!(at, "250,180|45,55");
+}

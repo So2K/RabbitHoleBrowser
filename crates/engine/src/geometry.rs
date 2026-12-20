@@ -98,15 +98,39 @@ fn transform(s: &ComputedStyle, r: Rect) -> Mat4 {
     mat4::mul(&mat4::translate(x, y, z), &mat4::mul(&ops, &mat4::translate(-x, -y, -z)))
 }
 
-/// Accumulate in physical coordinates. At each flattening boundary, keep
-/// the homogeneous divisor for perspective but discard the outgoing z.
 fn to_viewport(page: &Page, node: Node, first: Rect) -> Mat4 {
     let mut m = mat4::IDENTITY4;
     if let Some(s) = node.pseudo.and_then(|p| page.styles.pseudo(node.id, p)).filter(|s| s.has_transform()) {
         m = transform(s, first);
     }
-    let mut cur = Some(node.id);
+    ancestor_transform(page, node.id, m, Destination::Viewport)
+}
+
+enum Destination {
+    Viewport,
+    Snap(Option<NodeId>),
+}
+
+/// Snap areas are measured in the scroll container's coordinate system.
+/// Its perspective applies to its children, its own transform does not.
+/// Sticky and page scrolling must not move snap positions.
+pub(crate) fn transformed_snap_area(page: &Page, target: NodeId, container: Option<NodeId>, rect: Rect) -> Option<Rect> {
+    let m = ancestor_transform(page, target, mat4::IDENTITY4, Destination::Snap(container));
+    if m[12] == 0.0 && m[13] == 0.0 && m[15] == 1.0 {
+        let r = rabbithole_gfx::path::transform_rect_bounds(&mat4::flatten_2d(&m), rect);
+        return (r.x.is_finite() && r.y.is_finite() && r.right().is_finite() && r.bottom().is_finite()).then_some(r);
+    }
+    rabbithole_layout::project_rect(&m, rect)
+}
+
+/// Accumulate in physical coordinates. At each flattening boundary, keep
+/// the homogeneous divisor for perspective but discard the outgoing z.
+fn ancestor_transform(page: &Page, id: NodeId, mut m: Mat4, destination: Destination) -> Mat4 {
+    let mut cur = Some(id);
     while let Some(n) = cur {
+        if matches!(destination, Destination::Snap(Some(port)) if port == n) {
+            break;
+        }
         let top = page.doc.top_layer.contains(&n);
         if let Some(s) = page.styles.get(n) {
             if s.has_transform() {
@@ -117,7 +141,7 @@ fn to_viewport(page: &Page, node: Node, first: Rect) -> Mat4 {
                     m = mat4::mul(&transform(s, r), &m);
                 }
             }
-            if s.position == Position::Sticky {
+            if matches!(destination, Destination::Viewport) && s.position == Position::Sticky {
                 let (x, y) = page.layout.sticky_offset_in_document(&page.doc, n, page.page_scroll);
                 m = mat4::mul(&mat4::translate(x, y, 0.0), &m);
             }
@@ -142,6 +166,9 @@ fn to_viewport(page: &Page, node: Node, first: Rect) -> Mat4 {
                 }
             }
         }
+    }
+    if matches!(destination, Destination::Snap(_)) {
+        return m;
     }
     let (x, y) = page.page_scroll;
     if x == 0.0 && y == 0.0 { m } else { mat4::mul(&mat4::translate(-x, -y, 0.0), &m) }

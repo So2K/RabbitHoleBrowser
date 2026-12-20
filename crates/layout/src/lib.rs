@@ -37,6 +37,7 @@ mod widgets;
 mod wm;
 mod filter;
 mod paint3d;
+pub use paint3d::project_rect;
 mod bidi;
 #[cfg(test)]
 mod tests;
