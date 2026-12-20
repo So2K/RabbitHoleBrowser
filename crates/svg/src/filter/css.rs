@@ -118,15 +118,21 @@ pub fn enlarged(small: &Pixels, f: usize, w: usize, h: usize) -> Pixels {
 
 /// Bilinear enlargement of `small` (reduced `f` times) into `p`.
 fn enlarge(small: &Pixels, f: usize, p: &mut Pixels) {
+    enlarge_inset(small, f, p, 0)
+}
+
+/// Enlarge only the requested interior, keeping the sampling grid anchored
+/// at the origin of the entire padded surface.
+fn enlarge_inset(small: &Pixels, f: usize, p: &mut Pixels, inset: usize) {
     let inv = 1.0 / f as f32;
     let (sw, sh) = (small.w, small.h);
     let xs: Vec<(usize, usize, f32)> = (0..p.w).map(|x| {
-        let sx = ((x as f32 + 0.5) * inv - 0.5).max(0.0);
+        let sx = (((x + inset) as f32 + 0.5) * inv - 0.5).max(0.0);
         let x0 = (sx as usize).min(sw - 1);
         (x0, (x0 + 1).min(sw - 1), sx - x0 as f32)
     }).collect();
     for y in 0..p.h {
-        let sy = ((y as f32 + 0.5) * inv - 0.5).max(0.0);
+        let sy = (((y + inset) as f32 + 0.5) * inv - 0.5).max(0.0);
         let y0 = (sy as usize).min(sh - 1);
         let (y1, ty) = ((y0 + 1).min(sh - 1), sy - y0 as f32);
         let (r0, r1) = (&small.px[y0 * sw..(y0 + 1) * sw], &small.px[y1 * sw..(y1 + 1) * sw]);
@@ -292,6 +298,36 @@ pub fn from_opaque(data: &[u32], w: usize, h: usize) -> Pixels {
     Pixels { w, h, px: data.iter().map(|&v| [ch(v, 16), ch(v, 8), ch(v, 0), 1.0]).collect() }
 }
 
+/// A wide, single blur of an opaque surface with a mirrored margin.
+/// Reduce straight from packed pixels: converting the full padded surface
+/// to RGBA floats can cost more memory than the whole visible page.
+/// Preserve the summation order and partial edge blocks of `reduce`.
+pub fn reduced_backdrop(data: &[u32], w: usize, h: usize, inset: usize, sigma: f32) -> Option<Pixels> {
+    let f = blur_reduction(sigma);
+    if f == 1 || inset >= w.div_ceil(2) || inset >= h.div_ceil(2) || w.checked_mul(h)? != data.len() {
+        return None;
+    }
+    let mut small = Pixels::new(w.div_ceil(f), h.div_ceil(f));
+    let norm = 1.0 / (f * f) as f32;
+    for (y, row) in data.chunks_exact(w).enumerate() {
+        let start = (y / f) * small.w;
+        let dst = &mut small.px[start..start + small.w];
+        for (d, segment) in dst.iter_mut().zip(row.chunks(f)) {
+            for &v in segment {
+                let ch = |s: u32| ((v >> s) & 0xff) as f32 / 255.0;
+                d[0] += ch(16) * norm;
+                d[1] += ch(8) * norm;
+                d[2] += ch(0) * norm;
+                d[3] += norm;
+            }
+        }
+    }
+    blur(&mut small, sigma / f as f32);
+    let mut out = Pixels::new(w - 2 * inset, h - 2 * inset);
+    enlarge_inset(&small, f, &mut out, inset);
+    Some(out)
+}
+
 /// Straight RGBA bytes of premultiplied pixels.
 pub fn to_rgba(p: &Pixels) -> Vec<u8> {
     let mut out = Vec::with_capacity(p.px.len() * 4);
@@ -309,6 +345,24 @@ pub fn to_rgba(p: &Pixels) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reduced_backdrop_is_the_exact_interior_of_a_full_blur() {
+        assert!(reduced_backdrop(&[0], 1, 1, 0, 7.99).is_none());
+        for sigma in [8.0, 9.5, 16.0, 36.0, 65.0] {
+            for (w, h, inset) in [(1, 1, 0), (59, 33, 5), (209, 94, 33), (75, 171, 37), (182, 63, 31)] {
+                let data: Vec<_> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x9e3779b9) & 0x00ffffff).collect();
+                let mut full = from_opaque(&data, w, h);
+                blur(&mut full, sigma);
+                let out = reduced_backdrop(&data, w, h, inset, sigma).unwrap();
+                assert_eq!((out.w, out.h), (w - inset * 2, h - inset * 2));
+                for (y, row) in out.px.chunks_exact(out.w).enumerate() {
+                    let i = (inset + y) * w + inset;
+                    assert_eq!(row, &full.px[i..i + out.w], "sigma {sigma}, {w}x{h}, row {y}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn invert_and_grayscale() {
