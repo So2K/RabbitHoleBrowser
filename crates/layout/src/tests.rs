@@ -3365,3 +3365,24 @@ fn dir_does_not_reset_an_ancestor_lists_numbering() {
     let markers: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
     assert_eq!(markers, ["5.", "6.", "7.", "8."]);
 }
+
+#[test]
+fn empty_controls_match_the_baseline_of_their_first_character() {
+    // Inserting text must not move the widget, even with odd leading.
+    let fx = Fixture::new(
+        "<select></select><select><option>A</option></select><br><input><input value=A><input placeholder=A>",
+        "select,input{appearance:none;font:15px/101px 'DejaVu Sans Mono';padding:0;border:0;width:100px}",
+    );
+    let tree = fx.layout();
+    for (tag, count) in [("select", 2), ("input", 3)] {
+        let boxes = fx.find(&tree, tag);
+        assert_eq!(boxes.len(), count);
+        let empty = boxes[0];
+        assert!(empty.baseline.is_some());
+        for b in &boxes[1..] {
+            assert_eq!(empty.baseline, b.baseline, "{tag} baseline");
+            assert_eq!(empty.rect.y, b.rect.y, "{tag} top");
+            assert_eq!(empty.rect.h, b.rect.h, "{tag} height");
+        }
+    }
+}
