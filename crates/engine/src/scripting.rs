@@ -104,10 +104,65 @@ pub struct ScriptState {
     pub scroll_event_pending: bool,
     /// An instant viewport scroll completed and its `scrollend` is pending.
     scrollend_event_pending: bool,
+    /// Pending instant scrolls of elements, ordered by first movement.
+    element_scrolls: Option<Box<ElementScrolls>>,
     /// A style update found that this focused element no longer renders.
     pub(crate) focus_fixup_pending: Option<NodeId>,
     /// Tracks long scheduled script work in this frame.
     hog: FrameHog,
+}
+
+/// Ordered scroll targets for one document. Pure viewport updates keep
+/// the existing allocation-free path. Mixed updates insert the document
+/// at its first change relative to the elements (CSSOM View §13).
+struct ElementScrolls {
+    document: rabbithole_dom::DocumentWeak,
+    targets: Vec<NodeId>,
+    seen: std::collections::HashSet<NodeId>,
+}
+
+impl ElementScrolls {
+    fn push(&mut self, node: NodeId) {
+        // A single target needs no hash table.
+        if self.targets.is_empty() || (self.targets[0] != node && self.seen.insert(node)) {
+            self.targets.push(node);
+        }
+    }
+
+    fn contains(&self, node: NodeId) -> bool {
+        self.targets.first() == Some(&node) || self.seen.contains(&node)
+    }
+}
+
+impl ScriptState {
+    fn queue_element_scroll(&mut self, doc: &Document, node: NodeId) {
+        if self.element_scrolls.as_ref().is_some_and(|s| !s.document.is_for(doc)) {
+            self.element_scrolls = None;
+        }
+        let pending = self.element_scrolls.get_or_insert_with(|| Box::new(ElementScrolls {
+            document: doc.weak_identity(),
+            targets: Vec::new(),
+            seen: Default::default(),
+        }));
+        if self.scroll_event_pending {
+            pending.push(Document::ROOT);
+        }
+        pending.push(node);
+    }
+
+    /// Input can deliver a scroll immediately before the scheduled
+    /// turn. It supersedes the queued position and its completion.
+    fn consume_element_scroll(&mut self, node: NodeId) {
+        if let Some(pending) = &mut self.element_scrolls {
+            if pending.contains(node) {
+                pending.targets.retain(|&n| n != node);
+                pending.seen.remove(&node);
+                if pending.targets.is_empty() {
+                    self.element_scrolls = None;
+                }
+            }
+        }
+    }
 }
 
 /// A tick of a frame at least this long counts as hogging the content
@@ -1121,6 +1176,9 @@ impl HostEnv for EngineEnv<'_> {
         self.ensure_layout();
         let t = std::time::Instant::now();
         let moved = self.engine.set_element_scroll(self.page, node, x, y);
+        if moved {
+            self.page.script.queue_element_scroll(&self.page.doc, node);
+        }
         rabbithole_script::exclude_from_watchdog(t.elapsed());
         moved
     }
@@ -2635,15 +2693,7 @@ impl Engine {
         let anim_out = self.dispatch_animation_events(page);
         let scroll_anim_out = self.advance_scroll_animations(page);
         let link_out = self.fire_link_events(page);
-        let scrollend_document = std::mem::take(&mut page.script.scrollend_event_pending).then(|| page.doc.weak_identity());
-        let mut scroll_out = if std::mem::take(&mut page.script.scroll_event_pending) {
-            self.dispatch_window_event(page, "scroll")
-        } else {
-            ScriptOutcome::default()
-        };
-        if scrollend_document.is_some_and(|document| document.is_for(&page.doc)) {
-            scroll_out.merge(self.dispatch_event(page, Document::ROOT, "scrollend", plain_init(false)));
-        }
+        let scroll_out = self.fire_scroll_events(page);
         let mut out = self.flush_focus_fixup(page);
         let (result, script_out) = if let Some(deadline) = console_deadline {
             let now = self.start.elapsed().as_secs_f64() * 1000.0;
@@ -2875,6 +2925,42 @@ impl Engine {
         }
     }
 
+    /// Deliver the current batch before animation callbacks. Taking the
+    /// queue up front also isolates any new scrolls initiated by a
+    /// listener, even if they target a later entry of this same batch.
+    fn fire_scroll_events(&self, page: &mut Page) -> ScriptOutcome {
+        let viewport = std::mem::take(&mut page.script.scroll_event_pending);
+        let viewport_end = std::mem::take(&mut page.script.scrollend_event_pending);
+        let mut elements = page.script.element_scrolls.take().filter(|s| s.document.is_for(&page.doc));
+        let mut out = ScriptOutcome::default();
+        if !viewport && !viewport_end && elements.is_none() {
+            return out;
+        }
+        if let Some(s) = &mut elements {
+            if viewport || viewport_end { s.push(Document::ROOT); }
+        }
+        let targets = elements.as_ref().map_or(&[Document::ROOT][..], |s| s.targets.as_slice());
+        let document = page.doc.weak_identity();
+        // Instant movements complete in this update. CSSOM View §13
+        // appends their scrollend events after pending scroll events.
+        for event in ["scroll", "scrollend"] {
+            for &target in targets {
+                if !document.is_for(&page.doc) { return out; }
+                if target == Document::ROOT {
+                    if event == "scroll" && viewport {
+                        out.merge(self.dispatch_window_event(page, event));
+                    } else if event == "scrollend" && viewport_end {
+                        out.merge(self.dispatch_dom_event(page, target, event, plain_init(false)));
+                    }
+                } else if target < page.doc.node_count() && page.doc.element(target).is_some() {
+                    // A detached element can still have event listeners.
+                    out.merge(self.dispatch_dom_event(page, target, event, EventInit::simple(false, false)));
+                }
+            }
+        }
+        out
+    }
+
     /// Fire the queued `<link>` `load` / `error` events.
     fn fire_link_events(&self, page: &mut Page) -> ScriptOutcome {
         // Content Security Policy violations of styles first: the report
@@ -2917,6 +3003,13 @@ impl Engine {
     /// Dispatch a DOM event to scripts. Returns whether the default action
     /// was prevented (plus any relayout/navigation side effects).
     pub fn dispatch_event(&self, page: &mut Page, target: NodeId, event_type: &str, init: EventInit) -> ScriptOutcome {
+        if event_type == "scroll" {
+            page.script.consume_element_scroll(target);
+        }
+        self.dispatch_dom_event(page, target, event_type, init)
+    }
+
+    fn dispatch_dom_event(&self, page: &mut Page, target: NodeId, event_type: &str, init: EventInit) -> ScriptOutcome {
         let Some(mut host) = page.script.host.take() else {
             return ScriptOutcome::default();
         };
@@ -3394,7 +3487,7 @@ impl Page {
         if !self.scroll_animations.is_empty() {
             due = Some(due.map_or(self.scroll_animation_due, |d| d.min(self.scroll_animation_due)));
         }
-        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.script.scrollend_event_pending
+        if !self.script.link_events.is_empty() || (!self.csp_style_violations.is_empty() && self.script.host.is_some()) || self.script.scroll_event_pending || self.script.scrollend_event_pending || self.script.element_scrolls.is_some()
             || self.script.focus_fixup_pending.is_some() || self.autofocus_due() {
             due = Some(0.0);
         }

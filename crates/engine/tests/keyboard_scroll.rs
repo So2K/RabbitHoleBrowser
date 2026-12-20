@@ -393,3 +393,90 @@ fn implicit_scroll_focus_requires_real_overflow_on_an_input_axis() {
     })()"#);
     assert_eq!(result.trim_matches(|c| c=='\'' || c=='"'), "000111001001");
 }
+
+const EVENT_PORTS: &str = r#"<!doctype html>
+    <style>body{margin:0;height:2000px}section{width:120px;height:80px;overflow:auto}div{height:500px}</style>
+    <main id=parentBox>
+      <section id=a><div></div></section>
+      <section id=b><div></div></section>
+    </main>
+    <script>
+      var log = [];
+      for (const name of ['scroll','scrollend']) {
+        parentBox.addEventListener(name, e => log.push('c'+e.target.id), true);
+        parentBox.addEventListener(name, () => log.push('unexpected bubble'));
+        for (const port of [a,b]) port.addEventListener(name, e => {
+          if (e.currentTarget !== port || e.target !== port || e.bubbles || e.cancelable || !e.isTrusted)
+            log.push('unexpected flags');
+          log.push(port.id + ':' + name);
+        });
+        document.addEventListener(name, e => log.push(e.target === document && e.bubbles ? 'd:'+name : 'wrong target'));
+      }
+    </script>"#;
+
+#[test]
+fn element_scroll_events_coalesce_and_preserve_order_with_the_document() {
+    let (e, mut page) = load(true, EVENT_PORTS);
+    assert_eq!(e.eval_in_page(&mut page, "b.scrollTop=20; scrollTo(0,40); a.scrollTo(0,60); b.scrollBy(0,5); [log.length,b.scrollTop].join()"), "'0,25'");
+    assert!(page.next_script_due().is_some());
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'cb,b:scroll,d:scroll,ca,a:scroll,cb,b:scrollend,d:scrollend,ca,a:scrollend'");
+    e.eval_in_page(&mut page, "log=[]; b.scrollTop=25; a.scrollBy(0,0); scrollTo(0,40)");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.length"), "0");
+}
+
+#[test]
+fn element_scroll_events_from_a_listener_wait_for_the_next_turn() {
+    let (e, mut page) = load(true, EVENT_PORTS);
+    e.eval_in_page(&mut page, "a.onscroll=()=>{ if (a.scrollTop===50) a.scrollTop=80; }; a.scrollTop=50");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "[a.scrollTop,log.join()].join('/')"), "'80/ca,a:scroll,ca,a:scrollend'");
+    assert!(page.next_script_due().is_some());
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'ca,a:scroll,ca,a:scrollend,ca,a:scroll,ca,a:scrollend'");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.length"), "8");
+}
+
+#[test]
+fn element_scroll_events_from_input_cover_an_already_queued_position() {
+    for key in [false, true] {
+        let (e, mut page) = load(true, EVENT_PORTS);
+        e.pointer_down(&mut page, 40., 20., 0, Modifiers::default());
+        e.pointer_up(&mut page, 40., 20., 0, Modifiers::default());
+        e.eval_in_page(&mut page, "a.scrollTop=10");
+        if key {
+            press(&e, &mut page, "ArrowDown", 1);
+        } else {
+            // The GUI routes wheel/touch movement and then notifies the element.
+            let target = id(&page, "a");
+            assert!(e.scroll_at_view(&mut page, (40., 20.), (40., 20.), 0., 40.));
+            e.dispatch_event(&mut page, target, "scroll", rabbithole_engine::script::EventInit::simple(false, false));
+        }
+        assert_eq!(offset(&e, &page, "a").1, 50.);
+        e.tick(&mut page);
+        let expected = if key { "'ca,a:scroll,ca,a:scrollend'" } else { "'ca,a:scroll'" };
+        assert_eq!(e.eval_in_page(&mut page, "log.join()"), expected, "keyboard={key}");
+    }
+}
+
+#[test]
+fn element_scroll_events_created_during_dispatch_are_a_new_batch() {
+    let (mut e, mut page) = load(true, EVENT_PORTS);
+    e.eval_in_page(&mut page, "a.onscroll=()=>{b.scrollTop=80}; a.scrollTop=50; b.scrollTop=40; requestAnimationFrame(()=>log.push('frame'))");
+    // Make the first animation frame due even on a fast initial load.
+    e.start -= std::time::Duration::from_millis(32);
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "[b.scrollTop, log.join()].join('/')"), "'80/ca,a:scroll,cb,b:scroll,ca,a:scrollend,cb,b:scrollend,frame'");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.slice(9).join()"), "'cb,b:scroll,cb,b:scrollend'");
+}
+
+#[test]
+fn element_scroll_events_reach_a_detached_scroller_but_not_its_former_ancestors() {
+    let (e, mut page) = load(true, EVENT_PORTS);
+    e.eval_in_page(&mut page, "a.scrollTop=10; a.remove()");
+    e.tick(&mut page);
+    assert_eq!(e.eval_in_page(&mut page, "log.join()"), "'a:scroll,a:scrollend'");
+}
