@@ -135,6 +135,7 @@ pub(crate) fn contents_fingerprint(b: &LayoutBox, ox: f32, oy: f32) -> u64 {
         for line in &b.lines {
             rect(h, &line.rect, ox, oy);
             (line.baseline - oy).to_bits().hash(h);
+            line.hanging.to_bits().hash(h);
             line.fragments.len().hash(h);
             for f in &line.fragments {
                 rect(h, &f.rect, ox, oy);

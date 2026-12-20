@@ -3639,3 +3639,50 @@ fn an_empty_inline_continuation_does_not_restore_a_shifted_blocks_old_overflow()
     assert_eq!(measure("<span><div id=child></div></span>"), 400.);
     assert!(measure("<span><div id=child></div>x</span>") > 700.);
 }
+
+#[test]
+fn soft_wrapped_hanging_spaces_keep_their_text_without_creating_scrollable_overflow() {
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        let font = "font:20px/1 monospace";
+        let probe = Fixture::new("<div id=word>XXXXX</div>", &format!(
+            "#word{{{font};writing-mode:{mode};width:500px;height:500px}}"
+        ));
+        let p = probe.layout();
+        let word = p.box_of(&probe.doc, probe.doc.element_by_id("word").unwrap()).unwrap();
+        let width = word.lines[0].fragments[0].rect.w.ceil();
+        for tag in ["div", "textarea"] {
+            let size = if mode == "horizontal-tb" {
+                format!("width:{width}px;height:30px")
+            } else {
+                format!("height:{width}px;width:30px")
+            };
+            for (text, line_count) in [("XXXXX XXXXX XXXXX", 3), ("XXXXX \nXXXXX ", 2)] {
+                let fx = Fixture::new(&format!("<{tag} id=s>{text}</{tag}>"), &format!(
+                    "html,body{{margin:0}} #s{{{font};{size};writing-mode:{mode};padding:0;border:0;
+                     overflow:auto;white-space:pre-wrap}}"
+                ));
+                let tree = fx.layout();
+                let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+                assert_eq!(b.lines.len(), line_count, "{tag} {mode}\n{}", tree.dump());
+                assert!(b.lines[0].fragments.iter().any(|f| matches!(&f.kind, FragmentKind::Text { text, .. } if text.ends_with(' ') && f.rect.w > width)));
+                assert_eq!(crate::scrolling_area(b).0, width, "{tag} {mode}");
+                assert_eq!(b.scroll_width, width, "{tag} {mode}");
+                assert!(b.scroll_height >= 20. * line_count as f32 - 1., "{tag} {mode}");
+            }
+        }
+    }
+}
+
+#[test]
+fn unwrapped_spaces_and_overwide_words_still_contribute_to_scrollable_overflow() {
+    for (white_space, text) in [("pre", "X         "), ("pre-wrap", "XXXXXXXXXX ")] {
+        let fx = Fixture::new(&format!("<div id=s>{text}</div>"), &format!(
+            "html,body{{margin:0}} #s{{font:20px/1 monospace;width:40px;height:40px;
+             overflow:auto;white-space:{white_space}}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert!(b.scroll_width > 80., "{white_space}");
+        assert!(crate::scrolling_area(b).0 > 80., "{white_space}");
+    }
+}

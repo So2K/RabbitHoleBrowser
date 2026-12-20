@@ -3707,8 +3707,8 @@ fn content_bounds_scoped(
     r = contents.map(r);
     for line in &b.lines {
         // Empty fragments (an empty inline, `content: ""`) add no overflow.
-        for f in line.fragments.iter().filter(|f| f.rect.w > 0.0) {
-            r = r.union(&contents.map(f.rect));
+        for rect in line.overflow_rects().filter(|r| r.w > 0.) {
+            r = r.union(&contents.map(rect));
         }
     }
     let abs_in = abs_in || contains_absolutes(&b.style);
@@ -3830,8 +3830,8 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
         let abs_in = abs_in || contains_absolutes(&bx.style);
         let fixed_in = fixed_in || bx.style.establishes_fixed_containing_block();
         for line in &bx.lines {
-            for f in &line.fragments {
-                u.add(f.rect, (0., 0.));
+            for rect in line.overflow_rects() {
+                u.add(rect, (0., 0.));
             }
         }
         for c in &bx.children {
@@ -3967,8 +3967,8 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         }
     }
     for line in &b.lines {
-        for f in &line.fragments {
-            bounds.add(f.rect, (0., 0.));
+        for rect in line.overflow_rects() {
+            bounds.add(rect, (0., 0.));
         }
         if padded {
             bounds.add(line.rect, padding);
