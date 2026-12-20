@@ -1224,3 +1224,48 @@ fn css_page_values_lazy_rules_validate_page_declarations_before_first_read() {
     })()"#);
     assert_eq!(out, "p { page: Invoice; }|display: block;");
 }
+
+#[test]
+fn css_random_item_substitutes_a_key_then_only_the_selected_item() {
+    let (e, mut page) = load(r#"<div style="--key: fixed calc(1 / 2); --pick: random-item(var(--key), var(--missing), {Arial, serif});
+        font-family: var(--pick); margin: random-item(fixed 1, 1px, 3px 4px);
+        color: random-item(fixed 0, random-item(fixed 1, blue, red), var(--missing))"></div>"#);
+    let result = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = getComputedStyle(d);
+        const first = [s.fontFamily,s.marginTop,s.marginRight,s.color];
+        d.style.setProperty('--key','fixed 0');
+        return [...first,s.fontFamily !== 'Arial, serif'].join('|');
+    })()"#);
+    assert_eq!(result, "Arial, serif|3px|4px|rgb(255, 0, 0)|true");
+}
+
+#[test]
+fn css_random_item_checks_list_syntax_before_replacing_a_declaration() {
+    let (e, mut page) = load(r#"<div style="font-family: serif"></div>"#);
+    let result = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = d.style;
+        s.fontFamily = 'random-item(auto, {A, serif} extra)';
+        const before = s.fontFamily;
+        s.fontFamily = 'random-item(fixed 0, {A, serif},)';
+        const css = s.fontFamily;
+        const chosen = getComputedStyle(d).fontFamily;
+        s.fontFamily = 'random-item(auto)';
+        return [before,css,chosen,s.fontFamily === css,
+                CSS.supports('color','random-item(, red)'), CSS.supports('color','random-item(auto, red,)')].join('|');
+    })()"#);
+    assert_eq!(result, "serif|random-item(fixed 0, {A, serif},)|A, serif|true|false|true");
+}
+
+#[test]
+fn css_random_item_named_draws_match_across_elements_and_style_recalculation() {
+    let (e, mut page) = load(r#"<style>div { width: random-item(--card, 10px, 20px, 30px, 40px);
+        height: random-item(--card, 10px, 20px, 30px, 40px) }</style><div></div><div></div>"#);
+    let result = eval(&e, &mut page, r#"(() => {
+        const [a,b] = document.querySelectorAll('div'), s = getComputedStyle(a);
+        const w = s.width;
+        a.style.backgroundColor = 'green';
+        return [['10px','20px','30px','40px'].includes(w),s.width === w,s.height === w,
+                getComputedStyle(b).height === w].join(' ');
+    })()"#);
+    assert_eq!(result, "true true true true");
+}

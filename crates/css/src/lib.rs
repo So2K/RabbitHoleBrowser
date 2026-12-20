@@ -106,7 +106,7 @@ pub fn value_uses_custom_function(value: &[Token]) -> bool {
     let (mut conditional, mut unsafe_inputs, mut ident) = (false, false, false);
     for t in value {
         match t {
-            Token::Function(name) if name.starts_with("--") => return true,
+            Token::Function(name) if name.starts_with("--") || name.eq_ignore_ascii_case("random-item") => return true,
             Token::Function(name) => {
                 ident |= name.eq_ignore_ascii_case("ident");
                 unsafe_inputs |= ["attr", "url", "src", "image", "image-set", "-webkit-image-set", "cross-fade"].iter().any(|n| name.eq_ignore_ascii_case(n));

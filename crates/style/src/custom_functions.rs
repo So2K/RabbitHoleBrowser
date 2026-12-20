@@ -11,6 +11,9 @@ use rabbithole_dom::{Document, NodeId};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+#[path = "random_values.rs"]
+mod random_values;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeclarationTree {
     Element,
@@ -150,6 +153,8 @@ impl<'a> FunctionSite<'a> {
             declarations,
             locals: None,
             defaults: None,
+            property: "",
+            path: 0,
             resolving: None,
             pseudo,
         }
@@ -215,6 +220,8 @@ struct Resolution<'a> {
 
 #[derive(Clone, Copy)]
 pub(super) struct FunctionEvaluation<'a> {
+    property: &'a str,
+    path: u64,
     site: &'a FunctionSite<'a>,
     scope: Option<NodeId>,
     declarations: &'a [Matched<'a>],
@@ -227,6 +234,14 @@ pub(super) struct FunctionEvaluation<'a> {
 }
 
 impl<'a> FunctionEvaluation<'a> {
+    pub(super) fn for_property(self, property: &'a str) -> Self {
+        Self { property, path: 0, ..self }
+    }
+
+    fn child(self, index: usize) -> Self {
+        Self { path: self.path.wrapping_mul(65537).wrapping_add(index as u64 + 1), ..self }
+    }
+
     /// Bound expansion and branching even for acyclic call graphs.
     pub(super) fn charge(self, amount: usize) -> Option<()> {
         let budget = self.site.budget;

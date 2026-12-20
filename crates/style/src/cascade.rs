@@ -1166,7 +1166,7 @@ pub(crate) fn compute_element<'a>(
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
-    let share = if need_attrs || scoped_rules { None } else { share };
+    let share = if need_attrs || scoped_rules || functions.is_some() { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
         cq: (cq_w.to_bits(), cq_h.to_bits()),
@@ -1399,7 +1399,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
     if own.peek().is_none() {
         return parent_vars.clone();
     }
-    if let Some(Some(prev)) = memo.as_deref().filter(|_| !attrs_active()) {
+    if let Some(Some(prev)) = memo.as_deref().filter(|_| !attrs_active() && functions.is_none()) {
         if Rc::ptr_eq(&prev.parent, parent_vars) {
             let mut it = prev.own.iter();
             let same = own.clone().all(|m| it.next().map(|(n, v)| *n == m.decl.name && *v == m.decl.value).unwrap_or(false)) && it.next().is_none();
@@ -1448,7 +1448,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
                 continue;
             }
             let evaluate = |decl: &Matched, value: &[Token]| {
-                substitute_value(value, &vars, 0, Some(site.evaluation(decl.tree, local, pseudo)))
+                substitute_value(value, &vars, 0, Some(site.evaluation(decl.tree, local, pseudo).for_property(&decl.decl.name)))
             };
             let mut value = vars.get(name).and_then(|v| evaluate(&m, v));
             if let Some(kind) = value.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
@@ -1836,7 +1836,7 @@ fn apply_declarations(
             continue;
         }
         if let Some(site) = functions.filter(|_| has_call(&m.decl.value)) {
-            let evaluation = site.evaluation(m.tree, local, pseudo);
+            let evaluation = site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name);
             let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
                 .filter(|value| {
                     // An identifier assembled at computed-value time may
@@ -2333,7 +2333,7 @@ pub(crate) fn resolve_keyframe_functions(
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
         if has_call(&decl.value) {
-            decl.value = substitute_value(&decl.value, vars, 0, Some(evaluation))?;
+            decl.value = substitute_value(&decl.value, vars, 0, Some(evaluation.for_property(&decl.name)))?;
         }
         Some(decl)
     }).collect()
@@ -2867,6 +2867,7 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
     // A cycle was met: keep scanning for the others, but nothing comes out.
     let mut poisoned = false;
     let mut i = 0;
+    let mut draw_index = 0;
     while i < value.len() {
         if evaluation.is_none() && out.len() > MAX_VAR_TOKENS {
             return None;
@@ -2992,6 +2993,12 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                         None => return None,
                     },
                 }
+            }
+            Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("random-item") => {
+                let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
+                out.extend(evaluation?.random_item(args, vars, depth, draw_index)?);
+                draw_index += 1;
+                i = value.len() - rest.len();
             }
             Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("ident") => {
                 let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;

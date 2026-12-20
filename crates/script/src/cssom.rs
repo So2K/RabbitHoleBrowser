@@ -1411,6 +1411,9 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
+        return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
+    }
     if name == "page-orientation" {
         return None; // A descriptor of @page only.
     }
@@ -2481,6 +2484,9 @@ fn might_use_math(value: &str) -> bool {
 }
 
 fn might_use_custom_function(value: &str) -> bool {
+    if value.contains('(') && value.as_bytes().windows(12).any(|s| s.eq_ignore_ascii_case(b"random-item(")) {
+        return true;
+    }
     value.split("--").skip(1).any(|suffix| {
         let end = suffix.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-'));
         end.is_some_and(|end| suffix.as_bytes()[end] == b'(')
