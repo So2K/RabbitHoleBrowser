@@ -287,7 +287,8 @@ pub fn fn_name(c: &[Token]) -> Option<String> {
 pub fn parse_position(comps: &[&[Token]], ctx: &LengthContext) -> Option<(Length, Length)> {
     // The logical keywords belong to the `background-position-x/y` longhands
     // only, not to `<position>`.
-    if comps.iter().any(|c| values::ident(c).is_some_and(|k| k.starts_with("x-") || k.starts_with("y-"))) {
+    let logical = |c: &&[Token]| matches!(c, [Token::Ident(k)] if k.len() > 2 && k.is_char_boundary(2) && (k[..2].eq_ignore_ascii_case("x-") || k[..2].eq_ignore_ascii_case("y-")));
+    if comps.iter().any(logical) {
         return None;
     }
     clip_path::parse_position(comps, ctx)

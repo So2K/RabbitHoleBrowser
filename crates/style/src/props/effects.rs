@@ -197,8 +197,9 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
         let mut lens_done = false;
         let mut blur_negative = false;
         for c in item {
-            let is_len = !values::is_ident(c, "inset") && color(c, current).is_none();
-            if is_len {
+            let is_inset = values::is_ident(c, "inset");
+            let parsed_color = if is_inset { None } else { color(c, current) };
+            if !is_inset && parsed_color.is_none() {
                 if lens_done || matches!(c, [Token::Number(n, _)] if *n != 0.0) {
                     return None;
                 }
@@ -214,12 +215,12 @@ fn parse_shadows(comps: &[&[Token]], current: Color, ctx: &LengthContext, allow_
                 lens_done = true;
                 prev_len = false;
             }
-            if values::is_ident(c, "inset") {
+            if is_inset {
                 if !allow_spread_inset || inset {
                     return None;
                 }
                 inset = true;
-            } else if let Some(cc) = color(c, current) {
+            } else if let Some(cc) = parsed_color {
                 if col.is_some() {
                     return None;
                 }
