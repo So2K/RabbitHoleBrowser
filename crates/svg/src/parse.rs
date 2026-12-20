@@ -479,8 +479,8 @@ impl<'a> Builder<'a> {
         if let Some(el) = self.doc.element(n) {
             let mut white_space = None;
             for (k, v) in &el.attrs {
-                if k == "xml:space" {
-                    if let Some(flow) = flow.as_deref_mut() { flow.apply("xml:space", v); }
+                if matches!(k.as_str(), "xml:space" | "writing-mode" | "text-orientation") {
+                    if let Some(flow) = flow.as_deref_mut() { flow.apply(k, v); }
                 } else if k == "white-space" {
                     white_space = Some(v);
                 } else if k.eq_ignore_ascii_case("pathLength") {
@@ -1116,6 +1116,7 @@ impl<'a> Builder<'a> {
             });
             text.position_lists(positions, shift, vw, vh);
         }
+        text.orient(flow);
         text
     }
 
@@ -1189,8 +1190,9 @@ impl<'a> Builder<'a> {
         // their resolved lengths. The default spacing mode never scales ink.
         let end = out.chunks.len();
         if end > start && self.attr(n, "lengthAdjust").map(str::trim) == Some("spacingAndGlyphs") {
+            let basis = if flow.axis().is_some() { vh } else { vw };
             if let Some(width) = self.attr(n, "textLength").and_then(parse_length)
-                .map(|length| length.resolve(vw)).filter(|&w| w.is_finite() && w >= 0.0)
+                .map(|length| length.resolve(basis)).filter(|&w| w.is_finite() && w >= 0.0)
             {
                 out.lengths.push(crate::text::TextLength { start, end, width });
             }

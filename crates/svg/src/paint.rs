@@ -214,7 +214,12 @@ impl<'a> Painter<'a> {
             }
             // Visibility is resolved per span, including overrides in
             // descendants of a hidden text element.
-            Kind::Text(text) => self.paint_text(text, props),
+            Kind::Text(text) => {
+                let rotation = text.rotation();
+                if let Some(m) = rotation { self.canvas.push_transform(m); }
+                self.paint_text(text, props);
+                if rotation.is_some() { self.canvas.pop_transform(); }
+            }
             Kind::Image { image, rect, par } => {
                 if props.visible && rect.w > 0.0 && rect.h > 0.0 {
                     let dest = fit_image(image.width as f32, image.height as f32, *rect, *par);
@@ -442,7 +447,7 @@ impl<'a> Painter<'a> {
         if let Kind::Text(t) = &node.kind {
             // The parse-time estimate has neither the inherited font size
             // nor shaped advances. Use the same extents for text and spans.
-            return self.text_bounds(&layout_text(self.fonts, t, props, self.diag()));
+            return t.physical_bounds(self.text_bounds(&layout_text(self.fonts, t, props, self.diag())));
         }
         match node.bbox {
             Some(b) => {
@@ -1148,8 +1153,9 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
         // The alignment point of the run: the baseline moves by the distance
         // from it to the chosen baseline.
         let baseline_shift = match placed[0].props.dominant_baseline {
+            DominantBaseline::Auto if !text.central => 0.0,
             DominantBaseline::Alphabetic => 0.0,
-            DominantBaseline::Central => (fm.ascent - fm.descent) / 2.0,
+            DominantBaseline::Central | DominantBaseline::Auto => (fm.ascent - fm.descent) / 2.0,
             DominantBaseline::Middle => size * 0.25,
             DominantBaseline::Hanging => fm.ascent * 0.8,
             DominantBaseline::Mathematical => fm.ascent * 0.5,

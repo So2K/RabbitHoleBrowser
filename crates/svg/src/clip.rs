@@ -142,6 +142,7 @@ impl<'a, 'f> Resolver<'a, 'f> {
                 ClipShape::Path(path.as_slice().into(), m, rule)
             }
             Kind::Text(t) => {
+                let m = t.rotation().map_or(m, |r| multiply(&m, &r));
                 let diag = self.viewport.w.hypot(self.viewport.h) / std::f32::consts::SQRT_2;
                 let props = Props { visible, ..Props::default() }.inherit(&node.spec, diag);
                 let mut path = Vec::new();

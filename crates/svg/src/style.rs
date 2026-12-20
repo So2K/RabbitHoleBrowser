@@ -54,6 +54,7 @@ pub enum TextAnchor {
 /// The `dominant-baseline` values that move the text's alignment point.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DominantBaseline {
+    Auto,
     Alphabetic,
     Central,
     Middle,
@@ -168,7 +169,7 @@ impl Default for Props {
             text_anchor: TextAnchor::Start,
             text_transform: (rabbithole_style::TextTransform::None, 0),
             lang: 0,
-            dominant_baseline: DominantBaseline::Alphabetic,
+            dominant_baseline: DominantBaseline::Auto,
             visible: true,
             paint_order_stroke_first: false,
             marker_order: 2,
@@ -613,7 +614,8 @@ impl Specified {
             }
             "dominant-baseline" => {
                 self.dominant_baseline = match v.to_ascii_lowercase().as_str() {
-                    "alphabetic" | "auto" | "ideographic" => Some(DominantBaseline::Alphabetic),
+                    "auto" => Some(DominantBaseline::Auto),
+                    "alphabetic" | "ideographic" => Some(DominantBaseline::Alphabetic),
                     "central" => Some(DominantBaseline::Central),
                     "middle" => Some(DominantBaseline::Middle),
                     "hanging" => Some(DominantBaseline::Hanging),

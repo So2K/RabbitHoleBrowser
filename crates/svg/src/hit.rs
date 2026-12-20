@@ -171,6 +171,7 @@ impl Hitter<'_> {
                 }
             }
             Kind::Text(text) => {
+                let m = text.rotation().map_or(m, |r| multiply(&m, &r));
                 let Some(p) = self.local(&m) else { return };
                 // Text hits in its character cells, which are over both
                 // its fill and its stroke.

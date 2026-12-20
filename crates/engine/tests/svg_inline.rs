@@ -1549,3 +1549,21 @@ fn text_length_mutations_update_svg_paint_and_hit_geometry() {
     assert_eq!(eval(&mut e, &mut p, hit), "line");
     assert!(expanded.rgba == e.snapshot(&p).rgba);
 }
+
+#[test]
+fn svg_vertical_text_tracks_the_page_writing_mode_and_hit_transform() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>.vertical {{ writing-mode:vertical-lr }}</style>
+        <svg width="240" height="200"><g class="vertical"><text id="line" x="50" y="20"
+            font-size="30" textLength="140" lengthAdjust="spacingAndGlyphs">XY</text></g></svg>"#));
+    let hit = "document.elementFromPoint(50, 130).id";
+    let vertical = e.snapshot(&p);
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    eval(&mut e, &mut p, "var el = document.getElementById('line'); el.style.writingMode = 'horizontal-tb'");
+    assert_ne!(eval(&mut e, &mut p, hit), "line");
+    assert!(vertical.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "el.style.removeProperty('writing-mode')");
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    assert!(vertical.rgba == e.snapshot(&p).rgba);
+}

@@ -1076,3 +1076,42 @@ fn svg_text_length_moves_glyphs_hits_and_clip_edges_together() {
     }
     assert!(image.rgba == clipped.rgba);
 }
+
+#[test]
+fn svg_vertical_text_preserves_physical_coordinates_and_line_progression() {
+    let fonts = fonts();
+    let render = |body: &str| {
+        let svg = format!(r#"<svg width="220" height="180"><g font-size="30">{body}</g></svg>"#);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 220, 180)
+    };
+    for (mode, second) in [("vertical-lr", 150), ("vertical-rl", 50)] {
+        let actual = render(&format!(r#"<g style="writing-mode:{mode}"><text x="100" y="12"
+            style="white-space:pre-line;line-height:50px">Ab
+Cd</text></g>"#));
+        let expected = render(&format!(r#"<g transform="matrix(0 1 -1 0 0 0)" dominant-baseline="central">
+            <text x="12" y="-100">Ab</text><text x="12" y="-{second}">Cd</text>
+            </g>"#));
+        assert!(expected.rgba.chunks_exact(4).any(|p| p[3] > 0));
+        assert!(actual.rgba == expected.rgba, "mode {mode}");
+    }
+    let sideways = render(r#"<text x="75" y="160" style="writing-mode:sideways-lr">Hi</text>"#);
+    let rotated = render(r#"<text x="-160" y="75" transform="matrix(0 -1 1 0 0 0)">Hi</text>"#);
+    assert!(rotated.rgba == sideways.rgba);
+}
+
+#[test]
+fn svg_vertical_text_uses_viewport_height_and_rotates_clip_and_hit_regions() {
+    let fonts = fonts();
+    let text = r#"<text style="writing-mode:vertical-rl" x="48" y="15" font-size="42"
+        textLength="75%" lengthAdjust="spacingAndGlyphs">Tt</text>"#;
+    let build = |body: &str| SvgTree::parse(&format!(r#"<svg width="100" height="200">{body}</svg>"#)).unwrap();
+    let tree = build(text);
+    let image = tree.rasterize(&fonts, 100, 200);
+    let clipped = build(&format!(r#"<clipPath id="c">{text}</clipPath>
+        <rect width="100" height="200" clip-path="url(#c)"/>"#)).rasterize(&fonts, 100, 200);
+    assert!(image.rgba == clipped.rgba);
+    let hit = |x, y| !tree.hit_test(&fonts, Rect::new(0.0, 0.0, 100.0, 200.0), false, x, y).is_empty();
+    assert!(hit(48.0, 160.0));
+    assert!(!hit(48.0, 175.0));
+    assert!(!hit(85.0, 20.0));
+}
