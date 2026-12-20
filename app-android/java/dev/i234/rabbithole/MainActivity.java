@@ -215,8 +215,39 @@ public class MainActivity extends RendererActivity {
                         | android.view.View.SYSTEM_UI_FLAG_FULLSCREEN
                         | android.view.View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
             } else {
-                decor.setSystemUiVisibility(android.view.View.SYSTEM_UI_FLAG_VISIBLE);
+                decor.setSystemUiVisibility(lightBarFlags());
             }
+        });
+    }
+
+    /** Whether the browser chrome is light (dark system bar icons). */
+    private volatile boolean lightBars;
+
+    private int lightBarFlags() {
+        int flags = android.view.View.SYSTEM_UI_FLAG_VISIBLE;
+        if (lightBars) {
+            flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            if (Build.VERSION.SDK_INT >= 26) {
+                flags |= android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+        }
+        return flags;
+    }
+
+    /**
+     * Match the system bar icons to the chrome theme, which may differ from
+     * the system theme. Called by the native side when the theme changes.
+     */
+    public void setLightSystemBars(boolean light) {
+        lightBars = light;
+        runOnUiThread(() -> {
+            android.view.View decor = getWindow().getDecorView();
+            int keep = decor.getSystemUiVisibility()
+                    & ~(android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                        | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            int barFlags = lightBarFlags() & (android.view.View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
+                    | android.view.View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+            decor.setSystemUiVisibility(keep | barFlags);
         });
     }
 

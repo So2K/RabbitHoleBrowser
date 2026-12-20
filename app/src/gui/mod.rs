@@ -856,6 +856,8 @@ impl App {
         self.dark = dark;
         chrome::set_dark(dark);
         pages::set_dark(dark);
+        #[cfg(target_os = "android")]
+        android::set_light_system_bars(!dark);
         if let Some(w) = &self.window {
             w.set_theme(Some(if dark { winit::window::Theme::Dark } else { winit::window::Theme::Light }));
         }
