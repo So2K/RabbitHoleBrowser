@@ -451,7 +451,7 @@ impl<'a> Painter<'a> {
         if let Kind::Text(t) = &node.kind {
             // The parse-time estimate has neither the inherited font size
             // nor shaped advances. Use the same extents for text and spans.
-            return t.physical_bounds(self.text_bounds(&layout_text(self.fonts, t, props, self.diag())));
+            return t.physical_bounds(self.text_bounds(Some(t), &layout_text(self.fonts, t, props, self.diag())));
         }
         match node.bbox {
             Some(b) => {
@@ -910,9 +910,9 @@ impl<'a> Painter<'a> {
 
     /// Include glyph overhangs and the outer side of stroked text. An
     /// unscaled stroke has its width in host units, not scaled font units.
-    fn text_bounds(&self, runs: &[TextRun]) -> Rect {
+    fn text_bounds(&self, text: Option<&crate::text::TextNode>, runs: &[TextRun]) -> Rect {
         let mut host_radius = None;
-        runs.iter().filter(|r| r.style.props.visible && !r.text.is_empty()).map(|r| {
+        runs.iter().filter(|r| r.style.props.visible && !r.text.is_empty()).filter_map(|r| {
             let p = &r.style.props;
             let size = p.font_size.max(1.0);
             let mut pad = size;
@@ -928,8 +928,11 @@ impl<'a> Painter<'a> {
                 pad += stroke;
             }
             let pad_x = pad * r.scale_x.max(1.0);
-            Rect::new(r.x - pad_x + r.extra.min(0.0), r.y - size - pad,
-                r.width + r.extra.abs() + 2.0 * pad_x, size + 2.0 * pad)
+            if let Some(path) = text.and_then(|t| t.path(r.chunk)) {
+                return path.bounds(pad_x + size + r.y.abs());
+            }
+            Some(Rect::new(r.x - pad_x + r.extra.min(0.0), r.y - size - pad,
+                r.width + r.extra.abs() + 2.0 * pad_x, size + 2.0 * pad))
         }).reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
     }
 
@@ -952,12 +955,28 @@ impl<'a> Painter<'a> {
         }
         let draw = |painter: &mut Self, run: &TextRun| {
             let ink = selection.and_then(|s| s.sources.get(&text.chunks[run.chunk].source));
-            if let Some(ink) = ink {
-                let range = partial.iter().find_map(|(first, offsets)| offsets.get(run.chunk.checked_sub(*first)?)?.as_ref());
-                painter.paint_selected_run(run, ink, range);
-            } else {
-                painter.paint_text_run(run, None);
+            let range = ink.and_then(|_| partial.iter().find_map(|(first, offsets)| {
+                offsets.get(run.chunk.checked_sub(*first)?)?.as_ref()
+            }));
+            let path = text.path(run.chunk);
+            if let Some(path) = path {
+                if let Some(m) = path.translation(run.x, run.x + run.advance()).filter(|_| run.gap == 0.0) {
+                    painter.canvas.push_transform(m);
+                } else {
+                    if !run.style.props.visible || run.scale_x == 0.0 { return; }
+                    crate::measure::on_path(painter.fonts, run, path, |indices, m, glyphs| {
+                        let ink = ink.filter(|s| s.range.is_none() ||
+                            range.is_some_and(|r| indices.end > r.start && indices.start < r.end));
+                        painter.canvas.push_transform(m);
+                        painter.paint_text_part(run, ink, Some(glyphs));
+                        painter.canvas.pop_transform();
+                    });
+                    return;
+                }
             }
+            if let Some(ink) = ink { painter.paint_selected_run(run, ink, range); }
+            else { painter.paint_text_run(run, None); }
+            if path.is_some() { painter.canvas.pop_transform(); }
         };
         if text.groups.is_empty() {
             for run in &runs { draw(self, run); }
@@ -979,7 +998,7 @@ impl<'a> Painter<'a> {
             let mut groups = text.groups.iter().peekable();
             for run in &runs {
                 while let Some(group) = groups.next_if(|g| g.start == run.chunk) {
-                    painter.canvas.begin_layer(painter.text_bounds(&runs[group.start..group.end]));
+                    painter.canvas.begin_layer(painter.text_bounds(Some(text), &runs[group.start..group.end]));
                     active.push(group);
                 }
                 draw(painter, run);
@@ -1024,7 +1043,7 @@ impl<'a> Painter<'a> {
             right = right.max(run.x + x + width);
         });
         if left >= right { return self.paint_text_run(run, None); }
-        let bounds = self.text_bounds(std::slice::from_ref(run));
+        let bounds = self.text_bounds(None, std::slice::from_ref(run));
         if range.start == 0 { left = bounds.x; }
         if full_end { right = bounds.right(); }
         for (start, end, select) in [(bounds.x, left, None), (left, right, Some(ink)), (right, bounds.right(), None)] {
@@ -1036,6 +1055,12 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_text_run(&mut self, run: &TextRun, ink: Option<&crate::SelectedText>) {
+        self.paint_text_part(run, ink, None);
+    }
+
+    fn paint_text_part(&mut self, run: &TextRun, ink: Option<&crate::SelectedText>,
+        cluster: Option<&[rabbithole_gfx::ShapedGlyph]>)
+    {
         let p = &run.style.props;
         if !p.visible || run.text.is_empty() || run.scale_x == 0.0 { return; }
         if run.scale_x != 1.0 {
@@ -1044,18 +1069,18 @@ impl<'a> Painter<'a> {
         let fill = |painter: &mut Self| {
             let fill = ink.and_then(|s| s.fill).map(|c| c.scale_alpha(p.fill_opacity));
             if let Some(color) = fill.or_else(|| painter.text_color(p)) {
-                if run.scale_x != 1.0 || run.gap != 0.0 {
+                if cluster.is_some() || run.scale_x != 1.0 || run.gap != 0.0 {
                     // Use the same spaced outlines as the clip. This also
                     // avoids a square intermediate bitmap for stretched
                     // text and keeps marks and ligatures together.
-                    let glyphs = run.glyphs(painter.fonts);
+                    let glyphs = cluster.map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(run.glyphs(painter.fonts)));
                     let mut drew = false;
                     rabbithole_gfx::raster_fonts::glyph_paths(painter.fonts, &glyphs, p.font_size,
                         Point::new(run.x, run.y), None, |path| {
                             painter.canvas.fill_path(path, rabbithole_gfx::FillRule::NonZero, &Paint::Solid(color));
                             drew = true;
                         });
-                    if drew { return; }
+                    if drew || cluster.is_some() { return; }
                 }
                 painter.canvas.draw_text_ext(painter.fonts, run.style.font, p.font_size, &run.text, run.x, run.y, color, run.gap / run.scale_x, false, false);
             }
@@ -1067,7 +1092,7 @@ impl<'a> Painter<'a> {
             let bbox = Rect::new(run.x, run.y - p.font_size, run.advance() / run.scale_x, p.font_size);
             let (spec, space) = self.source(source, self.space(p, bbox));
             if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
-                self.stroke_text(run, &stroke, &space.transform);
+                self.stroke_text(run, &stroke, &space.transform, cluster);
             }
         }
         if p.paint_order_stroke_first { fill(self); }
@@ -1076,7 +1101,9 @@ impl<'a> Painter<'a> {
 
     /// Only stroked text needs outlines. Batch whole glyphs so the
     /// temporary path and its expanded stroke stay bounded on long runs.
-    fn stroke_text(&mut self, run: &TextRun, stroke: &Paint, transform: &rabbithole_gfx::Matrix) {
+    fn stroke_text(&mut self, run: &TextRun, stroke: &Paint, transform: &rabbithole_gfx::Matrix,
+        cluster: Option<&[rabbithole_gfx::ShapedGlyph]>)
+    {
         let size = run.style.props.font_size;
         let origin = Point::new(run.x, run.y);
         // A complete glyph outline outside an expanded clip need never
@@ -1090,7 +1117,7 @@ impl<'a> Painter<'a> {
                 r.inset(-pad, -pad, -pad, -pad)
             })
         };
-        let glyphs = run.glyphs(self.fonts);
+        let glyphs = cluster.map(Cow::Borrowed).unwrap_or_else(|| Cow::Owned(run.glyphs(self.fonts)));
         rabbithole_gfx::raster_fonts::glyph_paths(self.fonts, &glyphs, size, origin, clip, |path| {
             self.paint_stroke(path, &run.style.props, stroke, transform);
         });

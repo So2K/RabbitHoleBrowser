@@ -51,19 +51,37 @@ impl crate::SvgTree {
             let fm = fonts.metrics(run.style.font, run.style.props.font_size);
             let prior_length = result.length;
             let full = range.start <= start && range.end >= result.count;
+            let path = text.path(run.chunk);
             let mut include = |index, x, width| {
+                result.length += width;
                 let x = run.x + x;
-                let cell = text.physical_bounds(Rect::new(x, run.y - fm.ascent, width, fm.ascent + fm.descent));
+                let cell = Rect::new(x, run.y - fm.ascent, width, fm.ascent + fm.descent);
                 // dominant-baseline aligns the cell, not the pen.
                 let y = run.y - shift;
+                if let Some(path) = path {
+                    let Some(m) = path.matrix(x + width * 0.5) else { return };
+                    let m = rotation.map_or(m, |r| crate::units::multiply(&r, &m));
+                    if result.bounds.is_none() {
+                        result.start = transform_point(&m, Point { x, y });
+                        result.rotation = m[1].atan2(m[0]).to_degrees();
+                        if result.rotation == -180.0 { result.rotation = 180.0; }
+                    }
+                    result.end = transform_point(&m, Point { x: x + width, y });
+                    if let Some(p) = point {
+                        if in_cell(p, &m, cell) { result.hit = Some(index); }
+                    }
+                    let bounds = crate::units::transform_rect_bounds(&m, cell);
+                    result.bounds = Some(result.bounds.map_or(bounds, |r| r.union(&bounds)));
+                    return;
+                }
+                let cell = text.physical_bounds(cell);
                 if result.bounds.is_none() { result.start = physical(Point { x, y }); }
                 result.end = physical(Point { x: x + width, y });
                 result.bounds = Some(result.bounds.map_or(cell, |r| r.union(&cell)));
-                result.length += width;
                 if point.is_some_and(|p| cell.contains(p.x, p.y)) { result.hit = Some(index); }
             };
             // Contiguous runs need no extra per-glyph buffer for a box.
-            if point.is_none() && run.gap == 0.0 && full {
+            if path.is_none() && point.is_none() && run.gap == 0.0 && full {
                 include(start, 0.0, run.width);
             } else {
                 each_cluster(fonts, &run, start, &range, include);
@@ -81,8 +99,30 @@ fn utf16_len(s: &str) -> usize {
 
 /// Never shape a prefix in isolation. Characters forming a single
 /// ligature or a base and its marks address the same typographic cell.
-pub(crate) fn each_cluster(fonts: &FontContext, run: &TextRun, mut index: usize, range: &Range<usize>,
+pub(crate) fn each_cluster(fonts: &FontContext, run: &TextRun, index: usize, range: &Range<usize>,
     mut include: impl FnMut(usize, f32, f32))
+{
+    visit_clusters(fonts, run, index, range, |indices, x, width, _| include(indices.start, x, width));
+}
+
+pub(crate) fn in_cell(p: Point, m: &rabbithole_gfx::Matrix, cell: Rect) -> bool {
+    let Some(inv) = crate::units::invert(m) else { return false };
+    let p = transform_point(&inv, p);
+    cell.contains(p.x, p.y)
+}
+
+pub(crate) fn on_path(fonts: &FontContext, run: &TextRun, path: &crate::text_path::TextPath,
+    mut include: impl FnMut(Range<usize>, rabbithole_gfx::Matrix, &[rabbithole_gfx::ShapedGlyph]))
+{
+    visit_clusters(fonts, run, 0, &(0..usize::MAX), |indices, x, width, glyphs| {
+        if let Some(m) = path.matrix(run.x + x + width * 0.5) {
+            include(indices, m, glyphs);
+        }
+    });
+}
+
+fn visit_clusters(fonts: &FontContext, run: &TextRun, mut index: usize, range: &Range<usize>,
+    mut include: impl FnMut(Range<usize>, f32, f32, &[rabbithole_gfx::ShapedGlyph]))
 {
     let mut glyphs = run.glyphs(fonts);
     // A shaper may emit clusters in visual order. Keep the pen positions
@@ -90,6 +130,7 @@ pub(crate) fn each_cluster(fonts: &FontContext, run: &TextRun, mut index: usize,
     if !glyphs.is_sorted_by_key(|g| g.byte_index) { glyphs.sort_unstable_by_key(|g| g.byte_index); }
     let mut i = 0;
     while i < glyphs.len() && index < range.end {
+        let start = i;
         let first = glyphs[i].byte_index;
         let mut left = glyphs[i].x;
         let mut right = left;
@@ -102,7 +143,7 @@ pub(crate) fn each_cluster(fonts: &FontContext, run: &TextRun, mut index: usize,
         let Some(cluster) = run.text.get(first..end) else { break };
         let next = index + utf16_len(cluster);
         if next > range.start {
-            include(index, left * run.scale_x, (right - left) * run.scale_x);
+            include(index..next, left * run.scale_x, (right - left) * run.scale_x, &glyphs[start..i]);
         }
         index = next;
     }

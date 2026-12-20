@@ -148,19 +148,22 @@ impl<'a, 'f> Resolver<'a, 'f> {
                 let mut path = Vec::new();
                 for run in crate::paint::layout_text(self.fonts, t, &props, diag) {
                     if !run.style.props.visible || run.scale_x == 0.0 { continue; }
-                    let start = path.len();
                     let size = run.style.props.font_size;
                     let origin = Point::new(run.x, run.y);
-                    for glyph in run.glyphs(self.fonts) {
-                        if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, self.segments) {
-                            self.parts = 0;
-                            return None;
+                    let mut append = |glyphs: &[rabbithole_gfx::ShapedGlyph], projection: Option<Matrix>| {
+                        let start = path.len();
+                        for glyph in glyphs {
+                            if !self.fonts.append_glyph_path(&mut path, glyph, size, origin, self.segments) {
+                                return false;
+                            }
                         }
-                    }
-                    if run.scale_x != 1.0 {
+                        if run.scale_x == 1.0 && projection.is_none() { return true; }
                         // Font outlines contain lines and Bézier curves.
                         use rabbithole_gfx::PathSeg;
-                        let adjust = |p: &mut Point| p.x = run.x + (p.x - run.x) * run.scale_x;
+                        let adjust = |p: &mut Point| {
+                            p.x = run.x + (p.x - run.x) * run.scale_x;
+                            if let Some(m) = projection { *p = crate::units::transform_point(&m, *p); }
+                        };
                         for seg in &mut path[start..] {
                             match seg {
                                 PathSeg::MoveTo(p) | PathSeg::LineTo(p) => adjust(p),
@@ -169,6 +172,19 @@ impl<'a, 'f> Resolver<'a, 'f> {
                                 PathSeg::ArcTo { .. } | PathSeg::Close => {}
                             }
                         }
+                        true
+                    };
+                    let mut fits = true;
+                    if let Some(guide) = t.path(run.chunk) {
+                        crate::measure::on_path(self.fonts, &run, guide, |_, m, glyphs| {
+                            if fits { fits = append(glyphs, Some(m)); }
+                        });
+                    } else {
+                        fits = append(&run.glyphs(self.fonts), None);
+                    }
+                    if !fits {
+                        self.parts = 0;
+                        return None;
                     }
                 }
                 self.charge_path(path.len())?;

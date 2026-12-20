@@ -2000,3 +2000,106 @@ fn svg_text_selection_maps_expansions_and_reuses_the_pending_offscreen_raster() 
     e.present(&mut p);
     assert!(e.snapshot(&p).rgba == initial.rgba);
 }
+
+#[test]
+fn svg_text_path_moves_live_text_pixel_and_pointer_geometry_together() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <svg width="350" height="175"><text font-size="32" fill="green">
+            <textPath id="tp" href="#rail" startOffset="30">XYZ</textPath></text>
+            <path id="rail" display="none" transform="translate(10 5)" d="M20 50h240" pathLength="120"/>
+        </svg>"##));
+    let before = e.snapshot(&p);
+    let at = eval(&mut e, &mut p, r#"var rail = document.getElementById('rail'), tp = document.getElementById('tp');
+        function position() {
+          const a = tp.getStartPositionOfChar(0);
+          return [a.x, a.y, tp.getRotationOfChar(0)].map(Math.round).join();
+        }
+        position()"#);
+    assert_eq!(at, "90,55,0");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(96,48).id"), "tp");
+    assert_eq!(eval(&mut e, &mut p, "rail.setAttribute('d','M20 120h240'); position()"), "90,125,0");
+    assert_ne!(eval(&mut e, &mut p, "document.elementFromPoint(96,48).id"), "tp");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(96,118).id"), "tp");
+    assert!(e.snapshot(&p).rgba != before.rgba);
+    let restored = eval(&mut e, &mut p, "tp.setAttribute('path','M60 55h240 L'); position()");
+    assert_eq!(restored, "90,55,0");
+    assert!(e.snapshot(&p).rgba == before.rgba);
+    assert_eq!(eval(&mut e, &mut p, "tp.setAttribute('path','bad'); position()"), "90,125,0");
+    assert_eq!(eval(&mut e, &mut p, "rail.setAttribute('pathLength','0'); position()"), "0,0,0");
+    assert_eq!(eval(&mut e, &mut p, "tp.setAttribute('startOffset','25%'); position()"), "90,125,0");
+    assert_eq!(eval(&mut e, &mut p, "tp.setAttribute('path','M60 55'); position()"), "0,0,0");
+}
+
+#[test]
+fn svg_text_path_places_whole_clusters_and_resumes_at_the_end() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="200"><text font-size="24" fill="green"><textPath id="tp"
+            path="M50 40v100 M150 40v100" textLength="80" lengthAdjust="spacingAndGlyphs"
+            text-anchor="middle" startOffset="75%"><tspan id="part">XX</tspan></textPath><tspan id="tail">Y</tspan></text></svg>"#));
+    let before = e.snapshot(&p);
+    let at = eval(&mut e, &mut p, r#"var s = document.getElementById('part'), t = document.getElementById('tail');
+        function metrics() {
+            const a = s.getStartPositionOfChar(0), b = s.getEndPositionOfChar(1);
+            const c = t.getStartPositionOfChar(0), box = s.getBBox();
+            return [a.x,a.y,b.x,b.y,s.getRotationOfChar(0),s.getComputedTextLength(),
+                box.height,c.x,c.y,s.getCharNumAtPosition({x:155,y:110})].map(Math.round).join();
+        }
+        metrics()"#);
+    assert_eq!(at, "150,50,150,130,90,80,80,150,140,1");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(155,110).id"), "part");
+    assert_eq!(eval(&mut e, &mut p, "s.parentElement.setAttribute('side','right'); metrics()"),
+        "50,130,50,50,-90,80,80,50,40,-1");
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(45,110).id"), "part");
+    assert!(e.snapshot(&p).rgba != before.rgba);
+}
+
+#[test]
+fn svg_text_path_curves_keep_selection_and_hidden_clusters_separate() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>text::selection {{ fill:blue; background:transparent }}</style>
+        <svg width="300" height="180"><text font-size="34" fill="green"><textPath id="tp"
+            path="M30 120 Q130 0 230 120" textLength="144" lengthAdjust="spacingAndGlyphs">XXX</textPath></text></svg>"#));
+    let initial = e.snapshot(&p);
+    let blues = |rgba: &[u8]| rgba.chunks_exact(4).enumerate()
+        .filter(|(_, c)| c[2] > c[0] && c[2] > c[1]).map(|(i, _)| i % 400).collect::<Vec<_>>();
+    assert!(blues(&initial.rgba).is_empty());
+    assert_eq!(eval(&mut e, &mut p, r#"var tp = document.getElementById('tp');
+        tp.getRotationOfChar(0) < -20 && tp.getRotationOfChar(2) > -10 &&
+        tp.getStartPositionOfChar(0).y > tp.getStartPositionOfChar(2).y"#), "true");
+    eval(&mut e, &mut p, r#"var selected = document.createRange();
+        selected.setStart(tp.firstChild, 1); selected.setEnd(tp.firstChild, 2);
+        getSelection().addRange(selected)"#);
+    let selected = blues(&e.snapshot(&p).rgba);
+    assert!(selected.len() > 30 && selected.iter().all(|&x| (44..130).contains(&x)));
+    eval(&mut e, &mut p, "getSelection().removeAllRanges()");
+    assert!(initial.rgba == e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "tp.setAttribute('startOffset','120%')");
+    assert!(e.snapshot(&p).rgba.chunks_exact(4).all(|c| c[0] == c[1] && c[1] == c[2]));
+}
+
+#[test]
+fn svg_text_path_clips_and_hits_follow_the_same_rotated_outline() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="s" width="220" height="180"><clipPath id="c">
+          <text font-size="52"><textPath id="tp" path="M25 80h160">X</textPath></text>
+        </clipPath><rect id="r" width="220" height="180" clip-path="url(#c)" fill="red"/></svg>"#));
+    let red = |e: &Engine, p: &Page| {
+        let pixels = e.snapshot(p);
+        let w = pixels.width as usize;
+        let solid = |i: usize| pixels.rgba[4 * i..4 * i + 3] == [255, 0, 0];
+        let i = (w..w * 179).find(|&i| solid(i) && solid(i - 1) && solid(i + 1) && solid(i - w) && solid(i + w))
+            .expect("an interior point of the glyph");
+        ((i % w) as u32, (i / w) as u32)
+    };
+    let (a, b) = red(&e, &p);
+    assert!(a < 90 && b < 80);
+    assert_svg_clip(&mut e, &mut p, &[(a, b, true)]);
+    eval(&mut e, &mut p, "document.getElementById('tp').setAttribute('path','M130 60v100')");
+    let (c, d) = red(&e, &p);
+    assert!(c > 130 && d >= 60, "({a},{b}) -> ({c},{d})");
+    assert_svg_clip(&mut e, &mut p, &[(c, d, true), (a, b, false)]);
+}

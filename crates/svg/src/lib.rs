@@ -18,6 +18,7 @@ mod style;
 pub use parse::{data_image_size, element_viewport};
 pub use style::tokens_to_string;
 mod text;
+mod text_path;
 mod units;
 
 pub use color::{named_color, parse_color, ColorSpec};

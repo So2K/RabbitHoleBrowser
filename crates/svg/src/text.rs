@@ -223,6 +223,7 @@ pub struct TextNode {
     pub chunks: Vec<Chunk>,
     pub(crate) groups: Vec<OpacityGroup>,
     pub(crate) lengths: Vec<TextLength>,
+    pub(crate) paths: Vec<crate::text_path::TextPath>,
     axis: Option<WritingMode>,
     pub(crate) central: bool,
 }
@@ -276,7 +277,12 @@ impl TextNode {
             x += c.dx;
             y += c.dy;
             let w = widths.get(i).copied().unwrap_or_else(|| width(c));
-            let r = Rect::new(x - w, y - size, w * 3.0, size * 1.5);
+            let r = if let Some(path) = self.path(i) {
+                let Some(r) = path.bounds(size * 1.5 + y.abs()) else { continue };
+                r
+            } else {
+                Rect::new(x - w, y - size, w * 3.0, size * 1.5)
+            };
             bbox = Some(match bbox {
                 None => r,
                 Some(b) => b.union(&r),
@@ -375,6 +381,10 @@ impl TextNode {
         for group in &mut self.lengths {
             group.start = offsets[group.start];
             group.end = offsets[group.end];
+        }
+        for path in &mut self.paths {
+            path.start = offsets[path.start];
+            path.end = offsets[path.end];
         }
         self.chunks = out;
     }

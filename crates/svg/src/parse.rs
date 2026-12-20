@@ -205,6 +205,7 @@ struct Builder<'a> {
     ids: HashMap<String, usize>,
     /// DOM node → tree node (so `use` can reference anything built).
     built: HashMap<NodeId, usize>,
+    paths: Vec<usize>,
     viewport: (f32, f32),
     filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
 }
@@ -332,7 +333,7 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
     let (vw, vh) = view.root(viewport);
 
-    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), viewport: (vw, vh), filters: HashMap::new() };
+    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), paths: Vec::new(), viewport: (vw, vh), filters: HashMap::new() };
     let root_idx = b.build_node(root, 0, true, TextFlow::default())?;
     b.resolve_filters();
     b.resolve_gradients();
@@ -345,27 +346,43 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     let context_paint = b.nodes.iter().any(|node| contextual(&node.spec)
         || matches!(&node.kind, Kind::Text(t) if t.chunks.iter().any(|c| contextual(&c.spec))));
     let mut built = Built { context_paint, has_markers: false, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
-    compute_bboxes(&mut built);
-    if built.nodes.iter().any(|n| n.xform.is_some()) {
-        for i in 0..built.nodes.len() {
-            if let Some(x) = built.nodes[i].xform.take() {
-                let spec = &built.nodes[i].spec;
-                // (A non-scaling stroke has no fixed size in user space:
-                // the fill box.)
-                let stroked = matches!(spec.stroke, Some(ref p) if *p != crate::style::PaintSpec::None) && spec.non_scaling_stroke != Some(true);
-                let half = match spec.stroke_width {
-                    Some(width) if stroked => width.resolve_or_zero(x.view.0.hypot(x.view.1) / std::f32::consts::SQRT_2).max(0.0) / 2.0,
-                    None if stroked => 0.5,
-                    _ => 0.0,
-                };
-                built.nodes[i].transform = crate::units::css_transform(&x, built.nodes[i].transform, built.nodes[i].bbox, half);
+    if !b.paths.is_empty() {
+        // A shape's own box is independent of text. Resolve its transform
+        // before measuring the text path, so enclosing groups and text
+        // transforms also see the placed text in their reference boxes.
+        for node in &mut built.nodes {
+            if let Kind::Shape { path, .. } = &node.kind {
+                if node.xform.is_some() {
+                    node.bbox = path_bbox(path);
+                    node.resolve_transform();
+                }
             }
         }
+        built.resolve_text_paths(doc, &b.paths);
+    }
+    compute_bboxes(&mut built);
+    if built.nodes.iter().any(|n| n.xform.is_some()) {
+        for node in &mut built.nodes { node.resolve_transform(); }
         // Ancestors' boxes include the transformed children.
         compute_bboxes(&mut built);
     }
     built.resolve_markers(doc, &b.built);
     Some(built)
+}
+
+impl Node {
+    fn resolve_transform(&mut self) {
+        let Some(x) = self.xform.take() else { return };
+        // A non-scaling stroke has no fixed size in user space.
+        let stroked = matches!(self.spec.stroke, Some(ref p) if *p != crate::style::PaintSpec::None)
+            && self.spec.non_scaling_stroke != Some(true);
+        let half = match self.spec.stroke_width {
+            Some(width) if stroked => width.resolve_or_zero(x.view.0.hypot(x.view.1) / std::f32::consts::SQRT_2).max(0.0) / 2.0,
+            None if stroked => 0.5,
+            _ => 0.0,
+        };
+        self.transform = crate::units::css_transform(&x, self.transform, self.bbox, half);
+    }
 }
 
 impl Built {
@@ -837,6 +854,7 @@ impl<'a> Builder<'a> {
             }
             "text" => {
                 let text = self.build_text(n, flow);
+                if !text.paths.is_empty() { self.paths.push(self.nodes.len()); }
                 mk(Kind::Text(text), Vec::new())
             }
             "image" => {
@@ -1114,6 +1132,11 @@ impl<'a> Builder<'a> {
                 group.end = group.end.saturating_sub(shift).min(chunks.len());
                 group.start < group.end
             });
+            text.paths.retain_mut(|p| {
+                p.start = p.start.saturating_sub(shift);
+                p.end = p.end.saturating_sub(shift).min(chunks.len());
+                p.start < p.end
+            });
             text.position_lists(positions, shift, vw, vh);
         }
         text.orient(flow);
@@ -1166,7 +1189,11 @@ impl<'a> Builder<'a> {
                 NodeData::Element(el) => {
                     if el.tag == "tspan" || el.tag == "a" || el.tag.eq_ignore_ascii_case("textpath") {
                         let before = out.chunks.len();
+                        let paths = out.paths.len();
                         self.collect_text(c, &spec, false, flow, out, pending, positions, vw, vh, depth + 1);
+                        if el.tag.eq_ignore_ascii_case("textpath") && out.chunks.len() > before && paths == out.paths.len() {
+                            out.paths.push(crate::text_path::TextPath::new(before, out.chunks.len(), c));
+                        }
                         if first && out.chunks.len() > before {
                             // Apply the text element's own position to the first chunk.
                             let ch = &mut out.chunks[before];
@@ -1518,7 +1545,7 @@ fn compute_bboxes(b: &mut Built) {
 }
 
 /// An attribute of `n` by ASCII case-insensitive name (exact match first).
-fn attr_ci<'d>(doc: &'d Document, n: NodeId, name: &str) -> Option<&'d str> {
+pub(crate) fn attr_ci<'d>(doc: &'d Document, n: NodeId, name: &str) -> Option<&'d str> {
     let el = doc.element(n)?;
     el.attr(name).or_else(|| el.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()))
 }

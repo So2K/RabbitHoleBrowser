@@ -189,7 +189,15 @@ impl Hitter<'_> {
                     let metrics = self.fonts.metrics(run.style.font, rp.font_size);
                     let cell = Rect::new(run.x, run.y - metrics.ascent, run.width, metrics.ascent + metrics.descent);
                     let mut hit = cell.contains(p.x, p.y);
-                    if run.gap != 0.0 && p.y >= cell.y && p.y < cell.bottom() {
+                    if let Some(path) = text.path(run.chunk) {
+                        hit = false;
+                        crate::measure::each_cluster(self.fonts, &run, 0, &(0..usize::MAX), |_, x, width| {
+                            let cell = Rect::new(run.x + x, cell.y, width, cell.h);
+                            if let Some(m) = path.matrix(cell.x + width * 0.5) {
+                                hit |= crate::measure::in_cell(p, &m, cell);
+                            }
+                        });
+                    } else if run.gap != 0.0 && p.y >= cell.y && p.y < cell.bottom() {
                         hit = false;
                         crate::measure::each_cluster(self.fonts, &run, 0, &(0..usize::MAX), |_, x, width| {
                             hit |= p.x >= run.x + x && p.x < run.x + x + width;
