@@ -8,7 +8,7 @@ pub(super) fn num(v: f32) -> String {
 }
 
 /// An angle in radians as computed degrees.
-fn degrees(rad: f32) -> String {
+pub(super) fn degrees(rad: f32) -> String {
     let v = f64::from(rad).to_degrees();
     // (Radians round-trip with noise: keep about six significant digits.)
     let scale = if v == 0.0 || !v.is_finite() { 0 } else { (5 - v.abs().log10().floor() as i32).clamp(0, 6) };

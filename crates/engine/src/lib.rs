@@ -3789,7 +3789,9 @@ fn discovered(doc: &Document, styles: &StyledTree) -> Vec<String> {
             let border = s.border_image.as_deref().map(|b| &b.source);
             let list = s.list_style_image.as_deref().filter(|_| s.display == rabbithole_style::Display::ListItem);
             let images: Vec<String> = s.background_layers.iter().chain(s.mask_layers.iter()).map(|l| &l.image).chain(border).chain(list).filter(|i| i.has_url()).map(|i| format!("{i:?}")).collect();
-            let content = if fonts || matches!(&s.content, rabbithole_style::Content::Items(items) if items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Url(_) | rabbithole_style::ContentItem::ScaledUrl(..)))) { format!("{:?}", s.content) } else { String::new() };
+            let mut image_content = false;
+            s.content.for_each_url(&mut |_| image_content = true);
+            let content = if fonts || image_content { format!("{:?}", s.content) } else { String::new() };
             let families = if fonts { format!("{:?}", s.font_family_list) } else { String::new() };
             if !images.is_empty() || !content.is_empty() || !families.is_empty() {
                 out.push(format!("{kind} {n} {images:?} {content} {families}"));

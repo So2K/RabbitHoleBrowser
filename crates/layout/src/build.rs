@@ -272,7 +272,7 @@ impl<'a> Builder<'a> {
             Content::Items(items) => items.clone(),
             _ => return None,
         };
-        if items.iter().any(|i| !matches!(i, ContentItem::String(_) | ContentItem::Attr(_) | ContentItem::Url(_) | ContentItem::ScaledUrl(..))) {
+        if items.iter().any(|i| !matches!(i, ContentItem::String(_) | ContentItem::Attr(_) | ContentItem::Url(_) | ContentItem::ScaledUrl(..) | ContentItem::Image(_))) {
             self.used_counters.set(true);
             self.ops.set(self.ops.get() + 1);
         }
@@ -316,9 +316,9 @@ impl<'a> Builder<'a> {
                 ContentItem::CloseQuote => text.push_str(&self.quotes.borrow_mut().close(&style.quotes)),
                 ContentItem::NoOpenQuote => self.quotes.borrow_mut().no_open(),
                 ContentItem::NoCloseQuote => self.quotes.borrow_mut().no_close(),
-                // Images without an intrinsic size in an inline list have
-                // no width unless the containing box supplies one.
-                ContentItem::Image(_) => {}
+                // An unsized image in a mixed inline list contributes
+                // no text. A lone image uses the pseudo's box below.
+                ContentItem::Image(_) => flush_text(&mut text, &mut children),
                 ContentItem::Url(url) | ContentItem::ScaledUrl(url, _) => {
                     flush_text(&mut text, &mut children);
                     let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
@@ -345,7 +345,9 @@ impl<'a> Builder<'a> {
         flush_text(&mut text, &mut children);
         let out_of_flow = matches!(style.position, Position::Absolute | Position::Fixed);
         let floated = !out_of_flow && style.float != Float::None;
-        let kind = if out_of_flow || floated {
+        let kind = if style.content.generated_image().is_some() {
+            BoxKind::Image
+        } else if out_of_flow || floated {
             BoxKind::Block
         } else {
             match style.display {
@@ -378,6 +380,9 @@ impl<'a> Builder<'a> {
         b.bfc_root = kind != BoxKind::Inline;
         b.clips = style.overflow_x.clips() || style.overflow_y.clips();
         let _ = in_table_row;
+        if kind == BoxKind::Image {
+            return Some(b);
+        }
         if kind == BoxKind::Inline {
             b.children = children;
             b.formatting = Formatting::Inline;
@@ -736,23 +741,25 @@ impl<'a> Builder<'a> {
         // Keep the element around that text, so inline fragments, hit tests
         // and :hover belong to the image rather than its parent.
         // `content: <image>` replaces the element's contents.
-        if let Content::Items(items) = &style.content {
-            if let [item @ (ContentItem::Url(url) | ContentItem::ScaledUrl(url, _))] = items.as_slice() {
-                let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
-                let mut b = LayoutBox::new(BoxKind::Image, Some(node), style.clone());
-                b.image = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)).map(|i| crate::background::oriented(&i, &style));
-                b.bfc_root = true;
-                b.flow = match style.position {
-                    Position::Absolute | Position::Fixed => Flow::Absolute,
-                    _ => match style.float {
-                        Float::Left => Flow::FloatLeft,
-                        Float::Right => Flow::FloatRight,
-                        Float::None => Flow::InFlow,
-                    },
-                };
-                out.push(b);
-                return None;
+        if rabbithole_style::props::content::is_single_image(&style.content) {
+            let mut b = LayoutBox::new(BoxKind::Image, Some(node), style.clone());
+            if let Content::Items(items) = &style.content {
+                if let [item @ (ContentItem::Url(url) | ContentItem::ScaledUrl(url, _))] = items.as_slice() {
+                    let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };
+                    b.image = self.ctx.background_images.get(url).and_then(|i| at_resolution(i, res)).map(|i| crate::background::oriented(&i, &style));
+                }
             }
+            b.bfc_root = true;
+            b.flow = match style.position {
+                Position::Absolute | Position::Fixed => Flow::Absolute,
+                _ => match style.float {
+                    Float::Left => Flow::FloatLeft,
+                    Float::Right => Flow::FloatRight,
+                    Float::None => Flow::InFlow,
+                },
+            };
+            out.push(b);
+            return None;
         }
         let image_button = tag == "input" && doc.is_image_submit_button(node)
             && self.ctx.images.get(&node).is_some_and(|image| !image.broken);

@@ -487,6 +487,34 @@ fn raster_fade(image: &LayerImage, tw: f32, th: f32, images: &HashMap<String, Ar
     Some(Arc::new(Image::new(w, h, rgba)))
 }
 
+/// Generated images paint in front of the element's own background and
+/// within the content box. Gradients have no intrinsic size and need no
+/// temporary bitmap. Composite images use the existing layer machinery.
+pub(crate) fn paint_replacement(list: &mut DisplayList, b: &LayoutBox, image: &BackgroundImage, images: &HashMap<String, Arc<Image>>) {
+    let geom = BoxGeometry {
+        border: b.rect,
+        padding: b.padding_rect(),
+        content: b.content_rect,
+        radii: box_radii(b),
+        border_width: b.style.border_width,
+        scrolled: None,
+    };
+    if let Some(paint) = gradient_paint(image, geom.content) {
+        let radii = area_radii(&geom, BoxArea::ContentBox);
+        list.items.push(DisplayItem::RectRadii { rect: geom.content, radii, paint });
+    } else {
+        let layer = BackgroundLayer {
+            image: image.clone(),
+            origin: BoxArea::ContentBox,
+            clip: BoxArea::ContentBox,
+            repeat: (BackgroundRepeat::NoRepeat, BackgroundRepeat::NoRepeat),
+            size: BackgroundSize::Explicit(Length::Percent(100.0), Length::Percent(100.0)),
+            ..Default::default()
+        };
+        paint_layer(list, &geom, &layer, images, b.content_rect, &b.style, None);
+    }
+}
+
 /// `canvas`: paint over this area instead of the layer's clip box.
 fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLayer, images: &HashMap<String, Arc<Image>>, viewport: Rect, style: &ComputedStyle, canvas: Option<Rect>) {
     // `local`: positioned and painted in the scrolled contents, seen
@@ -1165,15 +1193,15 @@ mod tests {
     #[test]
     fn stops_distribute_evenly() {
         let stops = vec![
-            GradientStop { color: Color::BLACK, position: None, hint: false, wide: None, components: None },
-            GradientStop { color: Color::WHITE, position: None, hint: false, wide: None, components: None },
-            GradientStop { color: Color::BLACK, position: None, hint: false, wide: None, components: None },
+            GradientStop { color: Color::BLACK, position: None, hint: false, angular: false, wide: None, components: None },
+            GradientStop { color: Color::WHITE, position: None, hint: false, angular: false, wide: None, components: None },
+            GradientStop { color: Color::BLACK, position: None, hint: false, angular: false, wide: None, components: None },
         ];
         let r = resolve_stops(&stops, 100.0);
         assert_eq!(r.iter().map(|s| s.offset).collect::<Vec<_>>(), vec![0.0, 0.5, 1.0]);
         let stops = vec![
-            GradientStop { color: Color::BLACK, position: Some(Length::Px(20.0)), hint: false, wide: None, components: None },
-            GradientStop { color: Color::WHITE, position: Some(Length::Percent(10.0)), hint: false, wide: None, components: None },
+            GradientStop { color: Color::BLACK, position: Some(Length::Px(20.0)), hint: false, angular: false, wide: None, components: None },
+            GradientStop { color: Color::WHITE, position: Some(Length::Percent(10.0)), hint: false, angular: false, wide: None, components: None },
         ];
         let r = resolve_stops(&stops, 100.0);
         assert_eq!(r[1].offset, 0.2, "never decreasing");
@@ -1182,9 +1210,9 @@ mod tests {
     #[test]
     fn color_hints_curve_the_transition() {
         let stops = vec![
-            GradientStop { color: Color::BLACK, position: None, hint: false, wide: None, components: None },
-            GradientStop { color: Color::TRANSPARENT, position: Some(Length::Percent(20.0)), hint: true, wide: None, components: None },
-            GradientStop { color: Color::WHITE, position: None, hint: false, wide: None, components: None },
+            GradientStop { color: Color::BLACK, position: None, hint: false, angular: false, wide: None, components: None },
+            GradientStop { color: Color::TRANSPARENT, position: Some(Length::Percent(20.0)), hint: true, angular: false, wide: None, components: None },
+            GradientStop { color: Color::WHITE, position: None, hint: false, angular: false, wide: None, components: None },
         ];
         let r = resolve_stops(&stops, 100.0);
         // Expanded into intermediate stops; halfway in color at the hint.
@@ -1222,8 +1250,8 @@ mod tests {
     fn linear_geometry() {
         let tile = Rect::new(0.0, 0.0, 100.0, 50.0);
         let stops = vec![
-            GradientStop { color: Color::BLACK, position: None, hint: false, wide: None, components: None },
-            GradientStop { color: Color::WHITE, position: None, hint: false, wide: None, components: None },
+            GradientStop { color: Color::BLACK, position: None, hint: false, angular: false, wide: None, components: None },
+            GradientStop { color: Color::WHITE, position: None, hint: false, angular: false, wide: None, components: None },
         ];
         match linear_paint(&GradientDirection::Angle(std::f32::consts::FRAC_PI_2), &stops, false, ColorInterp::default(), tile).unwrap() {
             Paint::Linear { start, end, .. } => {

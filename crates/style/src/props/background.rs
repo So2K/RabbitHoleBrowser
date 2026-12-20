@@ -37,7 +37,11 @@ fn gradient_stops(args: &[Vec<&[Token]>], current: Color, ctx: &LengthContext, c
                 wide = crate::color_spaces::parse_wide(c);
                 components = crate::ComputedColor::parse(c);
             } else if let Some(l) = position(c) {
-                positions.push(l);
+                // An angle-percentage with any angle term computes to
+                // degrees. Percentages alone keep their unit, even in calc().
+                let angular = conic && (c.iter().any(|t| matches!(t, Token::Dimension(..)))
+                    || !c.iter().any(|t| matches!(t, Token::Percentage(_))));
+                positions.push((l, angular));
             } else {
                 return None;
             }
@@ -48,10 +52,10 @@ fn gradient_stops(args: &[Vec<&[Token]>], current: Color, ctx: &LengthContext, c
                     return None;
                 }
                 if positions.is_empty() {
-                    stops.push(GradientStop { color: col, position: None, hint: false, wide, components: components.clone() });
+                    stops.push(GradientStop { color: col, position: None, hint: false, angular: false, wide, components: components.clone() });
                 }
-                for p in positions {
-                    stops.push(GradientStop { color: col, position: Some(p), hint: false, wide, components: components.clone() });
+                for (p, angular) in positions {
+                    stops.push(GradientStop { color: col, position: Some(p), hint: false, angular, wide, components: components.clone() });
                 }
             }
             None => {
@@ -59,7 +63,7 @@ fn gradient_stops(args: &[Vec<&[Token]>], current: Color, ctx: &LengthContext, c
                 if positions.len() != 1 || stops.last().is_none_or(|s| s.hint) {
                     return None;
                 }
-                stops.push(GradientStop { color: Color::TRANSPARENT, position: Some(positions[0]), hint: true, wide: None, components: None });
+                stops.push(GradientStop { color: Color::TRANSPARENT, position: Some(positions[0].0), hint: true, angular: positions[0].1, wide: None, components: None });
             }
         }
     }
@@ -449,7 +453,7 @@ fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<Back
 
 /// A solid color image (no natural size).
 fn solid_image(col: Color) -> BackgroundImage {
-    let stop = GradientStop { color: col, position: None, hint: false, wide: None, components: None };
+    let stop = GradientStop { color: col, position: None, hint: false, angular: false, wide: None, components: None };
     BackgroundImage::LinearGradient { direction: GradientDirection::Corner(0, 1), stops: vec![stop.clone(), stop], repeating: false, interp: crate::ColorInterp::default() }
 }
 

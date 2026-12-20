@@ -1201,6 +1201,27 @@ fn background_layers_and_gradient() {
 }
 
 #[test]
+fn gradients_replace_contents_inside_padding_and_on_pseudos() {
+    let fx = Fixture::new(
+        "<div><b>hidden</b></div><p></p>",
+        "body {margin:0} div {width:52px;height:24px;padding:3px;content:linear-gradient(red,blue) / 'alt'} \
+         p::before {display:block;width:17px;height:9px;content:linear-gradient(blue,red)}",
+    );
+    let list = fx.display_list();
+    let mut gradients = Vec::new();
+    for item in &list.items {
+        match item {
+            DisplayItem::RectRadii { rect, paint: Paint::Linear { .. }, .. } => gradients.push(*rect),
+            DisplayItem::Text { text, .. } => assert!(!text.contains("hidden") && !text.contains("alt")),
+            _ => {}
+        }
+    }
+    assert_eq!(gradients.len(), 2);
+    assert_eq!(gradients[0], Rect::new(3.0, 3.0, 52.0, 24.0));
+    assert_eq!((gradients[1].w, gradients[1].h), (17.0, 9.0));
+}
+
+#[test]
 fn content_images_stay_inline_in_floated_pseudo_elements() {
     let fx = Fixture::new("<div>x</div>", "body{margin:0;font:20px/30px serif} div::before{content:'1' url(x.png) '2';float:left}");
     let mut bgs: Bgs = HashMap::new();
