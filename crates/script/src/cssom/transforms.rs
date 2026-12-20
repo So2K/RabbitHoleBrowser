@@ -404,3 +404,85 @@ fn transform(parts: &[&[Token]], webkit: bool) -> Option<String> {
     }
     Some(out.join(" "))
 }
+
+/// Only commitStyles needs to distinguish an axis-specific function from
+/// the equivalent primitive. Recover it from the surrounding keyframes,
+/// keeping the layout transform representation independent of spelling.
+fn common_functions(effect: &crate::webanim::WebAnimEffect) -> Option<Vec<String>> {
+    let progress = effect.progress?;
+    let frames: Vec<_> = effect.frames.iter().filter_map(|frame| {
+        let (_, text) = frame.decls.iter().rev().find(|(name, _)| name == "transform")?;
+        Some((frame.offset, text))
+    }).collect();
+    if frames.len() < 2 { return None; }
+    let right = frames.partition_point(|(offset, _)| *offset <= progress).clamp(1, frames.len() - 1);
+    let functions = |text: &str| {
+        let tokens = rabbithole_css::Tokenizer::tokenize(text);
+        values::components(&tokens).iter().map(|p| match p {
+            [Token::Function(f), ..] => Some(f.to_ascii_lowercase()),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()
+    };
+    let from = functions(frames[right - 1].1)?;
+    let to = functions(frames[right].1)?;
+    Some(from.into_iter().zip(to).map(|(a, b)| if a == b { a } else { String::new() }).collect())
+}
+
+/// CSS Transforms 1 §2: a computed transform is still a function list.
+/// Each matrix has unitless px translations, so undo zoom on each
+/// function separately. getComputedStyle resolves a single matrix instead.
+pub(crate) fn computed(s: &rabbithole_style::ComputedStyle, effect: Option<&crate::webanim::WebAnimEffect>) -> String {
+    use rabbithole_style::{Length, TransformOp::*};
+    use super::{effects::degrees, mnum, position_css, unzoom_css};
+    if s.transform.is_empty() { return "none".into(); }
+    let names = effect.and_then(common_functions).unwrap_or_default();
+    let number_list = |m: &[f32]| m.iter().map(|x| mnum(*x)).collect::<Vec<_>>().join(", ");
+    let length = |l: &Length| match l {
+        Length::Calc(v, p) if *p == 0.0 => format!("{}px", mnum(*v)),
+        Length::Calc(v, p) if *v == 0.0 => format!("{}%", mnum(*p)),
+        Length::Px(v) => format!("{}px", mnum(*v)),
+        _ => position_css(l),
+    };
+    s.transform.iter().enumerate().map(|(i, op)| {
+        let hint = names.get(i).map_or("", String::as_str);
+        let text = match op {
+            Translate(x, y) => {
+                let (x, y) = (length(x), length(y));
+                if hint == "translatex" && y == "0px" { format!("translateX({x})") }
+                else if hint == "translatey" && x == "0px" { format!("translateY({y})") }
+                else if y == "0px" { format!("translate({x})") }
+                else { format!("translate({x}, {y})") }
+            }
+            Translate3d(x, y, z) => {
+                let (x, y, z) = (length(x), length(y), mnum(*z));
+                if hint == "translatez" && x == "0px" && y == "0px" { format!("translateZ({z}px)") }
+                else { format!("translate3d({x}, {y}, {z}px)") }
+            }
+            Scale(x, y) if hint == "scalex" && *y == 1.0 => format!("scaleX({})", mnum(*x)),
+            Scale(x, y) if hint == "scaley" && *x == 1.0 => format!("scaleY({})", mnum(*y)),
+            Scale(x, y) if x == y => format!("scale({})", mnum(*x)),
+            Scale(x, y) => format!("scale({}, {})", mnum(*x), mnum(*y)),
+            Scale3d(x, y, z) if hint == "scalez" && *x == 1.0 && *y == 1.0 => format!("scaleZ({})", mnum(*z)),
+            Scale3d(x, y, z) => format!("scale3d({}, {}, {})", mnum(*x), mnum(*y), mnum(*z)),
+            Rotate(a) => format!("rotate({})", degrees(*a)),
+            Rotate3d(x, y, z, a) => {
+                let a = degrees(*a);
+                match (hint, *x, *y, *z) {
+                    ("rotatex", 1.0, 0.0, 0.0) => format!("rotateX({a})"),
+                    ("rotatey", 0.0, 1.0, 0.0) => format!("rotateY({a})"),
+                    ("rotatez", 0.0, 0.0, 1.0) => format!("rotateZ({a})"),
+                    _ => format!("rotate3d({}, {}, {}, {a})", mnum(*x), mnum(*y), mnum(*z)),
+                }
+            }
+            Skew(x, y) if *y == 0.0 => format!("skew({})", degrees(*x)),
+            Skew(x, y) => format!("skew({}, {})", degrees(*x), degrees(*y)),
+            SkewX(a) => format!("skewX({})", degrees(*a)),
+            SkewY(a) => format!("skewY({})", degrees(*a)),
+            Perspective(None) => "perspective(none)".into(),
+            Perspective(Some(d)) => format!("perspective({}px)", mnum(*d)),
+            Matrix(m) => format!("matrix({})", number_list(m)),
+            Matrix3d(m) => format!("matrix3d({})", number_list(&**m)),
+        };
+        unzoom_css(&text, s.effective_zoom)
+    }).collect::<Vec<_>>().join(" ")
+}
