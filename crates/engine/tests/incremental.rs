@@ -1528,3 +1528,23 @@ fn a_user_scroll_of_a_container_lands_on_a_device_pixel() {
     let y = engine.element_scroll(&page, sc).unwrap().0 .1;
     assert!((y - 140.0).abs() < 2.0, "{y}");
 }
+
+#[test]
+fn item_context_crosses_unchanged_display_contents_wrappers() {
+    use rabbithole_engine::style::Display;
+    for display in ["flex", "grid", "-webkit-box"] {
+        let (engine, mut page) = load(&format!(
+            "<!doctype html><main style='display:{display}'><div id=parent style='display:contents'>\
+             <div style='display:contents'><div style='display:contents'><span id=item style='z-index:2'>A</span></div></div></div></main>"
+        ));
+        let parent = id(&page, "parent");
+        let item = id(&page, "item");
+        for (next, participates) in [("block", false), ("contents", true)] {
+            page.doc.set_attr(parent, "style", Some(&format!("display:{next}")));
+            check(&engine, &mut page, next);
+            let style = page.styles.get(item).unwrap();
+            assert_eq!(style.display, if participates { Display::Block } else { Display::Inline }, "{display} in {next}");
+            assert_eq!(style.creates_stacking_context, participates, "{display} in {next}");
+        }
+    }
+}

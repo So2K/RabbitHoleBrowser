@@ -2131,7 +2131,12 @@ impl StyleEngine {
                             if !o.inherited_eq(&out.style) {
                                 child_change |= P_INH;
                             }
-                            if o.display != out.style.display {
+                            // A contents wrapper passes its own box parent
+                            // through. Even if the wrapper stays display:contents,
+                            // its children may have become flex or grid items.
+                            if o.display != out.style.display
+                                || (out.style.display == crate::Display::Contents && o.box_parent_display != out.style.box_parent_display)
+                            {
                                 child_change |= P_DISP;
                             }
                         }
