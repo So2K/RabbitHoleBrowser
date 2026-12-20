@@ -182,6 +182,54 @@ fn side_by_side_flex_items_end_in_their_own_columns() {
 }
 
 #[test]
+fn fragmented_auto_flex_sizes_stop_at_the_used_maximum() {
+    for mode in ["horizontal-tb", "vertical-lr", "vertical-rl"] {
+        for flow in ["row wrap", "column nowrap"] {
+            for (sizing, expected) in [
+                ("max-block-size:0", &[][..]),
+                ("max-block-size:100px", &[100.][..]),
+                ("max-block-size:150px", &[100., 50.][..]),
+                ("max-block-size:200px", &[100., 100.][..]),
+                ("max-block-size:700px", &[100., 100., 20.][..]),
+                ("min-block-size:250px;max-block-size:100px", &[100., 100., 50.][..]),
+                ("block-size:150px;max-block-size:700px", &[100., 50.][..]),
+            ] {
+                let item = "flex:none;inline-size:100px;block-size:20px";
+                let fx = Fx::new(&format!(r#"<div style="columns:1;column-fill:auto;column-gap:0;inline-size:100px;block-size:100px;writing-mode:{mode}">
+                    <div id=f style="display:flex;flex-flow:{flow};align-items:start;align-content:start;{sizing}">
+                        <div style="{item};break-after:column"></div><div style="{item};break-after:column"></div><div id=end style="{item}"></div>
+                    </div></div>"#));
+                let tree = fx.layout();
+                let id = fx.doc.element_by_id("f").unwrap();
+                let parts = tree.fragment_rects(&fx.doc, id).unwrap_or_else(|| vec![tree.box_in_document(&fx.doc, id).unwrap().1]);
+                let sizes: Vec<_> = parts.iter().map(|r| if mode == "horizontal-tb" { r.h } else { r.w }).filter(|&s| s > 0.0).collect();
+                assert_eq!(sizes, expected, "{mode} {flow} {sizing}\n{}", tree.dump());
+                // Overflowing items still honor their own forced breaks.
+                let end = fx.rect(&tree, "end");
+                assert!(close(end.x, 200.) && close(end.y, 0.), "{mode} {flow} {sizing} {end:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn fragmented_flex_limits_include_padding_and_adjust_the_next_sibling() {
+    for (sizing, expected) in [("", 60.), ("box-sizing:border-box", 50.)] {
+        let fx = Fx::new(&format!(r#"<div style="columns:1;column-fill:auto;column-gap:0;width:100px;height:100px">
+            <div id=f style="display:flex;flex-direction:column;max-height:150px;padding:5px 0;{sizing}">
+                <div style="height:20px;break-after:column"></div>
+                <div style="height:20px;break-after:column"></div>
+                <div id=end style="height:20px"></div>
+            </div><div id=next style="height:10px"></div></div>"#));
+        let tree = fx.layout();
+        let parts = fx.pieces(&tree, "f");
+        assert_eq!(parts, [Rect::new(0., 0., 100., 100.), Rect::new(100., 0., 100., expected)], "{sizing}\n{}", tree.dump());
+        assert_eq!(fx.rect(&tree, "next"), Rect::new(100., expected, 100., 10.));
+        assert_eq!(fx.rect(&tree, "end"), Rect::new(200., 0., 100., 20.));
+    }
+}
+
+#[test]
 fn fixed_height_flex_rows_keep_their_height_across_columns() {
     let fx = Fx::new(r#"<div style="columns:2; column-gap:0; width:200px; height:100px; column-fill:auto">
         <div id=f style="display:flex; height:150px"><div id=a style="height:140px"></div></div></div>"#);

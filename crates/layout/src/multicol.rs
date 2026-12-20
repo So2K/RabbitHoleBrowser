@@ -351,6 +351,18 @@ fn fixed_flex_box(parent: Formatting, direction: FlexDirection, child: &LayoutBo
     child.style.height.resolve_definite(None).is_some()
 }
 
+/// Only the remaining block-size budget of an auto-sized flex
+/// container can absorb breaks. The unfragmented size already includes
+/// any larger minimum imposed by min-block-size.
+fn flex_growth_limit(c: &LayoutBox) -> f32 {
+    if c.formatting != Formatting::Flex || c.style.height.resolve_definite(None).is_some() {
+        return f32::INFINITY;
+    }
+    let Some(max) = c.style.max_height.resolve_definite(None) else { return f32::INFINITY };
+    let used = if c.style.box_sizing == rabbithole_style::BoxSizing::BorderBox { c.rect.h } else { c.content_rect.h };
+    (max - used).max(0.0)
+}
+
 /// A flex or grid container whose in-flow items follow each other down
 /// the flow in document order (a column flex container, a one-column
 /// grid, a row of single-item lines): the items break across columns like
@@ -556,7 +568,7 @@ enum Ev {
     Start { top: f32, h: f32, edge: bool, forced: bool, avoid_before: bool, avoid_inside: bool, keep: f32, prev: u32, mt: f32, solid: bool },
     /// A container ends: its border edge, whether it has a block-end
     /// border or padding, and its last child's event.
-    End { bottom: f32, edge: bool, last: u32, fixed: u32, compact: bool },
+    End { bottom: f32, edge: bool, last: u32, fixed: u32, compact: bool, max_growth: f32 },
     /// An unbreakable piece (line box, monolithic box, float).
     Leaf { top: f32, bottom: f32, forced: bool, avoid_before: bool, prev: u32, mt: f32, line: Option<LineInfo> },
     /// Restore the common origin of a group of parallel flows.
@@ -688,7 +700,7 @@ impl Collector {
         let bottom_edge = s.border_width.bottom > 0.0 || c.rect.bottom() > c.content_rect.bottom() + 0.01;
         let compact = fixed && c.formatting == Formatting::Flex && !c.clips && children_within(c);
         let fixed = if fixed { at as u32 } else { NONE };
-        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed, compact });
+        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed, compact, max_growth: flex_growth_limit(c) });
     }
 
     /// Each row of columns or grid lane is an unbreakable piece.
@@ -712,7 +724,7 @@ impl Collector {
             self.push(Ev::Leaf { top, bottom: top + h, forced: false, avoid_before: false, prev: NONE, mt: 0.0, line: None });
         }
         let bottom_edge = s.border_width.bottom > 0.0 || c.rect.bottom() > c.content_rect.bottom() + 0.01;
-        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed: NONE, compact: false });
+        self.push(Ev::End { bottom: c.rect.bottom(), edge: bottom_edge, last, fixed: NONE, compact: false, max_growth: f32::INFINITY });
     }
 
     /// A float: fragmented like a block when it is a block container.
@@ -734,7 +746,7 @@ impl Collector {
 
     fn end_row(&mut self, (bottom, last): (f32, u32)) {
         self.push(Ev::Join { last });
-        self.push(Ev::End { bottom, edge: false, last: NONE, fixed: NONE, compact: false });
+        self.push(Ev::End { bottom, edge: false, last: NONE, fixed: NONE, compact: false, max_growth: f32::INFINITY });
     }
 
     fn block(&mut self, b: &LayoutBox) {
@@ -1286,7 +1298,7 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
         }
         // A stretched item already has room for part of its growth.
         // Consume it before counting columns and joining the row.
-        if matches!(evs[i], Ev::End { .. }) {
+        if let Ev::End { max_growth, .. } = evs[i] {
             let start = ends[i];
             if start > a && start < i {
                 if let Ev::Resume { reserve: Some(space), .. } = evs[start - 1] {
@@ -1295,6 +1307,18 @@ fn paginate(evs: &[Ev], clipped: &[bool], a: usize, b: usize, g: &Geometry, off0
                         struts[i] -= amount;
                         pushes.push((i, i, -amount));
                         off -= amount;
+                    }
+                }
+            }
+            // Keep the overflow at its chosen column. Only the space
+            // occupied by the container and the following flow is capped.
+            if max_growth.is_finite() && start < i {
+                if let Ev::Start { top, .. } = evs[start] {
+                    let excess = off - (pos[start] - top) - max_growth;
+                    if excess > EPS {
+                        struts[i] -= excess;
+                        pushes.push((i, i, -excess));
+                        off -= excess;
                     }
                 }
             }
@@ -2003,7 +2027,9 @@ impl Mover<'_> {
         // Keep the overflow at the item's own column, even when there
         // are later fragments. The original, uncut painting area must
         // be tall enough to reach the new physical bottom too.
+        let max_end = start + c.rect.h + flex_growth_limit(c);
         for &(top, bottom) in overflows {
+            let bottom = bottom.min(max_end);
             let count = parts.partition_point(|p| p.2 <= top + EPS);
             if let Some(part) = parts[..count].last_mut() {
                 part.3 = part.3.max(bottom);
@@ -2021,7 +2047,8 @@ impl Mover<'_> {
                     .iter()
                     .filter(|i| i.flow == Flow::InFlow && !i.clamped && i.rect.x >= x0 && i.rect.x < x1)
                     .map(|i| i.rect.bottom() - dy)
-                    .fold(f32::NEG_INFINITY, f32::max);
+                    .fold(f32::NEG_INFINITY, f32::max)
+                    .min(max_end);
                 if deepest > hi + EPS {
                     let more = deepest - hi;
                     if let Some(l) = parts.last_mut() {
