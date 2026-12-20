@@ -2106,6 +2106,11 @@ impl StyleEngine {
         let mut decls = std::mem::take(&mut self.decls);
         let sampling = sample.is_some();
         let start = if let Some((node, values)) = sample {
+            // Sampled tokens are plain text: keep the attr() provenance of
+            // the value they replace (url() must stay blocked).
+            if let Some(old) = self.vars.get(node).and_then(Option::as_deref) {
+                decls.samples_attr = values.iter().filter(|d| old.from_attr(&d.name)).map(|d| d.name.clone()).collect();
+            }
             decls.samples = values;
             node
         } else {

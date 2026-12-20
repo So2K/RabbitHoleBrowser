@@ -2,13 +2,18 @@
 //! sourced from it (CSS Values 5, "Limitations and security"). Custom
 //! properties carry this provenance independently of their token text.
 use rabbithole_css::Token;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 
 rabbithole_tls::thread_local! {
     // All evaluations, including nested function frames, are synchronous.
     // A counter lets nested substitutions observe the same read without
     // clearing a caller's flag or retaining any attribute data.
     static READS: Cell<u64> = Cell::new(0);
+    // Custom properties of the element being sampled by an animation whose
+    // underlying value derives from attr(): the sampled tokens are plain
+    // text, so their origin is remembered separately for that element.
+    static SAMPLED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 pub(super) fn note() {
@@ -69,4 +74,26 @@ impl UrlContext {
 
 pub(super) fn has_url(tokens: &[Token]) -> bool {
     !UrlContext::default().append(tokens, true)
+}
+
+/// Marks sampled custom property declarations as attr()-derived while it
+/// lives. Dropped (and cleared) once the sampled element is cascaded.
+pub(super) struct SampledScope(bool);
+
+impl SampledScope {
+    pub(super) fn enter(names: &HashSet<String>) -> Self {
+        if names.is_empty() { return Self(false); }
+        SAMPLED.with(|s| *s.borrow_mut() = names.clone());
+        Self(true)
+    }
+}
+
+impl Drop for SampledScope {
+    fn drop(&mut self) {
+        if self.0 { SAMPLED.with(|s| s.borrow_mut().clear()); }
+    }
+}
+
+pub(super) fn sampled(name: &str) -> bool {
+    SAMPLED.with(|s| { let s = s.borrow(); !s.is_empty() && s.contains(name) })
 }

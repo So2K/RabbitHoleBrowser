@@ -842,6 +842,8 @@ pub(crate) struct DeclCache {
     /// Consumed by the first element in a sampled subtree. Kept out of
     /// the cache of parsed author declarations.
     pub(crate) samples: Vec<Declaration>,
+    /// Sampled custom properties whose underlying value came from attr().
+    pub(crate) samples_attr: std::collections::HashSet<String>,
     map: HashMap<String, Rc<Vec<Declaration>>>,
     empty: Option<Rc<Vec<Declaration>>>,
 }
@@ -1162,8 +1164,10 @@ pub(crate) fn compute_element<'a>(
         Some(v) => decls.parse(v),
         None => decls.none(),
     };
+    let _sampled = attr_origin::SampledScope::enter(&decls.samples_attr);
     if !decls.samples.is_empty() {
         Rc::make_mut(&mut style_attr).append(&mut decls.samples);
+        decls.samples_attr.clear();
     }
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
@@ -1439,8 +1443,9 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
     for m in own.clone() {
         let current: &Vars = layer.as_ref().unwrap_or(parent_vars);
         // `attr()` refers to the declaring element: substitute it here.
-        let from_attr = attrs && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")));
-        let value = if from_attr {
+        let has_attr = attrs && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr")));
+        let from_attr = has_attr || (m.decl.important && attr_origin::sampled(&m.decl.name));
+        let value = if has_attr {
             let evaluation = functions.map(|site| site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name));
             let resolved = match evaluation {
                 Some(eval) => eval.property_attrs(&m.decl.value, current),

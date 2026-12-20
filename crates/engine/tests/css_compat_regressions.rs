@@ -2235,6 +2235,34 @@ fn css_attribute_data_inherited_through_variables_remains_text_only() {
 
 
 #[test]
+fn css_registered_animation_keeps_attribute_data_text_only_while_a_registered_value_is_sampled() {
+    let (e, mut page) = load(r##"<style>
+        @property --label {syntax:"<string>";inherits:false;initial-value:"initial"}
+        div{--label:attr(data-a type(*));background-image:image-set(var(--label) 1x);
+            transition:--label 100s linear allow-discrete}
+        </style><div data-a='"#a"'></div>"##);
+    let out = eval(&e, &mut page, r##"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const sample=()=>['v',c.getPropertyValue('--label').trim(),c.backgroundImage==='none'].join('/');
+        const first=sample();
+        d.setAttribute('data-a','"#b"');
+        const started=sample();
+        const a=d.getAnimations();
+        if (a.length!==1) return 'animations '+a.length+' '+started;
+        a[0].pause();a[0].currentTime=10000;
+        const early=sample();
+        a[0].currentTime=90000;
+        const late=sample();
+        a[0].cancel();
+        return [first,started,early,late,sample()].join('|');
+    })()"##);
+    // The label stays attribute data throughout the transition, before and
+    // after the value flips, so it can never be a resource reference.
+    assert_eq!(out, r##"v/"#a"/true|v/"#a"/true|v/"#a"/true|v/"#b"/true|v/"#b"/true"##);
+}
+
+
+#[test]
 fn css_registered_animation_samples_numbers_from_keyframes_and_restores_the_underlying_value() {
     let (e, mut page) = load("<div style='--Steps:6;--steps:2'></div>");
     let out = eval(&e, &mut page, r#"(() => {
