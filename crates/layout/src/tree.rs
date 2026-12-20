@@ -1447,6 +1447,40 @@ impl LayoutTree {
         acc
     }
 
+    /// The anonymous block containing an inline can retain the opening
+    /// item even when its line is empty and omitted (CSS 2 §9.4.2).
+    fn inline_container(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Option<Matrix>)> {
+        fn find(b: &LayoutBox, node: NodeId, coordinates: Option<Matrix>) -> Option<(&LayoutBox, Option<Matrix>)> {
+            if b.items.iter().any(|i| matches!(i, InlineItem::Open { node: Some(n), .. } if *n == node)) {
+                return Some((b, coordinates));
+            }
+            let inner = b.child_coordinates(coordinates);
+            b.children.iter().filter(|c| c.node.is_none()).find_map(|c| find(c, node, inner))
+        }
+        let mut cur = doc.flat_parent(node);
+        while let Some(parent) = cur {
+            if let Some((b, coordinates)) = self.box_and_coordinates(doc, parent) {
+                return find(b, node, coordinates);
+            }
+            cur = doc.flat_parent(parent);
+        }
+        None
+    }
+
+    /// Does a non-atomic inline generate a box, regardless of line breaks?
+    pub fn has_inline_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        self.inline_container(doc, node).is_some()
+    }
+
+    /// First line box of a positioned inline. Its own border edge
+    /// stays put when a child overflows it or a later line is wider.
+    pub fn first_inline_box(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<Rect> {
+        let (b, coordinates) = self.inline_container(doc, node)?;
+        let frag = b.lines.iter().flat_map(|line| &line.fragments)
+            .find(|f| f.node == Some(node) && matches!(f.kind, FragmentKind::InlineBox { .. }))?;
+        Some(physical_rect(coordinates, frag.rect))
+    }
+
     /// [`LayoutTree::inline_rect`] for every element at once: one pass over
     /// the line fragments, adding each fragment to its element and that
     /// element's inline ancestors up to the box that holds the lines.

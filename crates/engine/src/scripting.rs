@@ -898,6 +898,17 @@ impl HostEnv for EngineEnv<'_> {
     ) -> Result<Vec<[f64; 2]>, rabbithole_script::geometry::Error> {
         crate::geometry::convert(self, from, to, points)
     }
+    fn has_offset_box(&mut self, frame: Option<u64>, node: NodeId) -> bool {
+        self.with_frame_layout(frame, |page| {
+            Some(page.layout_rect_of(node).is_some()
+                || (page.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline)
+                    && page.layout.has_inline_box(&page.doc, node)))
+        }).unwrap_or(false)
+    }
+    fn first_inline_box(&mut self, node: NodeId) -> Option<Rect> {
+        self.ensure_layout();
+        self.page.layout.first_inline_box(&self.page.doc, node)
+    }
     fn offset_adjustment(&mut self, frame: Option<u64>, node: NodeId, parent: Option<NodeId>) -> (f32, f32) {
         self.with_frame_layout(frame, |page| {
             if page.scroll_offsets.is_empty() && page.styles.get(node).is_none_or(|s| s.position != rabbithole_style::Position::Sticky) {
