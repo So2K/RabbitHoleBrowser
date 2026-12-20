@@ -615,6 +615,34 @@ pub struct HitEntry {
     pub scope: Option<u32>,
 }
 
+/// Only rounded boxes and clips need extra geometry. Keys are appended
+/// in paint order, leaving ordinary hit entries and scope nodes compact.
+#[derive(Debug, Clone, Default)]
+struct RoundedHits(Vec<(usize, Radii)>);
+
+impl RoundedHits {
+    fn record(&mut self, index: usize, rect: Rect, radii: Radii) {
+        self.0.push((index, rabbithole_gfx::path::clamp_radii(rect, radii)));
+    }
+
+    fn contains(&self, index: usize, rect: Rect, x: f32, y: f32) -> bool {
+        if !rect.contains(x, y) {
+            return false;
+        }
+        if self.0.is_empty() {
+            return true;
+        }
+        match self.0.binary_search_by_key(&index, |e| e.0) {
+            Ok(k) => background::inside_corners(rect, self.0[k].1, x, y),
+            Err(_) => true,
+        }
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.0.truncate(self.0.partition_point(|entry| entry.0 < len));
+    }
+}
+
 /// Hit regions in paint order plus their clip/transform scopes.
 #[derive(Debug, Clone, Default)]
 pub struct HitList {
@@ -622,6 +650,8 @@ pub struct HitList {
     pub entries: Vec<HitEntry>,
     /// Flattened `clip-path` shapes of [`HitScope::Shape`] scopes.
     pub shapes: Vec<HitClip>,
+    rounded_boxes: RoundedHits,
+    rounded_clips: RoundedHits,
     /// Paint-order entries for anonymous summaries, which hit their details host.
     details_summaries: Vec<usize>,
     /// Entries of inline `<svg>` roots (ascending) with their content
@@ -688,7 +718,7 @@ impl HitList {
                 Some(s) => self.scope_point(s, doc, (vx, vy), &mut memo),
             };
             if let Some((x, y)) = p {
-                if e.rect.contains(x, y) && !out.contains(&e.node) {
+                if self.rounded_boxes.contains(i, e.rect, x, y) && !out.contains(&e.node) {
                     if !self.svg_roots.is_empty() {
                         if let Ok(k) = self.svg_roots.binary_search_by_key(&i, |r| r.0) {
                             for n in svg(e.node, self.svg_roots[k].1, x, y) {
@@ -713,12 +743,12 @@ impl HitList {
         let doc = (vx + page_scroll.0, vy + page_scroll.1);
         let mut memo = vec![None; self.scopes.len()];
         self.entries.iter().enumerate().rev().filter(|(_, entry)| entry.node == host)
-            .find(|(_, entry)| {
+            .find(|(i, entry)| {
                 let point = match entry.scope {
                     None => Some(doc),
                     Some(scope) => self.scope_point(scope, doc, (vx, vy), &mut memo),
                 };
-                point.is_some_and(|(x, y)| entry.rect.contains(x, y))
+                point.is_some_and(|(x, y)| self.rounded_boxes.contains(*i, entry.rect, x, y))
             })
             .is_some_and(|(index, _)| self.details_summaries.binary_search(&index).is_ok())
     }
@@ -733,7 +763,7 @@ impl HitList {
             Some(p) => self.scope_point(p, doc, view, memo),
         };
         let r = base.and_then(|(x, y)| match node.scope {
-            HitScope::Clip(r) => r.contains(x, y).then_some((x, y)),
+            HitScope::Clip(r) => self.rounded_clips.contains(s as usize, r, x, y).then_some((x, y)),
             HitScope::Shape { index, bounds } => {
                 (bounds.contains(x, y) && self.shapes[index as usize].contains(x, y)).then_some((x, y))
             }
@@ -1163,81 +1193,32 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
-    /// The overflow clip of `b` with its rounded corners (those `push_clip`
-    /// draws), for the descendants that paint outside its own subtree walk.
+    /// Overflow clipping in local coordinates for both normal and deferred
+    /// painting. A single clipped axis keeps a square edge (CSS Overflow 3).
     fn overflow_clip(&self, b: &LayoutBox) -> ClipEdge {
-        let rect = self.overflow_clip_rect(b);
-        let radii = Self::overflow_clip_edge(b).1;
-        let rounded = b.col_pieces.is_none() && b.overflow_clip_axes() == (true, true) && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0);
-        ClipEdge { rect, radii: if rounded { radii } else { [(0.0, 0.0); 4] } }
-    }
-
-    /// Overflow clipping in local coordinates, bounded by the painting area.
-    fn overflow_clip_rect(&self, b: &LayoutBox) -> Rect {
-        let pr = Self::overflow_clip_edge(b).0;
+        let (pr, radii) = background::overflow_clip_edge(b);
         let (clip_x, clip_y) = b.overflow_clip_axes();
         // The unconstrained axis needs only cover the current painting area.
         // Bounds are already mapped back through any ancestor transforms.
-        Rect::new(
+        let rect = Rect::new(
             if clip_x { pr.x } else { self.bounds.x },
             if clip_y { pr.y } else { self.bounds.y },
             if clip_x { pr.w } else { self.bounds.w },
             if clip_y { pr.h } else { self.bounds.h },
-        )
+        );
+        let rounded = b.col_pieces.is_none() && clip_x && clip_y;
+        ClipEdge { rect, radii: if rounded { radii } else { [(0.0, 0.0); 4] } }
     }
 
     /// Push an overflow clip (paint + hit scope); returns the scope to
     /// restore with `pop_clip`.
-    /// The overflow clip edge and its radii: the padding box, or for
-    /// `overflow: clip` / paint containment the `overflow-clip-margin`
-    /// visual box outset by its margin (CSS Overflow 3 §3.2).
-    fn overflow_clip_edge(b: &LayoutBox) -> (Rect, Radii) {
-        use rabbithole_style::{BoxArea, Overflow};
-        let s = &b.style;
-        let outer = box_radii(b);
-        if b.clips_collapsed_table_cell() && !b.clips {
-            return (b.rect, outer);
-        }
-        let padding_radii = || background::inner_radii(outer, &s.border_width);
-        // The margin applies to `overflow: clip` (and paint containment
-        // without a scroll container); replaced elements never scroll, so
-        // any clipping overflow value clips at that edge.
-        let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
-        let clip_kind = b.kind == BoxKind::Image && (s.overflow_x.clips() || s.overflow_y.clips())
-            || !scrolls(s.overflow_x) && !scrolls(s.overflow_y) && (s.contain_paint || s.overflow_x == Overflow::Clip || s.overflow_y == Overflow::Clip);
-        if !clip_kind || s.overflow_clip_margin == (BoxArea::PaddingBox, 0.0) {
-            return (b.padding_rect(), padding_radii());
-        }
-        let (area, margin) = s.overflow_clip_margin;
-        let (rect, radii) = match area {
-            BoxArea::BorderBox => (b.rect, outer),
-            BoxArea::PaddingBox => (b.padding_rect(), padding_radii()),
-            BoxArea::ContentBox => {
-                let p = b.padding_rect();
-                let c = b.content_rect;
-                let pad = rabbithole_style::Edges { top: c.y - p.y, right: p.right() - c.right(), bottom: p.bottom() - c.bottom(), left: c.x - p.x };
-                (c, background::inner_radii(padding_radii(), &pad))
-            }
-        };
-        let grown = rabbithole_gfx::path::outset_radii(rect, radii, margin);
-        let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
-        let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
-        (rect, grown)
-    }
-
     fn push_clip(&mut self, b: &LayoutBox) -> Option<u32> {
         if let Some(p) = b.col_pieces.as_deref() {
             return self.push_piece_clip(b, p);
         }
-        let pr = self.overflow_clip_rect(b);
-        let radii = Self::overflow_clip_edge(b).1;
-        // CSS Overflow 3: a clip/visible pair does not round the content clip.
-        if b.overflow_clip_axes() == (true, true) && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
-            self.list.push(DisplayItem::PushClipRounded(pr, radii));
-        } else {
-            self.list.push(DisplayItem::PushClip(pr));
-        }
-        self.push_scope(HitScope::Clip(pr))
+        let saved = self.scope;
+        self.push_clip_edge(&self.overflow_clip(b));
+        saved
     }
 
     /// Record the overflow clip just pushed for `b` as a scroller span when
@@ -1945,8 +1926,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn push_clip_edge(&mut self, e: &ClipEdge) {
-        if e.radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
+        if background::has_radii(&e.radii) {
             self.list.push(DisplayItem::PushClipRounded(e.rect, e.radii));
+            self.hits.rounded_clips.record(self.hits.scopes.len(), e.rect, e.radii);
         } else {
             self.list.push(DisplayItem::PushClip(e.rect));
         }
@@ -2374,6 +2356,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.hits.svg_roots.truncate(svgs);
         self.hits.passive_frames.truncate(passive);
         self.hits.scopes.truncate(scopes);
+        self.hits.rounded_boxes.truncate(hits);
+        self.hits.rounded_clips.truncate(scopes);
         self.scope = scope;
         self.forget_scrollers(start);
         self.forget_runs(start);
@@ -2554,9 +2538,6 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.record_inline_shadow_hosts(b.rect, node, &[]);
             }
         }
-        if !pieced && b.style.visibility != Visibility::Hidden && b.style.pointer_events != PointerEvents::None {
-            self.record_box_hit(b.rect, b);
-        }
         let style = &b.style;
         let rect = self.piece_geom.map_or(b.rect, |g| g.0);
         // The canvas background's images, positioned against the root.
@@ -2569,22 +2550,27 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
         // A body whose background went to the canvas paints none.
         let skip_bg = skip_bg || (self.propagated_body != 0 && self.propagated_body == b as *const LayoutBox as usize);
-        if style.visibility == Visibility::Hidden || rect.is_empty() || (!pieced && !self.visible(&rect)) {
+        let visible = pieced || self.visible(&rect);
+        let hit = !pieced && style.pointer_events != PointerEvents::None && b.node.is_some();
+        if style.visibility == Visibility::Hidden || rect.is_empty() || (!visible && !hit) {
             return;
         }
-        let mut radii = box_radii(b);
+        let mut shaped_radii = box_radii(b);
         if crate::widgets::native_rounding(b, self.ctx) {
-            radii = [(2.0, 2.0); 4];
+            shaped_radii = [(2.0, 2.0); 4];
         }
-        // Corners with another `corner-shape` than `round` are drawn by the
-        // shape clip below: the background and border keep them square.
-        let shaped_radii = radii;
-        if background::has_radii(&radii) {
-            for (i, c) in style.corner_shape.iter().enumerate() {
-                if *c != rabbithole_style::CornerShape::Round {
-                    radii[i] = (0.0, 0.0);
-                }
+        let radii = background::round_corners(style, shaped_radii);
+        if hit {
+            // The border edge limits the box itself, not overflowing
+            // descendants. Their padding-edge clip is recorded separately.
+            let index = self.hits.entries.len();
+            self.record_box_hit(rect, b);
+            if self.hits.entries.len() != index && style.border_shape.is_none() && background::has_radii(&radii) {
+                self.hits.rounded_boxes.record(index, rect, radii);
             }
+        }
+        if !visible {
+            return;
         }
         // A scroll container's scrolled padding box (`background-attachment:
         // local` positions against its scrollable overflow area).
@@ -2720,7 +2706,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(rules) = &b.col_rules {
             // (Gap decorations are clipped like the contents.)
             let (cx, cy) = b.overflow_clip_axes();
-            let clip = (cx || cy).then(|| self.overflow_clip_rect(b));
+            let clip = (cx || cy).then(|| self.overflow_clip(b).rect);
             if let Some(c) = clip {
                 self.list.push(DisplayItem::PushClip(c));
             }
@@ -3263,7 +3249,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // by default: `overflow: clip; overflow-clip-margin: content-box`)
         // on clipped axes, and compute the source sub-rectangle shown.
         let (clip_x, clip_y) = (b.style.overflow_x.clips(), b.style.overflow_y.clips());
-        let (edge, radii) = if clip_x || clip_y { Self::overflow_clip_edge(b) } else { (placed, [(0.0, 0.0); 4]) };
+        let (edge, radii) = if clip_x || clip_y { background::overflow_clip_edge(b) } else { (placed, [(0.0, 0.0); 4]) };
         let clip = Rect::new(
             if clip_x { edge.x } else { placed.x },
             if clip_y { edge.y } else { placed.y },
@@ -4101,8 +4087,3 @@ const _: fn() = || {
     send_sync::<DisplayItem>();
     send_sync::<LayerPlan>();
 };
-
-#[cfg(test)]
-pub(crate) fn overflow_clip_edge_for_test(b: &LayoutBox) -> (Rect, Radii) {
-    Painter::overflow_clip_edge(b)
-}

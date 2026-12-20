@@ -74,17 +74,44 @@ impl BoxGeometry {
 
 /// Resolved border-box radii of a laid out box.
 pub(crate) fn box_radii(b: &LayoutBox) -> Radii {
-    let r = b.style.resolved_radii(b.rect.w, b.rect.h);
     // The legacy single radius applies only when no corner radius was set
     // (`25px 0` is a square corner, not a fallback).
     let zero = |l: &Length| matches!(l, Length::Px(v) | Length::Percent(v) if *v == 0.0);
     let unset = b.style.border_radii.iter().all(|(h, v)| zero(h) && zero(v));
-    if unset && b.style.border_radius > 0.0 {
+    if unset {
         // Older single-value radius (kept for compatibility).
         let v = b.style.border_radius.min(b.rect.w / 2.0).min(b.rect.h / 2.0).max(0.0);
         return [(v, v); 4];
     }
-    r
+    b.style.resolved_radii(b.rect.w, b.rect.h)
+}
+
+/// Curves drawn by the rounded background and border. Non-round
+/// corner shapes are handled separately by the shape clip.
+pub(crate) fn round_corners(style: &ComputedStyle, mut radii: Radii) -> Radii {
+    if has_radii(&radii) {
+        for (r, shape) in radii.iter_mut().zip(style.corner_shape) {
+            if shape != rabbithole_style::CornerShape::Round {
+                *r = (0.0, 0.0);
+            }
+        }
+    }
+    radii
+}
+
+/// Test the corner ellipses after a successful rectangle test. One
+/// asymmetric radius can extend beyond the midpoint of a side, so the
+/// point's quadrant alone cannot identify the relevant corner.
+pub(crate) fn inside_corners(rect: Rect, radii: Radii, x: f32, y: f32) -> bool {
+    let (left, top, right, bottom) = (x - rect.x, y - rect.y, rect.right() - x, rect.bottom() - y);
+    let distances = [(left, top), (right, top), (right, bottom), (left, bottom)];
+    radii.into_iter().zip(distances).all(|((rx, ry), (dx, dy))| {
+        if dx >= rx || dy >= ry {
+            return true;
+        }
+        let (u, v) = ((rx - dx) / rx, (ry - dy) / ry);
+        u * u + v * v <= 1.0
+    })
 }
 
 /// Radii of the padding box given the border-box radii (CSS Backgrounds 3
@@ -97,6 +124,43 @@ pub(crate) fn inner_radii(outer: Radii, bw: &Edges<f32>) -> Radii {
         (sub(outer[2].0, bw.right), sub(outer[2].1, bw.bottom)),
         (sub(outer[3].0, bw.left), sub(outer[3].1, bw.bottom)),
     ]
+}
+
+/// The overflow clip edge and its radii: the padding box, or for
+/// `overflow: clip` / paint containment the `overflow-clip-margin`
+/// visual box outset by its margin (CSS Overflow 3 §3.2).
+pub(crate) fn overflow_clip_edge(b: &LayoutBox) -> (Rect, Radii) {
+    use rabbithole_style::Overflow;
+    let s = &b.style;
+    let outer = box_radii(b);
+    if b.clips_collapsed_table_cell() && !b.clips {
+        return (b.rect, outer);
+    }
+    let padding_radii = || inner_radii(outer, &s.border_width);
+    // The margin applies to `overflow: clip` (and paint containment
+    // without a scroll container); replaced elements never scroll, so
+    // any clipping overflow value clips at that edge.
+    let scrolls = |o: Overflow| matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+    let clip_kind = b.kind == crate::tree::BoxKind::Image && (s.overflow_x.clips() || s.overflow_y.clips())
+        || !scrolls(s.overflow_x) && !scrolls(s.overflow_y) && (s.contain_paint || s.overflow_x == Overflow::Clip || s.overflow_y == Overflow::Clip);
+    if !clip_kind || s.overflow_clip_margin == (BoxArea::PaddingBox, 0.0) {
+        return (b.padding_rect(), padding_radii());
+    }
+    let (area, margin) = s.overflow_clip_margin;
+    let (rect, radii) = match area {
+        BoxArea::BorderBox => (b.rect, outer),
+        BoxArea::PaddingBox => (b.padding_rect(), padding_radii()),
+        BoxArea::ContentBox => {
+            let p = b.padding_rect();
+            let c = b.content_rect;
+            let pad = rabbithole_style::Edges { top: c.y - p.y, right: p.right() - c.right(), bottom: p.bottom() - c.bottom(), left: c.x - p.x };
+            (c, inner_radii(padding_radii(), &pad))
+        }
+    };
+    let grown = rabbithole_gfx::path::outset_radii(rect, radii, margin);
+    let rect = Rect::new(rect.x - margin, rect.y - margin, (rect.w + 2.0 * margin).max(0.0), (rect.h + 2.0 * margin).max(0.0));
+    let rect = if b.clips_collapsed_table_cell() { rect.intersect(&b.rect) } else { rect };
+    (rect, grown)
 }
 
 pub(crate) fn has_radii(r: &Radii) -> bool {

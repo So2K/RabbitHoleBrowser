@@ -3292,6 +3292,108 @@ fn transformed_descendant_keeps_the_rounded_overflow_clip_of_its_ancestor() {
     );
 }
 
+fn rounded_hit_fixture(wrap: &str, parent: &str, child: &str) -> Fixture {
+    Fixture::new(
+        "<div id=wrap><div id=parent><div id=child></div></div></div>",
+        &format!("body{{margin:0}} #wrap{{width:140px;height:140px;{wrap}}}
+            #parent{{width:100px;height:100px;border-radius:50%;overflow:hidden;{parent}}}
+            #child{{width:100px;height:100px;background:#0f0;{child}}}"),
+    )
+}
+
+#[test]
+fn rounded_hit_follows_the_clip_in_each_stacking_context() {
+    for effect in ["", "will-change:transform", "opacity:0.2", "height:1000px;transform:translateY(-500px)", "position:relative;top:30px;overflow:scroll"] {
+        let fx = rounded_hit_fixture("perspective:1px", "", effect);
+        let list = fx.display_list();
+        let outside = list.hits.hit_test_all(27.0, 95.0, (0.0, 0.0));
+        assert_eq!(outside.first().copied(), fx.doc.element_by_id("wrap"), "{effect}");
+        assert!(!outside.contains(&fx.doc.element_by_id("parent").unwrap()));
+        assert_eq!(list.hits.hit_test(32.0, 90.0, (0.0, 0.0)), fx.doc.element_by_id("child"), "{effect}");
+    }
+}
+
+#[test]
+fn rounded_hit_composes_with_scroll_and_scale_and_preserves_capture() {
+    let mut fx = rounded_hit_fixture("width:50px;height:50px;overflow:scroll;transform-origin:0 0;transform:translate(20px,10px) scale(1.5)", "", "position:relative;top:30px");
+    let wrap = fx.doc.element_by_id("wrap").unwrap();
+    let child = fx.doc.element_by_id("child").unwrap();
+    fx.scrolls.insert(wrap, (0.0, 50.0));
+    let list = fx.display_list();
+    // In the circle's own coordinates, (0,60) is outside and (10,60) inside.
+    assert_eq!(list.hits.hit_test(20.0, 25.0, (0.0, 0.0)), Some(wrap));
+    assert_eq!(list.hits.hit_test(35.0, 25.0, (0.0, 0.0)), Some(child));
+    assert!(list.hits.frame_point(child, (20.0, 25.0), (0.0, 0.0)).is_some());
+}
+
+#[test]
+fn rounded_hit_distinguishes_border_padding_and_background_at_multiple_scales() {
+    let fx = rounded_hit_fixture("", "border:10px solid red;border-radius:30px 0 0 0 / 40px 0 0 0", "transform:translateZ(0)");
+    let list = fx.display_list();
+    let tree = fx.layout();
+    // At (15,14), inside the border box's ellipse but outside its padding edge.
+    let samples = [(2, 2, "wrap", 0xffffff), (15, 14, "parent", 0xff0000), (25, 25, "child", 0x00ff00), (118, 2, "parent", 0xff0000)];
+    for scale in [1.0, 1.25, 1.5, 2.0, 3.0] {
+        let size = (140.0 * scale) as u32;
+        let pixels = paint_text_page(&list.items, &fx.fonts, size, size, scale, 0);
+        for (x, y, id, color) in samples {
+            let at = |v| (v as f32 * scale) as usize;
+            assert_eq!(pixels[at(y) * size as usize + at(x)], color, "({x},{y}) scale {scale}");
+            assert_eq!(list.hits.hit_test(x as f32, y as f32, (0.0, 0.0)), fx.doc.element_by_id(id), "({x},{y})");
+            assert_eq!(tree.node_at(x as f32, y as f32), fx.doc.element_by_id(id), "({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn rounded_hit_excludes_only_the_box_when_the_child_escapes_the_clip() {
+    for (parent, child) in [
+        ("overflow:visible", ""),
+        ("overflow:clip visible", ""),
+        ("", "position:absolute;left:0;top:0"),
+    ] {
+        let fx = rounded_hit_fixture("position:relative", parent, child);
+        let list = fx.display_list();
+        let corner = list.hits.hit_test_all(3.0, 3.0, (0.0, 0.0));
+        assert_eq!(corner.first().copied(), fx.doc.element_by_id("child"), "{parent} {child}");
+        assert!(!corner.contains(&fx.doc.element_by_id("parent").unwrap()), "{parent} {child}");
+        assert_eq!(fx.layout().node_at(3.0, 3.0), fx.doc.element_by_id("child"), "{parent} {child}");
+    }
+}
+
+#[test]
+fn rounded_hit_single_radius_can_cross_the_center() {
+    let fx = rounded_hit_fixture("", "border-radius:90px 0 0 0 / 70px 0 0 0", "pointer-events:none");
+    let list = fx.display_list();
+    assert_eq!(list.hits.hit_test(52.0, 2.0, (0.0, 0.0)), fx.doc.element_by_id("wrap"));
+    assert_eq!(list.hits.hit_test(85.0, 2.0, (0.0, 0.0)), fx.doc.element_by_id("parent"));
+}
+
+#[test]
+fn rounded_hit_scroll_targets_respect_the_padding_edge() {
+    let fx = rounded_hit_fixture("height:60px;overflow:auto", "overflow:auto", "height:200px");
+    let t = fx.layout();
+    for (x, y, id) in [(2.0, 2.0, "wrap"), (20.0, 25.0, "parent")] {
+        let expected = fx.doc.element_by_id(id);
+        assert_eq!(t.scroll_container_at(x, y).map(|s| s.node), expected);
+        assert_eq!(t.scroll_container_under(&fx.doc, (x, y), (x, y)).map(|s| s.node), expected);
+    }
+}
+
+#[test]
+fn rounded_hit_clips_absolute_children_inside_their_containing_block() {
+    for parent in ["position:relative", "transform:translateZ(0)", "contain:paint"] {
+        let fx = rounded_hit_fixture("position:relative", parent, "position:absolute;left:0;top:0");
+        let list = fx.display_list();
+        let tree = fx.layout();
+        for (x, y, target) in [(2.0, 2.0, "wrap"), (42.0, 42.0, "child")] {
+            let expected = fx.doc.element_by_id(target);
+            assert_eq!(list.hits.hit_test(x, y, (0.0, 0.0)), expected, "{parent}");
+            assert_eq!(tree.node_at(x, y), expected, "{parent}");
+        }
+    }
+}
+
 #[test]
 fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
     let fx = Fixture::new(
@@ -3300,7 +3402,7 @@ fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
     );
     let tree = fx.layout();
     let c = fx.find(&tree, "div")[0];
-    let (_, radii) = crate::display_list::overflow_clip_edge_for_test(c);
+    let (_, radii) = crate::background::overflow_clip_edge(c);
     let close = |a: f32, b: f32| (a - b).abs() < 0.001;
     // Padding radii 10, 20 and 30 plus a margin of 20.
     // A 10px corner covers 20% of the 100px edge in both axes.

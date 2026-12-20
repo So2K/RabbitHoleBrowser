@@ -821,10 +821,27 @@ impl LayoutBox {
         })
     }
 
+    fn border_contains(&self, x: f32, y: f32) -> bool {
+        if !self.rect.contains(x, y) {
+            return false;
+        }
+        if self.style.border_shape.is_some() || self.col_pieces.is_some() {
+            return true;
+        }
+        let radii = crate::background::round_corners(&self.style, crate::background::box_radii(self));
+        crate::background::inside_corners(self.rect, radii, x, y)
+    }
+
     fn overflow_contains(&self, x: f32, y: f32) -> bool {
         let (clip_x, clip_y) = self.overflow_clip_axes();
-        (!clip_x || (x >= self.rect.x && x < self.rect.right()))
-            && (!clip_y || (y >= self.rect.y && y < self.rect.bottom()))
+        if !clip_x && !clip_y {
+            return true;
+        }
+        let (edge, radii) = crate::background::overflow_clip_edge(self);
+        (!clip_x || (x >= edge.x && x < edge.right()))
+            && (!clip_y || (y >= edge.y && y < edge.bottom()))
+            && (!clip_x || !clip_y || self.col_pieces.is_some() || !crate::background::has_radii(&radii)
+                || crate::background::inside_corners(edge, rabbithole_gfx::path::clamp_radii(edge, radii), x, y))
     }
 
     /// Does this box establish a stacking context (CSS 2.1 Appendix E)?
@@ -1188,7 +1205,7 @@ impl LayoutBox {
         for c in &self.children {
             if c.flow == Flow::Absolute {
                 f(c);
-            } else if c.style.position == Position::Static && !c.style.will_change_abs_cb {
+            } else if !c.children.is_empty() && !crate::block::contains_absolutes(&c.style) {
                 c.for_each_abs_child(f);
             }
         }
@@ -1947,15 +1964,14 @@ impl LayoutTree {
     fn scroll_container_at_axes(&self, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
         fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
             let (x, y) = if b.fixed { view } else { p };
-            if !b.overflow_contains(x, y) {
-                return None;
-            }
-            for c in b.children.iter().rev() {
-                if let Some(s) = walk(c, (x, y), view, axes) {
-                    return Some(s);
+            if b.overflow_contains(x, y) {
+                for c in b.children.iter().rev() {
+                    if let Some(s) = walk(c, (x, y), view, axes) {
+                        return Some(s);
+                    }
                 }
             }
-            if b.scroll_container && b.rect.contains(x, y) {
+            if b.scroll_container && b.border_contains(x, y) {
                 return b.user_scroll_info(b.node?, axes);
             }
             None
@@ -2064,6 +2080,10 @@ impl Hit {
             (x, y)
         };
         let transparent = b.style.pointer_events == PointerEvents::None || (self.skip_hidden && b.style.visibility == rabbithole_style::Visibility::Hidden);
+        let own = || if !transparent && b.border_contains(x, y) { b.node } else { None };
+        if !b.overflow_contains(x, y) {
+            return own();
+        }
         // Absolutely positioned descendants are painted last → tested first.
         let mut found = None;
         b.for_each_abs_child(&mut |abs| {
@@ -2073,9 +2093,6 @@ impl Hit {
         });
         if found.is_some() {
             return found;
-        }
-        if !b.overflow_contains(x, y) {
-            return None;
         }
         if b.formatting == Formatting::Inline {
             for line in b.lines.iter().rev() {
@@ -2109,10 +2126,7 @@ impl Hit {
                 }
             }
         }
-        if b.rect.contains(x, y) && !transparent {
-            return b.node;
-        }
-        None
+        own()
     }
 }
 
