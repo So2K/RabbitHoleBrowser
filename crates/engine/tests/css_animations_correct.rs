@@ -250,3 +250,55 @@ fn calc_size_interpolation_preserves_percentage_bases_and_bounds_nested_substitu
         "80px,200px", "220px,80px", "110px,170px", "215px,205px", "80px,240px"
     ]);
 }
+
+#[test]
+fn system_font_keyframes_interpolate_the_size_and_switch_the_family() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+          @keyframes menu {
+            from { font: italic 100 small-caps 100px/100px Ahem; }
+            to { font: menu; }
+          }
+          #styled { animation: menu 1s linear -.25s paused both; }
+        </style>
+        <span id=resolver style="font: menu"></span><span id=styled></span><span id=scripted></span>
+        <script>
+        const system = getComputedStyle(document.getElementById('resolver'));
+        const target = document.getElementById('scripted');
+        const animation = target.animate([{font: 'italic 100 small-caps 100px/100px Ahem'}, {font:'menu'}],
+                                         {duration:1000,fill:'both'});
+        animation.pause();
+        function check(s, progress) {
+            const expected = 100 + (parseFloat(system.fontSize) - 100) * progress;
+            const size = Math.abs(parseFloat(s.fontSize) - expected) < .001;
+            const family = progress < .5 ? s.fontFamily.includes('Ahem') : s.fontFamily === system.fontFamily;
+            return size && family ? 'ok' : s.fontSize + ':' + s.fontFamily;
+        }
+        console.log(check(getComputedStyle(document.getElementById('styled')), .25));
+        console.log([0,.25,.5,.75,1].map(t => {
+            animation.currentTime = 1000 * t;
+            return check(getComputedStyle(target), t);
+        }).join('|'));
+        </script>"#);
+    assert_eq!(logs(&mut p), vec!["ok", "ok|ok|ok|ok|ok"]);
+}
+
+#[test]
+fn system_font_relative_sizes_use_the_parent_and_line_height_uses_the_keyframe_size() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div style="font-size:20px"><span id=t style="font-size:12px"></span></div>
+        <script>
+        const t = document.getElementById('t');
+        const a = t.animate([{font:'2em/150% serif'}, {font:'50%/200% monospace'}],
+                            {duration:1000,fill:'both'});
+        a.pause();
+        const s = getComputedStyle(t);
+        console.log([0,.5,1].map(p => {
+            a.currentTime = p * 1000;
+            return [s.fontSize,s.lineHeight,s.fontFamily].join('/');
+        }).join('|'));
+        </script>"#);
+    assert_eq!(logs(&mut p), vec!["40px/60px/serif|25px/40px/monospace|10px/20px/monospace"]);
+}
