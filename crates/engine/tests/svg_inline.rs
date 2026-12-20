@@ -1532,3 +1532,20 @@ fn svg_text_position_lists_hit_the_correct_refreshed_span() {
     assert_ne!(eval(&mut e, &mut p, hit), "span");
     assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(165, 90).id"), "span");
 }
+
+#[test]
+fn text_length_mutations_update_svg_paint_and_hit_geometry() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="100"><text id="line" x="20" y="60"
+            font-size="40" textLength="180" lengthAdjust="spacingAndGlyphs">XX</text></svg>"#));
+    let hit = "document.elementFromPoint(170, 45).id";
+    let expanded = e.snapshot(&p);
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    eval(&mut e, &mut p, "var el = document.getElementById('line'); el.setAttribute('textLength', '20')");
+    assert_ne!(eval(&mut e, &mut p, hit), "line");
+    assert!(expanded.rgba != e.snapshot(&p).rgba);
+    eval(&mut e, &mut p, "el.setAttribute('textLength', '180')");
+    assert_eq!(eval(&mut e, &mut p, hit), "line");
+    assert!(expanded.rgba == e.snapshot(&p).rgba);
+}

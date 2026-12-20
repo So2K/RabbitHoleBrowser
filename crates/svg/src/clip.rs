@@ -146,7 +146,8 @@ impl<'a, 'f> Resolver<'a, 'f> {
                 let props = Props { visible, ..Props::default() }.inherit(&node.spec, diag);
                 let mut path = Vec::new();
                 for run in crate::paint::layout_text(self.fonts, t, &props, diag) {
-                    if !run.props.visible { continue; }
+                    if !run.props.visible || run.scale_x == 0.0 { continue; }
+                    let start = path.len();
                     let size = run.props.font_size;
                     let origin = Point::new(run.x, run.y);
                     let text = &run.text;
@@ -154,6 +155,19 @@ impl<'a, 'f> Resolver<'a, 'f> {
                         if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, self.segments) {
                             self.parts = 0;
                             return None;
+                        }
+                    }
+                    if run.scale_x != 1.0 {
+                        // Font outlines contain lines and Bézier curves.
+                        use rabbithole_gfx::PathSeg;
+                        let adjust = |p: &mut Point| p.x = run.x + (p.x - run.x) * run.scale_x;
+                        for seg in &mut path[start..] {
+                            match seg {
+                                PathSeg::MoveTo(p) | PathSeg::LineTo(p) => adjust(p),
+                                PathSeg::QuadTo(a, b) => { adjust(a); adjust(b); }
+                                PathSeg::CubicTo(a, b, c) => { adjust(a); adjust(b); adjust(c); }
+                                PathSeg::ArcTo { .. } | PathSeg::Close => {}
+                            }
                         }
                     }
                 }

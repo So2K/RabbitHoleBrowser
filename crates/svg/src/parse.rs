@@ -1109,6 +1109,11 @@ impl<'a> Builder<'a> {
                 g.end = g.end.saturating_sub(shift).min(chunks.len());
                 g.start < g.end
             });
+            text.lengths.retain_mut(|group| {
+                group.start = group.start.saturating_sub(shift);
+                group.end = group.end.saturating_sub(shift).min(chunks.len());
+                group.start < group.end
+            });
             text.position_lists(positions, shift, vw, vh);
         }
         text
@@ -1137,7 +1142,8 @@ impl<'a> Builder<'a> {
             Some(last) if *last.spec == merged => last.spec.clone(),
             _ => std::sync::Arc::new(merged),
         };
-        let (x, y, list) = Positions::first(positions, out.chunks.len(), self.attr(n, "x"), self.attr(n, "y"), vw, vh);
+        let start = out.chunks.len();
+        let (x, y, list) = Positions::first(positions, start, self.attr(n, "x"), self.attr(n, "y"), vw, vh);
         let dx = self.attr(n, "dx").and_then(|v| parse_length(v)).map(|l| l.resolve(vw)).unwrap_or(0.0);
         let dy = self.attr(n, "dy").and_then(|v| parse_length(v)).map(|l| l.resolve(vh)).unwrap_or(0.0);
         let mut first = true;
@@ -1179,6 +1185,16 @@ impl<'a> Builder<'a> {
             }
         }
         if let Some(i) = list { positions[i].end = out.chunks.len(); }
+        // Descendants are recorded first so an enclosing adjustment sees
+        // their resolved lengths. The default spacing mode never scales ink.
+        let end = out.chunks.len();
+        if end > start && self.attr(n, "lengthAdjust").map(str::trim) == Some("spacingAndGlyphs") {
+            if let Some(width) = self.attr(n, "textLength").and_then(parse_length)
+                .map(|length| length.resolve(vw)).filter(|&w| w.is_finite() && w >= 0.0)
+            {
+                out.lengths.push(crate::text::TextLength { start, end, width });
+            }
+        }
         if let Some(i) = group {
             let end = out.chunks.len();
             if out.groups[i].start == end {

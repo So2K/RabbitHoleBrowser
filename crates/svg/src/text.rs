@@ -163,27 +163,57 @@ pub(crate) struct OpacityGroup {
     pub opacity: f32,
 }
 
+/// One element's requested advance over all of its addressable text.
+#[derive(Debug, Clone)]
+pub(crate) struct TextLength {
+    pub start: usize,
+    pub end: usize,
+    pub width: f32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct TextNode {
     pub chunks: Vec<Chunk>,
     pub(crate) groups: Vec<OpacityGroup>,
+    pub(crate) lengths: Vec<TextLength>,
 }
 
 impl TextNode {
+    /// Resolve textLength on the element, before positioning and
+    /// anchoring each run. Absolute coordinates are not advances.
+    pub fn adjust_lengths<T>(&self, items: &mut [T], width: impl Fn(&T) -> f32, scale: impl Fn(&mut T, f32)) {
+        for group in &self.lengths {
+            let span = &mut items[group.start..group.end];
+            let measured: f32 = span.iter().map(&width).sum();
+            if measured <= 0.0 || !measured.is_finite() { continue; }
+            let factor = group.width / measured;
+            if factor.is_finite() {
+                for item in span { scale(item, factor); }
+            }
+        }
+    }
+
     /// Rough bounding box (0.6em per character) for layer bounds.
     pub fn approx_bbox(&self) -> Option<Rect> {
         let mut x = 0.0f32;
         let mut y = 0.0f32;
         let mut bbox: Option<Rect> = None;
-        for c in &self.chunks {
-            let size = match c.spec.font_size {
-                Some(crate::units::Length::Px(v)) => v,
-                _ => 16.0,
-            };
+        let size = |c: &Chunk| match c.spec.font_size {
+            Some(Length::Px(v)) => v,
+            _ => 16.0,
+        };
+        let width = |c: &Chunk| c.text.chars().count() as f32 * size(c) * 0.6;
+        let mut widths = Vec::new();
+        if !self.lengths.is_empty() {
+            widths.extend(self.chunks.iter().map(width));
+            self.adjust_lengths(&mut widths, |&w| w, |w, factor| *w *= factor);
+        }
+        for (i, c) in self.chunks.iter().enumerate() {
+            let size = size(c);
             c.position(self.chunks[0].x.unwrap_or(0.0), &mut x, &mut y, size, || size * 1.2);
             x += c.dx;
             y += c.dy;
-            let w = c.text.chars().count() as f32 * size * 0.6;
+            let w = widths.get(i).copied().unwrap_or_else(|| width(c));
             let r = Rect::new(x - w, y - size, w * 3.0, size * 1.5);
             bbox = Some(match bbox {
                 None => r,
@@ -277,6 +307,10 @@ impl TextNode {
         }
         offsets.push(out.len());
         for group in &mut self.groups {
+            group.start = offsets[group.start];
+            group.end = offsets[group.end];
+        }
+        for group in &mut self.lengths {
             group.start = offsets[group.start];
             group.end = offsets[group.end];
         }

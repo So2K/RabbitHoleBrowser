@@ -1026,3 +1026,53 @@ fn svg_text_position_lists_inherit_and_do_not_change_opacity_ranges() {
     let anchored = render(r#"<text x="30" y="65" text-anchor="middle">A<tspan x="120">B</tspan><tspan x="195">C</tspan></text>"#);
     assert!(spaced.rgba == anchored.rgba);
 }
+
+#[test]
+fn svg_text_length_adjusts_the_total_before_anchoring_and_absolute_positions() {
+    fn layout(source: &str) -> Vec<(f32, f32)> {
+        let tree = SvgTree::parse(source).unwrap();
+        let (node, text) = tree.built.nodes.iter().find_map(|node| match &node.kind {
+            crate::parse::Kind::Text(text) => Some((node, text)),
+            _ => None,
+        }).unwrap();
+        let base = crate::style::Props::default().inherit(&node.spec, 100.0);
+        crate::paint::layout_text(&fonts(), text, &base, 100.0).into_iter().map(|r| (r.x, r.width)).collect()
+    }
+    let runs = layout(r#"<svg width="300" height="100"><text x="60 160 260" text-anchor="end"
+        font-size="32" textLength="40%" lengthAdjust="spacingAndGlyphs">XXX</text></svg>"#);
+    assert_eq!(runs.len(), 3);
+    for ((x, width), end) in runs.iter().zip([60.0, 160.0, 260.0]) {
+        assert!((width - 40.0).abs() < 0.001 && (x + width - end).abs() < 0.001);
+    }
+    let spans = layout(r#"<svg><text x="20" font-size="32">A<tspan textLength="80"
+        lengthAdjust="spacingAndGlyphs">X<tspan fill="red">XX</tspan></tspan>B</text></svg>"#);
+    assert_eq!(spans.len(), 4);
+    assert!((spans[1].1 + spans[2].1 - 80.0).abs() < 0.001);
+    assert!((spans[3].0 - spans[1].0 - 80.0).abs() < 0.001);
+    let unchanged = layout(r#"<svg><text>X</text></svg>"#);
+    for bad in ["-3", "NaN", "bad"] {
+        let invalid = format!(r#"<svg><text textLength="{bad}" lengthAdjust="spacingAndGlyphs">X</text></svg>"#);
+        assert_eq!(unchanged, layout(&invalid));
+    }
+}
+
+#[test]
+fn svg_text_length_moves_glyphs_hits_and_clip_edges_together() {
+    let fonts = fonts();
+    let glyphs = r#"<text x="10" y="60" font-size="50" textLength="160" lengthAdjust="spacingAndGlyphs">XX</text>"#;
+    let build = |body: &str| SvgTree::parse(&format!(r#"<svg width="240" height="100">{body}</svg>"#)).unwrap();
+    let tree = build(glyphs);
+    let image = tree.rasterize(&fonts, 240, 100);
+    let hit = |x| !tree.hit_test(&fonts, Rect::new(0.0, 0.0, 240.0, 100.0), false, x, 44.0).is_empty();
+    assert!(hit(165.0));
+    assert!(!hit(175.0));
+    let clipped = build(&format!(r#"<clipPath id="c">{glyphs}</clipPath>
+        <rect width="240" height="100" clip-path="url(#c)"/>"#)).rasterize(&fonts, 240, 100);
+    for pixels in [&image.rgba, &clipped.rgba] {
+        let ink = |left, right| pixels.chunks_exact(4).enumerate()
+            .filter(|(i, p)| (left..right).contains(&(i % 240)) && p[3] > 64).count();
+        assert!(ink(130, 170) > 40);
+        assert_eq!(ink(175, 240), 0);
+    }
+    assert!(image.rgba == clipped.rgba);
+}
