@@ -1105,7 +1105,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomCounterName", 1, crate::cssom::cssom_counter_name);
     realm.define_method(o, "cssomPropertyRule", 2, crate::cssom::cssom_property_rule);
     realm.define_method(o, "cssomTypedValid", 2, crate::cssom::cssom_typed_valid);
-    realm.define_method(o, "cssomTypedPercentage", 3, crate::cssom::CSSOM_TYPED_PERCENTAGE);
+    realm.define_method(o, "cssomTypedWrite", 3, crate::cssom::CSSOM_TYPED_WRITE);
+    realm.define_method(o, "cssomPaintKeyword", 1, crate::cssom::CSSOM_PAINT_KEYWORD);
     realm.define_method(o, "geometry", 6, crate::geometry::read);
     realm.define_method(o, "cssomRegisteredSyntax", 1, crate::cssom::cssom_registered_syntax);
     realm.define_method(o, "cssomTryDescriptors", 0, crate::cssom::cssom_try_descriptors);

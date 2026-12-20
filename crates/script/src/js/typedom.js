@@ -1135,11 +1135,14 @@
   };
 
   // One value of `property` as a typed value.
-  function reifyOne(property, text) {
+  function reifyOne(property, text, source) {
     text = text.trim();
     if (property.startsWith('--')) return reifyCustom(property, text);
     if (/var\(/i.test(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
+    // A paint sequence can serialize as just its first operation.
+    // Only normal and an explicitly assigned keyword are identifiers.
+    if (property === 'paint-order' && text !== 'normal' && !source?.paintKeyword(text)) return opaque(text, property);
     if (COMPOUND.has(property)) return opaque(text, property);
     // Named paint colors are as opaque to Typed OM as functional colors.
     if ((property === 'fill' || property === 'stroke' || property === 'fill-color' || property === 'stroke-color') &&
@@ -1187,9 +1190,9 @@
     }
   }
 
-  function reify(property, text) {
+  function reify(property, text, source) {
     if (LIST_VALUED.has(property) && !/var\(/i.test(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
-    return [reifyOne(property, text)];
+    return [reifyOne(property, text, source)];
   }
 
   function parseValue(property, cssText, all) {
@@ -1198,9 +1201,9 @@
     cssText = String(cssText).trim();
     if (!property.startsWith('--') && !g.CSS.supports(property, 'initial')) throw new TypeError(`Unknown property '${property}'`);
     if (!property.startsWith('--') && !g.CSS.supports(property, cssText)) throw new TypeError(`'${cssText}' is not a valid value for '${property}'`);
-    if (N.isAlphaProperty(property)) {
+    if (property === 'paint-order' || N.isAlphaProperty(property)) {
       cssText = N.cssomSpecifiedValue(property, cssText);
-      if (cssText === null) throw new TypeError('Invalid alpha value');
+      if (cssText === null) throw new TypeError('Invalid property value');
     }
     const values = reify(property, cssText);
     return all ? values : values.slice(0, 1);
@@ -1221,14 +1224,14 @@
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
       const text = this[S].read(property);
       if (text === '' || text == null) return undefined;
-      return reify(property, text)[0];
+      return reify(property, text, this[S])[0];
     }
     getAll(property) {
       property = normalizeProperty(property);
       if (!knownProperty(property)) throw new TypeError(`Unknown property '${property}'`);
       const text = this[S].read(property);
       if (text === '' || text == null) return [];
-      return reify(property, text);
+      return reify(property, text, this[S]);
     }
     has(property) {
       property = normalizeProperty(property);
@@ -1273,6 +1276,9 @@
       if (v instanceof CSSUnitValue && v.value < 0 && GRID_TRACKS.has(property)) text = 'calc(' + text + ')';
       if (v instanceof CSSUnparsedValue) return text;
       if (v instanceof CSSKeywordValue) {
+        // The value of a keyword is one identifier, not CSS source.
+        if (property === 'paint-order' && !/^[a-z-]+$/i.test(text))
+          throw new TypeError('Expected one paint keyword');
         if (WIDE.has(text.toLowerCase()) || g.CSS.supports(property, text)) return text;
         throw new TypeError(`'${text}' is not a valid value for '${property}'`);
       }
@@ -1295,7 +1301,9 @@
       // A typed percentage retains its unit. Parsing CSS text instead
       // produces a numeric alpha, even for the same percentage.
       const typedPercentage = N.isAlphaProperty(property) && values[0] instanceof CSSUnitValue && values[0].unit === 'percent';
-      this[S].write(property, text, typedPercentage);
+      const typedKeyword = property === 'paint-order' && values[0] instanceof CSSKeywordValue &&
+        !WIDE.has(text.toLowerCase()) && text.toLowerCase() !== 'normal';
+      this[S].write(property, typedKeyword ? text.toLowerCase() : text, typedPercentage || typedKeyword);
     }
     append(property, ...values) {
       property = normalizeProperty(property);
@@ -1320,9 +1328,10 @@
     const map = new StylePropertyMap(INTERNAL);
     map[S] = {
       read: (p) => getDecl().getPropertyValue(p),
-      write: (p, text, typedPercentage) => {
+      paintKeyword: () => N.hasPaintKeyword(getDecl()),
+      write: (p, text, typed) => {
         const d = getDecl();
-        if (typedPercentage) N.writeTypedPercentage(d, p, text);
+        if (typed) N.writeTypedValue(d, p, text);
         else if (text) d.setProperty(p, text);
         else d.removeProperty(p);
       },
@@ -1354,6 +1363,7 @@
     computedStyleMap(el) {
       const map = new StylePropertyMapReadOnly(INTERNAL);
       map[S] = {
+        paintKeyword: (text) => N.hasPaintKeyword(el.style) && el.style.getPropertyValue('paint-order') === text,
         // (Properties without a computed serialization fall back to the
         // declared value.)
         // (currentcolor stays a keyword for the SVG color properties, which

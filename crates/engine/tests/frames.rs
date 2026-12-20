@@ -3240,3 +3240,24 @@ fn typed_percentage_units_follow_the_element_after_its_frame_retires() {
     })()"#);
     assert_eq!(out, "25%/50%/75%/true/number/0.1/true");
 }
+
+#[test]
+fn typed_paint_order_follows_adoption_and_frame_retirement() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body><iframe id=f></iframe></body>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const f=document.getElementById('f'), w=f.contentWindow, key='paint-order';
+        w.eval("var b=document.createElement('i'), m=b.attributeStyleMap, k=new CSSKeywordValue('stroke'); m.set('paint-order',k)");
+        const b=w.b, m=w.m, k=w.k;
+        document.body.appendChild(b);
+        const type=()=>m.get(key).constructor.name;
+        const before=type();
+        w.eval("b.style.paintOrder='fill stroke'");
+        const after=type();
+        f.remove();
+        m.set(key,k);
+        return [before,after,type(),b.attributeStyleMap===m,b.style.paintOrder].join('/');
+    })()"#);
+    assert_eq!(out, "CSSKeywordValue/CSSStyleValue/CSSKeywordValue/true/stroke");
+}

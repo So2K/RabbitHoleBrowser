@@ -1778,3 +1778,80 @@ fn svg_image_without_a_ratio_keeps_absolute_units_in_the_requested_viewport() {
         assert_ne!(rgb(&e, &p, left + 3, 25), (0, 255, 0));
     }
 }
+
+#[test]
+fn svg_paint_order_keeps_sequence_identity_after_cssom_minimization() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>#box{{paint-order:markers fill stroke}}</style><div id=box></div>"));
+    assert_eq!(eval(&mut e, &mut p, r#"var box=document.getElementById('box'), rule=document.styleSheets[1].cssRules[0];
+        var key='paint-order', attr=box.attributeStyleMap, computed=box.computedStyleMap();
+        function describe(v) { return v.constructor.name + ':' + v; }
+        function check(s, map) {
+            for (const [source,css] of [['fill stroke','fill'],['fill markers stroke','fill markers'],
+                    ['markers fill stroke','markers'],['stroke fill','stroke'],['STROKE','stroke']]) {
+                const expected='CSSStyleValue:'+css;
+                const parsed=CSSStyleValue.parse(key,source);
+                if (describe(parsed)!==expected) return 'parse '+describe(parsed);
+                s.paintOrder=source;
+                if (s.paintOrder!==css || describe(map.get(key))!==expected) return 'text '+describe(map.get(key));
+                if (map===attr && describe(computed.get(key))!==expected) return 'computed '+describe(computed.get(key));
+                map.set(key,parsed);
+                if (describe(map.getAll(key)[0])!==expected) return 'roundtrip '+source;
+                try { map.set('stroke',parsed); return 'wrong property'; } catch (e) { if(!(e instanceof TypeError)) throw e; }
+            }
+            for (const keyword of ['fill','stroke','markers']) {
+                map.set(key,new CSSKeywordValue(keyword));
+                s.color='teal';
+                s.paintOrder='stroke normal';
+                const expected='CSSKeywordValue:'+keyword;
+                if (describe(map.get(key))!==expected) return 'keyword '+keyword;
+                if (map===attr && describe(computed.get(key))!==expected) return 'computed keyword '+keyword;
+                s.paintOrder=keyword;
+                if (describe(map.get(key))!=='CSSStyleValue:'+keyword) return 'reset '+keyword;
+                map.set(key,new CSSKeywordValue(keyword));
+                s.cssText=s.cssText;
+                if (describe(map.get(key))!=='CSSStyleValue:'+keyword) return 'cssText '+keyword;
+                map.delete(key);
+                if (map.has(key)) return 'delete '+keyword;
+            }
+            s.paintOrder='normal';
+            for (const invalid of ['fill stroke','var(--order)']) {
+                try { map.set(key,new CSSKeywordValue(invalid));return 'accepted '+invalid; }
+                catch (e) { if (!(e instanceof TypeError)) throw e; }
+            }
+            if (describe(map.get(key))!=='CSSKeywordValue:normal') return 'normal';
+            s.paintOrder='var(--my-order)';
+            if (!(map.get(key) instanceof CSSUnparsedValue)) return 'variable';
+            map.set(key,'inherit');
+            return describe(map.get(key));
+        }
+        check(box.style,attr)"#), "CSSKeywordValue:inherit");
+    assert_eq!(eval(&mut e, &mut p, "check(rule.style,rule.styleMap)"), "CSSKeywordValue:inherit");
+    assert_eq!(eval(&mut e, &mut p, "attr.set(key,new CSSKeywordValue('stroke'));
+        rule.style.setProperty(key,'fill','important');describe(computed.get(key))"), "CSSStyleValue:fill");
+    assert_eq!(eval(&mut e, &mut p, "rule.style.removeProperty(key);describe(computed.get(key))"), "CSSKeywordValue:stroke");
+}
+
+#[test]
+fn typed_paint_order_survives_copy_and_adoption_but_not_text_replacement() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<div id=wrap><div id=box></div></div>"));
+    assert_eq!(eval(&mut e, &mut p, r#"var box=document.getElementById('box'), wrap=box.parentNode,
+        other=document.implementation.createHTMLDocument(''), map=box.attributeStyleMap, key='paint-order',
+        typed=b=>b.attributeStyleMap.get(key) instanceof CSSKeywordValue;
+        map.set('opacity',CSS.percent(75));map.set(key,new CSSKeywordValue('fill'));
+        const original=box.getAttribute('style');
+        var shallow=box.cloneNode(false), deep=wrap.cloneNode(true).firstChild, copy=other.importNode(wrap,true).firstChild;
+        other.adoptNode(wrap);
+        const first=typed(box);
+        document.body.appendChild(wrap);
+        box.setAttribute('style',original);
+        [first,map===box.attributeStyleMap,typed(box),typed(shallow),typed(deep),typed(copy)].join(',')"#), "true,true,true,true,true,true");
+    assert_eq!(eval(&mut e, &mut p, "box.style.opacity='75%';typed(box)+'/'+box.style.opacity"), "true/0.75");
+    assert_eq!(eval(&mut e, &mut p, "map.set('opacity',CSS.percent(75));map.set(key,'fill');
+        typed(box)+'/'+box.style.opacity"), "false/75%");
+    assert_eq!(eval(&mut e, &mut p, "box.setAttribute('style',original+' ');
+        [typed(box),box.style.opacity,typed(copy)].join('/')"), "false/0.75/true");
+    assert_eq!(eval(&mut e, &mut p, "map.set(key,new CSSKeywordValue('stroke'));
+        box.removeAttribute('style');box.style.paintOrder='stroke';typed(box)"), "false");
+}
