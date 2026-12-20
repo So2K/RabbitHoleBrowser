@@ -4395,7 +4395,36 @@ impl Engine {
     /// Apply the script effects in effect on `node` (composite order up to
     /// `upto`) over `style` (the base style with CSS effects applied).
     fn apply_script_effects(&self, page: &mut Page, node: NodeId, base: &Rc<ComputedStyle>, style: &mut ComputedStyle, upto: Option<u64>) {
-        let Some(reg) = page.anim.script.clone() else { return };
+        // A keyframe value can refer to another animated registered
+        // property with var(). Apply the effects again, substituting what
+        // the previous round produced (a few rounds cover chains).
+        let waits = page.anim.script.as_ref().is_some_and(|r| r.borrow().effects_of(node)
+            .any(|e| e.frames.iter().any(|f| f.decls.iter().any(|(n, t)| n.starts_with("--") && t.contains("var(")))));
+        if !waits {
+            self.apply_script_effects_once(page, node, base, style, upto, None);
+            return;
+        }
+        let original = style.clone();
+        if !self.apply_script_effects_once(page, node, base, style, upto, None) {
+            return;
+        }
+        for _ in 0..3 {
+            let previous = std::mem::replace(style, original.clone());
+            self.apply_script_effects_once(page, node, base, style, upto, Some(&previous));
+            if style.registered_entries() == previous.registered_entries() {
+                break;
+            }
+        }
+    }
+
+    /// Returns whether an effect has keyframe values that wait on other
+    /// animated properties (`resolve` supplies the values to substitute).
+    fn apply_script_effects_once(
+        &self, page: &mut Page, node: NodeId, base: &Rc<ComputedStyle>, style: &mut ComputedStyle, upto: Option<u64>,
+        resolve: Option<&ComputedStyle>,
+    ) -> bool {
+        let mut waiting = false;
+        let Some(reg) = page.anim.script.clone() else { return false };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
         let parent_rc = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned());
@@ -4435,7 +4464,17 @@ impl Engine {
                 }
             }
             let iterations = if accumulate && e.iteration >= 1.0 { e.iteration.min(1e9) as u64 } else { 0 };
-            for (p, v) in script_effect_values(&sf.frames, progress, effect_composite, style, &raw, iterations, before) {
+            let waits = custom::has_deferred(&sf.frames);
+            waiting |= waits;
+            let substituted;
+            let frames = match resolve.filter(|_| waits) {
+                Some(source) => {
+                    substituted = custom::resolve_deferred(page, node, source, &sf.frames, page.styles.root_font_size, (page.viewport.width, page.viewport.height));
+                    &substituted[..]
+                }
+                None => &sf.frames[..],
+            };
+            for (p, v) in script_effect_values(frames, progress, effect_composite, style, &raw, iterations, before) {
                 if base.important.as_ref().is_some_and(|names| names.iter().any(|n| p.covered_by(n))) {
                     continue;
                 }
@@ -4447,6 +4486,7 @@ impl Engine {
                 }
             }
         }
+        waiting
     }
 
     /// Computed values of script keyframes, as `@keyframes` frames are

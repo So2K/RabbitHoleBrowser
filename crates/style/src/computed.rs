@@ -1850,6 +1850,11 @@ impl ComputedStyle {
             }).collect()
     }
 
+    /// Every registered custom property with a value of its own.
+    pub fn registered_entries(&self) -> &[(std::rc::Rc<str>, std::rc::Rc<[rabbithole_css::Token]>)] {
+        self.rare.as_ref().and_then(|r| r.own.as_ref()).and_then(|o| o.registered.as_ref()).map_or(&[], |r| &r[..])
+    }
+
     /// A sparse, copy-on-write record for before/after-change styles.
     pub fn registered_value(&self, name: &str) -> Option<&[rabbithole_css::Token]> {
         self.rare.as_ref()?.own.as_ref()?.registered.as_ref()?.iter()

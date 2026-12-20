@@ -1326,6 +1326,30 @@ impl StyleEngine {
         crate::cascade::resolve_custom_property(name, vars)
     }
 
+    /// `value` with its `var()` references substituted: names `lookup`
+    /// knows take its value, the others the element's own custom properties.
+    /// Keyframes of registered properties refer to values that animate.
+    pub fn substitute_vars_with(
+        &self, node: rabbithole_dom::NodeId, value: &[rabbithole_css::Token],
+        lookup: &dyn Fn(&str) -> Option<Rc<[rabbithole_css::Token]>>,
+    ) -> Option<Vec<rabbithole_css::Token>> {
+        use rabbithole_css::Token;
+        let base = self.vars.get(node).and_then(Option::clone).unwrap_or_else(Vars::empty);
+        let mut vars = Vars::child_of(&base);
+        let mut at = 0;
+        while at + 1 < value.len() {
+            if matches!(&value[at], Token::Function(f) if f.eq_ignore_ascii_case("var")) {
+                let mut next = at + 1;
+                while matches!(value.get(next), Some(Token::Whitespace)) { next += 1; }
+                if let Some(Token::Ident(name)) = value.get(next) {
+                    if let Some(v) = lookup(name) { vars.insert(name, v); }
+                }
+            }
+            at += 1;
+        }
+        crate::cascade::substitute_vars(value, &vars, 0)
+    }
+
     pub fn pseudo_custom_property(&self, node: NodeId, pseudo: rabbithole_css::PseudoElement, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         if let Some((_, vars)) = self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == pseudo)) {
             return crate::cascade::resolve_custom_property(name, vars);

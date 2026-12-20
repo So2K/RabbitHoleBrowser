@@ -1,7 +1,8 @@
 //! Typed custom properties share the timing, composition and cancellation
 //! paths of other longhands. CSS Properties and Values 1 §2.5 matches
 //! repeated values item by item, without repeating a shorter list.
-use super::{add_lp, interpolate_colors, lerp_lp, Color, ComputedStyle, Length, Page, Prop, TransformOp, Val};
+use super::{add_lp, interpolate_colors, lerp_lp, Color, ComputedStyle, Length, Page, Prop, ScriptKeyframe, TransformOp, Val};
+use rabbithole_dom::NodeId;
 use rabbithole_css::{Declaration, Token, Tokenizer};
 use rabbithole_style::{registered::{self, Registration}, values::{self, ColorValue, LengthContext}};
 use std::{hash::{Hash, Hasher}, rc::Rc};
@@ -290,4 +291,49 @@ pub(super) fn append_frames(
             None => out.push((key(&d.name, reg), Val::Custom(Rc::new(Value::Discrete(Rc::from(d.value.as_slice())))))),
         }
     }
+}
+
+fn references_var(tokens: &[Token]) -> bool {
+    tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))
+}
+
+/// Does a script effect still carry a keyframe value that refers to
+/// another property with `var()`? Its value depends on what other
+/// animations produce, so it is only known once they are applied.
+pub(super) fn has_deferred(frames: &[ScriptKeyframe]) -> bool {
+    frames.iter().any(|f| f.values.iter().any(|(p, v)| matches!((p, v), (Prop::Custom(_), Val::Custom(c)) if matches!(&**c, Value::Discrete(t) if references_var(t)))))
+}
+
+/// The frames with `var()` references substituted from `style`'s own
+/// registered values (the result of the animations applied so far), then
+/// the registered initial values and the element's custom properties.
+pub(super) fn resolve_deferred(
+    page: &Page, node: NodeId, style: &ComputedStyle, frames: &[ScriptKeyframe], root_fs: f32, viewport: (f32, f32),
+) -> Vec<ScriptKeyframe> {
+    let Some(engine) = page.incr.style_engine() else { return Vec::new() };
+    let ctx = registered::context(style, root_fs, viewport);
+    let lookup = |name: &str| -> Option<Rc<[Token]>> {
+        if let Some(v) = style.registered_value(name) { return Some(Rc::from(v)); }
+        engine.registrations().get(name).and_then(|r| r.initial.clone())
+    };
+    frames.iter().map(|f| ScriptKeyframe {
+        offset: f.offset,
+        easing: f.easing.clone(),
+        composite: f.composite,
+        values: f.values.iter().map(|(p, v)| {
+            let resolved = match (p, v) {
+                (Prop::Custom(key), Val::Custom(c)) => match &**c {
+                    Value::Discrete(t) if references_var(t) => {
+                        let reg = &key.registration;
+                        engine.substitute_vars_with(node, t, &lookup)
+                            .and_then(|sub| registered::compute(&reg.syntax, &sub, &ctx))
+                            .map(|tokens| typed(reg, &tokens, &ctx, style.color))
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            (p.clone(), resolved.unwrap_or_else(|| v.clone()))
+        }).collect(),
+    }).collect()
 }

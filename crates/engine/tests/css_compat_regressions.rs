@@ -2571,3 +2571,22 @@ fn css_registered_animation_replaces_a_discrete_invalid_value_when_stacking_an_a
     })()"#);
     assert_eq!(out, "translateX(250px) scale(3.5)|translateX(100px) scale(2)");
 }
+
+#[test]
+fn css_registered_animation_resolves_var_keyframes_against_other_animated_registered_properties() {
+    let (e, mut page) = load("<div style='--static:100'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        for (const name of ['--test','--static','--animated'])
+            CSS.registerProperty({name,syntax:'<number>',initialValue:'0',inherits:false});
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const animation=d.animate({'--test':['var(--static)','var(--animated)']},100);
+        const referenced=d.animate({'--animated':['200','300']},100);
+        const out=[];
+        for (const [r,t] of [[25,25],[25,75],[75,25],[75,75]]) {
+            referenced.currentTime=r; animation.currentTime=t;
+            out.push(c.getPropertyValue('--test'));
+        }
+        return out.join('|');
+    })()"#);
+    assert_eq!(out, "131.25|193.75|143.75|231.25");
+}
