@@ -774,7 +774,10 @@ pub(crate) fn in_adopted_node_realm(
     let entries = &table(realm)?.entries;
     entries.get(realm.current_realm as usize)?.as_ref()?.retired.as_ref()?;
     let live_owner = |node: &Value| {
-        let held = realm.host_data::<HeldNode>(crate::host::host_obj(realm, node)?)?;
+        let id = crate::host::host_obj(realm, node)?;
+        // An inline style declaration has its own Web IDL brand, but follows
+        // the element into the same live document during adoption.
+        let held = realm.host_data::<HeldNode>(id).or_else(|| crate::cssom::inline_style_node(realm, id))?;
         entries.iter().position(|entry| {
             entry.as_ref().is_some_and(|entry| entry.attached && entry.serial == held.serial)
         })

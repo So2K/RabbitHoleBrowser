@@ -2419,13 +2419,33 @@ fn write_style(realm: &mut Realm, n: NodeRef, list: &DeclList) {
     set_attribute(realm, n, "style", Some(&text));
 }
 
-// CSSStyleDeclaration members are shared by inline, rule and computed
-// blocks. Keep inline receivers distinct from other wrappers holding a node
-// so e.g. setProperty.call(element, ...) cannot modify the attribute.
-struct InlineDeclaration(HeldNode);
+// A declaration's private owner slot is its Web IDL brand and a traced
+// edge to the actual wrapper. Its HeldNode follows adoption, even if the
+// declaration was first obtained in a different or now-retired frame.
+const INLINE_OWNER: &str = "CSSStyleDeclaration.element";
+
+pub(crate) fn inline_style_node(realm: &Realm, target: ObjectId) -> Option<&HeldNode> {
+    let owner = *crate::agent::table(realm)?.agent_private_symbols.get(INLINE_OWNER)?;
+    let element = &realm.obj(target).props.get(&rabbithole_js::PropertyKey::Symbol(owner))?.value;
+    realm.host_data::<HeldNode>(host_obj(realm, element)?)
+}
 
 fn inline_declaration(realm: &Realm, v: &Value) -> Option<NodeRef> {
-    realm.host_data::<InlineDeclaration>(host_obj(realm, v)?)?.0.resolve(realm)
+    inline_style_node(realm, host_obj(realm, v)?)?.resolve(realm)
+}
+
+// Proxy traps receive the declaration as their first argument, unlike the
+// prototype methods. A trap created in a retired frame needs the same owner.
+macro_rules! style_trap {
+    ($trap:path) => {
+        |realm, this, args| {
+            let target = args.get(..1).unwrap_or_default();
+            match crate::agent::in_adopted_node_realm(realm, &this, args, target, $trap) {
+                Some(result) => result,
+                None => $trap(realm, this, args),
+            }
+        }
+    };
 }
 
 fn style_target(realm: &mut Realm, args: &[Value]) -> JsResult<NodeRef> {
@@ -2695,16 +2715,21 @@ fn style_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value>
 }
 
 /// The `element.style` proxy (cached on the wrapper).
-pub(crate) fn style_object(realm: &mut Realm, wrapper: ObjectId, n: NodeRef) -> Value {
-    let cached = get_hidden(realm, wrapper, "__style");
-    if cached.is_object() {
-        return cached;
+pub(crate) fn style_object(realm: &mut Realm, wrapper: ObjectId) -> Value {
+    let cache = crate::agent::shared_private_symbol(realm, "Element.style");
+    if let Some(cached) = realm.obj(wrapper).props.get(&rabbithole_js::PropertyKey::Symbol(cache)) {
+        return cached.value.clone();
     }
     let p = proto("CSSStyleProperties");
     let target = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(target, Box::new(InlineDeclaration(HeldNode::new(n))));
-    let proxy = make_proxy(realm, target, &[("get", style_get), ("set", style_set), ("has", style_has), ("ownKeys", style_own_keys)]);
-    set_hidden(realm, wrapper, "__style", proxy.clone());
+    let owner = crate::agent::shared_private_symbol(realm, INLINE_OWNER);
+    realm.obj_mut(target).props.reserve_total(1);
+    realm.define_property(target, owner, Value::Object(wrapper), 0);
+    let proxy = make_proxy(realm, target, &[
+        ("get", style_trap!(style_get)), ("set", style_trap!(style_set)),
+        ("has", style_trap!(style_has)), ("ownKeys", style_trap!(style_own_keys)),
+    ]);
+    realm.define_property(wrapper, cache, proxy.clone(), 0);
     proxy
 }
 
@@ -5049,15 +5074,16 @@ fn escape_css_identifier(s: &str) -> String {
 
 pub(crate) fn install(realm: &mut Realm) {
     let csd = define_class(realm, "CSSStyleDeclaration", None, illegal_ctor);
-    realm.define_method(csd, "setProperty", 2, style_set_property);
-    realm.define_method(csd, "getPropertyValue", 1, style_get_property_value);
-    realm.define_method(csd, "getPropertyPriority", 1, style_get_property_priority);
-    realm.define_method(csd, "removeProperty", 1, style_remove_property);
-    realm.define_method(csd, "item", 1, style_item);
+    use crate::agent::node_read;
+    realm.define_method(csd, "setProperty", 2, node_read!(style_set_property));
+    realm.define_method(csd, "getPropertyValue", 1, node_read!(style_get_property_value));
+    realm.define_method(csd, "getPropertyPriority", 1, node_read!(style_get_property_priority));
+    realm.define_method(csd, "removeProperty", 1, node_read!(style_remove_property));
+    realm.define_method(csd, "item", 1, node_read!(style_item));
     let flags = rabbithole_js::ENUMERABLE | rabbithole_js::CONFIGURABLE;
-    realm.define_accessor(csd, "cssText", Some(declaration_text), Some(set_declaration_text), flags);
-    realm.define_accessor(csd, "length", Some(declaration_length), None, flags);
-    realm.define_accessor(csd, "parentRule", Some(declaration_parent), None, flags);
+    realm.define_accessor(csd, "cssText", Some(node_read!(declaration_text)), Some(node_read!(set_declaration_text)), flags);
+    realm.define_accessor(csd, "length", Some(node_read!(declaration_length)), None, flags);
+    realm.define_accessor(csd, "parentRule", Some(node_read!(declaration_parent)), None, flags);
     define_class(realm, "CSSStyleProperties", Some("CSSStyleDeclaration"), illegal_ctor);
     define_class(realm, "CSSPageDescriptors", Some("CSSStyleDeclaration"), illegal_ctor);
     let mql = define_class(realm, "MediaQueryList", Some("EventTarget"), illegal_ctor);
