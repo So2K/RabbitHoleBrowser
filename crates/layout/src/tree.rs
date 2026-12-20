@@ -856,9 +856,12 @@ impl LayoutBox {
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {
-        use rabbithole_style::Overflow::{Auto, Scroll};
-        (self.scroll_container && matches!(self.style.overflow_x, Auto | Scroll),
-         self.scroll_container && matches!(self.style.overflow_y, Auto | Scroll))
+        // A visible axis can belong to a scroll container only if
+        // the other axis is scrollable. In that case it computes to
+        // auto (CSS Overflow §3). Hidden and clip never accept input.
+        use rabbithole_style::Overflow::{Auto, Scroll, Visible};
+        (self.scroll_container && matches!(self.style.overflow_x, Auto | Scroll | Visible),
+         self.scroll_container && matches!(self.style.overflow_y, Auto | Scroll | Visible))
     }
 
     pub fn user_scrollable(&self) -> bool {
