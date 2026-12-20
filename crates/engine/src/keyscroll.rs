@@ -44,10 +44,25 @@ impl Step {
     }
 }
 
-/// A smooth scroll in progress (`node` None: the viewport).
+/// Keep a smooth key scroll's intent through to its last frame.
+#[derive(Debug, Clone, Copy)]
+enum ScrollTarget {
+    Viewport { relative: bool },
+    Element { node: NodeId, relative: bool },
+}
+
+impl ScrollTarget {
+    fn node(self) -> Option<NodeId> {
+        match self {
+            Self::Viewport { .. } => None,
+            Self::Element { node, .. } => Some(node),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ScrollAnimation {
-    node: Option<NodeId>,
+    target: ScrollTarget,
     from: (f32, f32),
     to: (f32, f32),
     start: f64,
@@ -127,11 +142,12 @@ impl Engine {
             let Some((offset, size)) = self.element_scroll(page, n) else { continue };
             // Repeated presses during a smooth scroll continue from where
             // it is heading.
-            let offset = page.scroll_animations.iter().find(|a| a.node == Some(n)).map_or(offset, |a| a.to);
+            let offset = page.scroll_animations.iter().find(|a| a.target.node() == Some(n)).map_or(offset, |a| a.to);
             let (max_x, max_y) = axes.to_physical(b.scroll_end(axes.pair(size)));
             let to = if vertical { (offset.0, step.target(offset.1, max_y, client.h)) } else { (step.target(offset.0, max_x, client.w), offset.1) };
             if (to.0 - offset.0).abs() >= 0.5 || (to.1 - offset.1).abs() >= 0.5 {
-                let out = self.scroll_to_by_key(page, Some(n), to, smooth);
+                let target = ScrollTarget::Element { node: n, relative: !matches!(step, Step::Edge { .. }) };
+                let out = self.scroll_to_by_key(page, target, to, smooth);
                 return (true, out);
             }
             if overscroll != Overscroll::Auto {
@@ -141,29 +157,31 @@ impl Engine {
         }
         // The viewport.
         let vp = page.viewport;
-        let offset = page.scroll_animations.iter().find(|a| a.node.is_none()).map_or(page.page_scroll, |a| a.to);
+        let offset = page.scroll_animations.iter().find(|a| a.target.node().is_none()).map_or(page.page_scroll, |a| a.to);
         let (max_x, max_y) = ((page.content_width() - vp.width).max(0.0), (page.content_height() - vp.height).max(0.0));
         let to = if vertical { (offset.0, step.target(offset.1, max_y, vp.height)) } else { (step.target(offset.0, max_x, vp.width), offset.1) };
         if (to.0 - offset.0).abs() < 0.5 && (to.1 - offset.1).abs() < 0.5 {
             return (false, ScriptOutcome::default());
         }
         let smooth = html.and_then(|h| page.styles.get(h)).is_some_and(|s| s.scroll_smooth);
-        (true, self.scroll_to_by_key(page, None, to, smooth))
+        let target = ScrollTarget::Viewport { relative: !matches!(step, Step::Edge { .. }) };
+        (true, self.scroll_to_by_key(page, target, to, smooth))
     }
 
-    /// Scroll `node` (None: the viewport) to `to`, at once or smoothly.
-    fn scroll_to_by_key(&self, page: &mut Page, node: Option<NodeId>, to: (f32, f32), smooth: bool) -> ScriptOutcome {
+    /// Scroll the target to `to`, at once or smoothly.
+    fn scroll_to_by_key(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32), smooth: bool) -> ScriptOutcome {
+        let node = target.node();
         let now = self.start.elapsed().as_secs_f64() * 1000.0;
-        page.scroll_animations.retain(|a| a.node != node);
+        page.scroll_animations.retain(|a| a.target.node() != node);
         if smooth {
             let from = match node {
                 Some(n) => self.element_scroll(page, n).map_or((0.0, 0.0), |s| s.0),
                 None => page.page_scroll,
             };
-            page.scroll_animations.push(ScrollAnimation { node, from, to, start: now });
+            page.scroll_animations.push(ScrollAnimation { target, from, to, start: now });
             return self.advance_scroll_animations(page);
         }
-        let mut out = self.set_scroll_position(page, node, to);
+        let mut out = self.set_scroll_position(page, target, to);
         out.merge(self.fire_scrollend(page, node));
         out
     }
@@ -171,21 +189,25 @@ impl Engine {
     /// Apply one scroll position and fire what follows from it: `scroll`
     /// at an element now, the window's `scroll` at the next tick, and the
     /// embedder's `scroll_to` for the viewport.
-    fn set_scroll_position(&self, page: &mut Page, node: Option<NodeId>, to: (f32, f32)) -> ScriptOutcome {
-        match node {
-            Some(n) => {
-                if !self.set_element_scroll(page, n, to.0, to.1) {
+    fn set_scroll_position(&self, page: &mut Page, target: ScrollTarget, to: (f32, f32)) -> ScriptOutcome {
+        match target {
+            ScrollTarget::Element { node: n, relative } => {
+                if !self.set_element_scroll_with_intent(page, n, to.0, to.1, relative) {
                     return ScriptOutcome::default();
                 }
                 let mut out = self.dispatch_event(page, n, "scroll", crate::scripting::plain_init(false));
                 out.relayout = true;
                 out
             }
-            None => {
-                if page.page_scroll != to {
+            ScrollTarget::Viewport { relative } => {
+                let from = page.page_scroll;
+                if from != to {
                     page.script.scroll_event_pending = true;
                 }
                 self.set_page_scroll(page, to.0, to.1);
+                if relative {
+                    self.viewport_scroll_motion(page, from);
+                }
                 page.requested_scroll = Some(to);
                 ScriptOutcome { scroll_to: Some(to), relayout: true, ..Default::default() }
             }
@@ -215,9 +237,9 @@ impl Engine {
             let e = 1.0 - (1.0 - t).powi(3);
             let pos = (a.from.0 + (a.to.0 - a.from.0) * e, a.from.1 + (a.to.1 - a.from.1) * e);
             let pos = if t >= 1.0 { a.to } else { pos };
-            out.merge(self.set_scroll_position(page, a.node, pos));
+            out.merge(self.set_scroll_position(page, a.target, pos));
             if t >= 1.0 {
-                out.merge(self.fire_scrollend(page, a.node));
+                out.merge(self.fire_scrollend(page, a.target.node()));
             } else {
                 keep.push(a);
             }

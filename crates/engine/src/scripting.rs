@@ -1044,6 +1044,21 @@ impl HostEnv for EngineEnv<'_> {
         let (b, port, axes) = self.page.layout.scrollport(&self.page.doc, node)?;
         b.scroll_container.then(|| (port, axes.to_physical(b.scroll_offset)))
     }
+    fn has_scrollable_region(&mut self, node: NodeId) -> bool {
+        self.ensure_layout();
+        let Some(b) = self.page.layout.box_of(&self.page.doc, node) else { return false };
+        let (x, y) = b.user_scroll_axes();
+        if !x && !y {
+            return false;
+        }
+        let port = b.padding_rect();
+        if x && b.scroll_width > port.w + 0.5 || y && b.scroll_height > port.h + 0.5 {
+            return true;
+        }
+        // Negative margins can let a descendant extend a scroll range.
+        let (w, h) = super::scrolling_area(b);
+        x && w > port.w + 0.5 || y && h > port.h + 0.5
+    }
     fn element_scroll_offset(&mut self, node: NodeId) -> Option<(f32, f32)> {
         self.ensure_layout();
         self.engine.read_element_offset(self.page, node)
@@ -1096,6 +1111,9 @@ impl HostEnv for EngineEnv<'_> {
         let from = self.page.scroll_by.then_some(self.page.page_scroll);
         let (x, y) = self.engine.snap_position(self.page, None, (x, y), from);
         self.engine.set_instant_page_scroll(self.page, x, y);
+        if let Some(from) = from {
+            self.engine.viewport_scroll_motion(self.page, from);
+        }
         self.page.requested_scroll = Some((x, y));
     }
     fn fetch(&mut self, mut req: Request) -> Result<Response, String> {

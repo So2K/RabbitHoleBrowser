@@ -52,7 +52,7 @@ pub struct ScrollInfo {
     pub scrollable: [bool; 4],
     /// A sticky box of the container is stuck to the side.
     pub stuck: [bool; 4],
-    /// The scroll position has moved away from the side's origin.
+    /// The most recent relative scroll on this axis moved toward the side.
     pub scrolled: [bool; 4],
     /// Snapped horizontally / vertically.
     pub snapped: [bool; 2],

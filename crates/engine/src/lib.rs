@@ -3118,6 +3118,20 @@ impl Engine {
         }
     }
 
+    /// Only a viewport scroll with a known relative intent can update
+    /// the root's scrolled state. Raw embedder offsets, anchoring and
+    /// automatic snap corrections all use set_page_scroll directly.
+    fn viewport_scroll_motion(&self, page: &mut Page, from: (f32, f32)) {
+        if page.page_scroll == from || !page.incr.has_containers {
+            return;
+        }
+        let Some(html) = page.doc.html_element() else { return };
+        if page.state.containers.get(&html).is_some_and(|c| c.scroll_state.is_some()) {
+            let delta = (page.page_scroll.0 - from.0, page.page_scroll.1 - from.1);
+            self.flush_layout_after_scroll(page, Some((html, delta)));
+        }
+    }
+
     /// Scroll the innermost scroll container under (x, y) (document
     /// coordinates) by (dx, dy). Returns false when there is none (the
     /// caller should scroll the page instead) or it is already at its limit.
@@ -3156,12 +3170,19 @@ impl Engine {
             if to != old { to } else { new }
         };
         let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
-        self.apply_scroll_offset(page, info.node, info.axes.to_layout((nx, ny)));
+        let delta = (nx - info.offset.0, ny - info.offset.1);
+        self.apply_scroll_motion(page, info.node, info.axes.to_layout((nx, ny)), Some(delta));
         true
     }
 
     /// Move a scroll container's contents to `offset` (already clamped).
     fn apply_scroll_offset(&self, page: &mut Page, node: NodeId, offset: (f32, f32)) {
+        self.apply_scroll_motion(page, node, offset, None);
+    }
+
+    /// The offset uses layout axes. Only relative scrolls carry a
+    /// displacement, expressed in the physical axes of scroll-state().
+    fn apply_scroll_motion(&self, page: &mut Page, node: NodeId, offset: (f32, f32), delta: Option<(f32, f32)>) {
         page.scroll_offsets.insert(node, offset);
         page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
         page.anim.tl_pending |= page.anim.has_timelines();
@@ -3178,7 +3199,7 @@ impl Engine {
         }
         // `scroll-state()` queries look at the scroll position.
         if page.incr.has_containers && page.state.containers.get(&node).is_some_and(|c| c.scroll_state.is_some()) {
-            self.flush_layout(page);
+            self.flush_layout_after_scroll(page, delta.map(|d| (node, d)));
         }
         self.resume_visible_lazy_frames(page);
     }
@@ -3200,6 +3221,11 @@ impl Engine {
     /// Scroll an element's scroll container to `(x, y)` (clamped; e.g.
     /// `element.scrollTop = ...`). Returns whether it moved.
     pub fn set_element_scroll(&self, page: &mut Page, node: NodeId, x: f32, y: f32) -> bool {
+        let relative = page.scroll_by;
+        self.set_element_scroll_with_intent(page, node, x, y, relative)
+    }
+
+    fn set_element_scroll_with_intent(&self, page: &mut Page, node: NodeId, x: f32, y: f32, relative: bool) -> bool {
         let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
         if !b.scroll_container {
             return false;
@@ -3217,7 +3243,8 @@ impl Engine {
         if to == current {
             return false;
         }
-        self.apply_scroll_offset(page, node, to);
+        let delta = relative.then(|| axes.to_physical((to.0 - current.0, to.1 - current.1)));
+        self.apply_scroll_motion(page, node, to, delta);
         true
     }
 
