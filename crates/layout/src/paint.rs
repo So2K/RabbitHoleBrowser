@@ -1035,10 +1035,33 @@ impl PageLayer {
             None => Rect::new(0.0, 0.0, w as f32, h as f32),
         };
         Self::from_rows(w, top, bottom - top, motion, |canvas| {
-            canvas.push_transform([scale, 0.0, 0.0, scale, shift.0, shift.1 - top as f32]);
-            paint_items(items, canvas, fonts, origin.0, origin.1, view, fixed_origin);
-            canvas.pop_transform();
+            if motion == LayerMotion::Scroll {
+                Self::paint_scroll_rows(items, canvas, top, bottom, scale, fonts, origin, fixed_origin);
+            } else {
+                canvas.push_transform([scale, 0.0, 0.0, scale, shift.0, shift.1 - top as f32]);
+                paint_items(items, canvas, fonts, origin.0, origin.1, view, fixed_origin);
+                canvas.pop_transform();
+            }
         })
+    }
+
+    /// Raster document rows on the same sampling grid for full and partial
+    /// paints. Wide blurs sample blocks aligned to the surface origin. A
+    /// translated strip alone would restart their grid at each damage edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_scroll_rows(items: &[DisplayItem], canvas: &mut Canvas, top: u32, bottom: u32, scale: f32, fonts: &dyn TextRaster, origin: (f32, f32), fixed_origin: (f32, f32)) {
+        let y = origin.1 * scale;
+        // With a device-aligned origin, keep the items in document space.
+        // Subtracting fractional CSS scroll positions before scaling can
+        // change the coverage of an edge by a rounding step on each move.
+        let aligned = (y - y.round()).abs() < 1e-3 && y.abs() <= 8_388_608.;
+        let offset = if aligned { y.round() as i32 } else { 0 };
+        canvas.origin = (0, offset + top as i32);
+        canvas.push_surface_transform([scale, 0., 0., scale, 0., 0.]);
+        let view = Rect::new(0., canvas.origin.1 as f32 / scale - 2., canvas.width as f32 / scale, (bottom - top) as f32 / scale + 4.);
+        let scroll = if aligned { 0. } else { origin.1 };
+        paint_items(items, canvas, fonts, origin.0, scroll, view, (fixed_origin.0, fixed_origin.1 + origin.1 - scroll));
+        canvas.pop_transform();
     }
 
     /// A page-scrolled sticky run that reads the pixels below it (see
