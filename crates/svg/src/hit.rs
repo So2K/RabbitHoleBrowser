@@ -2,9 +2,9 @@
 //! processing order for user interface events", the `pointer-events`
 //! property).
 
-use crate::paint::{clip_outline, layout_text, transform_path};
+use crate::paint::layout_text;
 use crate::parse::{Built, Kind};
-use crate::style::{ClipRef, PaintSpec, Props};
+use crate::style::{PaintSpec, Props};
 use crate::units::{invert, multiply, transform_point, translate, viewbox_transform};
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::path::{flatten, Polylines};
@@ -75,6 +75,15 @@ pub(crate) fn in_fill(path: &[PathSeg], rule: FillRule, p: Point) -> bool {
     contains(&poly, rule, p.x, p.y)
 }
 
+fn in_clip(clip: &rabbithole_gfx::raster::ClipShape, point: Point) -> bool {
+    use rabbithole_gfx::raster::ClipShape;
+    match clip {
+        ClipShape::Path(path, m, rule) => contains(&flatten(path, m, 0.05), *rule, point.x, point.y),
+        ClipShape::Union(children) => children.iter().any(|part| in_clip(part, point)),
+        ClipShape::Intersect(pair) => in_clip(&pair.0, point) && in_clip(&pair.1, point),
+    }
+}
+
 /// Test the stroke in the same space where painting builds its outline.
 fn in_stroke(path: &[PathSeg], props: &Props, to_stroke: &Matrix, p: Point, diag: f32) -> bool {
     if props.stroke_width <= 0.0 {
@@ -126,17 +135,8 @@ impl Hitter<'_> {
         let props = parent.inherit(&node.spec, diag(viewport));
         let m = multiply(&m, &node.transform);
         // Points outside the clip path miss the element and its content.
-        if let Some(ClipRef::Id(id)) = &node.spec.clip_path {
-            if let Some((mut path, rule, units_bbox)) = clip_outline(tree, id, None) {
-                if units_bbox {
-                    let b = node.bbox.unwrap_or_default();
-                    path = transform_path(&path, &[b.w, 0.0, 0.0, b.h, b.x, b.y]);
-                }
-                match self.local(&m) {
-                    Some(p) if in_fill(&path, rule, p) => {}
-                    _ => return,
-                }
-            }
+        if let Some(clip) = crate::clip::for_node(tree, node, &props, viewport) {
+            if !self.local(&m).is_some_and(|p| in_clip(&clip, p)) { return; }
         }
         // (A use's shadow tree hits as the use.)
         let target = host.or(node.dom);

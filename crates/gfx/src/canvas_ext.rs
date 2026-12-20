@@ -196,6 +196,24 @@ impl Canvas {
         self.push_mask_clip(mask);
     }
 
+    /// Clip to a union or intersection of independently wound shapes.
+    pub fn push_clip_shape(&mut self, shape: &crate::raster::ClipShape) {
+        let surface = self.surface_transform();
+        let mask = if let crate::raster::ClipShape::Path(path, local, rule) = shape {
+            let poly = flatten(path, &multiply(&surface, local), TOLERANCE);
+            self.rasterize_on_surface(&poly, *rule)
+        } else {
+            let (ox, oy) = self.origin;
+            let (x0, y0, x1, y1) = self.clip_bounds().tuple();
+            let limit = (x0 + ox, y0 + oy, x1 + ox, y1 + oy);
+            let mut mask = crate::raster::rasterize_clip(shape, &surface, TOLERANCE, limit);
+            mask.x0 -= ox;
+            mask.y0 -= oy;
+            mask
+        };
+        self.push_mask_clip(mask);
+    }
+
     // ------------------------------------------------------------------ fills
 
     /// Fill a rect with per-corner radii using any paint.

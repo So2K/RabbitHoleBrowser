@@ -891,7 +891,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
         ($($f:ident),*) => { $( if own.$f.is_some() { s.$f = own.$f.clone(); } )* };
     }
     take!(
-        fill, fill_opacity, fill_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
+        fill, fill_opacity, fill_rule, clip_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
         font_italic, text_anchor, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
