@@ -2743,6 +2743,65 @@ fn self_end_alignment_of_a_vertical_flex_item_follows_its_own_inline_direction()
     assert_eq!(eval(&e, &mut page, "[a, b].map(e => e.getBoundingClientRect().top).join(' ')"), "0 60");
 }
 
+fn color_of(e: &Engine, page: &mut Page, ids: &[&str]) -> String {
+    let list = ids.iter().map(|i| format!("'{i}'")).collect::<Vec<_>>().join(",");
+    eval(e, page, &format!("[{list}].map(i => getComputedStyle(document.getElementById(i)).color).join(' ')"))
+}
+
+#[test]
+fn style_queries_compare_typed_values_with_range_syntax() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #c { --x: 3; --len: 11px; font-size: 10px; }
+        @container style(--x >= 3) { #a { color: rgb(0, 128, 0); } }
+        @container style(--len > 3px) { #b { color: rgb(0, 128, 0); } }
+        @container style(--len > 3) { #c1 { color: rgb(0, 128, 0); } }
+        @container style(1px < --len <= 1.1em) { #d { color: rgb(0, 128, 0); } }
+        @container style(5 >= calc(3 + 1)) { #f { color: rgb(0, 128, 0); } }
+        @container style(--x + 1 >= --x) { #g { color: rgb(0, 128, 0); } }
+        </style><div id=c><i id=a></i><i id=b></i><i id=c1></i><i id=d></i><i id=f></i><i id=g></i></div>",
+    );
+    let green = "rgb(0, 128, 0)";
+    let black = "rgb(0, 0, 0)";
+    assert_eq!(color_of(&e, &mut page, &["a", "b", "c1", "d", "f", "g"]), format!("{green} {green} {black} {green} {green} {black}"));
+}
+
+#[test]
+fn style_queries_resolve_css_wide_keywords_and_unknown_references() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #p { --inherited: baz; }
+        #c { --own: x; }
+        @container style(--missing: initial) { #a { color: rgb(0, 128, 0); } }
+        @container not style(--own: initial) { #b { color: rgb(0, 128, 0); } }
+        @container style(--inherited: inherit) { #d { color: rgb(0, 128, 0); } }
+        @container style(--own: inherit) { #e { color: rgb(255, 0, 0); } }
+        @container not style(--own: var(--unknown)) { #f { color: rgb(0, 128, 0); } }
+        @container style(--missing: var(--unknown)) { #g { color: rgb(0, 128, 0); } }
+        </style><div id=p><div id=c><i id=a></i><i id=b></i><i id=d></i><i id=e></i><i id=f></i><i id=g></i></div></div>",
+    );
+    let green = "rgb(0, 128, 0)";
+    let black = "rgb(0, 0, 0)";
+    assert_eq!(color_of(&e, &mut page, &["a", "b", "d", "e", "f", "g"]), format!("{green} {green} {green} {black} {green} {green}"));
+}
+
+#[test]
+fn registered_properties_compare_computed_values_in_style_queries() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        @property --len { syntax: '<length>'; inherits: false; initial-value: 10px; }
+        #w { container-type: inline-size; width: 200px; font-size: 20px; }
+        #c1 { --len: 10px; }
+        #c2 { width: 100px; --len: 100px; }
+        @container style(--len: 0.5em) { #a { color: rgb(0, 128, 0); } }
+        @container style(--len: 50cqi) { #b { color: rgb(0, 128, 0); } }
+        @container style(--len: initial) { #d { color: rgb(0, 128, 0); } }
+        </style><div id=w><div id=c1><i id=a></i></div><div id=c2><i id=b></i></div><div id=c3><i id=d></i></div></div>",
+    );
+    let green = "rgb(0, 128, 0)";
+    assert_eq!(color_of(&e, &mut page, &["a", "b", "d"]), format!("{green} {green} {green}"));
+}
+
 #[test]
 fn client_size_of_a_plain_inline_box_is_zero() {
     let (e, mut page) = load("<!doctype html><div style='width:300px'><span id=s style='border:1px solid'>text <div id=b style='height:20px'></div></span><img id=i width=30 height=20 style='display:inline'></div>");
@@ -2773,6 +2832,38 @@ fn grouping_rules_reject_imports_and_trailing_text_and_serialize_declarations() 
 }
 
 #[test]
+fn computed_style_of_a_pseudo_element_without_a_box_follows_the_originating_container() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #target { container-type: inline-size; }
+        #target::before, #target::after { color: red; font-size: 0px; }
+        @container (width >= 300px) { #target::before, #target::after { color: green; font-size: 10cqw; } }
+        </style><div id=outer style='width: 200px'><div id=target></div></div>",
+    );
+    let js = "const t = document.getElementById('target'); const read = () => ['::before', '::after'].map(p => { const c = getComputedStyle(t, p); return c.color + '/' + c.fontSize; }).join(' '); const a = read(); document.getElementById('outer').style.width = '300px'; a + ' ' + read()";
+    assert_eq!(eval(&e, &mut page, js), "rgb(255, 0, 0)/0px rgb(255, 0, 0)/0px rgb(0, 128, 0)/30px rgb(0, 128, 0)/30px");
+}
+
+#[test]
+fn size_queries_substitute_var_references_from_the_container() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        @property --reg { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        #c { width: 400px; container-type: inline-size; --plain: 200px; --zero: 0; --word: fail; --reg: 200px; }
+        @container (width > var(--plain)) { #a { color: rgb(0, 128, 0); } }
+        @container (width > var(--zero)) { #b { color: rgb(0, 128, 0); } }
+        @container (width > var(--reg)) { #d { color: rgb(0, 128, 0); } }
+        @container (width > var(--unknown, 100px)) { #f { color: rgb(0, 128, 0); } }
+        @container (width > var(--unknown)) { #g { color: rgb(0, 128, 0); } }
+        @container (width > var(--word)) { #h { color: rgb(0, 128, 0); } }
+        </style><div id=c><i id=a></i><i id=b></i><i id=d></i><i id=f></i><i id=g></i><i id=h></i></div>",
+    );
+    let green = "rgb(0, 128, 0)";
+    let black = "rgb(0, 0, 0)";
+    assert_eq!(color_of(&e, &mut page, &["a", "b", "d", "f", "g", "h"]), format!("{green} {green} {green} {green} {black} {black}"));
+}
+
+#[test]
 fn supports_at_rule_condition_serializes_the_at_keyword() {
     let (e, mut page) = load("<!doctype html><div id=d></div>");
     let js = r#"(() => {
@@ -2782,3 +2873,68 @@ fn supports_at_rule_condition_serializes_the_at_keyword() {
     assert_eq!(eval(&e, &mut page, js), "at-rule(@supports)|at-rule(@supports)|at-rule(@--123)|at-rule(@\\31 23)|at-rule(@a\\ b) and (color: red)");
 }
 
+#[test]
+fn a_container_that_becomes_display_none_stops_matching_its_queries() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        .container { container-type: size; width: 30px; height: 30px; }
+        .none { display: none; }
+        @container (width: 30px) { .target { --x: 30; } }
+        </style><div class=container id=c><div><div class=target id=t></div></div></div>",
+    );
+    let js = "const t = document.getElementById('t'); const s = getComputedStyle(t); const a = s.getPropertyValue('--x'); document.getElementById('c').classList.add('none'); const b = s.getPropertyValue('--x'); a + '|' + b";
+    assert_eq!(eval(&e, &mut page, js), "30|");
+}
+
+#[test]
+fn css_animations_resolve_container_units_against_the_container() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #container { container-type: size; width: 200px; height: 200px; }
+        @keyframes a { from { top: 20cqw; } to { top: 40cqw; } }
+        #t { position: relative; animation: a 10s -5s linear paused; }
+        </style><div id=container><div id=t></div></div>",
+    );
+    let js = "const t = document.getElementById('t'), c = document.getElementById('container'); const a = getComputedStyle(t).top; c.style.width = '300px'; const b = getComputedStyle(t).top; c.style.width = ''; a + ' ' + b + ' ' + getComputedStyle(t).top";
+    assert_eq!(eval(&e, &mut page, js), "60px 90px 60px");
+}
+
+#[test]
+fn style_queries_follow_a_non_inherited_registered_property_of_a_distant_container() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        @property --length { syntax: '<length>'; inherits: false; initial-value: 0px; }
+        #c { container-name: mine; font-size: 50px; }
+        #g { color: red; }
+        @container mine style(--length: 200px) { #g { color: green; } }
+        </style><div id=c><div><div id=g></div></div></div>",
+    );
+    let js = "const g = document.getElementById('g'), c = document.getElementById('c'); const a = getComputedStyle(g).color; c.style.setProperty('--length', '4em'); const b = getComputedStyle(g).color; c.style.setProperty('--length', '10px'); a + ' ' + b + ' ' + getComputedStyle(g).color";
+    assert_eq!(eval(&e, &mut page, js), "rgb(255, 0, 0) rgb(0, 128, 0) rgb(255, 0, 0)");
+}
+
+#[test]
+fn a_style_feature_can_hold_when_the_size_container_has_no_box() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #c { container-type: inline-size; display: contents; --foo: bar; }
+        @container (width >= 0px) or style(--foo: bar) { #t { color: green; } }
+        </style><div id=c><div id=t></div></div>",
+    );
+    assert_eq!(color_of(&e, &mut page, &["t"]), "rgb(0, 128, 0)");
+}
+
+#[test]
+fn keyframes_inside_conditional_groups_apply_only_where_the_condition_holds() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        #t { width: 100px; height: 100px; background: red; animation: g 4s both; }
+        #u { opacity: 1; animation: h 4s both; }
+        @media all { @keyframes g { from { background: green; } to { background: green; } } }
+        @media not all { @keyframes g { from { background: red; } to { background: red; } } }
+        @supports (display: grid) { @keyframes h { from { opacity: 0.5; } to { opacity: 0.5; } } }
+        @supports (display: nonsense) { @keyframes h { from { opacity: 0.9; } to { opacity: 0.9; } } }
+        </style><div id=t></div><div id=u></div>",
+    );
+    assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).backgroundColor + ' ' + getComputedStyle(document.getElementById('u')).opacity"), "rgb(0, 128, 0) 0.5");
+}

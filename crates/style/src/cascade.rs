@@ -509,6 +509,8 @@ pub(crate) struct ScopeIndex {
     groups: HashMap<Vec<u64>, usize>,
     has_functions: bool,
     pub(crate) has_size_query_functions: bool,
+    /// Some rule has an `@container` query that asks about styles.
+    pub(crate) has_style_queries: bool,
     /// Registered custom properties of the document-level `@property` rules.
     pub(crate) registrations: crate::registered::Registry,
 }
@@ -569,7 +571,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -759,6 +761,7 @@ impl ScopeIndex {
             self.root_sources.insert(root, key);
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
+        self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         self.has_functions = scopes().any(|index| !index.functions.is_empty());
         self.has_size_query_functions = self.has_functions && scopes().any(|index| {
             index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))
@@ -972,9 +975,20 @@ pub(crate) struct MatchCtx<'a, 'b, 'o> {
 pub(crate) struct StyledSoFar<'a> {
     pub(crate) styles: &'a [Option<Rc<ComputedStyle>>],
     pub(crate) vars: &'a [Option<Rc<Vars>>],
+    /// Elements styled on the side (the unrendered chain of a
+    /// `getComputedStyle()` target), which the tree does not hold.
+    pub(crate) overlay: Option<&'a std::cell::RefCell<HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>)>>>,
 }
 
 impl StyledSoFar<'_> {
+    fn style_of(&self, n: NodeId) -> Option<Rc<ComputedStyle>> {
+        self.styles.get(n).and_then(|s| s.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.0.clone())))
+    }
+
+    fn vars_of(&self, n: NodeId) -> Option<Rc<Vars>> {
+        self.vars.get(n).and_then(|v| v.clone()).or_else(|| self.overlay.and_then(|o| o.borrow().get(&n).map(|e| e.1.clone())))
+    }
+
     fn query_property(vars: &Vars, name: &str) -> Option<Vec<Token>> {
         vars.get(name).map(|v| resolve_custom_property(name, vars).unwrap_or_else(|| v.to_vec()))
     }
@@ -995,29 +1009,65 @@ impl StyledSoFar<'_> {
 
 impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
     fn container_names(&self, n: NodeId) -> Option<Vec<String>> {
-        let s = self.styles.get(n)?.as_ref()?;
+        let s = self.style_of(n)?;
         Some(s.container_names.as_deref().cloned().unwrap_or_default())
     }
 
     fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
-        let s = self.styles.get(n)?.as_ref()?;
+        let s = self.style_of(n)?;
         let table_like = matches!(s.display, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
         // (Tables and their parts are containers that cannot be queried.)
         Some((s.container_size || s.container_inline, table_like || matches!(s.display, Display::Inline | Display::None | Display::Contents)))
     }
 
     fn custom_property(&self, n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
-        let vars = self.vars.get(n)?.as_ref()?;
-        Some(Self::query_property(vars, name))
+        let vars = self.vars_of(n)?;
+        Some(Self::query_property(&vars, name))
     }
 
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
         Self::same_query_value(a, b)
     }
 
+    fn keyword_value(&self, n: NodeId, parent: Option<NodeId>, name: &str, keyword: &str) -> Option<Option<Vec<Token>>> {
+        let _ = n;
+        let reg = crate::registered::lookup(name);
+        let initial = || Some(reg.as_ref().and_then(|r| r.initial.as_ref()).map(|v| v.to_vec()));
+        let inherits = reg.as_ref().is_none_or(|r| r.inherits);
+        match keyword {
+            "initial" => initial(),
+            "unset" if !inherits => initial(),
+            _ => match parent {
+                Some(p) => self.custom_property(p, name),
+                None => initial(),
+            },
+        }
+    }
+
+    fn compute_value(&self, n: NodeId, name: &str, value: &[Token], viewport: (f32, f32)) -> Option<Option<Vec<Token>>> {
+        let reg = crate::registered::lookup(name)?;
+        let style = self.style_of(n)?;
+        let root_fs = self.styles.iter().flatten().next().map_or(16.0, |s| s.font_size);
+        let ctx = crate::registered::context(&style, root_fs, viewport);
+        crate::values::set_calc_context(ctx);
+        let previous = crate::values::current_color();
+        crate::values::set_current_color(Some(style.color));
+        let out = crate::registered::compute(&reg.syntax, value, &ctx);
+        crate::values::set_current_color(previous);
+        Some(out)
+    }
+
+    fn font_metrics(&self, n: NodeId) -> [f32; 4] {
+        let of = |s: &ComputedStyle| (s.unzoomed_font_size(), s.line_height_px() / if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 });
+        let (fs, lh) = self.style_of(n).map_or((16.0, 0.0), |s| of(&s));
+        // (The document element is the first element styled.)
+        let (rfs, rlh) = self.styles.iter().flatten().next().map_or((16.0, 0.0), |s| of(s));
+        [fs, lh, rfs, rlh]
+    }
+
     fn substitute(&self, n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
-        let vars = self.vars.get(n)?.as_ref()?;
-        substitute_vars(value, vars, 0)
+        let vars = self.vars_of(n)?;
+        substitute_vars(value, &vars, 0)
     }
 }
 
@@ -7422,7 +7472,9 @@ mod subject_cover_tests {
 /// element's highlight style: CSS Pseudo-Elements 4 §3.5 "highlight
 /// inheritance"). Returns `None` when no rule matches, else the style and
 /// the names of the declared properties.
-pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, which: PseudoElement) -> Option<(ComputedStyle, Vec<String>)> {
+/// `with_font`: the pseudo-element has its own `font-size` / `line-height`
+/// (`::before`, `::after`), which highlights do not.
+pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, which: PseudoElement, with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
     let mut candidates = Vec::new();
     index.candidates(doc, node, &mut candidates);
@@ -7436,7 +7488,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         for d in r.decls.iter() {
             // (`font-size` and `line-height` do not apply to highlights: they
             // are the originating element's.)
-            if d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height") {
+            if !with_font && (d.name.eq_ignore_ascii_case("font-size") || d.name.eq_ignore_ascii_case("line-height")) {
                 continue;
             }
             let rank = match (r.is_ua, d.important) {
@@ -7452,6 +7504,11 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         return None;
     }
     local.sort_by_key(Matched::cascade_order);
+    // (The element itself is the container its pseudo-elements query.)
+    if !cx.opts.state.containers.is_empty() {
+        let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, cx.opts.state, cx.env);
+        crate::values::set_container_unit_basis(w, h);
+    }
     // Custom properties set in the highlight pseudo apply to it.
     let vars = custom_properties(&local, vars, None, None, true);
     // The properties the highlight sets: the winning declaration of each,

@@ -1123,6 +1123,18 @@ impl HostEnv for EngineEnv<'_> {
         if self.page.anim.script.is_some() && self.engine.sync_script_animations(self.page) {
             self.page.script.dom_dirty = true;
         }
+        if pseudo.is_none() && self.page.doc.element(node).is_some() && self.page.styles.get(node).is_none() {
+            // Inside a `display: none` subtree: computed from the chain.
+            let page = &*self.page;
+            if let Some(se) = page.incr.style_engine() {
+                let opts = rabbithole_style::StyleOptions {
+                    state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+                };
+                if let Some(value) = se.unrendered_custom_property(&page.doc, &opts, &page.styles, node, name) {
+                    return value;
+                }
+            }
+        }
         Self::custom_property(self.page, node, pseudo, name)
     }
     fn computed_pseudo_style(&mut self, node: NodeId, pseudo: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
@@ -1140,6 +1152,15 @@ impl HostEnv for EngineEnv<'_> {
                 };
                 se.highlight_computed(&page.doc, &opts, &page.styles, node, pseudo)
             }
+            Before | After | Backdrop => styles.pseudo(node, pseudo).cloned().or_else(|| {
+                // No box: the style the rules give it all the same.
+                let page = &*self.page;
+                let se = page.incr.style_engine()?;
+                let opts = rabbithole_style::StyleOptions {
+                    state: &page.state, resolve_url: &crate::resolve_url, document_base: &page.base_url.to_string(),
+                };
+                se.pseudo_computed_without_box(&page.doc, &opts, &page.styles, node, pseudo)
+            }),
             _ => styles.pseudo(node, pseudo).cloned(),
         }
     }

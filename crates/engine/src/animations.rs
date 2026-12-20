@@ -3466,6 +3466,9 @@ struct Animation {
     /// A script asked for it (`getAnimations()`): it outlives its end so
     /// the script can still seek it.
     exposed: std::cell::Cell<bool>,
+    /// The size `cq*` units of its keyframes resolved against (`None`: the
+    /// keyframes have no container units).
+    cq: Option<(f32, f32)>,
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -3834,6 +3837,22 @@ impl Engine {
         let now = now_ms(self);
         page.anim.generation += 1;
         let mut touched: Vec<NodeId> = Vec::new();
+        // Animations whose keyframes use container units follow a resized container.
+        if page.anim.animations.iter().any(|a| a.cq.is_some()) {
+            let env = crate::media_env(page.viewport, false);
+            let mut stale: Vec<NodeId> = page.anim.animations.iter()
+                .filter(|a| a.cq.is_some_and(|b| b != rabbithole_css::container::unit_basis(&page.doc, a.node, &page.state, &env)))
+                .map(|a| a.node)
+                .collect();
+            stale.sort_unstable();
+            stale.dedup();
+            for node in stale {
+                if let Some(base) = page.anim.base.get(&node).cloned().or_else(|| page.styles.get(node).cloned()) {
+                    self.sync_animations(page, node, None, &base, now);
+                    touched.push(node);
+                }
+            }
+        }
         if full {
             // Overlays were dropped: take the new styles as bases, and pick
             // up animations on elements styled for the first time. (Changed
@@ -4117,7 +4136,13 @@ impl Engine {
             }
             let existing = page.anim.animations.iter().position(|a| a.node == node && a.name == spec.name);
             let name_scope = spec.name_scope;
-            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope) {
+            // Container units in the keyframes follow the container's size:
+            // when it changed the keyframes are resolved again (the
+            // animation keeps its time).
+            let cq_now = existing.filter(|&i| page.anim.animations[i].cq.is_some()).map(|_| {
+                rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false))
+            });
+            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now)) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
                 if a.tl.is_none() && !a.clock.api {
@@ -4168,7 +4193,14 @@ impl Engine {
             let root_fs = page.styles.root_font_size;
             let mut frames: Vec<Keyframe> = Vec::new();
             let mut animates_transform = false;
+            let uses_cq = raw.iter().any(|(_, decls)| {
+                decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
+            });
+            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false)));
             for (offsets, decls) in raw {
+                if let Some((w, h)) = cq {
+                    rabbithole_style::values::set_container_unit_basis(w, h);
+                }
                 let decls = page.incr.style_engine().map_or_else(
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
@@ -4226,6 +4258,7 @@ impl Engine {
                 finished,
                 tl,
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
+                cq,
             };
             let mut animation = animation;
             if animation.tl.is_some() {

@@ -135,6 +135,9 @@ pub enum Value {
     Ident(String),
     /// A math function (`calc()`, `min()`...) resolving to a length.
     Math(Vec<Token>),
+    /// A value with `var()` references: substituted with the container's
+    /// custom properties when the query is evaluated.
+    Var(Vec<Token>),
 }
 
 /// A `scroll-state()` feature.
@@ -158,6 +161,14 @@ pub enum Condition {
     /// `style(--name: value)` / `style(--name)`: a custom property of the
     /// container (whitespace-insensitive token comparison).
     Style(String, Option<Vec<Token>>),
+    /// `style(a < b)`, `style(a < b <= c)`: typed comparison of operands
+    /// (custom properties, numbers, dimensions, math functions). The
+    /// operands are kept as written (no whitespace); the last field is the
+    /// canonical text.
+    StyleRange(Vec<Vec<Token>>, Vec<Op>, String),
+    /// A parenthesized condition inside `style()` / `scroll-state()`; the
+    /// parentheses are kept in the serialization.
+    Group(Box<Condition>),
     /// `(stuck: top)`, `(scrollable)`... inside `scroll-state()`.
     Scroll(ScrollFeature, Option<String>),
     /// `style(...)` / `scroll-state(...)` around a condition.
@@ -199,6 +210,11 @@ pub struct ContainerQuery {
 impl ContainerQuery {
     pub fn uses_size(&self) -> bool {
         self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(|c| c.uses().0))
+    }
+
+    /// Some alternative asks about the container's style (`style()`).
+    pub fn uses_style(&self) -> bool {
+        self.clauses.iter().any(|c| c.condition.as_ref().is_some_and(|c| c.uses().1))
     }
 
     /// The canonical `conditionText`.
@@ -356,21 +372,21 @@ impl<'a> Parser<'a, '_> {
                         self.invalid = true;
                     }
                     if let Some(c) = r {
-                        return Some(c);
+                        return Some(if self.mode == Mode::Size { c } else { Condition::Group(Box::new(c)) });
                     }
                     let text = format!("({})", ser(&inner));
                     return Some(self.bad(text));
                 }
                 match self.mode {
                     Mode::Style => match style_feature(&inner) {
-                        Some(c) => Some(c),
+                        Some(c) => Some(Condition::Group(Box::new(c))),
                         None => {
                             let text = format!("({})", ser(&inner));
                             Some(self.bad(text))
                         }
                     },
                     Mode::Scroll => match scroll_feature(&inner) {
-                        Some(c) => Some(c),
+                        Some(c) => Some(Condition::Group(Box::new(c))),
                         None => {
                             let text = format!("({})", ser(&inner));
                             Some(self.bad(text))
@@ -496,6 +512,9 @@ fn feature_name(s: &str) -> Option<(Feature, Option<Op>)> {
 /// A value: `<number>`, `<dimension>`, `<ratio>`, a math function or an
 /// identifier.
 fn value(f: Feature, toks: &[&Token]) -> Option<Value> {
+    if toks.iter().any(|t| matches!(t, Token::Function(n) if n.eq_ignore_ascii_case("var"))) {
+        return Some(Value::Var(toks.iter().map(|t| (*t).clone()).collect()));
+    }
     if f == Feature::AspectRatio {
         // Ratios share the media query grammar: `calc()` parts, a negative
         // literal is invalid and a negative `calc()` clamps to 0.
@@ -526,6 +545,13 @@ fn unit_for_validation(v: f64, unit: &str) -> Option<f64> {
 enum Kind {
     Num,
     Len,
+    Pct,
+    /// Canonical unit: degrees.
+    Angle,
+    /// Canonical unit: seconds.
+    Time,
+    /// Canonical unit: dppx.
+    Res,
 }
 
 type Quantity = (f64, Kind);
@@ -536,9 +562,25 @@ fn math_unit(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f64>
             *pos += 1;
             Some((f64::from(*v), Kind::Num))
         }
+        Token::Percentage(v) => {
+            *pos += 1;
+            Some((f64::from(*v), Kind::Pct))
+        }
         Token::Dimension(v, u) => {
             *pos += 1;
-            r(f64::from(*v), u).map(|px| (px, Kind::Len))
+            let v = f64::from(*v);
+            match u.to_ascii_lowercase().as_str() {
+                "deg" => Some((v, Kind::Angle)),
+                "grad" => Some((v * 0.9, Kind::Angle)),
+                "rad" => Some((v.to_degrees(), Kind::Angle)),
+                "turn" => Some((v * 360.0, Kind::Angle)),
+                "s" => Some((v, Kind::Time)),
+                "ms" => Some((v / 1000.0, Kind::Time)),
+                "dppx" | "x" => Some((v, Kind::Res)),
+                "dpi" => Some((v / 96.0, Kind::Res)),
+                "dpcm" => Some((v * 2.54 / 96.0, Kind::Res)),
+                _ => r(v, u).map(|px| (px, Kind::Len)),
+            }
         }
         Token::Ident(n) => {
             *pos += 1;
@@ -610,6 +652,76 @@ fn math_product(t: &[&Token], pos: &mut usize, r: &dyn Fn(f64, &str) -> Option<f
     Some(acc)
 }
 
+/// The typed value of a `style()` range operand: a custom property of the
+/// container, or a number / dimension / percentage / math function (its
+/// `var()` references read the container's custom properties).
+fn style_operand(toks: &[Token], src: &dyn StyleSource, n: NodeId, ev: &Ev) -> Option<Quantity> {
+    let mut v: Vec<Token> = toks.iter().filter(|t| !matches!(t, Token::Whitespace)).cloned().collect();
+    if let [Token::Ident(name)] = v.as_slice() {
+        if name.starts_with("--") {
+            v = src.custom_property(n, name)??.into_iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+        }
+    }
+    if v.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+        v = src.substitute(n, &v)?.into_iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+    }
+    // `env(safe-area-inset-*)` is 0px here.
+    let mut flat: Vec<Token> = Vec::with_capacity(v.len());
+    let mut i = 0;
+    while i < v.len() {
+        if matches!(&v[i], Token::Function(f) if f.eq_ignore_ascii_case("env")) {
+            let mut depth = 1;
+            let mut j = i + 1;
+            while j < v.len() && depth > 0 {
+                match v[j] {
+                    Token::OpenParen | Token::Function(_) => depth += 1,
+                    Token::CloseParen => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
+            }
+            if depth != 0 || !matches!(v.get(i + 1), Some(Token::Ident(name)) if name.to_ascii_lowercase().starts_with("safe-area-inset-")) {
+                return None;
+            }
+            flat.push(Token::Dimension(0.0, "px".into()));
+            i = j;
+        } else {
+            flat.push(v[i].clone());
+            i += 1;
+        }
+    }
+    if flat.is_empty() || matches!(flat[0], Token::OpenParen) {
+        return None;
+    }
+    let [font_size, lh, root_font_size, root_lh] = src.font_metrics(n);
+    let probe = ContainerInfo { font_size, lh, root_font_size, root_lh, ..Default::default() };
+    let resolve = |x: f64, u: &str| length_px(x as f32, &u.to_ascii_lowercase(), &probe, ev.env, ev.basis).map(f64::from);
+    let refs: Vec<&Token> = flat.iter().collect();
+    let mut pos = 0;
+    let q = math_unit(&refs, &mut pos, &resolve)?;
+    (pos == refs.len()).then_some(q)
+}
+
+fn compare_quantities(a: Quantity, b: Quantity, op: Op) -> bool {
+    // A unitless zero is a valid length.
+    let (a, b) = match (a, b) {
+        ((z, Kind::Num), (y, Kind::Len)) if z == 0.0 => ((0.0, Kind::Len), (y, Kind::Len)),
+        ((x, Kind::Len), (z, Kind::Num)) if z == 0.0 => ((x, Kind::Len), (0.0, Kind::Len)),
+        other => other,
+    };
+    if a.1 != b.1 {
+        return false;
+    }
+    let eq = (a.0 - b.0).abs() <= 1e-9 * a.0.abs().max(b.0.abs()).max(1.0);
+    match op {
+        Op::Eq => eq,
+        Op::Lt => a.0 < b.0 && !eq,
+        Op::Le => a.0 < b.0 || eq,
+        Op::Gt => a.0 > b.0 && !eq,
+        Op::Ge => a.0 > b.0 || eq,
+    }
+}
+
 fn op_at(toks: &[&Token], i: usize) -> Option<(Op, usize)> {
     match (toks.get(i), toks.get(i + 1)) {
         (Some(Token::Delim('<')), Some(Token::Delim('='))) => Some((Op::Le, 2)),
@@ -641,11 +753,15 @@ fn flip(op: Op) -> Op {
     }
 }
 
-/// A style feature: `--name: value` or `--name` (custom properties only).
+/// A style feature: `--name: value`, `--name`, or a range comparison of
+/// operands (`a < b`, `a < b <= c`).
 fn style_feature(inner: &[&Token]) -> Option<Condition> {
     match inner {
         [Token::Ident(n)] if n.starts_with("--") => Some(Condition::Style(n.clone(), None)),
         [Token::Ident(n), Token::Colon, rest @ ..] if n.starts_with("--") => {
+            if rest.iter().any(|t| matches!(t, Token::Semicolon)) {
+                return None;
+            }
             // A trailing `!important` is dropped.
             let rest = match rest {
                 [head @ .., Token::Delim('!'), Token::Ident(i)] if i.eq_ignore_ascii_case("important") => head,
@@ -653,8 +769,63 @@ fn style_feature(inner: &[&Token]) -> Option<Condition> {
             };
             Some(Condition::Style(n.clone(), Some(rest.iter().map(|t| (*t).clone()).collect())))
         }
-        _ => None,
+        [Token::Ident(_), Token::Colon, ..] => None,
+        _ => style_range(inner),
     }
+}
+
+/// `a op b [op c]` where each operand is a custom property, a value or a
+/// math function; the operators of a chain point the same way.
+fn style_range(inner: &[&Token]) -> Option<Condition> {
+    let mut ops: Vec<(usize, Op, usize)> = Vec::new();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < inner.len() {
+        match inner[i] {
+            Token::OpenParen | Token::Function(_) => depth += 1,
+            Token::CloseParen => depth = depth.saturating_sub(1),
+            _ if depth == 0 => {
+                if let Some((op, n)) = op_at(inner, i) {
+                    ops.push((i, op, n));
+                    i += n;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if ops.is_empty() || ops.len() > 2 {
+        return None;
+    }
+    if ops.len() == 2 {
+        let same = matches!((ops[0].1, ops[1].1), (Op::Lt | Op::Le, Op::Lt | Op::Le) | (Op::Gt | Op::Ge, Op::Gt | Op::Ge));
+        if !same {
+            return None;
+        }
+    }
+    let mut operands: Vec<Vec<Token>> = Vec::new();
+    let mut start = 0;
+    for (at, _, n) in &ops {
+        operands.push(inner[start..*at].iter().map(|t| (*t).clone()).collect());
+        start = at + n;
+    }
+    operands.push(inner[start..].iter().map(|t| (*t).clone()).collect());
+    for o in &operands {
+        if o.is_empty() || o.iter().any(|t| matches!(t, Token::Semicolon | Token::Colon | Token::Comma | Token::Delim('!' | '<' | '>' | '='))) {
+            return None;
+        }
+    }
+    let mut text = String::new();
+    for (k, o) in operands.iter().enumerate() {
+        if k > 0 {
+            text.push(' ');
+            text.push_str(op_text(ops[k - 1].1));
+            text.push(' ');
+        }
+        let refs: Vec<&Token> = o.iter().collect();
+        text.push_str(&ser(&refs));
+    }
+    Some(Condition::StyleRange(operands, ops.iter().map(|o| o.1).collect(), text))
 }
 
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
@@ -741,6 +912,8 @@ struct Ev<'a> {
     env: &'a crate::MediaEnv,
     /// What `cq*` units resolve against (physical width and height).
     basis: (f32, f32),
+    /// The flat-tree parent element of the container (`inherit`).
+    parent: Option<NodeId>,
 }
 
 impl Condition {
@@ -768,6 +941,10 @@ impl Condition {
                 };
                 if nested { format!("({t})") } else { t }
             }
+            Condition::StyleRange(_, _, t) => {
+                if nested { format!("({t})") } else { t.clone() }
+            }
+            Condition::Group(c) => format!("({})", c.text(false)),
             Condition::Scroll(k, v) => {
                 let name = match k {
                     ScrollFeature::Stuck => "stuck",
@@ -788,7 +965,7 @@ impl Condition {
     fn has_unknown(&self) -> bool {
         match self {
             Condition::Unknown(_) => true,
-            Condition::Not(c) | Condition::Wrapped(_, c) => c.has_unknown(),
+            Condition::Not(c) | Condition::Wrapped(_, c) | Condition::Group(c) => c.has_unknown(),
             Condition::And(l) | Condition::Or(l) => l.iter().any(Condition::has_unknown),
             _ => false,
         }
@@ -797,13 +974,13 @@ impl Condition {
     /// (uses size features, uses style features).
     fn uses(&self) -> (bool, bool) {
         match self {
-            Condition::Not(c) | Condition::Wrapped(_, c) => c.uses(),
+            Condition::Not(c) | Condition::Wrapped(_, c) | Condition::Group(c) => c.uses(),
             Condition::And(l) | Condition::Or(l) => l.iter().fold((false, false), |a, c| {
                 let b = c.uses();
                 (a.0 || b.0, a.1 || b.1)
             }),
             Condition::Size(..) | Condition::Scroll(..) => (true, false),
-            Condition::Style(..) => (false, true),
+            Condition::Style(..) | Condition::StyleRange(..) => (false, true),
             Condition::Unknown(_) => (false, false),
         }
     }
@@ -811,7 +988,7 @@ impl Condition {
     /// The axes the condition needs a container to support.
     fn axes(&self, a: &mut Axes) {
         match self {
-            Condition::Not(c) | Condition::Wrapped(_, c) => c.axes(a),
+            Condition::Not(c) | Condition::Wrapped(_, c) | Condition::Group(c) => c.axes(a),
             Condition::And(l) | Condition::Or(l) => l.iter().for_each(|c| c.axes(a)),
             Condition::Size(f, ..) => match f {
                 Feature::Width => a.w = true,
@@ -823,7 +1000,7 @@ impl Condition {
                     a.h = true;
                 }
             },
-            Condition::Style(..) => a.style = true,
+            Condition::Style(..) | Condition::StyleRange(..) => a.style = true,
             Condition::Scroll(..) => a.scroll = true,
             Condition::Unknown(_) => {}
         }
@@ -856,29 +1033,66 @@ impl Condition {
                 }
                 out
             }
-            Condition::Wrapped(_, c) => c.eval(ev),
+            Condition::Wrapped(_, c) | Condition::Group(c) => c.eval(ev),
             Condition::Unknown(_) => None,
+            Condition::StyleRange(operands, ops, _) => {
+                let (src, n) = ev.style?;
+                let mut quantities = Vec::with_capacity(operands.len());
+                for o in operands {
+                    match style_operand(o, src, n, ev) {
+                        Some(q) => quantities.push(q),
+                        None => return Some(false),
+                    }
+                }
+                Some(ops.iter().enumerate().all(|(i, op)| compare_quantities(quantities[i], quantities[i + 1], *op)))
+            }
             Condition::Style(name, want) => {
                 let (src, n) = ev.style?;
                 let have = src.custom_property(n, name)?;
-                Some(match (want, have) {
-                    (None, have) => have.is_some(),
-                    (Some(w), Some(h)) => {
-                        // (`var()` in the query reads the container's own
-                        // custom properties; `!important` is no part of
-                        // the value compared.)
-                        let w = if w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
-                            match src.substitute(n, w) {
-                                Some(v) => v,
-                                None => return None,
-                            }
-                        } else {
-                            w.clone()
-                        };
-                        src.same_value(&w, &h)
+                let Some(w) = want else { return Some(have.is_some()) };
+                // (`!important` is no part of the value compared.)
+                let bare: Vec<&Token> = w.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                if let [Token::Ident(k)] = bare.as_slice() {
+                    let k = k.to_ascii_lowercase();
+                    if matches!(k.as_str(), "initial" | "inherit" | "unset") {
+                        if let Some(target) = src.keyword_value(n, ev.parent, name, &k) {
+                            return Some(match (target, have) {
+                                (None, None) => true,
+                                (Some(t), Some(h)) => src.same_value(&t, &h),
+                                _ => false,
+                            });
+                        }
                     }
-                    (Some(_), None) => false,
-                })
+                }
+                // `var()` in the query reads the container's own custom
+                // properties; an unresolvable reference makes the value
+                // guaranteed-invalid.
+                let mut w = if w.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+                    match src.substitute(n, w) {
+                        Some(v) => v,
+                        None => return Some(have.is_none()),
+                    }
+                } else {
+                    w.clone()
+                };
+                let Some(h) = have else { return Some(false) };
+                // A registered property compares by computed value.
+                if w.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))) {
+                    let probe = ContainerInfo::default();
+                    for t in w.iter_mut() {
+                        if let Token::Dimension(v, u) = t {
+                            if let Some(px) = length_px(*v, &u.to_ascii_lowercase(), &probe, ev.env, ev.basis).filter(|_| u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq")) {
+                                *t = Token::Dimension(px, "px".into());
+                            }
+                        }
+                    }
+                }
+                match src.compute_value(n, name, &w, (ev.env.width, ev.env.height)) {
+                    Some(Some(computed)) => w = computed,
+                    Some(None) => return Some(false),
+                    None => {}
+                }
+                Some(src.same_value(&w, &h))
             }
             Condition::Scroll(kind, want) => {
                 let c = ev.size?;
@@ -916,6 +1130,19 @@ impl Condition {
                     return Some(actual != 0.0);
                 }
                 for (op, v) in cmps {
+                    let resolved;
+                    let v = if let Value::Var(toks) = v {
+                        let (src, n) = ev.style?;
+                        let sub = src.substitute(n, toks)?;
+                        let refs: Vec<&Token> = sub.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        if refs.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+                            return None;
+                        }
+                        resolved = value(*f, &refs)?;
+                        &resolved
+                    } else {
+                        v
+                    };
                     let want = match (f, v) {
                         (Feature::AspectRatio, Value::Ratio(r)) => *r,
                         (Feature::AspectRatio, Value::Dim(n, u)) if u.is_empty() => *n,
@@ -1053,6 +1280,23 @@ pub trait StyleSource {
     fn substitute(&self, _n: NodeId, _value: &[Token]) -> Option<Vec<Token>> {
         None
     }
+    /// The value a CSS-wide keyword (`initial`, `inherit`, `unset`) gives
+    /// custom property `name` on `n`: `Some(None)` is the guaranteed-invalid
+    /// value; `None` when this source cannot tell.
+    fn keyword_value(&self, _n: NodeId, _parent: Option<NodeId>, _name: &str, _keyword: &str) -> Option<Option<Vec<Token>>> {
+        None
+    }
+    /// `value` computed like the registered property `name` on `n` (`None`:
+    /// not registered; `Some(None)`: the value does not match its syntax).
+    /// `viewport` is what viewport units resolve against.
+    fn compute_value(&self, _n: NodeId, _name: &str, _value: &[Token], _viewport: (f32, f32)) -> Option<Option<Vec<Token>>> {
+        None
+    }
+    /// The computed font size and line height of `n`, then of the root
+    /// element, in px (`0`: unknown, the usual ratios apply).
+    fn font_metrics(&self, _n: NodeId) -> [f32; 4] {
+        [16.0, 0.0, 16.0, 0.0]
+    }
     /// Do two values compute to the same value (same tokens, or the same
     /// color)?
     fn same_value(&self, a: &[Token], b: &[Token]) -> bool {
@@ -1090,7 +1334,8 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
     let needs_size = axes.size();
     let mut cur = if pseudo { Some(node) } else { parent_element(doc, node) };
     while let Some(n) = cur {
-        let size = state.containers.get(&n);
+        // (A container the styles now give no box has a stale measurement.)
+        let size = state.containers.get(&n).filter(|_| !style.and_then(|s| s.size_container(n)).is_some_and(|(is_container, no_box)| is_container && no_box));
         let name_ok = |names: &[String]| cl.name.as_ref().is_none_or(|name| names.iter().any(|x| x == name));
         let candidate = if needs_size || axes.scroll {
             size.is_some_and(|c| {
@@ -1111,7 +1356,7 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
         if candidate {
             let Some(condition) = &cl.condition else { return true };
             let basis = if cl.cq_units { unit_basis(doc, n, state, env) } else { (env.width, env.height) };
-            let ev = Ev { size, style: style.map(|s| (s, n)), env, basis };
+            let ev = Ev { size, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n) };
             return condition.eval(&ev) == Some(true);
         }
         // (The nearest size container has no box: size queries fail.)
@@ -1121,7 +1366,11 @@ fn clause_matches(cl: &Clause, doc: &Document, node: NodeId, pseudo: bool, state
                 let svg_content = doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
                     && parent_element(doc, n).and_then(|p| doc.element(p)).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg);
                 if named && (inline || svg_content) {
-                    return false;
+                    // Size features are unknown there; a style feature can still hold.
+                    let Some(condition) = &cl.condition else { return false };
+                    let basis = if cl.cq_units { unit_basis(doc, n, state, env) } else { (env.width, env.height) };
+                    let ev = Ev { size: None, style: style.map(|s| (s, n)), env, basis, parent: parent_element(doc, n) };
+                    return condition.eval(&ev) == Some(true);
                 }
             }
         }
@@ -1172,7 +1421,7 @@ mod tests {
     fn eval(prelude: &str, c: &ContainerInfo) -> Option<bool> {
         let q = parse(&Tokenizer::tokenize(prelude)).expect(prelude);
         let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
-        let ev = Ev { size: Some(c), style: None, env: &env, basis: (800.0, 600.0) };
+        let ev = Ev { size: Some(c), style: None, env: &env, basis: (800.0, 600.0), parent: None };
         q.clauses[0].condition.as_ref().unwrap().eval(&ev)
     }
 
@@ -1278,5 +1527,93 @@ mod tests {
         assert_eq!(eval("scroll-state(stuck: none)", &c), Some(true));
         // It is not a size container.
         assert_eq!(eval("(width > 0px)", &c), None);
+    }
+
+    struct Props(Vec<(&'static str, &'static str)>);
+
+    impl StyleSource for Props {
+        fn container_names(&self, _n: NodeId) -> Option<Vec<String>> {
+            Some(Vec::new())
+        }
+        fn custom_property(&self, _n: NodeId, name: &str) -> Option<Option<Vec<Token>>> {
+            Some(self.0.iter().find(|(k, _)| *k == name).map(|(_, v)| Tokenizer::tokenize(v)))
+        }
+        fn substitute(&self, _n: NodeId, value: &[Token]) -> Option<Vec<Token>> {
+            // `var(--name)` only.
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < value.len() {
+                if let (Token::Function(f), Some(Token::Ident(name))) = (&value[i], value.get(i + 1)) {
+                    if f == "var" {
+                        out.extend(self.custom_property(0, name)??);
+                        i += 3;
+                        continue;
+                    }
+                }
+                out.push(value[i].clone());
+                i += 1;
+            }
+            Some(out)
+        }
+    }
+
+    fn eval_style(prelude: &str, props: Vec<(&'static str, &'static str)>) -> Option<bool> {
+        let q = parse(&Tokenizer::tokenize(prelude)).expect(prelude);
+        let env = crate::MediaEnv { width: 800.0, height: 600.0, screen: true, scripting: true };
+        let src = Props(props);
+        let ev = Ev { size: None, style: Some((&src, 0)), env: &env, basis: (800.0, 600.0), parent: None };
+        q.clauses[0].condition.as_ref().unwrap().eval(&ev)
+    }
+
+    #[test]
+    fn style_range_queries() {
+        // css-conditional-5, style() range syntax: operands are compared
+        // when they have the same type.
+        assert_eq!(eval_style("style(5 >= calc(3 + 1))", vec![]), Some(true));
+        assert_eq!(eval_style("style(1px <= 1em)", vec![]), Some(true));
+        assert_eq!(eval_style("style(0 = 0px)", vec![]), Some(true));
+        assert_eq!(eval_style("style(0 = 0deg)", vec![]), Some(false));
+        assert_eq!(eval_style("style(3px > 3px)", vec![]), Some(false));
+        assert_eq!(eval_style("style(3turn > 3deg)", vec![]), Some(true));
+        assert_eq!(eval_style("style(3s > 3ms)", vec![]), Some(true));
+        assert_eq!(eval_style("style(3dppx > 96dpi)", vec![]), Some(true));
+        assert_eq!(eval_style("style(3px > 3)", vec![]), Some(false));
+        assert_eq!(eval_style("style(1px >= 1%) or style(1px <= 1%)", vec![]), Some(false));
+        assert_eq!(eval_style("style(--x >= --y)", vec![("--x", "3"), ("--y", "3")]), Some(true));
+        assert_eq!(eval_style("style(--x > 3px)", vec![("--x", "11px")]), Some(true));
+        assert_eq!(eval_style("style(--x <= 10em)", vec![("--x", "10px")]), Some(true));
+        assert_eq!(eval_style("style(--x >= 3ms)", vec![("--x", "3px")]), Some(false));
+        assert_eq!(eval_style("style(--x + 1 >= --y)", vec![("--x", "5"), ("--y", "3")]), Some(false));
+        assert_eq!(eval_style("style(--x >= calc(--y + 1))", vec![("--x", "5"), ("--y", "3")]), Some(false));
+        assert_eq!(eval_style("style(var(--x) >= --x)", vec![("--x", "3")]), Some(true));
+        assert_eq!(eval_style("style(calc(var(--x) + 1) >= var(--y))", vec![("--x", "5"), ("--y", "3")]), Some(true));
+        assert_eq!(eval_style("style(3 < --x <= 5)", vec![("--x", "5")]), Some(true));
+        assert_eq!(eval_style("style(--x >= --y > --z)", vec![("--x", "3"), ("--y", "3"), ("--z", "1")]), Some(true));
+        assert_eq!(eval_style("style(10px <= 10px < 11px)", vec![]), Some(true));
+        assert_eq!(eval_style("style(0px <= env(safe-area-inset-top))", vec![]), Some(true));
+        assert_eq!(eval_style("style(--foo >= --bar)", vec![]), Some(false));
+        // Valid but not evaluable stays known (false), invalid syntax is unknown.
+        assert_eq!(eval_style("not style(--foo < initial)", vec![]), Some(true));
+        for bad in ["style(10px < 10em > 10)", "style( < 10em)", "style(10px < 10em !)", "style(10px ! < 10em)", "style(--foo: bar;)"] {
+            let q = parse(&Tokenizer::tokenize(bad)).unwrap();
+            assert!(matches!(q.clauses[0].condition, Some(Condition::Unknown(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn style_query_serialization_keeps_parentheses() {
+        assert_eq!(text("style(5 >= calc(3 + 1))"), "style(5 >= calc(3 + 1))");
+        assert_eq!(text("style(100px  > --\\{foo >10px)"), "style(100px > --\\{foo > 10px)");
+        assert_eq!(text("style((--foo: bar))"), "style((--foo: bar))");
+        assert_eq!(text("style(((--foo: bar)))"), "style(((--foo: bar)))");
+        assert_eq!(text("style(( (  (( (--foo )) )  )))"), "style((((((--foo))))))");
+        assert_eq!(text("style((not ((--foo: BAR))))"), "style((not ((--foo: BAR))))");
+        assert_eq!(text("style(((--FOO: BAR)) and (--bar: foo))"), "style(((--FOO: BAR)) and (--bar: foo))");
+        assert_eq!(
+            text("style((((--foo) or ((--bar)))) and ((--baz)) and ((not ((--xyzzy)))))"),
+            "style((((--foo) or ((--bar)))) and ((--baz)) and ((not ((--xyzzy)))))"
+        );
+        assert_eq!(text("style(--foo:bar)"), "style(--foo: bar)");
+        assert_eq!(text("style(not (--foo: bar))"), "style(not (--foo: bar))");
     }
 }

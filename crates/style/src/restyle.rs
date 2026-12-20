@@ -1441,7 +1441,7 @@ impl StyleEngine {
         }
         let empty = Vars::empty();
         let vars = self.vars.get(node).and_then(Option::as_deref).unwrap_or(&empty);
-        let source = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        let source = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         std::borrow::Cow::Owned(crate::cascade::resolve_keyframe_functions(doc, node, scope, declarations, vars, &self.index, &self.env, &self.state, &source))
     }
 
@@ -1521,7 +1521,7 @@ impl StyleEngine {
                 }
             }
             let mut kf = Vec::new();
-            sheet.keyframes(&mut kf);
+            sheet.keyframes(&self.env, &mut kf);
             let base_url: Option<Rc<str>> = if kf.is_empty() { None } else { sheet.base_url.as_deref().map(Rc::from) };
             for (name, frames) in kf {
                 let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
@@ -2198,7 +2198,7 @@ impl StyleEngine {
             let mut root_fs = root_fs;
             let (style, vars) = if recompute {
                 recomputed += 1;
-                let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+                let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
                 crate::registered::activate(&self.index.registrations);
                 let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: (!sampling).then_some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
@@ -2241,6 +2241,11 @@ impl StyleEngine {
                     _ => {
                         if let Some(v) = &self.vars[node] {
                             child_change |= P_INH;
+                            // A style query reads the custom properties of any
+                            // ancestor, inherited or not.
+                            if self.index.has_style_queries {
+                                force = true;
+                            }
                             if debug_enabled() && (node == html || Some(node) == doc.body()) {
                                 let (a, b) = (v.flatten(), out.vars.flatten());
                                 let differ: Vec<&std::rc::Rc<str>> = a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).take(5).collect();
@@ -2408,6 +2413,17 @@ impl StyleEngine {
     }
 
     pub fn style_chain_from(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<Rc<ComputedStyle>> {
+        self.style_chain_with_vars(doc, opts, target, tree).map(|(style, _)| style)
+    }
+
+    /// The computed value of custom property `name` of `target`, an element
+    /// the tree holds no style for (inside a `display: none` subtree).
+    pub fn unrendered_custom_property(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, target: NodeId, name: &str) -> Option<Option<Vec<rabbithole_css::Token>>> {
+        let (_, vars) = self.style_chain_with_vars(doc, opts, target, Some(tree))?;
+        Some(crate::cascade::resolve_custom_property(name, &vars))
+    }
+
+    fn style_chain_with_vars(&self, doc: &Document, opts: &StyleOptions, target: NodeId, tree: Option<&StyledTree>) -> Option<(Rc<ComputedStyle>, Rc<Vars>)> {
         let html = doc.html_element().or_else(|| doc.svg_root())?;
         let mut chain = Vec::new();
         let mut cur = Some(target);
@@ -2441,7 +2457,9 @@ impl StyleEngine {
             None => (Rc::new(ComputedStyle::initial()), Vars::empty(), 16.0),
         };
         let matcher = SelectorMatcher::new(doc, opts.state);
-        let so_far = tree.map(|t| crate::cascade::StyledSoFar { styles: &t.styles, vars: &self.vars });
+        // The styles of the chain, for the style queries of what follows.
+        let overlay = std::cell::RefCell::new(HashMap::new());
+        let so_far = tree.map(|t| crate::cascade::StyledSoFar { styles: &t.styles, vars: &self.vars, overlay: Some(&overlay) });
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx {
             scopes: &self.index,
@@ -2458,9 +2476,10 @@ impl StyleEngine {
             }
             let style = out.style;
             vars = out.vars;
+            overlay.borrow_mut().insert(node, (style.clone(), vars.clone()));
             parent = style;
         }
-        Some(parent)
+        Some((parent, vars))
     }
 }
 
@@ -2513,7 +2532,7 @@ impl StyleEngine {
     /// by the author, including inherited formatting in the flat tree.
     pub fn author_white_space(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId) -> bool {
         let matcher = SelectorMatcher::new(doc, opts.state);
-        let styles = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        let styles = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&styles) };
         crate::cascade::editing_origin::author_white_space(doc, node, &cx)
@@ -2533,7 +2552,7 @@ impl StyleEngine {
             return None;
         }
         let matcher = SelectorMatcher::new(doc, opts.state);
-        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let empty_vars: Rc<Vars> = Vars::empty();
@@ -2566,7 +2585,7 @@ impl StyleEngine {
                 }
             }
             let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
-            let own = crate::cascade::highlight_pseudo_style(doc, n, &base, &vars, tree.root_font_size, &cx, which).map(Rc::new);
+            let own = crate::cascade::highlight_pseudo_style(doc, n, &base, &vars, tree.root_font_size, &cx, which, false).map(Rc::new);
             raw = own.or(raw);
             parent = Some(n);
         }
@@ -2584,6 +2603,26 @@ impl StyleEngine {
         Some(Rc::new(out))
     }
 
+    /// The style of `::before`, `::after` or `::backdrop` of `node` when it
+    /// has no box (no `content`, `display: none`, an originating element
+    /// that is not rendered): what `getComputedStyle(node, "::before")`
+    /// reports. `None` when no rule styles it.
+    pub fn pseudo_computed_without_box(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
+        if !self.has_pseudo_rules(which) {
+            return None;
+        }
+        let origin = match tree.get(node) {
+            Some(s) => s.clone(),
+            None => self.style_chain_from(doc, opts, node, Some(tree))?,
+        };
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+        crate::cascade::highlight_pseudo_style(doc, node, &origin, &vars, tree.root_font_size, &cx, which, true).map(|(s, _)| Rc::new(s))
+    }
+
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)
     /// styles of `elements` (originating elements of highlighted text) and
     /// their ancestors, from the styles this engine computed (`tree`).
@@ -2594,7 +2633,7 @@ impl StyleEngine {
         }
         out.any = true;
         let matcher = SelectorMatcher::new(doc, opts.state);
-        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars };
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let empty_vars: Rc<Vars> = Vars::empty();
@@ -2651,7 +2690,7 @@ impl StyleEngine {
                     &adjusted
                 } else { base };
                 let vars = self.vars.get(n).cloned().flatten().unwrap_or_else(|| empty_vars.clone());
-                let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which);
+                let own = crate::cascade::highlight_pseudo_style(doc, n, base, &vars, tree.root_font_size, &cx, which, false);
                 let resolved = match (own.as_ref(), parent_resolved) {
                     // Inheritance alone requires no copying of shadow lists.
                     (None, Some(inherited)) => inherited.clone(),

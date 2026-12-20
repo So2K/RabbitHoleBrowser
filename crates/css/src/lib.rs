@@ -480,19 +480,21 @@ impl Stylesheet {
         collect(&self.rules, env, out);
     }
 
-    /// All `@keyframes` rules as (name, frames), in cascade order.
-    pub fn keyframes<'a>(&'a self, out: &mut Vec<(&'a str, &'a [Keyframe])>) {
-        fn walk<'a>(rules: &'a [Rule], out: &mut Vec<(Option<&'a std::sync::Arc<str>>, (&'a str, &'a [Keyframe]))>) {
+    /// The `@keyframes` rules as (name, frames), in cascade order: those
+    /// inside conditional groups count where the condition holds.
+    pub fn keyframes<'a>(&'a self, env: &MediaEnv, out: &mut Vec<(&'a str, &'a [Keyframe])>) {
+        fn walk<'a>(rules: &'a [Rule], env: &MediaEnv, out: &mut Vec<(Option<&'a std::sync::Arc<str>>, (&'a str, &'a [Keyframe]))>) {
             for r in rules {
                 match r {
                     Rule::Keyframes { name, frames, layer } => out.push((layer.as_ref(), (name, frames))),
-                    Rule::Media { rules, .. } | Rule::Supports { rules, .. } => walk(rules, out),
+                    Rule::Media { query, rules } if query.evaluate(env) => walk(rules, env, out),
+                    Rule::Supports { matches: true, rules } => walk(rules, env, out),
                     _ => {}
                 }
             }
         }
         let mut found = Vec::new();
-        walk(&self.rules, &mut found);
+        walk(&self.rules, env, &mut found);
         out.extend(self.cascade_sorted(found));
     }
 
