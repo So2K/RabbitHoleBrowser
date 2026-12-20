@@ -1419,6 +1419,10 @@ impl SvgGeometry {
         }
     }
 
+    pub fn property(name: &str) -> bool {
+        Self::bit(name) != 0
+    }
+
     pub fn get(&self, name: &str) -> Option<Length> {
         Some(match name {
             "cx" => self.cx,

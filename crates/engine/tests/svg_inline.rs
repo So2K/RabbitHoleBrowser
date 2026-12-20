@@ -797,3 +797,29 @@ fn svg_use_and_nested_positions_follow_the_cascade_and_animated_zero() {
     assert_eq!(eval(&mut e, &mut p, "var u = document.getElementById('u'), m = document.getElementById('n').getCTM();
         [u.getBBox().x, u.getBBox().y, u.x.baseVal.value, document.elementFromPoint(5,15).id, m.e, m.f].join('/')"), "0/12/60/u/108/10");
 }
+
+#[test]
+fn svg_geometry_declarations_reject_invalid_lengths_and_clamp_calculations() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=200 height=100>
+        <rect id=r x=10 y=10 width=80 height=60 rx=20 ry=20 fill=red />
+        <ellipse id=v cx=150 cy=30 rx=10 ry=20 style='--dy:3px;cy:calc(10% + var(--dy))'/>
+        </svg>"));
+    let invalid = eval(&mut e, &mut p, "var r = document.getElementById('r'), v = document.getElementById('v');
+        ['x','y','cx','cy','r','rx','ry'].every(function (key) {
+          var bad = ['7', '1px 5px', 'none', 'calc(0)', 'calc-size(any, 10px)'];
+          if (key !== 'rx' && key !== 'ry') bad.push('auto');
+          if (key[0] === 'r') bad.push('-5px', '-15%');
+          r.style.setProperty(key, '0');
+          return bad.every(function (s) {
+            r.style.setProperty(key,s);
+            return !CSS.supports(key,s) && r.style.getPropertyValue(key) === '0px';
+          });
+        })");
+    assert_eq!(invalid, "true");
+    assert_eq!(eval(&mut e, &mut p, "CSS.supports('x','-1px') && CSS.supports('cy','-5%') && CSS.supports('rx','auto') && CSS.supports('ry','calc(1px - 2em)')"), "true");
+    assert_eq!(eval(&mut e, &mut p, "r.style.cssText='rx:calc(1px - 10px);ry:auto'; [getComputedStyle(r).rx, r.rx.baseVal.value, r.isPointInFill({x:11,y:11})].join('/')"), "0px/20/true");
+    assert_eq!(eval(&mut e, &mut p, "Math.round(v.getBBox().y)"), "-7");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 11, 11), (255, 0, 0));
+}
