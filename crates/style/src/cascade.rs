@@ -83,6 +83,7 @@ impl std::ops::Deref for SharedSelector {
 
 pub(crate) struct IndexedRule {
     pub(crate) is_ua: bool,
+    quirks_only: bool,
     pub(crate) selector: SharedSelector,
     pub(crate) specificity: Specificity,
     pub(crate) decls: std::sync::Arc<[Declaration]>,
@@ -166,6 +167,9 @@ impl IndexedRule {
     }
 
     fn match_proximity<'a>(&'a self, doc: &Document, node: NodeId, cx: &MatchCtx<'a, '_, '_>) -> Option<u32> {
+        if self.quirks_only && doc.quirks_mode != rabbithole_dom::QuirksMode::Quirks {
+            return None;
+        }
         if self.scopes.is_none() {
             return (cx.matcher.matches(&self.selector, node) && self.container_matches(doc, node, cx)).then_some(u32::MAX);
         }
@@ -344,6 +348,22 @@ impl RuleIndex {
         }
     }
 
+    fn add_ua_rules(&mut self, rules: &[&StyleRule], env: &MediaEnv) {
+        // StyleEngine can be created before the parser has determined the
+        // document mode. Keep the same selector index and gate these rules
+        // when matching, including in shadow trees.
+        static QUIRKS: OnceLock<Stylesheet> = OnceLock::new();
+        let layers = HashMap::new();
+        self.add_sheet(rules, true, None, &layers, 0, None);
+        let start = self.rules.len();
+        let mut extra = Vec::new();
+        QUIRKS.get_or_init(|| parse_stylesheet(crate::ua::QUIRKS_CSS)).active_rules(env, &mut extra);
+        self.add_sheet(&extra, true, None, &layers, 0, None);
+        for rule in &mut self.rules[start..] {
+            rule.quirks_only = true;
+        }
+    }
+
     fn add_sheet(&mut self, rules: &[&StyleRule], is_ua: bool, base: Option<Rc<str>>, layers: &HashMap<std::sync::Arc<str>, u32>, sheet: usize, implicit_scope: Option<NodeId>) {
         for rule in rules {
             let layer = rule.layer.as_ref().and_then(|l| layers.get(&layer_key(l, sheet)).copied()).unwrap_or(0);
@@ -355,6 +375,7 @@ impl RuleIndex {
                 let idx = self.rules.len();
                 self.rules.push(IndexedRule {
                     is_ua,
+                    quirks_only: false,
                     selector: SharedSelector::new(&rule.selectors, sel_idx),
                     specificity: sel.specificity(),
                     decls: decls.clone(),
@@ -521,7 +542,7 @@ impl ScopeIndex {
         }
         let layers = rabbithole_css::rank_layers(appearance);
         let mut doc = RuleIndex::default();
-        doc.add_sheet(ua_rules, true, None, &layers, 0, None);
+        doc.add_ua_rules(ua_rules, env);
         let mut doc_sources = Vec::new();
         let mut doc_rules = Vec::new();
         for sheet in author {
@@ -543,7 +564,7 @@ impl ScopeIndex {
         let (doc, doc_sources, doc_rules) = Self::build_doc(author, env, &ua_rules);
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
-        ua_only.add_sheet(&ua_rules, true, None, &HashMap::new(), 0, None);
+        ua_only.add_ua_rules(&ua_rules, env);
         let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
@@ -719,7 +740,7 @@ impl ScopeIndex {
                         })
                         .collect();
                     let layers = rabbithole_css::rank_layers(appearance);
-                    ix.add_sheet(&ua_rules, true, None, &layers, 0, None);
+                    ix.add_ua_rules(&ua_rules, env);
                     for (&i, (rules, functions)) in list.iter().zip(sheet_rules) {
                         ix.add_sheet(&rules, false, author[i].base_url.as_deref().map(Rc::from), &layers, i, author[i].implicit_scope);
                         ix.add_functions(functions, &layers, i);

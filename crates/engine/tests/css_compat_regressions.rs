@@ -921,3 +921,26 @@ fn list_attributes_supply_counter_hints_in_cascade_order() {
     assert_eq!(eval(&e, &mut page, js),
         "list-item 9|list-item -5|reversed(list-item) 11|reversed(list-item)|list-item 8|custom 3|none|reversed(list-item)|none");
 }
+
+#[test]
+fn list_attributes_quirks_marker_position_depends_on_list_ancestry() {
+    for (doctype, own) in [("", "inside"), ("<!doctype html>", "outside")] {
+        let html = format!("{doctype}<body><li id=i>one<ul id=u><li id=j>two</li></ul></li><ol id=o></ol>");
+        let (e, mut page) = load(&html);
+        let js = r#"
+          const marker = node => getComputedStyle(node).listStylePosition;
+          const values = [marker(i), marker(u), marker(j)];
+          i.style.listStylePosition = 'outside';
+          values.push(marker(i));
+          i.style.listStylePosition = 'revert';
+          values.push(marker(i));
+          o.appendChild(i);
+          values.push(marker(i));
+          o.style.listStylePosition = 'inside';
+          values.push(marker(i), marker(u), marker(j));
+          values.join('|')
+        "#;
+        assert_eq!(eval(&e, &mut page, js),
+            format!("{own}|outside|outside|outside|{own}|outside|inside|inside|inside"));
+    }
+}
