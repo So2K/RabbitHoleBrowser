@@ -2167,7 +2167,13 @@ impl<'a> Layouter<'a> {
                             let t = to_w(h.clamp(h_min, h_max));
                             if style.min_width.is_auto() && !crate::flex::is_scroll_container(&style) { t.max(min) } else { t }
                         }
-                        None => w,
+                        // Without a definite height the min/max-height still transfer
+                        // to the keyword's width (Sizing 4 §4.1).
+                        None => {
+                            let hi = if h_max.is_finite() { to_w(h_max) } else { f32::INFINITY };
+                            let lo = if h_min > 0.0 { to_w(h_min) } else { 0.0 };
+                            w.min(hi).max(lo)
+                        }
                     }
                 }
                 _ => w,

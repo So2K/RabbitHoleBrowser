@@ -180,7 +180,7 @@ picture, source { display: inline; }
 img { vertical-align: baseline; }
 svg:not(:root) { overflow: hidden; }
 img, video, canvas, embed, object, iframe { overflow: clip; overflow-clip-margin: content-box; }
-iframe { border: 2px solid #c0c0c0; width: 300px; height: 150px; }
+iframe { border: 2px solid #c0c0c0; }
 video { object-fit: contain; }
 audio { display: none; }
 audio[controls] { display: inline-block; width: 300px; height: 54px; background-color: #f1f3f4; }

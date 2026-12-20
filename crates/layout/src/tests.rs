@@ -4882,3 +4882,22 @@ fn absolute_stretch_limits_fill_the_inset_modified_containing_block() {
         }
     }
 }
+
+#[test]
+fn aspect_ratio_sizes_iframes_and_transfers_max_height_to_intrinsic_widths() {
+    // The default 300x150 of an iframe is its natural size, not a declared size: a width with an
+    // `aspect-ratio` derives the height (CSS Sizing 4 §2.1).
+    let fx = Fixture::new("<iframe></iframe>", "body{margin:0} iframe{border:0;width:100px;aspect-ratio:1/1}");
+    let t = fx.layout();
+    let b = fx.find(&t, "iframe")[0];
+    assert_eq!((b.rect.w, b.rect.h), (100.0, 100.0));
+    let fx = Fixture::new("<iframe></iframe>", "body{margin:0} iframe{border:0}");
+    let t = fx.layout();
+    let b = fx.find(&t, "iframe")[0];
+    assert_eq!((b.rect.w, b.rect.h), (300.0, 150.0));
+    // `max-height` transfers through the ratio to a `max-content` width.
+    let fx = Fixture::new("<div><p style='width:200px;margin:0'></p></div>", "body{margin:0} div{max-height:100px;aspect-ratio:1/1;width:max-content}");
+    let t = fx.layout();
+    let b = fx.find(&t, "div")[0];
+    assert_eq!((b.rect.w, b.rect.h), (100.0, 100.0));
+}
