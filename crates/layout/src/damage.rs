@@ -86,7 +86,7 @@ fn nested_eq(a: &[DisplayItem], b: &[DisplayItem]) -> bool {
 }
 
 /// Painted bounds of a drawing item in its local coordinates.
-pub(crate) fn item_bounds(item: &DisplayItem) -> Option<Rect> {
+pub fn item_bounds(item: &DisplayItem) -> Option<Rect> {
     use DisplayItem as D;
     Some(match item {
         D::Rect { rect, .. } | D::RectRadii { rect, .. } | D::Border { rect, .. } | D::Image { rect, .. } => *rect,
