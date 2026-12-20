@@ -2742,3 +2742,11 @@ fn self_end_alignment_of_a_vertical_flex_item_follows_its_own_inline_direction()
         <div id=c><div id=a></div><div id=b></div></div>");
     assert_eq!(eval(&e, &mut page, "[a, b].map(e => e.getBoundingClientRect().top).join(' ')"), "0 60");
 }
+
+#[test]
+fn client_size_of_a_plain_inline_box_is_zero() {
+    let (e, mut page) = load("<!doctype html><div style='width:300px'><span id=s style='border:1px solid'>text <div id=b style='height:20px'></div></span><img id=i width=30 height=20 style='display:inline'></div>");
+    let js = "const r = id => { const x = document.getElementById(id); return x.clientWidth + 'x' + x.clientHeight; }; [r('s'), r('b'), r('i')].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "0x0 300x20 30x20");
+}
+

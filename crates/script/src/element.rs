@@ -1660,10 +1660,26 @@ fn is_viewport_client(n: NodeRef) -> bool {
         })
 }
 
+/// A non-replaced `display: inline` element: its CSS layout box is an
+/// inline box, for which `clientWidth` / `clientHeight` are zero (CSSOM
+/// View).
+fn is_plain_inline_box(n: NodeRef) -> bool {
+    n.doc == 0
+        && with_env(|env| env.computed_style(n.node)).is_some_and(|s| matches!(s.display, rabbithole_style::Display::Inline))
+        && with_doc(0, |doc| {
+            !["img", "video", "canvas", "iframe", "embed", "object", "svg", "audio", "input", "textarea", "select", "button", "meter", "progress", "br", "wbr", "image"]
+                .iter()
+                .any(|t| doc.is_element(n.node, t))
+        })
+}
+
 fn e_client_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "clientWidth")?;
     if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().0).round() as f64));
+    }
+    if is_plain_inline_box(n) {
+        return Ok(Value::Number(0.0));
     }
     Ok(Value::Number((client_size(n).0 / element_zoom(n)).round() as f64))
 }
@@ -1672,6 +1688,9 @@ fn e_client_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Valu
     let n = this_node(realm, &this, "clientHeight")?;
     if is_viewport_client(n) {
         return Ok(Value::Number(with_env(|env| env.viewport().1).round() as f64));
+    }
+    if is_plain_inline_box(n) {
+        return Ok(Value::Number(0.0));
     }
     Ok(Value::Number((client_size(n).1 / element_zoom(n)).round() as f64))
 }
