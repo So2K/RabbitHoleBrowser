@@ -1859,6 +1859,14 @@ impl ComputedStyle {
         }
     }
 
+    /// Degenerate ratios (zero or infinite terms) act like auto for layout.
+    pub fn aspect_ratio(&self) -> Option<f32> {
+        let (w, h) = self.aspect_ratio_terms?;
+        if w <= 0.0 || h <= 0.0 { return None; }
+        let ratio = w / h;
+        (ratio > 0.0 && ratio.is_finite()).then_some(ratio)
+    }
+
     /// The rare properties, all initial when unset.
     pub fn rare(&self) -> std::borrow::Cow<'_, RareProps> {
         match &self.rare {
@@ -3066,7 +3074,8 @@ pub struct ComputedStyle {
     /// `object-view-box` (CSS Images 5): the part of the image shown, as
     /// insets (top, right, bottom, left) from its natural edges.
     pub object_view_box: Option<[Length; 4]>,
-    pub aspect_ratio: Option<f32>,
+    /// Specified ratio terms, including zero, retained for computed style.
+    pub aspect_ratio_terms: Option<(f32, f32)>,
     /// `aspect-ratio: auto <ratio>`: a replaced element's natural ratio
     /// wins, and the ratio relates content boxes. Set without a ratio for
     /// a declared `aspect-ratio: auto`.
@@ -3414,7 +3423,7 @@ impl ComputedStyle {
             object_view_box: None,
             object_fit: ObjectFit::Fill,
             object_position: (Length::Percent(50.0), Length::Percent(50.0)),
-            aspect_ratio: None,
+            aspect_ratio_terms: None,
             aspect_ratio_auto: false,
             image_rendering_pixelated: false,
             image_orientation_none: false,

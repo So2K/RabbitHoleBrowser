@@ -141,7 +141,7 @@ struct ImageMetrics {
 impl ImageMetrics {
     fn of(node:&LayoutBox)->Self {
         let (mut width,mut height)=node.image.as_ref().filter(|image|!image.broken).map(|image|image.natural_size()).unwrap_or((node.attr_size.0.unwrap_or(0.),node.attr_size.1.unwrap_or(0.)));
-        let explicit=node.style.aspect_ratio.filter(|ratio|*ratio>0.&&ratio.is_finite());
+        let explicit=node.style.aspect_ratio().filter(|ratio|*ratio>0.&&ratio.is_finite());
         let ratio=explicit.or_else(||(width>0.&&height>0.).then(||width/height));
         if let Some(ratio)=ratio {
             if width>0.&&height<=0. {height=width/ratio;}
@@ -224,10 +224,10 @@ impl<'a> Layouter<'a> {
         edges.margin.top+=item.edges.margin.top-original.margin.top;
         edges.margin.bottom+=item.edges.margin.bottom-original.margin.bottom;
         let content=self.estimated_inline_content(scope.node,space.bases);
-        let natural=scope.node.kind==BoxKind::Image||style.aspect_ratio.is_some_and(|ratio|ratio>0.);
+        let natural=scope.node.kind==BoxKind::Image||style.aspect_ratio().is_some_and(|ratio|ratio>0.);
         let stretch=style.width.is_auto()&&!edges.auto.left&&!edges.auto.right&&(item.justify==ItemAlign::Stretch||(!natural&&matches!(item.justify,ItemAlign::Normal|ItemAlign::Auto)));
         let preferred=if style.width.is_auto()&&!stretch&&scope.node.kind!=BoxKind::Image {
-            style.aspect_ratio.filter(|ratio|*ratio>0.).zip(style.height.resolve_definite(space.bases[1].definite())).map(|(ratio,height)|Length::Px(height*ratio)).unwrap_or(style.width)
+            style.aspect_ratio().filter(|ratio|*ratio>0.).zip(style.height.resolve_definite(space.bases[1].definite())).map(|(ratio,height)|Length::Px(height*ratio)).unwrap_or(style.width)
         } else {style.width};
         let inline=realize_preferred(&style,preferred,space.constraints[0],space.bases[0],content,edges.pb_h,edges.margin_sum(Axis::Row),stretch);
         // Only execution uses a finite proxy; own cyclic preferred/min/max

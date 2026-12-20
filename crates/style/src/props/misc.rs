@@ -817,24 +817,12 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "aspect-ratio" => {
-            // `auto || <ratio>`.
-            let auto = comps.iter().any(|c| values::is_ident(c, "auto"));
-            if auto && comps.len() == 1 {
-                // (Plain `auto` is remembered: it overrides the ratio the
-                // `width`/`height` attributes map to.)
-                style.aspect_ratio = None;
-                style.aspect_ratio_auto = true;
-                return true;
-            }
-            let nums: Vec<f32> = comps.iter().filter_map(|c| values::number(c)).collect();
-            let ratio = match nums.len() {
-                1 if nums[0] > 0.0 => Some(nums[0]),
-                2 if nums[1] > 0.0 && nums[0] > 0.0 => Some(nums[0] / nums[1]),
-                _ => None,
-            };
-            if let Some(r) = ratio {
-                style.aspect_ratio = Some(r);
-                style.aspect_ratio_auto = auto;
+            if let Some(ratio) = parse_ratio(comps) {
+                style.aspect_ratio_auto = ratio.auto;
+                style.aspect_ratio_terms = ratio.terms.map(|[n, d]| {
+                    let term = |v| values::number(v).unwrap_or(1.0).max(0.0);
+                    (term(n), term(d))
+                });
             }
         }
         "inset-inline" | "inset-block" => {
@@ -1137,4 +1125,27 @@ fn calc_text(tokens: &[Token]) -> String {
         }
     }
     out
+}
+
+/// CSS Sizing 4: auto || <ratio>. A degenerate ratio is still a valid
+/// computed value. Keep the two terms until layout needs the quotient.
+pub struct Ratio<'a> {
+    pub auto: bool,
+    pub terms: Option<[&'a [Token]; 2]>,
+}
+
+pub fn parse_ratio<'a>(comps: &[&'a [Token]]) -> Option<Ratio<'a>> {
+    let (auto, rest) = match comps {
+        [first, rest @ ..] if values::is_ident(first, "auto") => (true, rest),
+        [rest @ .., last] if values::is_ident(last, "auto") => (true, rest),
+        rest => (false, rest),
+    };
+    let one = |c: &[Token]| values::number(c).is_some() && !matches!(c, [Token::Number(n, _)] if *n < 0.);
+    let terms = match rest {
+        [] if auto => None,
+        [n] if one(n) => Some([*n, &[][..]]),
+        [n, [Token::Delim('/')], d] if one(n) && one(d) => Some([*n, *d]),
+        _ => return None,
+    };
+    Some(Ratio { auto, terms })
 }

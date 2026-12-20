@@ -139,6 +139,11 @@ enum Prop {
     BorderBottomLeftRadius,
     BoxShadow,
     TextShadow,
+    BorderImageSource,
+    BorderImageSlice,
+    ImageBorderWidth,
+    BorderImageOutset,
+    AspectRatio,
     MaskBorderSource,
     MaskBorderSlice,
     MaskBorderWidth,
@@ -449,6 +454,7 @@ discrete_props![
     "row-rule-visibility-items", "rule-overlap", "font-palette",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
     "background-image", "background-clip", "background-origin", "cursor", "font-family", "text-decoration-line",
+    "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
     "transform-style", "display",
     // (rabbithole_style::props::keyword_props.)
@@ -651,6 +657,11 @@ const ALL: &[Prop] = &[
     Prop::BorderBottomLeftRadius,
     Prop::BoxShadow,
     Prop::TextShadow,
+    Prop::BorderImageSource,
+    Prop::BorderImageSlice,
+    Prop::ImageBorderWidth,
+    Prop::BorderImageOutset,
+    Prop::AspectRatio,
     Prop::MaskBorderSource,
     Prop::MaskBorderSlice,
     Prop::MaskBorderWidth,
@@ -801,6 +812,11 @@ impl Prop {
             Prop::BorderBottomLeftRadius => "border-bottom-left-radius",
             Prop::BoxShadow => "box-shadow",
             Prop::TextShadow => "text-shadow",
+            Prop::BorderImageSource => "border-image-source",
+            Prop::BorderImageSlice => "border-image-slice",
+            Prop::ImageBorderWidth => "border-image-width",
+            Prop::BorderImageOutset => "border-image-outset",
+            Prop::AspectRatio => "aspect-ratio",
             Prop::MaskBorderSource => "mask-border-source",
             Prop::MaskBorderSlice => "mask-border-slice",
             Prop::MaskBorderWidth => "mask-border-width",
@@ -904,7 +920,8 @@ impl Prop {
             "-webkit-flex-basis" => self == FlexBasis,
             "mask" => matches!(self, MaskPosition | MaskImage),
             "mask-position-x" | "mask-position-y" => self == MaskPosition,
-            "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset),
+            "border-image" | "-webkit-border-image" => matches!(self, BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset | Discrete("border-image-repeat")),
+            "mask-border" => matches!(self, MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset | Discrete("mask-border-repeat" | "mask-border-mode")),
             "inset" => matches!(self, Top | Right | Bottom | Left),
             "background" => matches!(self, BackgroundColor | BackgroundPosition | BackgroundSize),
             "background-position-x" | "background-position-y" => self == BackgroundPosition,
@@ -1013,6 +1030,7 @@ enum Val {
     Img(rabbithole_style::BackgroundImage),
     /// A border image slice: (top, right, bottom, left) numbers (`Px`) or
     /// percentages, and `fill`.
+    Ratio(Option<(f32, f32)>, bool),
     Slice([Length; 4], bool),
     /// Border image widths or outsets (top, right, bottom, left).
     Biw([BorderImageWidth; 4]),
@@ -1388,13 +1406,33 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BorderBottomLeftRadius => Val::Radius(s.border_radii[3]),
         BoxShadow => Val::Sh(s.box_shadow.clone()),
         TextShadow => Val::Sh(s.text_shadow.clone()),
-        MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset => {
-            let mb = s.mask_border.as_deref().cloned().unwrap_or_default();
+        AspectRatio => Val::Ratio(s.aspect_ratio_terms, s.aspect_ratio_auto),
+        BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset
+        | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset => {
+            let default;
+            let image = if matches!(p, BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset) {
+                // Initial slices and widths differ between the two shorthands.
+                match s.border_image.as_deref() {
+                    Some(border) => border,
+                    None => {
+                        default = rabbithole_style::BorderImage::default();
+                        &default
+                    }
+                }
+            } else {
+                match s.mask_border.as_ref() {
+                    Some(mask) => &mask.image,
+                    None => {
+                        default = rabbithole_style::MaskBorder::default().image;
+                        &default
+                    }
+                }
+            };
             match p {
-                MaskBorderSource => Val::Img(mb.image.source),
-                MaskBorderSlice => Val::Slice(mb.image.slice, mb.image.fill),
-                MaskBorderWidth => Val::Biw(mb.image.width),
-                _ => Val::Biw(mb.image.outset),
+                BorderImageSource | MaskBorderSource => Val::Img(image.source.clone()),
+                BorderImageSlice | MaskBorderSlice => Val::Slice(image.slice, image.fill),
+                ImageBorderWidth | MaskBorderWidth => Val::Biw(image.width),
+                _ => Val::Biw(image.outset),
             }
         }
         Svg(i) => Val::Svg(svg_get(s, i as usize)),
@@ -1777,8 +1815,18 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             let value = if matches!(p, R | Rx | Ry) { clamp_lp(*l) } else { *l };
             s.svg_geometry.get_or_insert_with(Default::default).set(p.name(), value);
         }
-        (MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset, v) => {
-            let mut mb = s.mask_border.as_deref().cloned().unwrap_or_default();
+        (AspectRatio, Val::Ratio(terms, auto)) => {
+            s.aspect_ratio_terms = *terms;
+            s.aspect_ratio_auto = *auto;
+        }
+        (BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset
+        | MaskBorderSource | MaskBorderSlice | MaskBorderWidth | MaskBorderOutset, v) => {
+            let border = matches!(p, BorderImageSource | BorderImageSlice | ImageBorderWidth | BorderImageOutset);
+            let image = if border {
+                s.border_image.get_or_insert_with(Default::default).as_mut()
+            } else {
+                &mut s.mask_border.get_or_insert_with(Default::default).image
+            };
             // (Slices, widths and outsets are not negative.)
             let clamp = |w: &[BorderImageWidth; 4]| w.map(|w| match w {
                 BorderImageWidth::Number(n) => BorderImageWidth::Number(n.max(0.0)),
@@ -1786,16 +1834,20 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 BorderImageWidth::Auto => BorderImageWidth::Auto,
             });
             match (p, v) {
-                (MaskBorderSource, Val::Img(i)) => mb.image.source = i.clone(),
-                (MaskBorderSlice, Val::Slice(v, fill)) => {
-                    mb.image.slice = v.map(clamp_lp);
-                    mb.image.fill = *fill;
+                (BorderImageSource | MaskBorderSource, Val::Img(i)) => image.source = i.clone(),
+                (BorderImageSlice | MaskBorderSlice, Val::Slice(v, fill)) => {
+                    image.slice = v.map(clamp_lp);
+                    image.fill = *fill;
                 }
-                (MaskBorderWidth, Val::Biw(w)) => mb.image.width = clamp(w),
-                (MaskBorderOutset, Val::Biw(w)) => mb.image.outset = clamp(w),
+                (ImageBorderWidth | MaskBorderWidth, Val::Biw(w)) => image.width = clamp(w),
+                (BorderImageOutset | MaskBorderOutset, Val::Biw(w)) => image.outset = clamp(w),
                 _ => return,
             }
-            s.mask_border = if mb == rabbithole_style::MaskBorder::default() { None } else { Some(Box::new(mb)) };
+            if border {
+                if *image == rabbithole_style::BorderImage::default() { s.border_image = None; }
+            } else if s.mask_border.as_deref() == Some(&rabbithole_style::MaskBorder::default()) {
+                s.mask_border = None;
+            }
         }
         (FlexShrink, Val::F(g)) => s.flex_shrink = g.max(0.0),
         (Filter, Val::Fl(f)) => {
@@ -2926,6 +2978,13 @@ fn clamp_lp(l: Length) -> Length {
     }
 }
 
+// CSS Values 4 §5.7. Ratios interpolate in logarithmic space, with
+// unit denominator in the result. Zero terms make the pair discrete.
+fn ratio_log(terms: (f32, f32)) -> Option<f64> {
+    let (a, b) = terms;
+    (a > 0.0 && b > 0.0 && a.is_finite() && b.is_finite()).then(|| (f64::from(a) / f64::from(b)).ln())
+}
+
 /// Border image slices interpolate side by side when each side keeps its
 /// type (number or percentage).
 fn lerp_slices(a: &[Length; 4], b: &[Length; 4], t: f32) -> Option<[Length; 4]> {
@@ -3055,6 +3114,15 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             }
         }
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, t).map(Val::Sh).unwrap_or_else(discrete),
+        (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) if f == g => {
+            match (ratio_log(*x), ratio_log(*y)) {
+                (Some(a), Some(b)) => {
+                    let r = (a + f64::from(t) * (b - a)).exp().min(f64::from(f32::MAX));
+                    Val::Ratio(Some((r as f32, 1.0)), *f)
+                }
+                _ => discrete(),
+            }
+        }
         (Val::Slice(x, f), Val::Slice(y, g)) if f == g => lerp_slices(x, y, t).map(|v| Val::Slice(v, *f)).unwrap_or_else(discrete),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, t).map(Val::Biw).unwrap_or_else(discrete),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, t).map(Val::Svg).unwrap_or_else(discrete),
@@ -5173,6 +5241,9 @@ fn resolve_sum(v: Val) -> Val {
 
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        // A ratio is interpolable but not additive (CSS Values 4
+        // §5.7). The underlying value wins for addition.
+        (Val::Ratio(..), Val::Ratio(..)) => under.clone(),
         // A position keyword does not add to a coordinate pair. If one
         // component cannot be combined, replace the whole value.
         (Val::MotionPosition(MotionPosition::Coordinates(x, y)), Val::MotionPosition(MotionPosition::Coordinates(u, w))) =>
@@ -5240,6 +5311,10 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Biw(a), Val::Biw(b)) => {
             let sum: Option<Vec<BorderImageWidth>> = a.iter().zip(b).map(|(a, b)| match (a, b) {
                 (BorderImageWidth::Number(x), BorderImageWidth::Number(y)) => Some(BorderImageWidth::Number(x + y)),
+                // Keep a pure percentage as such, including zero.
+                // Extrapolation can otherwise evade the non-negative clamp.
+                (BorderImageWidth::Length(Length::Percent(x)), BorderImageWidth::Length(Length::Percent(y))) =>
+                    Some(BorderImageWidth::Length(Length::Percent(x + y))),
                 (BorderImageWidth::Length(x), BorderImageWidth::Length(y)) => add_lp(*x, *y).map(BorderImageWidth::Length),
                 _ => None,
             }).collect();
@@ -5518,6 +5593,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) => f == g && ratio_log(*x).is_some() && ratio_log(*y).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
         (Val::Svg(SvgVal::Path(x)), Val::Svg(SvgVal::Path(y))) => compatible_svg_paths(x, y),

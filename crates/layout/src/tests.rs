@@ -1313,7 +1313,7 @@ fn object_fit_cover_and_aspect_ratio() {
     }
     let divs = fx.find(&t, "div");
     let d = divs[0];
-    if d.style.aspect_ratio.is_some() {
+    if d.style.aspect_ratio().is_some() {
         assert!((d.rect.h - 100.0).abs() < 0.01, "aspect-ratio height {}", d.rect.h);
     }
     let m = divs[1];

@@ -180,7 +180,7 @@ mod tests {
         assert!(ordinary_orthogonal_grid(&grid(vec![wrapper(node(BoxKind::Block)),node(BoxKind::Block)])));
         assert!(!ordinary_orthogonal_grid(&grid(vec![wrapper(node(BoxKind::Block)),node(BoxKind::Image)])));
         assert!(!ordinary_orthogonal_grid(&grid(vec![wrapper(node(BoxKind::Image))])));
-        let mut ratio=node(BoxKind::Block);let mut style=(*ratio.style).clone();style.aspect_ratio=Some(2.);ratio.style=Rc::new(style);
+        let mut ratio=node(BoxKind::Block);let mut style=(*ratio.style).clone();style.aspect_ratio_terms=Some((2.,1.));ratio.style=Rc::new(style);
         assert!(!ordinary_orthogonal_grid(&grid(vec![wrapper(node(BoxKind::Block)),wrapper(ratio)])));
     }
 

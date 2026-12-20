@@ -540,7 +540,7 @@ fn height_definite(b: &LayoutBox, parent_definite: bool) -> bool {
         Length::Auto | Length::MinContent | Length::MaxContent | Length::FitContent => {
             b.flow == Flow::Absolute && !s.inset.top.is_auto() && !s.inset.bottom.is_auto()
                 || b.kind == BoxKind::Image
-                || s.aspect_ratio.is_some()
+                || s.aspect_ratio().is_some()
                 || b.wm_wrapper
         }
         _ => parent_definite,
@@ -1246,7 +1246,7 @@ impl<'a> Layouter<'a> {
         }
         // `aspect-ratio` with an auto height derives it from the width.
         if explicit_h.is_none() && b.kind != BoxKind::Image {
-            if let Some(ratio) = style.aspect_ratio.filter(|r| *r > 0.0) {
+            if let Some(ratio) = style.aspect_ratio() {
                 let (w, h_extra) = if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { (content_w + pb_h, pb_v) } else { (content_w, 0.0) };
                 explicit_h = Some((w / ratio - h_extra).max(0.0));
             }
@@ -1452,7 +1452,7 @@ impl<'a> Layouter<'a> {
         // The ratio-dependent automatic block size still has a content
         // minimum, unless the author requested another minimum or scrolling.
         if forced_h.is_none() && b.kind != BoxKind::Image && style.height.is_auto() && style.min_height.is_auto()
-            && style.aspect_ratio.is_some_and(|ratio| ratio > 0.0)
+            && style.aspect_ratio().is_some_and(|ratio| ratio > 0.0)
             && !matches!(style.overflow_y, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto)
         {
             let minimum = if style.contain_size || style.container_size {
@@ -2151,7 +2151,7 @@ impl<'a> Layouter<'a> {
             };
             // A definite height transfers through `aspect-ratio` to an
             // intrinsic width keyword too (Sizing 4 §4.1).
-            let w = match style.aspect_ratio.filter(|r| *r > 0.0) {
+            let w = match style.aspect_ratio() {
                 Some(ratio) if b.kind != BoxKind::Image && !style.height.is_intrinsic() => {
                     let pad = resolve_edges(&style.padding, cbw);
                     let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
@@ -2169,7 +2169,7 @@ impl<'a> Layouter<'a> {
             };
             specified = Some(self.clamp_width(&style, w, cbw, pb_h));
         } else if style.width.is_auto() && b.kind != BoxKind::Image {
-            if let Some(ratio) = style.aspect_ratio.filter(|r| *r > 0.0) {
+            if let Some(ratio) = style.aspect_ratio() {
                 let pad = resolve_edges(&style.padding, cbw);
                 let pb_v = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
                 let to_w = |h: f32| if style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { ((h + pb_v) * ratio - pb_h).max(0.0) } else { h * ratio };
@@ -2499,7 +2499,7 @@ impl<'a> Layouter<'a> {
         let frame = contained || b.node.is_some_and(|n| matches!(self.ctx.doc.tag(n), Some("iframe" | "frame")) || (b.image.is_none() && self.ctx.doc.tag(n) == Some("video")));
         let ratio_size = if frame || b.image.as_ref().is_some_and(|i| i.no_ratio) { (0.0, 0.0) } else { natural.unwrap_or((attr_size.0.unwrap_or(0.0), attr_size.1.unwrap_or(0.0))) };
         let natural_ratio = if ratio_size.0 > 0.0 && ratio_size.1 > 0.0 { Some(ratio_size.0 / ratio_size.1) } else { None };
-        let css_ratio = style.aspect_ratio.filter(|r| *r > 0.0 && r.is_finite());
+        let css_ratio = style.aspect_ratio();
         // `auto <ratio>` prefers the natural ratio.
         let ratio = if style.aspect_ratio_auto { natural_ratio.or(css_ratio) } else { css_ratio.or(natural_ratio) };
         // Containment removes the natural ratio; the `width`/`height`
@@ -2514,7 +2514,7 @@ impl<'a> Layouter<'a> {
                 Some(get("width")? / get("height")?)
             };
             // (A declared `aspect-ratio: auto` overrides the attributes.)
-            let declared_auto = style.aspect_ratio.is_none() && style.aspect_ratio_auto;
+            let declared_auto = style.aspect_ratio().is_none() && style.aspect_ratio_auto;
             css_ratio.or_else(|| attr_ratio().filter(|_| !declared_auto))
         } else {
             ratio
@@ -3034,7 +3034,7 @@ impl<'a> Layouter<'a> {
         let pb_h = horizontal_extras(&style, cb.w);
         let p = resolve_edges(&style.padding, cb.w);
         let pb_v = p.top + p.bottom + style.border_width.top + style.border_width.bottom;
-        let ratio = style.aspect_ratio.filter(|r| *r > 0.0 && c.kind != BoxKind::Image);
+        let ratio = style.aspect_ratio().filter(|r| *r > 0.0 && c.kind != BoxKind::Image);
         let mut ratio_stretched_height = None;
         // A table's auto width is shrink-to-fit, even between two insets.
         let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);

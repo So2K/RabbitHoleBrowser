@@ -143,7 +143,7 @@ impl<'a> Layouter<'a> {
         let passes_height = in_float || self.quirks;
         let passthrough = forced_h.is_none()
             && passes_height
-            && style.aspect_ratio.is_none()
+            && style.aspect_ratio().is_none()
             && outer_h.is_some()
             && style.height.is_auto()
             && matches!(b.kind, BoxKind::Block | BoxKind::InlineBlock)
@@ -255,7 +255,7 @@ impl<'a> Layouter<'a> {
             let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
             let mut w = if style.width == Length::MinContent { cmin } else { cmax.max(cmin) };
             // A definite height transfers through `aspect-ratio` instead.
-            if let (Some(ratio), Some(h)) = (style.aspect_ratio.filter(|r| *r > 0.0), own_h) {
+            if let (Some(ratio), Some(h)) = (style.aspect_ratio(), own_h) {
                 reads_outer |= style.height.has_percent() || style.min_height.has_percent() || style.max_height.has_percent();
                 let h_min = style.min_height.resolve_definite(outer_h).map(adj_v).unwrap_or(0.0);
                 let h_max = style.max_height.resolve_definite(outer_h).map(adj_v).unwrap_or(f32::INFINITY).max(h_min);
@@ -270,7 +270,7 @@ impl<'a> Layouter<'a> {
             let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
             let w = cmax.min(adj(a).max(cmin));
             (w, w)
-        } else if let (Some(ratio), true) = (style.aspect_ratio.filter(|r| *r > 0.0), style.width.is_auto() && b.kind != BoxKind::Image) {
+        } else if let (Some(ratio), true) = (style.aspect_ratio(), style.width.is_auto() && b.kind != BoxKind::Image) {
             // A definite height (clamped by min/max-height) transfers
             // through `aspect-ratio`; the contents still set a minimum.
             // Without one, min/max-height transfer as limits.

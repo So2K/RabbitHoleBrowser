@@ -137,7 +137,8 @@
   // Parse "a: b; c: d !important" into [[name, value, important]].
   const alphaProperties = new Set(['opacity', 'fill-opacity', 'stroke-opacity', 'flood-opacity', 'stop-opacity']);
   hidden(N, 'isAlphaProperty', (name) => alphaProperties.has(name));
-  const checkedProperties = new Set([...alphaProperties, 'page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const borderImageLonghands = ['border-image-source','border-image-slice','border-image-width','border-image-outset','border-image-repeat'];
+  const checkedProperties = new Set([...alphaProperties, ...borderImageLonghands, 'border-image', 'aspect-ratio', 'page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
@@ -181,7 +182,7 @@
       for (const k of markerLonghands) list.push([k,value,important]);
       return;
     }
-    const parts = (name === 'flex' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
+    const parts = (name === 'flex' || name === 'border-image' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
     if (parts) {
       for (let i=0; i<parts.length; i+=2) list.push([parts[i],parts[i+1],important]);
     }
@@ -189,7 +190,7 @@
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
+    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : name === 'border-image' ? borderImageLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function textStroke(width, color) {
@@ -220,6 +221,13 @@
       if (parts.every(p => p && p[2] === parts[0][2])) {
         const value = N.cssomCorner(name, ...parts.map(p => p[1]));
         if (value) return [name, value, parts[0][2]];
+      }
+    }
+    if (name === 'border-image') {
+      const parts = borderImageLonghands.map(direct);
+      if (parts.every(p => p && p[2] === parts[0][2])) {
+        if (parts.every(p => !cssWide.has(p[1]))) return [name,N.cssomExpandPlace(name, ...parts.map(p => p[1])),parts[0][2]];
+        if (parts.every(p => p[1] === parts[0][1])) return [name,parts[0][1],parts[0][2]];
       }
     }
     if (name === 'flex') {

@@ -1395,3 +1395,115 @@ fn css_corners_polygon_steps_only_exclude_ink_within_the_band() {
     "#);
     assert_eq!(edges, "120 80 160");
 }
+
+#[test]
+fn css_bi_aspect_ratios_keep_both_terms_and_ignore_invalid_writes() {
+    let (e, mut page) = load("<style>div{width:160px}</style><div><i style='aspect-ratio:inherit'></i></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=d.style, c=getComputedStyle(d);
+        const values=[c.aspectRatio];
+        s.aspectRatio='16/9';
+        values.push(s.aspectRatio, c.aspectRatio, c.height,
+            getComputedStyle(d.firstElementChild).aspectRatio);
+        s.aspectRatio='16 8';
+        values.push(c.aspectRatio);
+        s.aspectRatio='2 auto';
+        values.push(s.aspectRatio,c.aspectRatio,c.height);
+        s.aspectRatio='0 / 0';
+        values.push(c.aspectRatio, CSS.supports('aspect-ratio','auto 1/2 auto'),CSS.supports('aspect-ratio','1/0'));
+        s.aspectRatio='auto';
+        values.push(c.aspectRatio);
+        return values.join('|');
+    })()"#);
+    assert_eq!(out, "auto|16 / 9|16 / 9|90px|16 / 9|16 / 9|auto 2 / 1|auto 2 / 1|80px|0 / 0|false|true|auto");
+}
+
+#[test]
+fn css_bi_computes_slice_width_outset_and_repetition() {
+    let (e, mut page) = load(r#"<style>div {font-size:20px; border-image: fill 10 20% / 2 auto 1em / 3 2px round repeat}</style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),s=d.style,c=getComputedStyle(d);
+        let result=[c.borderImageSlice,c.borderImageWidth,c.borderImageOutset,c.borderImageRepeat];
+        s.borderImageSlice='fill 3 4% 5 4%';
+        s.borderImageSlice='20% fill 25%';
+        s.borderImageWidth='calc(1em - 40px)';
+        s.borderImageOutset='50%';
+        result.push(s.borderImageSlice,c.borderImageSlice,c.borderImageWidth,c.borderImageOutset,
+            CSS.supports('border-image','12 / / 3 space'),CSS.supports('border-image','1 / auto / auto'));
+        return result.join('|');
+    })()"#);
+    assert_eq!(out, "10 20% fill|2 auto 20px|3 2px|round repeat|3 4% 5 fill|3 4% 5 fill|0px|3 2px|true|false");
+}
+
+#[test]
+fn css_bi_shorthand_uses_the_same_grammar_on_inline_styles_and_rule_declarations() {
+    let (e, mut page) = load("<style>.box{}</style><div class=box></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const check=s=>{
+            s.setProperty('border-image','round 10 / / 3','important');
+            s.borderImage='20 / auto / -5';
+            const a=[s.borderImageSource,s.borderImageSlice,s.borderImageWidth,s.borderImageOutset,
+                s.borderImageRepeat,s.getPropertyPriority('border-image'),s.borderImage];
+            s.removeProperty('border-image');
+            return a.concat([s.borderImageWidth,s.length]).join('|');
+        };
+        return [check(document.querySelector('div').style),check(document.styleSheets[0].cssRules[0].style)].join(';');
+    })()"#);
+    let expect="none|10|1|3|round|important|10 / / 3 round||0";
+    assert_eq!(out, format!("{expect};{expect}"));
+}
+
+#[test]
+fn css_bi_animates_slices_widths_and_outsets_as_independent_typed_sides() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'),c=getComputedStyle(d);
+        let a=d.animate([
+            {borderImageSlice:'10% 12 fill',borderImageWidth:'2 4px',borderImageOutset:'0 0px',borderImageRepeat:'round'},
+            {borderImageSlice:'80% 6 fill',borderImageWidth:'3 10px',borderImageOutset:'3 8px',borderImageRepeat:'space'}
+        ],{duration:1000,fill:'both'});
+        a.pause();
+        a.currentTime=500;
+        let half=[c.borderImageSlice,c.borderImageWidth,c.borderImageOutset,c.borderImageRepeat];
+        a.currentTime=250;
+        return half.concat(c.borderImageRepeat,c.borderImageWidth,c.maskBorderWidth).join('|');
+    })()"#);
+    assert_eq!(out, "45% 9 fill|2.5 7px|1.5 4px|space|round|2.25 5.5px|auto");
+}
+
+#[test]
+fn css_bi_ratio_animation_uses_logarithms_and_switches_degenerate_values_discretely() {
+    let (e, mut page) = load("<div style='width:120px'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'),c=getComputedStyle(d);
+        function sample(from,to,ms) {
+            let a=d.animate([{aspectRatio:from},{aspectRatio:to}],{duration:1000,fill:'both'});
+            a.pause();a.currentTime=ms;
+            const both=c.aspectRatio+' '+d.offsetHeight;
+            a.cancel();
+            return both;
+        }
+        return [sample('3 / 2','6 / 1',500),sample('auto 1 / 4','auto 4',500),
+                sample('0 / 3','1 / 2',350),sample('0 / 3','1 / 2',700),
+                sample('auto 3 / 1','2',300)].join('|');
+    })()"#);
+    assert_eq!(out, "3 / 1 40|auto 1 / 1 120|0 / 3 0|1 / 2 240|auto 3 / 1 40");
+}
+
+#[test]
+fn css_bi_non_additive_ratios_and_percentage_width_composition() {
+    let (e, mut page) = load("<div style='aspect-ratio:2;border-image-width:4%'></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'),c=getComputedStyle(d);
+        const ratio=d.animate([
+            {aspectRatio:'1 / 2',composite:'replace'},
+            {aspectRatio:'1',composite:'add'}
+        ],{duration:1000,fill:'both'});
+        ratio.pause(); ratio.currentTime=500;
+        const width=d.animate([{borderImageWidth:'4%'},{borderImageWidth:'104%'}],
+            {duration:1000,fill:'both',composite:'add',easing:'cubic-bezier(0,-0.5,1,-0.5)'});
+        width.pause(); width.currentTime=500;
+        return [c.aspectRatio,c.borderImageWidth].join('|');
+    })()"#);
+    assert_eq!(out, "1 / 1|0%");
+}
