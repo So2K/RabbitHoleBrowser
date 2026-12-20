@@ -3085,7 +3085,10 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
 #[derive(Debug, Clone, PartialEq)]
 enum Easing {
     Linear,
-    Bezier(f32, f32, f32, f32),
+    // Keep keyword curves static. Only a custom cubic has to own its
+    // controls, which must retain double precision until evaluation.
+    Preset(&'static [f64; 4]),
+    Bezier(Rc<[f64; 4]>),
     /// steps(n, position): (n, jump at start, extra jumps: -1 for
     /// `jump-none`, 1 for `jump-both`).
     Steps(u32, bool, i8),
@@ -3095,27 +3098,27 @@ fn parse_easing(s: &str) -> Easing {
     let s = s.trim().to_ascii_lowercase();
     match s.as_str() {
         "linear" => return Easing::Linear,
-        "ease" => return Easing::Bezier(0.25, 0.1, 0.25, 1.0),
-        "ease-in" => return Easing::Bezier(0.42, 0.0, 1.0, 1.0),
-        "ease-out" => return Easing::Bezier(0.0, 0.0, 0.58, 1.0),
-        "ease-in-out" => return Easing::Bezier(0.42, 0.0, 0.58, 1.0),
+        "ease" => return Easing::Preset(&[0.25, 0.1, 0.25, 1.0]),
+        "ease-in" => return Easing::Preset(&[0.42, 0.0, 1.0, 1.0]),
+        "ease-out" => return Easing::Preset(&[0.0, 0.0, 0.58, 1.0]),
+        "ease-in-out" => return Easing::Preset(&[0.42, 0.0, 0.58, 1.0]),
         "step-start" => return Easing::Steps(1, true, 0),
         "step-end" => return Easing::Steps(1, false, 0),
         _ => {}
     }
-    let args = |prefix: &str| -> Option<Vec<String>> {
-        let inner = s.strip_prefix(prefix)?.strip_prefix('(')?.strip_suffix(')')?;
-        Some(inner.split(',').map(|a| a.trim().to_string()).collect())
-    };
-    if let Some(a) = args("cubic-bezier") {
-        let n: Vec<f32> = a.iter().filter_map(|x| x.parse().ok()).collect();
-        if n.len() == 4 {
-            return Easing::Bezier(n[0].clamp(0.0, 1.0), n[1], n[2].clamp(0.0, 1.0), n[3]);
+    if let Some(inner) = s.strip_prefix("cubic-bezier(").and_then(|v| v.strip_suffix(')')) {
+        let mut args = inner.split(',');
+        let mut number = || args.next()?.trim().parse::<f64>().ok();
+        if let (Some(x1), Some(y1), Some(x2), Some(y2)) = (number(), number(), number(), number()) {
+            if args.next().is_none() {
+                return Easing::Bezier(Rc::new([x1.clamp(0.0, 1.0), y1, x2.clamp(0.0, 1.0), y2]));
+            }
         }
     }
-    if let Some(a) = args("steps") {
-        let n = a.first().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1).max(1);
-        let pos = a.get(1).map(|p| p.as_str()).unwrap_or("end");
+    if let Some(inner) = s.strip_prefix("steps(").and_then(|v| v.strip_suffix(')')) {
+        let mut args = inner.split(',').map(str::trim);
+        let n = args.next().and_then(|x| x.parse::<u32>().ok()).unwrap_or(1).max(1);
+        let pos = args.next().unwrap_or("end");
         return match pos {
             "start" | "jump-start" => Easing::Steps(n, true, 0),
             "jump-both" => Easing::Steps(n, true, 1),
@@ -3127,7 +3130,7 @@ fn parse_easing(s: &str) -> Easing {
         // linear() stop lists are approximated by a straight line.
         return Easing::Linear;
     }
-    Easing::Bezier(0.25, 0.1, 0.25, 1.0)
+    Easing::Preset(&[0.25, 0.1, 0.25, 1.0])
 }
 
 fn bezier64(p1: f64, p2: f64, t: f64) -> f64 {
@@ -3145,48 +3148,51 @@ fn ease(e: &Easing, x: f32) -> f32 {
             let s = if start { (x * n).floor() + 1.0 } else { (x * n).floor() };
             (s.min(jumps) / jumps).clamp(0.0, 1.0)
         }
-        Easing::Bezier(x1, y1, x2, y2) => {
-            if x <= 0.0 || x >= 1.0 {
-                return x;
+        Easing::Preset(p) => ease_bezier(*p, x),
+        Easing::Bezier(ref p) => ease_bezier(**p, x),
+    }
+}
+
+fn ease_bezier([x1, y1, x2, y2]: [f64; 4], x: f32) -> f32 {
+    if x <= 0.0 || x >= 1.0 {
+        return x;
+    }
+    // Solve bezier_x(t) = x (monotonic in t): Newton steps, then
+    // bisection.
+    let x = f64::from(x);
+    let bx = |t: f64| bezier64(x1, x2, t);
+    let mut t = x;
+    let mut solved = false;
+    for _ in 0..8 {
+        let e = bx(t) - x;
+        if e.abs() < 1e-9 {
+            solved = true;
+            break;
+        }
+        let u = 1.0 - t;
+        let d = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2);
+        if d.abs() < 1e-9 {
+            break;
+        }
+        t = (t - e / d).clamp(0.0, 1.0);
+    }
+    if !solved {
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        t = x;
+        for _ in 0..60 {
+            let v = bx(t);
+            if (v - x).abs() < 1e-9 {
+                break;
             }
-            // Solve bezier_x(t) = x (monotonic in t): Newton steps, then
-            // bisection.
-            let (x, x1, y1, x2, y2) = (x as f64, x1 as f64, y1 as f64, x2 as f64, y2 as f64);
-            let bx = |t: f64| bezier64(x1, x2, t);
-            let mut t = x;
-            let mut solved = false;
-            for _ in 0..8 {
-                let e = bx(t) - x;
-                if e.abs() < 1e-9 {
-                    solved = true;
-                    break;
-                }
-                let u = 1.0 - t;
-                let d = 3.0 * u * u * x1 + 6.0 * u * t * (x2 - x1) + 3.0 * t * t * (1.0 - x2);
-                if d.abs() < 1e-9 {
-                    break;
-                }
-                t = (t - e / d).clamp(0.0, 1.0);
+            if v < x {
+                lo = t;
+            } else {
+                hi = t;
             }
-            if !solved {
-                let (mut lo, mut hi) = (0.0f64, 1.0f64);
-                t = x;
-                for _ in 0..60 {
-                    let v = bx(t);
-                    if (v - x).abs() < 1e-9 {
-                        break;
-                    }
-                    if v < x {
-                        lo = t;
-                    } else {
-                        hi = t;
-                    }
-                    t = (lo + hi) / 2.0;
-                }
-            }
-            bezier64(y1, y2, t) as f32
+            t = (lo + hi) / 2.0;
         }
     }
+    bezier64(y1, y2, t) as f32
 }
 
 // ---------------------------------------------------------------- state
@@ -5531,12 +5537,24 @@ mod tests {
     }
 
     #[test]
+    fn cubic_bezier_preserves_progress_at_cancellation() {
+        let tokens = rabbithole_css::Tokenizer::tokenize("cubic-bezier(0, -0.16666666666666666, 1, -0.16666666666666666)");
+        let text = rabbithole_style::props::misc::timing_name(&tokens).unwrap();
+        // At t = 1/2, y = 1/8 + (3/4) * (-1/6) = 0.
+        let progress = ease(&parse_easing(&text), 0.5);
+        assert_eq!(progress, 0.0);
+        assert_eq!(lerp(10.0, 210.0, progress), 10.0);
+        let calc = rabbithole_css::Tokenizer::tokenize("cubic-bezier(0, calc(0.7 / 2), 1, 0)");
+        assert_eq!(rabbithole_style::props::misc::timing_name(&calc).unwrap(), "cubic-bezier(0, 0.35, 1, 0)");
+    }
+
+    #[test]
     fn easing_curves() {
         assert!((ease(&parse_easing("linear"), 0.3) - 0.3).abs() < 1e-6);
         let e = parse_easing("ease-in-out");
         assert!((ease(&e, 0.5) - 0.5).abs() < 1e-3);
         assert!(ease(&e, 0.1) < 0.1);
-        assert_eq!(parse_easing("cubic-bezier(0.4, 0, 0.2, 1)"), Easing::Bezier(0.4, 0.0, 0.2, 1.0));
+        assert_eq!(parse_easing("cubic-bezier(0.4, 0, 0.2, 1)"), Easing::Bezier(Rc::new([0.4, 0.0, 0.2, 1.0])));
         assert_eq!(ease(&parse_easing("steps(4, end)"), 0.3), 0.25);
         assert_eq!(ease(&parse_easing("step-start"), 0.01), 1.0);
         assert_eq!(ease(&parse_easing("steps(3, jump-none)"), 0.5), 0.5);

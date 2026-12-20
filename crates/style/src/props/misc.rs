@@ -32,7 +32,7 @@ pub fn is_timing_function(c: &[Token]) -> bool {
 
 /// A number in its shortest exact form (a bezier point must round-trip).
 fn fmt_easing(x: f64) -> String {
-    if x == 0.0 { "0".into() } else { format!("{}", x as f32) }
+    if x == 0.0 { "0".into() } else { x.to_string() }
 }
 
 /// A numeric component as written: a literal number, or a simplified
@@ -53,15 +53,6 @@ fn fmt_position(x: f64) -> String {
 
 pub(super) fn step_position(c: &[Token]) -> Option<String> {
     values::ident(c).filter(|k| matches!(k.as_str(), "start" | "end" | "jump-start" | "jump-end" | "jump-both" | "jump-none"))
-}
-
-/// A `<number>` component (math functions evaluated).
-fn easing_number(c: &[Token]) -> Option<f64> {
-    match c {
-        [Token::Number(n, _)] => Some(f64::from(*n)),
-        [Token::Function(_), ..] => values::number(c).map(f64::from),
-        _ => None,
-    }
 }
 
 /// A `<percentage>` component: a percentage token or a calculation of
@@ -96,7 +87,7 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
     match name.as_str() {
         "cubic-bezier" => {
             let [a, b, c2, d] = args.as_slice() else { return None };
-            let one = |x: &Vec<&[Token]>| match x.as_slice() { [c] => easing_number(c), _ => None };
+            let one = |x: &Vec<&[Token]>| match x.as_slice() { [c] => values::number_f64(c), _ => None };
             let (x1, y1, x2, y2) = (one(a)?, one(b)?, one(c2)?, one(d)?);
             // (A literal x outside 0..1 is invalid; a calculated one clamps.)
             let literal = |x: &Vec<&[Token]>| matches!(x.as_slice(), [[Token::Number(..)]]);
@@ -137,14 +128,14 @@ fn timing_text(c: &[Token], computed: bool) -> Option<String> {
             let mut stops: Vec<(f64, Vec<f64>)> = Vec::new();
             let mut text = Vec::new();
             for arg in &args {
-                let n = arg.iter().filter(|c| easing_number(c).is_some() && !matches!(c, [Token::Percentage(_)])).count();
+                let n = arg.iter().filter(|c| values::number_f64(c).is_some() && !matches!(c, [Token::Percentage(_)])).count();
                 let nums_percent = |c: &[Token]| easing_percentage(c).is_some();
                 let (output, percents): (&[Token], Vec<&[Token]>) = match arg.as_slice() {
-                    [o, rest @ ..] if n == 1 && easing_number(o).is_some() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
-                    [rest @ .., o] if n == 1 && easing_number(o).is_some() && !rest.is_empty() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
+                    [o, rest @ ..] if n == 1 && values::number_f64(o).is_some() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
+                    [rest @ .., o] if n == 1 && values::number_f64(o).is_some() && !rest.is_empty() && rest.len() <= 2 && rest.iter().all(|c| nums_percent(c)) => (*o, rest.to_vec()),
                     _ => return None,
                 };
-                let out = easing_number(output)?;
+                let out = values::number_f64(output)?;
                 let positions: Vec<f64> = percents.iter().map(|c| easing_percentage(c)).collect::<Option<_>>()?;
                 if !computed {
                     let mut item = easing_component_text(output, out);
