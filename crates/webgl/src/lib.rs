@@ -18,7 +18,13 @@ pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 pub const MAX_DIMENSION: u32 = 4096;
 pub const MAX_PIXELS: usize = 4_194_304;
 pub const MAX_VERTEX_ATTRIBS: u32 = 16;
+/// Largest single buffer object.
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
+/// All live buffer objects of one context together. Scenes built from many
+/// meshes (one vertex buffer per attribute) need well over one buffer's worth;
+/// a 64 MiB total made later uploads fail with OUT_OF_MEMORY and the meshes
+/// silently vanish. This bounds memory like the texture and renderbuffer totals.
+const MAX_TOTAL_BUFFER_BYTES: usize = 512 * 1024 * 1024;
 const MAX_SHADER_SOURCE: usize = 4 * 1024 * 1024;
 /// Index and vertex counts a single draw may process (memory stays bounded by the work guard).
 const MAX_DRAW_VERTICES: u32 = 4_194_304;
@@ -1432,7 +1438,7 @@ impl Context {
     fn set_buffer_data(&mut self, target: u32, len: usize, bytes: Option<&[u8]>) -> Result<()> {
         let id = self.bound_buffer(target)?;
         let old = self.buffers[&id].bytes.len();
-        if len > MAX_BUFFER_BYTES || self.buffer_bytes - old > MAX_BUFFER_BYTES - len {
+        if len > MAX_BUFFER_BYTES || self.buffer_bytes - old > MAX_TOTAL_BUFFER_BYTES - len {
             return Err(Error::OutOfMemory);
         }
         let mut data = filled(len, 0)?;
