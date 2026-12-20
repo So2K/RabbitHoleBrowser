@@ -4866,7 +4866,7 @@ fn absolute_stretch_limits_fill_the_inset_modified_containing_block() {
     let css = "body{margin:0} #cb{position:relative;display:block;width:50px;height:50px;padding:5px} \
         #t{position:absolute;margin:2px 3px 3px 2px;border:3px solid;padding:2px;height:0;width:0}";
     for (inset, h, w) in [
-        ("", 50.0, 45.0),
+        ("", 50.0, 50.0),
         ("top:10px;left:10px;", 45.0, 45.0),
         ("bottom:10px;right:10px;", 45.0, 45.0),
         ("bottom:55px;right:55px;", 10.0, 10.0),

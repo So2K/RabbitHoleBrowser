@@ -1688,12 +1688,12 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::C(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), *c);
         }
-        (Width, Val::L(l)) => s.width = unkeyword_size(*l),
-        (Height, Val::L(l)) => s.height = unkeyword_size(*l),
-        (MinWidth, Val::L(l)) => s.min_width = unkeyword_size(*l),
-        (MaxWidth, Val::L(l)) => s.max_width = unkeyword_size(*l),
-        (MinHeight, Val::L(l)) => s.min_height = unkeyword_size(*l),
-        (MaxHeight, Val::L(l)) => s.max_height = unkeyword_size(*l),
+        (Width, Val::L(l)) => s.width = clamp_lp(unkeyword_size(*l)),
+        (Height, Val::L(l)) => s.height = clamp_lp(unkeyword_size(*l)),
+        (MinWidth, Val::L(l)) => s.min_width = clamp_lp(unkeyword_size(*l)),
+        (MaxWidth, Val::L(l)) => s.max_width = clamp_lp(unkeyword_size(*l)),
+        (MinHeight, Val::L(l)) => s.min_height = clamp_lp(unkeyword_size(*l)),
+        (MaxHeight, Val::L(l)) => s.max_height = clamp_lp(unkeyword_size(*l)),
         (Top, Val::L(l)) => s.inset.top = *l,
         (Right, Val::L(l)) => s.inset.right = *l,
         (Bottom, Val::L(l)) => s.inset.bottom = *l,

@@ -379,3 +379,25 @@ fn motion_composition_requires_compatible_rays_and_coordinate_boxes() {
         "ray(40deg sides) padding-box",
     ]);
 }
+
+#[test]
+fn size_limits_never_interpolate_below_zero() {
+    // CSS Values 4 §interpolation / Sizing 3: the range of the sizes is [0, inf), so an
+    // easing overshoot before the start clamps at zero.
+    let mut e = engine();
+    let mut p = load(
+        &mut e,
+        "<!doctype html><div id=t></div><script>
+        const t = document.getElementById('t');
+        for (const prop of ['minWidth', 'maxWidth', 'minHeight', 'maxHeight']) {
+          const a = t.animate([{ [prop]: '0px' }, { [prop]: '100px' }], { duration: 1000, fill: 'both', easing: 'cubic-bezier(0, -5, 1, 1)' });
+          a.pause();
+          a.currentTime = 28;
+          const c = getComputedStyle(t)[prop];
+          a.cancel();
+          console.log(prop + ' ' + c);
+        }
+        </script>",
+    );
+    assert_eq!(logs(&mut p), vec!["minWidth 0px", "maxWidth 0px", "minHeight 0px", "maxHeight 0px"]);
+}
