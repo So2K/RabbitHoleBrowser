@@ -155,3 +155,20 @@ fn decoration_currentcolor_falls_back_to_the_fill_without_a_visible_stroke_color
         }
     }
 }
+
+#[test]
+fn computed_styles_enumerate_standard_longhands_before_vendor_prefixes() {
+    let (mut e, mut p) = page("");
+    let names = eval(&mut e, &mut p, "var t=document.getElementById('t');
+        Array.from(getComputedStyle(t)).join(',')");
+    let props: Vec<_> = names.split(',').collect();
+    for key in ["text-decoration-color", "zoom", "-webkit-text-fill-color",
+                "-webkit-text-stroke-color", "-webkit-text-stroke-width"] {
+        assert!(props.contains(&key), "{key} missing");
+    }
+    for pair in props.windows(2) {
+        let compare = |s: &str| s.starts_with('-');
+        assert!((compare(pair[0]), pair[0]) < (compare(pair[1]), pair[1]), "{pair:?}");
+    }
+    assert_eq!(eval(&mut e, &mut p, "Array.from(t.computedStyleMap().keys()).join(',')"), names);
+}

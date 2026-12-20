@@ -4767,9 +4767,6 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "text-box-edge",
     "text-box-trim",
     "text-combine-upright",
-    "-webkit-text-fill-color",
-    "-webkit-text-stroke-color",
-    "-webkit-text-stroke-width",
     "text-decoration-color",
     "text-decoration-inset",
     "text-decoration-line",
@@ -4827,6 +4824,10 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "y",
     "z-index",
     "zoom",
+    // Prefixed longhands follow the standard ones, in their own lexical order.
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+    "-webkit-text-stroke-width",
 ];
 
 fn computed_longhands() -> Vec<&'static str> {
