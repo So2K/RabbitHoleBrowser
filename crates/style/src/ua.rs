@@ -1,6 +1,15 @@
 //! The user-agent stylesheet, modeled on the HTML standard's "Rendering"
 //! section. Scripting is disabled in RabbitHole, so `noscript` renders.
 
+/// HTML rendering, §15.3.7. These rules have user-agent origin only
+/// in quirks mode. List-item descendants of a list inherit as usual.
+pub const QUIRKS_CSS: &str = r#"
+@namespace html "http://www.w3.org/1999/xhtml";
+html|li { list-style-position: inside; }
+html|li :is(html|dir, html|menu, html|ol, html|ul) { list-style-position: outside; }
+:is(html|dir, html|menu, html|ol, html|ul) :is(html|dir, html|menu, html|ol, html|ul, html|li) { list-style-position: unset; }
+"#;
+
 pub const UA_CSS: &str = r#"
 @namespace html "http://www.w3.org/1999/xhtml";
 /* ---- hidden elements ---- */
