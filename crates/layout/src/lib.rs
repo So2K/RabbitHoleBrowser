@@ -25,6 +25,7 @@ mod frameset;
 mod gap_rules;
 mod grid;
 mod incremental;
+mod ellipsis;
 mod inline;
 mod intrinsic;
 mod table;

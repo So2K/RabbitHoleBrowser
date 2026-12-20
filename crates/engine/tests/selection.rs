@@ -441,3 +441,32 @@ fn frames_have_their_own_selection() {
     let f = page.rect_of(page.doc.element_by_id("f").unwrap()).unwrap();
     assert!(count(&engine, &page, HIGHLIGHT, (f.x as u32, f.y as u32, f.w as u32, f.h as u32)) > 50);
 }
+
+#[test]
+fn custom_highlights_stop_at_the_visible_run_before_the_overflow_marker() {
+    use rabbithole_engine::layout::DisplayItem;
+    for (dir, hidden_start, shown_start) in [("ltr", 5, 1), ("rtl", 0, 6)] {
+        let mut engine = Engine::new_bundled_fonts_only();
+        let mut page = load(&mut engine, &format!(r#"<!doctype html>
+            <style>
+              body {{margin:0}}
+              div {{font:20px/24px monospace;direction:{dir};width:49px;overflow:hidden;white-space:pre;text-overflow:'X'}}
+              ::highlight(hot) {{background-color:rgb(255,0,0)}}
+            </style>
+            <div id=t>abcdefgh</div>"#));
+        let show = |page: &mut Page, start: usize| {
+            check(&engine, page, &format!("
+                const r=new Range(), t=document.getElementById('t').firstChild;
+                r.setStart(t,{start}); r.setEnd(t,{});
+                CSS.highlights.set('hot',new Highlight(r));
+            ", start + 1));
+            assert!(page.display_list.items.iter().any(|i| matches!(i, DisplayItem::Text { text, .. } if text == "X")), "{dir}");
+            count(&engine, page, (255,0,0), (0,0,49,24))
+        };
+        assert_eq!(show(&mut page, hidden_start), 0, "{dir}");
+        assert!(show(&mut page, shown_start) > 80, "{dir}");
+        page.select_all();
+        engine.sync_selection(&mut page);
+        assert_eq!(page.selection_text(&page.fonts), "abcdefgh");
+    }
+}

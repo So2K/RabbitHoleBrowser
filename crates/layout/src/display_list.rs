@@ -922,6 +922,7 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
         (o || paint_effects(s).0 < 1.0, l || (s.outline_width > 0.0 && s.outline_style.is_visible()))
     });
     let mut p = Painter {
+        ellipsis_widths: crate::text::Measurer::new(ctx.fonts),
         list: &mut list,
         ctx,
         filter_resources,
@@ -1018,6 +1019,9 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
 }
 
 struct Painter<'l, 't, 'a> {
+    /// Share short widths across overflowing lines within this display
+    /// list. The first actual cut allocates the lookup table.
+    ellipsis_widths: crate::text::Measurer<'a>,
     list: &'l mut DisplayList,
     /// Elements to record as [`AnimatedRun`]s.
     promoted: Option<&'l std::collections::HashSet<NodeId>>,
@@ -1142,6 +1146,8 @@ struct Deferred<'t> {
     /// An absolutely positioned box whose containing block is outside the
     /// stacking context root (unless the root is positioned).
     escapes: bool,
+    /// Collected outside an atomic inline elided by text-overflow.
+    elided: bool,
     /// Its 3D parent (index + 1 into `Painter::parents3d`, 0 = none).
     p3d: u32,
 }
@@ -1896,6 +1902,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
 
     /// Paint a deferred box inside the overflow clips of its ancestors.
     fn paint_deferred(&mut self, d: &Deferred<'t>) {
+        if d.elided {
+            self.hits_only(|p| p.paint_deferred_box(d));
+        } else {
+            self.paint_deferred_box(d);
+        }
+    }
+
+    fn paint_deferred_box(&mut self, d: &Deferred<'t>) {
         let saved = self.scope;
         if d.b.fixed && d.b.flow == Flow::Absolute {
             // `position: fixed`: painted in its stacking context's order,
@@ -2056,7 +2070,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if b.scroll_container && !std::ptr::eq(b, self.root) {
             self.collecting_scroller = Some(b);
         }
+        let begin = out.len();
         self.collect_deferred_in(b, cb, out, order, flow_clips, abs_clips);
+        if begin < out.len() && b.inline_overflow.is_some() {
+            self.elide_deferred(b, &mut out[begin..]);
+        }
         self.collecting_scroller = saved_scroller;
         self.child3d = saved3d;
     }
@@ -2096,7 +2114,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.in_clamped |= c.clamped;
             if c.fixed && c.flow == Flow::Absolute {
                 *order += 1;
-                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
+                out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, elided: false, p3d: self.child3d });
                 continue;
             }
             if deferred {
@@ -2114,6 +2132,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     // containing block is outside it (see `paint_deferred`).
                     abs_clips: (c.flow != Flow::Absolute && flow_clips != abs_clips).then(|| abs_clips.to_vec()),
                     escapes: c.flow == Flow::Absolute,
+                    elided: false,
                     p3d: self.child3d,
                 });
                 if Self::is_pseudo_stacking(c) {
@@ -2174,7 +2193,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if b.scroll_container && !std::ptr::eq(b, self.root) {
             self.collecting_scroller = Some(b);
         }
+        let begin = out.len();
         self.collect_hoisted_in(b, cb, out, order, flow_clips, abs_clips);
+        if begin < out.len() && b.inline_overflow.is_some() {
+            self.elide_deferred(b, &mut out[begin..]);
+        }
         self.collecting_scroller = saved_scroller;
         self.child3d = saved3d;
     }
@@ -2190,7 +2213,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 if c.style.z_index.unwrap_or(0) != 0 {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
-                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, p3d: self.child3d });
+                    out.push(Deferred { z: c.style.z_index.unwrap_or(0), order: *order, b: c, cb: self.bounds, scroller: None, clips: Vec::new(), abs_clips: None, escapes: false, elided: false, p3d: self.child3d });
                 }
                 continue;
             }
@@ -2202,7 +2225,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     *order += 1;
                     self.hoisted.insert(c as *const LayoutBox as usize);
                     let cb_rect = if c.flow == Flow::Absolute { cb_for_children } else { b.content_rect };
-                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, scroller: self.collecting_scroller, clips: clips.to_vec(), abs_clips: None, escapes: false, p3d: self.child3d });
+                    out.push(Deferred { z, order: *order, b: c, cb: cb_rect, scroller: self.collecting_scroller, clips: clips.to_vec(), abs_clips: None, escapes: false, elided: false, p3d: self.child3d });
                 }
             } else if deferred {
                 if Self::is_pseudo_stacking(c) {
@@ -3452,6 +3475,64 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
+    /// Keep the original hit regions, including transformed children,
+    /// but discard the ink and every index into the discarded items.
+    fn hits_only(&mut self, paint: impl FnOnce(&mut Self)) {
+        let start = self.list.items.len();
+        let sticky = self.list.sticky.len();
+        let fixed = self.list.fixed_bounds.len();
+        let blends = self.blends;
+        paint(self);
+        self.list.items.truncate(start);
+        self.list.sticky.truncate(sticky);
+        self.list.fixed_bounds.truncate(fixed);
+        self.forget_scrollers(start);
+        self.forget_runs(start);
+        self.blends = blends;
+    }
+
+    /// Positioned descendants can paint in another phase, even before
+    /// the line itself. Tag only those originating in an elided atomic
+    /// inline, leaving their place in the hit order intact.
+    fn elide_deferred(&self, b: &'t LayoutBox, out: &mut [Deferred<'t>]) {
+        fn collect(c: &LayoutBox, hidden: &mut std::collections::HashSet<usize>) {
+            if c.is_positioned() || c.is_stacking_context() || c.flow == Flow::Absolute {
+                hidden.insert(c as *const LayoutBox as usize);
+                if c.is_stacking_context() { return; }
+            }
+            for child in &c.children {
+                collect(child, hidden);
+            }
+        }
+        let mut hidden = std::collections::HashSet::new();
+        for (index, line) in b.lines.iter().enumerate() {
+            let Some(mut marker) = self.line_ellipsis(b, line, index) else { continue };
+            for f in &line.fragments {
+                if let FragmentKind::Box(index) = f.kind {
+                    if !marker.atomic(f) {
+                        collect(&b.children[index], &mut hidden);
+                    }
+                }
+            }
+        }
+        if !hidden.is_empty() {
+            for d in out {
+                d.elided |= hidden.contains(&(d.b as *const LayoutBox as usize));
+            }
+        }
+    }
+
+    fn line_ellipsis(&self, b: &'t LayoutBox, line: &'t crate::tree::LineBox, index: usize) -> Option<crate::ellipsis::Ellipsis<'t>> {
+        let marker = b.inline_overflow.as_deref()?.marker.as_ref()?;
+        // Show selected text, including the part displaced by the marker.
+        if self.list.selection.is_some() && self.sel.as_ref().is_some_and(|s| line.fragments.iter().any(|f| {
+            s.frags.get(&(f as *const Fragment as usize)).is_some_and(|r| r.iter().any(|&(_, _, i)| s.overlays[i].is_selection))
+        })) {
+            return None;
+        }
+        crate::ellipsis::Ellipsis::new(b, line, index, marker)
+    }
+
     fn paint_lines_grouped(&mut self, b: &'t LayoutBox) {
         let groups = self.inline_opacity_roots(b);
         if groups.is_empty() {
@@ -3461,16 +3542,30 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // (groups holding only floats paint in the float phase).
         let mut painted: Vec<NodeId> = Vec::new();
 
-        for line in &b.lines {
+        for (index, line) in b.lines.iter().enumerate() {
+            let mut ellipsis = self.line_ellipsis(b, line, index);
             for f in &line.fragments {
-                match groups.iter().copied().find(|&r| self.in_inline(f.node, r, b)) {
+                let group = groups.iter().copied().find(|&r| self.in_inline(f.node, r, b));
+                // The marker belongs to the block, outside the group.
+                // Its position still depends on the text inside the group.
+                if let (Some(_), Some(e)) = (group, ellipsis.as_mut()) {
+                    match f.kind {
+                        FragmentKind::Text { .. } => { let _ = e.text(f, &mut self.ellipsis_widths); }
+                        FragmentKind::Box(_) => { e.atomic(f); }
+                        _ => {}
+                    }
+                }
+                match group {
                     Some(r) if !painted.contains(&r) => {
                         painted.push(r);
                         self.paint_inline_group(b, r);
                     }
                     Some(_) => {}
-                    None => self.paint_fragment(b, line, f),
+                    None => self.paint_fragment(b, line, f, ellipsis.as_mut()),
                 }
+            }
+            if let Some(marker) = ellipsis {
+                marker.paint(b, line, self.flipped, |f| self.paint_fragment(b, line, f, None));
             }
         }
     }
@@ -3508,10 +3603,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         for c in floats {
             self.paint_float_or_atomic(c);
         }
-        for line in &b.lines {
+        for (index, line) in b.lines.iter().enumerate() {
+            let mut ellipsis = self.line_ellipsis(b, line, index);
             for f in &line.fragments {
                 if self.in_inline(f.node, root, b) {
-                    self.paint_fragment(b, line, f);
+                    self.paint_fragment(b, line, f, ellipsis.as_mut());
                 }
             }
         }
@@ -3527,17 +3623,21 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_lines_only(&mut self, b: &'t LayoutBox) {
-        for line in &b.lines {
+        for (index, line) in b.lines.iter().enumerate() {
             if !self.visible(&line.rect) && !line.rect.is_empty() && line.fragments.iter().all(|f| !self.visible(&f.rect)) {
                 continue;
             }
+            let mut ellipsis = self.line_ellipsis(b, line, index);
             for f in &line.fragments {
-                self.paint_fragment(b, line, f);
+                self.paint_fragment(b, line, f, ellipsis.as_mut());
+            }
+            if let Some(marker) = ellipsis {
+                marker.paint(b, line, self.flipped, |f| self.paint_fragment(b, line, f, None));
             }
         }
     }
 
-    fn paint_fragment(&mut self, b: &'t LayoutBox, line: &'t crate::tree::LineBox, f: &'t Fragment) {
+    fn paint_fragment(&mut self, b: &'t LayoutBox, line: &'t crate::tree::LineBox, f: &Fragment, ellipsis: Option<&mut crate::ellipsis::Ellipsis<'_>>) {
         {
             {
                 match &f.kind {
@@ -3649,7 +3749,17 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                 self.record_hit(f.rect, node);
                             }
                         }
-                        if !self.visible(&f.rect) {
+                        let cut = if let Some(ellipsis) = ellipsis {
+                            let Some(run) = ellipsis.text(f, &mut self.ellipsis_widths) else { return };
+                            Some(run)
+                        } else {
+                            None
+                        };
+                        let (rect, text): (_, &str) = match &cut {
+                            Some((r, t, _)) => (*r, t),
+                            None => (f.rect, text),
+                        };
+                        if !self.visible(&rect) {
                             return;
                         }
                         // Web font in its `font-display` block period:
@@ -3658,7 +3768,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             return;
                         }
                         if self.flipped {
-                            let cy = f.rect.y + f.rect.h / 2.0;
+                            let cy = rect.y + rect.h / 2.0;
                             self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * cy]));
                         }
                         // Underlines and overlines go under the text,
@@ -3671,9 +3781,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         if let Some(decoration_info) = decoration_info {
                             for sh in shadows.iter().rev() {
                                 let off = Some((sh.x, sh.y, sh.color));
-                                self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, off);
+                                self.paint_decorations(rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, off);
                                 self.list.push(DisplayItem::Text {
-                                    x: f.rect.x,
+                                    x: rect.x,
                                     y: f.baseline,
                                     font: *font,
                                     size: *size,
@@ -3686,12 +3796,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                     small_caps: *small_caps,
                                     oblique: *oblique,
                                 });
-                                self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, off);
+                                self.paint_decorations(rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, off);
                             }
-                            self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, None);
+                            self.paint_decorations(rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, None);
                         }
                         let item = DisplayItem::Text {
-                            x: f.rect.x,
+                            x: rect.x,
                             y: f.baseline,
                             font: *font,
                             size: *size,
@@ -3706,22 +3816,36 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         };
                         match self.sel.as_ref().and_then(|s| s.frags.get(&(f as *const Fragment as usize)).cloned()) {
                             None => self.list.push(item),
-                            Some(ranges) => self.paint_highlighted_text(f, item, &ranges, crate::tree::text_src(*src), decoration_info),
+                            Some(mut ranges) => {
+                                if let Some((_, _, removed)) = &cut {
+                                    crate::ellipsis::clip_highlights(text, *removed, &mut ranges);
+                                }
+                                if ranges.is_empty() {
+                                    self.list.push(item);
+                                } else {
+                                    self.paint_highlighted_text(rect, f.baseline, item, &ranges, crate::tree::text_src(*src), decoration_info);
+                                }
+                            }
                         }
                         if let Some(decoration_info) = decoration_info {
-                            self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, None);
+                            self.paint_decorations(rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, None);
                         }
                         if self.flipped {
                             self.list.push(DisplayItem::PopTransform);
                         }
                         if let Some(e) = emphasis {
-                            self.paint_emphasis(f.rect, *font, *size, text, (*letter_spacing, *word_spacing), e);
+                            self.paint_emphasis(rect, *font, *size, text, (*letter_spacing, *word_spacing), e);
                         }
                     }
                     FragmentKind::Box(i) => {
                         let c = &b.children[*i];
+                        let elided = ellipsis.is_some_and(|e| !e.atomic(f));
                         if !Self::is_deferred(c) {
-                            self.paint_float_or_atomic(c);
+                            if elided {
+                                self.hits_only(|p| p.paint_float_or_atomic(c));
+                            } else {
+                                self.paint_float_or_atomic(c);
+                            }
                         }
                     }
                 }
@@ -3734,7 +3858,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// overlay order. Highlight backgrounds go under the text; each part
     /// of the text takes the colors of the topmost highlight that sets
     /// them (CSS Pseudo-Elements 4 §3.6, CSS Custom Highlight API §5).
-    fn paint_highlighted_text(&mut self, f: &Fragment, item: DisplayItem, ranges: &[(usize, usize, usize)], src: Option<NodeId>, decorations: Option<&DecorationInfo>) {
+    fn paint_highlighted_text(&mut self, rect: Rect, baseline: f32, item: DisplayItem, ranges: &[(usize, usize, usize)], src: Option<NodeId>, decorations: Option<&DecorationInfo>) {
         use rabbithole_style::highlight::HighlightStyle;
         let DisplayItem::Text { font, size, ref text, letter_spacing, word_spacing, stroke, .. } = item else {
             self.list.push(item);
@@ -3744,7 +3868,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let x_at = |b: usize| -> f32 {
             let b = b.min(text.len());
             if b >= text.len() && b > 0 {
-                return f.rect.w.max(fonts.measure(font, size, text) + letter_spacing * text.chars().count() as f32 + crate::tree::word_spacing_before(text, text.len(), word_spacing));
+                return rect.w.max(fonts.measure(font, size, text) + letter_spacing * text.chars().count() as f32 + crate::tree::word_spacing_before(text, text.len(), word_spacing));
             }
             let prefix = &text[..b];
             if prefix.is_empty() {
@@ -3780,23 +3904,23 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             })
             .collect();
         // Clips extend well past the glyph box (ascenders, italics).
-        let pad = f.rect.h.max(size) * 2.0 + 64.0;
-        let (top, height) = (f.rect.y - pad, f.rect.h + 2.0 * pad);
+        let pad = rect.h.max(size) * 2.0 + 64.0;
+        let (top, height) = (rect.y - pad, rect.h + 2.0 * pad);
         let span = |b0: usize, b1: usize| -> (f32, f32) {
-            let x0 = if b0 == 0 { f.rect.x - pad } else { f.rect.x + x_at(b0) };
-            let x1 = if b1 >= text.len() { f.rect.right() + pad } else { f.rect.x + x_at(b1) };
+            let x0 = if b0 == 0 { rect.x - pad } else { rect.x + x_at(b0) };
+            let x1 = if b1 >= text.len() { rect.right() + pad } else { rect.x + x_at(b1) };
             (x0, x1)
         };
         // Backgrounds, lowest highlight first.
         for (&(b0, b1, _), st) in ranges.iter().zip(&styles) {
             let Some(bg) = st.as_ref().and_then(|s| s.background).filter(|c| !c.is_transparent()) else { continue };
-            let (x0, x1) = (f.rect.x + x_at(b0), f.rect.x + x_at(b1));
+            let (x0, x1) = (rect.x + x_at(b0), rect.x + x_at(b1));
             if x1 > x0 {
-                self.list.push(DisplayItem::Rect { rect: Rect::new(x0, f.rect.y, x1 - x0, f.rect.h), color: bg, radius: 0.0 });
+                self.list.push(DisplayItem::Rect { rect: Rect::new(x0, rect.y, x1 - x0, rect.h), color: bg, radius: 0.0 });
                 if let Some(decorations) = decorations {
                     // The originating underlines stay visible over it.
                     self.list.push(DisplayItem::PushClip(Rect::new(x0, top, x1 - x0, height)));
-                    self.paint_decorations(f.rect, f.baseline, font, size, (text, letter_spacing, word_spacing), decorations, false, None);
+                    self.paint_decorations(rect, baseline, font, size, (text, letter_spacing, word_spacing), decorations, false, None);
                     self.list.push(DisplayItem::PopClip);
                 }
             }
@@ -3899,18 +4023,18 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 continue;
             }
             let dc = dcolor.or(h.color).unwrap_or(Color::BLACK);
-            let (x0, x1) = (f.rect.x + x_at(b0), f.rect.x + x_at(b1));
+            let (x0, x1) = (rect.x + x_at(b0), rect.x + x_at(b1));
             let m = fonts.metrics(font, size);
             let w = (size / 14.0).max(1.0);
             let mut line = |y: f32| self.list.push(DisplayItem::Line { x0, y0: y, x1, y1: y, width: w, color: dc, style });
             if lines.underline {
-                line(f.baseline + (m.descent * 0.5).max(w));
+                line(baseline + (m.descent * 0.5).max(w));
             }
             if lines.overline {
-                line(f.baseline - m.ascent + w / 2.0);
+                line(baseline - m.ascent + w / 2.0);
             }
             if lines.line_through {
-                line(f.baseline - m.ascent * 0.3);
+                line(baseline - m.ascent * 0.3);
             }
         }
     }

@@ -310,15 +310,20 @@ pub(crate) fn apply_first_line_color(b: &mut LayoutBox, fl: &ComputedStyle) {
     let origin = b.style.color;
     let font_size = b.style.font_size;
     if fl.background_color.a > 0 || fl.background_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) {
-        if let Some(line) = first_line_mut(b) {
+        if let Some(line) = first_line_box(b).and_then(|c| c.lines.first_mut()) {
             add_first_line_background(line, fl, font_size);
         }
     }
     if fl.color == origin {
         return;
     }
-    if let Some(line) = first_line_mut(b) {
-        for f in &mut line.fragments {
+    if let Some(c) = first_line_box(b) {
+        if let Some(marker) = c.inline_overflow.as_deref_mut().and_then(|o| o.marker.as_mut()) {
+            if marker.first_color == origin {
+                marker.first_color = fl.color;
+            }
+        }
+        for f in &mut c.lines[0].fragments {
             match &mut f.kind {
                 crate::tree::FragmentKind::Text { color, shadows, .. } => {
                     if *color == origin {
@@ -404,9 +409,9 @@ fn first_line_box_style(style: &rabbithole_style::ComputedStyle, origin: rabbith
     s
 }
 
-fn first_line_mut(b: &mut LayoutBox) -> Option<&mut crate::tree::LineBox> {
+fn first_line_box(b: &mut LayoutBox) -> Option<&mut LayoutBox> {
     match b.formatting {
-        Formatting::Inline => b.lines.first_mut(),
+        Formatting::Inline => (!b.lines.is_empty()).then_some(b),
         Formatting::Block => {
             for c in b.children.iter_mut() {
                 if !c.flow.is_in_flow() {
@@ -416,7 +421,7 @@ fn first_line_mut(b: &mut LayoutBox) -> Option<&mut crate::tree::LineBox> {
                     return None;
                 }
                 if has_line(c) {
-                    return first_line_mut(c);
+                    return first_line_box(c);
                 }
             }
             None
