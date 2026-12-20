@@ -810,6 +810,32 @@ mod tests {
 
     fn map_child(color: u32) -> Canvas { fill(2, 1, color) }
 
+    /// `cargo test --profile ci -p rabbithole --bin rabbithole matte_timing -- --ignored --nocapture`:
+    /// a fixture-like composition (a uniform 70% matte, no tint, no occluders) against the plain rule.
+    #[test]
+    #[ignore]
+    fn matte_timing_against_the_plain_rule() {
+        let (w, h) = (1600u32, 1600u32);
+        let matte = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new() };
+        let child = fill(w, h, 0xffffff);
+        let clip = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let mut map = Surface::default();
+        let mut time = |f: &mut dyn FnMut(&mut Canvas, &mut Surface) -> bool| {
+            let mut best = f64::MAX;
+            for _ in 0..7 {
+                let mut dst = owner(w, h, &matte, (0, 0));
+                assert!(map.reset(&dst));
+                let t = std::time::Instant::now();
+                assert!(f(&mut dst, &mut map));
+                best = best.min(t.elapsed().as_nanos() as f64 / f64::from(w * h));
+            }
+            best
+        };
+        let composed = time(&mut |dst, map| map.put_composed(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1, Some(&matte), false).0);
+        let plain = time(&mut |dst, map| { dst.clear(rabbithole_engine::gfx::Color::from_u32(MARKER)); map.put_sized(dst, &child, (w, h), (0.0, 0.0), clip, MARKER, 0, 1) });
+        println!("matte timing: put_composed {composed:.2} ns/px, put_sized {plain:.2} ns/px, ratio {:.2}", composed / plain);
+    }
+
     #[test]
     fn without_a_matte_or_a_recorded_parent_it_is_the_old_rule_bit_for_bit() {
         let mut state = 0x1234_5678u32;
