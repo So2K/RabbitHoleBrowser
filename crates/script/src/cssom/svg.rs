@@ -12,9 +12,11 @@ use rabbithole_style::ComputedStyle;
 const PROPS: &[(&str, bool, &str)] = &[
     ("d", false, "none"),
     ("fill", true, "rgb(0, 0, 0)"),
+    ("fill-color", true, "rgb(0, 0, 0)"),
     ("fill-opacity", true, "1"),
     ("fill-rule", true, "nonzero"),
     ("stroke", true, "none"),
+    ("stroke-color", true, "rgba(0, 0, 0, 0)"),
     ("stroke-width", true, "1px"),
     ("stroke-opacity", true, "1"),
     ("stroke-linecap", true, "butt"),
@@ -50,36 +52,57 @@ pub(super) fn handles(prop: &str) -> bool {
 pub(super) fn computed(prop: &str, chain: &[(std::rc::Rc<ComputedStyle>, Option<String>)]) -> Option<String> {
     let &(_, inherited, initial) = PROPS.iter().find(|p| p.0 == prop)?;
     let styles = if inherited { chain } else { &chain[..chain.len().min(1)] };
+    let paint = rabbithole_style::cascade::svg_paint_for_color(prop).unwrap_or(prop);
+    let channel = rabbithole_style::cascade::svg_color_for_paint(paint);
+    let mut layer = None;
     for (s, attribute) in styles {
-        // CSS, else the element's presentation attribute (which the
-        // cascade leaves to this lookup and to the SVG renderer).
+        if let Some(key) = channel.filter(|_| layer.is_none()) {
+            if let Some((_, tokens)) = s.svg_props.iter().find(|(n, _)| n == key) {
+                layer = color(tokens, &chain[0].0).or_else(|| {
+                    values::is_ident(tokens, "initial").then(|| {
+                        if paint == "fill" { "rgb(0, 0, 0)" } else { "rgba(0, 0, 0, 0)" }.to_string()
+                    })
+                });
+                if prop != paint && layer.is_some() { return layer; }
+            }
+        }
+        // CSS, else the element's presentation attribute.
         let attr_tokens;
-        let tokens = match s.svg_props.iter().find(|(n, _)| n == prop) {
+        let declared = s.svg_props.iter().find(|(n, _)| n == paint);
+        let tokens = match declared {
             Some((_, t)) => t.as_slice(),
             None => match attribute {
                 Some(a) if prop == "d" => return Some(super::shapes::computed_path(a)),
                 Some(a) => {
                     attr_tokens = rabbithole_css::Tokenizer::tokenize(a);
-                    match serialize(prop, &attr_tokens, s) {
-                        Some(v) => return Some(v),
-                        // (An invalid attribute is as if absent.)
-                        None => continue,
-                    }
+                    &attr_tokens
                 }
                 None => continue,
             },
         };
-        if let Some(v) = serialize(prop, tokens, s) {
+        if let Some(v) = serialize(paint, tokens, s) {
+            if prop != paint {
+                let parts = values::components(tokens);
+                return Some(parts.last().and_then(|c| color(c, &chain[0].0))
+                    .unwrap_or_else(|| "rgba(0, 0, 0, 0)".into()));
+            }
+            if let Some(layer) = layer {
+                if let Some(url) = values::components(tokens).first().and_then(|c| paint_url(c)) {
+                    return Some(format!("{url} {layer}"));
+                }
+                return Some(layer);
+            }
             return Some(v);
         }
-        // `inherit`: the parent's value; other keywords: the initial one.
+        if declared.is_none() { continue; }
+        // An invalid attribute is ignored. CSS keywords follow inheritance.
         match tokens_to_css(tokens).trim().to_ascii_lowercase().as_str() {
             "inherit" => continue,
             "unset" if inherited => continue,
             _ => break,
         }
     }
-    Some(initial.to_string())
+    Some(layer.unwrap_or_else(|| initial.to_string()))
 }
 
 fn number(v: f32) -> String {
@@ -109,7 +132,12 @@ fn length(c: &[Token], s: &ComputedStyle) -> Option<String> {
 
 pub(super) fn marker(tokens: &[Token]) -> Option<String> {
     let tokens = rabbithole_css::function::trim(tokens);
-    let Some(url) = rabbithole_style::cascade::svg_marker_value(tokens)? else { return Some("none".into()) };
+    if rabbithole_style::cascade::svg_marker_value(tokens)?.is_none() { return Some("none".into()); }
+    paint_url(tokens)
+}
+
+fn paint_url(tokens: &[Token]) -> Option<String> {
+    let url = rabbithole_style::cascade::svg_paint_url(tokens)?;
     if matches!(tokens.first(), Some(Token::Function(_))) {
         return rabbithole_style::specified_math::url_css(tokens, &tokens_to_css);
     }
@@ -128,8 +156,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
             if let Some(value) = one(&["none", "context-fill", "context-stroke"]) {
                 return Some(value);
             }
-            if let Some(Token::Url(u)) = comps.first().and_then(|c| c.first()) {
-                let url = format!("url({})", tokens_to_css(&[Token::String(u.clone())]));
+            if let Some(url) = comps.first().and_then(|c| paint_url(c)) {
                 return match &comps[1..] {
                     [] => Some(url),
                     [c] if values::is_ident(c, "none") => Some(format!("{url} none")),

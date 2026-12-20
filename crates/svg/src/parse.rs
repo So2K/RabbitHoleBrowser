@@ -31,13 +31,14 @@ pub struct Gradient {
     pub cx: Option<Length>,
     pub cy: Option<Length>,
     pub r: Option<Length>,
+    pub fr: Option<Length>,
     pub fx: Option<Length>,
     pub fy: Option<Length>,
     pub units_bbox: Option<bool>,
     pub transform: Option<Matrix>,
     pub spread: Option<Spread>,
     pub stops: Vec<ColorStop>,
-    pub href: Option<String>,
+    pub href: Option<Box<str>>,
 }
 
 impl Default for Gradient {
@@ -51,6 +52,7 @@ impl Default for Gradient {
             cx: None,
             cy: None,
             r: None,
+            fr: None,
             fx: None,
             fy: None,
             units_bbox: None,
@@ -471,7 +473,7 @@ impl<'a> Builder<'a> {
             for (k, v) in &el.attrs {
                 if k.eq_ignore_ascii_case("pathLength") {
                     spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
-                } else if !matches!(k.as_str(), "path-length" | "d") && PRESENTATION_ATTRS.contains(&k.as_str()) {
+                } else if !matches!(k.as_str(), "path-length" | "d" | "fill-color" | "stroke-color") && PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
             }
@@ -554,7 +556,11 @@ impl<'a> Builder<'a> {
                 let page = PRESENTATION_ATTRS.iter().position(|p| *p == d.name).is_some_and(|i| from_page & (1 << i) != 0);
                 let shorthand = d.name == "marker" && PRESENTATION_ATTRS.iter().enumerate()
                     .any(|(i, name)| name.starts_with("marker-") && from_page & (1 << i) != 0);
-                if !page && !shorthand {
+                // A later fill or stroke can reset its longhand even
+                // though the longhand no longer has a separate entry.
+                let reset = rabbithole_style::cascade::svg_paint_for_color(&d.name).is_some_and(|paint|
+                    PRESENTATION_ATTRS.iter().position(|p| *p == paint).is_some_and(|i| from_page & (1 << i) != 0));
+                if !page && !shorthand && !reset {
                     apply(&d.name, &tokens_to_string(&d.value));
                 }
             }
@@ -935,6 +941,7 @@ impl<'a> Builder<'a> {
         g.cx = l("cx");
         g.cy = l("cy");
         g.r = l("r");
+        g.fr = l("fr").filter(|radius| matches!(radius, Length::Px(v) | Length::Percent(v) if *v >= 0.0));
         g.fx = l("fx");
         g.fy = l("fy");
         let _ = (vw, vh);
@@ -944,7 +951,7 @@ impl<'a> Builder<'a> {
             "repeat" => Spread::Repeat,
             _ => Spread::Pad,
         });
-        g.href = self.reference_id(n);
+        g.href = self.reference_id(n).map(String::into_boxed_str);
         // Stops
         let mut last_offset = 0.0f32;
         for c in self.element_children(n) {
@@ -1014,7 +1021,7 @@ impl<'a> Builder<'a> {
             let mut cur = i;
             let mut guard = 0;
             while let Kind::Gradient(g) = &self.nodes[cur].kind {
-                let Some(h) = &g.href else { break };
+                let Some(h) = g.href.as_deref() else { break };
                 let Some(&next) = self.ids.get(h) else { break };
                 if chain.contains(&next) || next == i || guard > 16 {
                     break;
@@ -1049,6 +1056,7 @@ impl<'a> Builder<'a> {
                         g.cx = g.cx.or(p.cx);
                         g.cy = g.cy.or(p.cy);
                         g.r = g.r.or(p.r);
+                        g.fr = g.fr.or(p.fr);
                         g.fx = g.fx.or(p.fx);
                         g.fy = g.fy.or(p.fy);
                     }
@@ -1165,11 +1173,13 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
         ($($f:ident),*) => { $( if own.$f.is_some() { s.$f = own.$f.clone(); } )* };
     }
     take!(
-        fill, fill_opacity, fill_rule, clip_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
+        fill_opacity, fill_rule, clip_rule, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, font_size, font_family, font_weight,
         font_italic, text_anchor, text_transform, lang, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
     );
+    if let Some(v) = &own.fill { s.set_paint(true, v, own.fill_color_only); }
+    if let Some(v) = &own.stroke { s.set_paint(false, v, own.stroke_color_only); }
     s.display_none = base.display_none || own.display_none;
     s
 }

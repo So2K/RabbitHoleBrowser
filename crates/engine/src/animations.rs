@@ -216,6 +216,8 @@ const SVG_PROPS: &[(&str, SvgKind, &str)] = &[
     ("color-interpolation", SvgKind::Keyword, "sRGB"),
     ("path-length", SvgKind::Length, "none"),
     ("d", SvgKind::Path, "none"),
+    ("stroke-color", SvgKind::Paint, "transparent"),
+    ("fill-color", SvgKind::Paint, "black"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -265,6 +267,23 @@ fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
     }
     let tokens = match declared.cloned() {
         Some(t) if !matches!(values::components(&t).as_slice(), [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer"))) => t,
+        None if rabbithole_style::cascade::svg_paint_for_color(name).is_some() => {
+            // A color longhand may start at the color supplied by fill
+            // or stroke. A paint URL without a fallback has no color.
+            let paint = rabbithole_style::cascade::svg_paint_for_color(name).unwrap();
+            match s.svg_props.iter().find(|(n, _)| n == paint) {
+                Some((_, value)) if !values::is_ident(value, "initial") => {
+                    let parts = values::components(value);
+                    let color = parts.last().copied().unwrap_or_default();
+                    if values::is_ident(color, "none") || rabbithole_style::cascade::svg_paint_url(color).is_some() {
+                        svg_tokens("transparent")
+                    } else {
+                        color.to_vec()
+                    }
+                }
+                _ => svg_tokens(initial),
+            }
+        }
         _ => svg_tokens(initial),
     };
     let comps = values::components(&tokens);
@@ -642,7 +661,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(0), Prop::Svg(1), Prop::Svg(2), Prop::Svg(3), Prop::Svg(4), Prop::Svg(5), Prop::Svg(6),
     Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
-    Prop::Svg(21), Prop::Svg(22), Prop::Svg(23),
+    Prop::Svg(21), Prop::Svg(22), Prop::Svg(23), Prop::Svg(24), Prop::Svg(25),
     Prop::MaskPosition,
     Prop::MaskImage,
     Prop::OutlineColor,
@@ -3839,6 +3858,18 @@ impl Engine {
             }
             .filter(|t| t.duration.max(0.0) + t.delay > 0.0);
             if running.is_none() && spec.is_none() { continue; }
+            // transition: all must not start a second transition for
+            // the same color. Keep ordinary SVG fill and stroke transitions
+            // on their existing property unless a longhand participates.
+            if running.is_none() && matches!(p, Prop::Svg(_)) && spec.is_some_and(|t| t.property.trim().eq_ignore_ascii_case("all")) {
+                use rabbithole_style::cascade::{svg_color_for_paint, svg_paint_for_color};
+                let name = p.name();
+                let longhand = svg_paint_for_color(name).is_some();
+                if let Some(channel) = svg_color_for_paint(name).or_else(|| longhand.then_some(name)) {
+                    let explicit = before.svg_props.iter().chain(&after.svg_props).any(|(n, _)| n == channel);
+                    if longhand != explicit { continue; }
+                }
+            }
             let to = get(after, p);
             let from = match running {
                 Some(i) if !page.anim.transitions[i].clock.idle() => page.anim.transitions[i].value_at(now),

@@ -67,6 +67,8 @@ pub enum DominantBaseline {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Specified {
     pub fill: Option<PaintSpec>,
+    pub fill_color_only: bool,
+    pub stroke_color_only: bool,
     pub fill_opacity: Option<f32>,
     pub fill_rule: Option<FillRule>,
     pub clip_rule: Option<FillRule>,
@@ -183,7 +185,7 @@ impl Props {
     pub fn inherit(&self, spec: &Specified, diag: f32) -> Props {
         let mut p = self.clone();
         if let Some(v) = &spec.fill {
-            p.fill = v.clone();
+            p.fill.replace(v, spec.fill_color_only);
         }
         if let Some(v) = spec.fill_opacity {
             p.fill_opacity = v.clamp(0.0, 1.0);
@@ -192,7 +194,7 @@ impl Props {
             p.fill_rule = v;
         }
         if let Some(v) = &spec.stroke {
-            p.stroke = v.clone();
+            p.stroke.replace(v, spec.stroke_color_only);
         }
         if let Some(v) = spec.stroke_width {
             p.stroke_width = v.resolve_or_zero(diag).max(0.0);
@@ -283,6 +285,18 @@ impl Props {
 }
 
 impl PaintSpec {
+    /// Color longhands leave the image layer in place. The color is
+    /// visible when the image is absent or the URL cannot be resolved.
+    fn replace(&mut self, paint: &PaintSpec, color_only: bool) {
+        if color_only {
+            if let Self::Url(server) = self {
+                Arc::make_mut(server).fallback = Some(Box::new(paint.clone()));
+                return;
+            }
+        }
+        self.clone_from(paint);
+    }
+
     fn color(spec: ColorSpec) -> Self {
         match spec {
             ColorSpec::Color(c) => Self::Color(c),
@@ -455,6 +469,21 @@ fn parse_weight(s: &str) -> Option<u16> {
 }
 
 impl Specified {
+    pub fn set_paint(&mut self, fill: bool, value: &PaintSpec, color_only: bool) {
+        let (slot, partial) = if fill {
+            (&mut self.fill, &mut self.fill_color_only)
+        } else {
+            (&mut self.stroke, &mut self.stroke_color_only)
+        };
+        if let Some(previous) = slot {
+            previous.replace(value, color_only);
+            *partial &= color_only;
+        } else {
+            *slot = Some(value.clone());
+            *partial = color_only;
+        }
+    }
+
     /// Apply one property (lower-cased name) with a string value.
     pub fn apply(&mut self, name: &str, value: &str) {
         let v = value.trim();
@@ -465,7 +494,21 @@ impl Specified {
             return;
         }
         match name {
-            "fill" => self.fill = parse_paint(v),
+            "fill" | "stroke" => {
+                if let Some(paint) = parse_paint(v) {
+                    self.set_paint(name == "fill", &paint, false);
+                }
+            }
+            "fill-color" | "stroke-color" => {
+                let fill = name == "fill-color";
+                let paint = if v.eq_ignore_ascii_case("initial") {
+                    PaintSpec::Color(if fill { Color::BLACK } else { Color::TRANSPARENT })
+                } else {
+                    let Some(c @ (PaintSpec::Color(_) | PaintSpec::CurrentColor | PaintSpec::Expression(_))) = parse_paint(v) else { return };
+                    c
+                };
+                self.set_paint(fill, &paint, true);
+            }
             "fill-opacity" => self.fill_opacity = parse_opacity(v),
             "fill-rule" | "clip-rule" => {
                 let slot = if name == "fill-rule" { &mut self.fill_rule } else { &mut self.clip_rule };
@@ -475,7 +518,6 @@ impl Specified {
                     _ => None,
                 }
             }
-            "stroke" => self.stroke = parse_paint(v),
             // Keep simple presentation attributes on the numeric fast path.
             "stroke-width" if !v.contains('(') => self.stroke_width = parse_length(v).map(|l| match l {
                 Length::Px(px) => StrokeLength::Px(px),
@@ -679,7 +721,7 @@ impl Specified {
 /// Presentation attributes we understand (lower-case, as the HTML parser
 /// lower-cases attribute names).
 pub const PRESENTATION_ATTRS: &[&str] = &[
-    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap",
+    "fill", "fill-color", "fill-opacity", "fill-rule", "stroke", "stroke-color", "stroke-width", "stroke-opacity", "stroke-linecap",
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",

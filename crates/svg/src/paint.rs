@@ -538,13 +538,13 @@ impl<'a> Painter<'a> {
         let &idx = self.tree.ids.get(id)?;
         let node = &self.tree.nodes[idx];
         let (transform, empty, template) = match &node.kind {
-            Kind::Gradient(g) => (g.transform, g.stops.is_empty(), &g.href),
-            Kind::Pattern(p) => (p.transform, node.children.is_empty(), &p.href),
+            Kind::Gradient(g) => (g.transform, g.stops.is_empty(), g.href.as_deref()),
+            Kind::Pattern(p) => (p.transform, node.children.is_empty(), p.href.as_deref()),
             _ => return None,
         };
         // A missing template defeats an otherwise empty reference. A
         // definition with its own stops or tile can still paint normally.
-        if empty && template.as_ref().is_some_and(|id| !self.tree.ids.contains_key(id)) {
+        if empty && template.is_some_and(|id| !self.tree.ids.contains_key(id)) {
             return None;
         }
         if let Some(m) = transform {
@@ -859,20 +859,39 @@ impl<'a> Painter<'a> {
         } else {
             let cx = resolve(g.cx, 0.5, vw);
             let cy = resolve(g.cy, 0.5, vh);
-            let r = resolve(g.r, 0.5, ((vw * vw + vh * vh) / 2.0).sqrt());
-            let center = to_user(cx, cy);
-            let (mut rx, mut ry) = if units_bbox {
-                let s = scale_factor(&gt);
-                (r * bbox.w * s, r * bbox.h * s)
-            } else {
-                let s = scale_factor(&gt);
-                (r * s, r * s)
-            };
+            let diagonal = ((vw * vw + vh * vh) / 2.0).sqrt();
+            let mut r = resolve(g.r, 0.5, diagonal);
+            let mut fr = resolve(g.fr, 0.0, diagonal);
+            // The radial shader measures distance from a single center.
+            // Keep the existing centered approximation for offset foci.
+            if g.fx.is_some_and(|x| resolve(Some(x), 0.0, vw) != cx)
+                || g.fy.is_some_and(|y| resolve(Some(y), 0.0, vh) != cy)
+            {
+                fr = 0.0;
+            }
+            if r <= 0.0 || fr == r {
+                return Some(Paint::Solid(stops.last().unwrap().color));
+            }
+            if fr > r {
+                std::mem::swap(&mut fr, &mut r);
+                stops.reverse();
+                for stop in &mut stops { stop.offset = 1.0 - stop.offset; }
+            }
             if spread == Spread::Reflect {
-                rx *= 2.0;
-                ry *= 2.0;
+                r += r - fr;
                 stops = reflect_stops(&stops);
             }
+            // The stop domain is the annulus. Its inner edge pads with
+            // the first color or starts the repeat/reflect period.
+            if fr > 0.0 {
+                let start = fr / r;
+                for stop in &mut stops {
+                    stop.offset = start + (1.0 - start) * stop.offset;
+                }
+            }
+            let center = to_user(cx, cy);
+            let s = scale_factor(&gt);
+            let (rx, ry) = if units_bbox { (r * bbox.w * s, r * bbox.h * s) } else { (r * s, r * s) };
             if rx <= 0.0 || ry <= 0.0 {
                 return Some(Paint::Solid(stops.last().unwrap().color));
             }

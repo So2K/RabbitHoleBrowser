@@ -5287,7 +5287,7 @@ fn logical_to_physical_slow(name: &str, wm: WritingMode, rtl: bool) -> Option<St
 /// The inherited ones of [`SVG_PROPS`].
 const SVG_INHERITED: &[&str] = &[
     "marker-start", "marker-mid", "marker-end",
-    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
+    "fill", "fill-color", "fill-opacity", "fill-rule", "stroke", "stroke-color", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "clip-rule",
     "color-interpolation-filters", "color-interpolation",
 ];
@@ -5295,11 +5295,32 @@ const SVG_INHERITED: &[&str] = &[
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
     "d", "marker-start", "marker-mid", "marker-end",
-    "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
+    "fill", "fill-color", "fill-opacity", "fill-rule", "stroke", "stroke-color", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
     "color-interpolation", "path-length",
 ];
+
+/// The color layer of a paint is also its fallback when an image is present.
+pub fn svg_color_for_paint(paint: &str) -> Option<&'static str> {
+    match paint {
+        "fill" => Some("fill-color"),
+        "stroke" => Some("stroke-color"),
+        _ => None,
+    }
+}
+
+pub fn svg_paint_for_color(name: &str) -> Option<&'static str> {
+    match name {
+        "fill-color" => Some("fill"),
+        "stroke-color" => Some("stroke"),
+        _ => None,
+    }
+}
+
+fn svg_valid_color(value: &[Token]) -> bool {
+    matches!(values::components(value).as_slice(), [c] if crate::color_model::Spec::parse(c).is_some())
+}
 
 /// The CSS d property accepts none (an empty path) or path(<string>).
 /// Extract the string here so renderers can parse directly into geometry.
@@ -5483,6 +5504,13 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         return;
     }
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
+        if svg_paint_for_color(name).is_some() && wide_keyword(value).is_none() && !svg_valid_color(value) {
+            return;
+        }
+        // A later shorthand also resets the color component.
+        if let Some(color) = svg_color_for_paint(name) {
+            style.svg_props.retain(|(n, _)| n != color);
+        }
         // `inherit` takes the parent's declared value (with none, the
         // property inherits through the ancestors' declarations anyway).
         // For markers the inherited value may also be a presentation
@@ -6426,6 +6454,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if svg_paint_for_color(name).is_some() {
+        return Some(crate::specified_math::pending_substitution(value) || svg_valid_color(value));
     }
     if name == "d" {
         return Some(crate::specified_math::pending_substitution(value) || svg_path_data(value).is_some());

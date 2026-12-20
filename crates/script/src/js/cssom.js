@@ -142,7 +142,7 @@
     'hyphenate-limit-lines', 'hyphenate-limit-chars',
     'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry', 'd',
     'marker', 'marker-start', 'marker-mid', 'marker-end',
-    'paint-order', 'path-length', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
+    'paint-order', 'path-length', 'fill-color', 'stroke-color', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
     'justify-content', 'place-self', 'place-items', 'place-content', 'position-area', 'position-try', 'position-try-order', 'position-try-fallbacks', 'position-anchor', 'anchor-name', 'anchor-scope',

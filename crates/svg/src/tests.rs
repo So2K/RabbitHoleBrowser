@@ -779,3 +779,54 @@ fn svg_local_use_and_marker_fragments_preserve_literal_plus_signs() {
     assert_eq!(image.pixel(25, 25), [0, 255, 0, 255]);
     assert_eq!(image.pixel(80, 25), [0, 0, 255, 255]);
 }
+
+#[test]
+fn svg_concentric_radial_gradients_use_the_inherited_focal_radius() {
+    let fonts = fonts();
+    let raster = |attr: &str, stops: [&str; 3]| {
+        let svg = format!(r##"<svg width="128" height="64">
+            <radialGradient id="base" fr="25%"/>
+            <radialGradient id="r" {attr}>
+                <stop offset="{}" stop-color="blue"/>
+                <stop offset="{}" stop-color="lime"/>
+                <stop offset="{}" stop-color="red"/>
+            </radialGradient>
+            <rect width="128" height="64" fill="url(#r)"/>
+        </svg>"##, stops[0], stops[1], stops[2]);
+        SvgTree::parse(&svg).unwrap().rasterize(&fonts, 128, 64)
+    };
+    let ordinary = ["0", ".5", "1"];
+    let annulus = raster("", [".5", ".75", "1"]);
+    for attr in [r##"href="#base""##, r#"r="50%" fr=".25" fx="50%" fy=".5""#] {
+        let image = raster(attr, ordinary);
+        assert!(image.rgba == annulus.rgba, "mismatch for {attr}");
+    }
+    let reversed = raster(r#"r=".25" fr=".5""#, ordinary);
+    assert_eq!(reversed.pixel(64, 32), [255, 0, 0, 255]);
+    assert_eq!(reversed.pixel(0, 0), [0, 0, 255, 255]);
+    let equal = raster(r#"r=".25" fr=".25""#, ordinary);
+    assert_eq!(equal.pixel(64, 32), [255, 0, 0, 255]);
+    let full = raster("", ordinary);
+    for attr in [r##"href="#base" fr="0""##, r#"fr="-1""#] {
+        let image = raster(attr, ordinary);
+        assert!(image.rgba == full.rgba, "mismatch for {attr}");
+    }
+}
+
+#[test]
+fn svg_concentric_radial_spreads_repeat_the_annulus_in_user_space() {
+    let fonts = fonts();
+    for (spread, sample) in [("repeat", 131), ("reflect", 144)] {
+        let svg = format!(r##"<svg width="200" height="41">
+            <radialGradient id="r" gradientUnits="userSpaceOnUse" cx="100.5" cy="20.5"
+                r="50" fr="25" spreadMethod="{spread}">
+                <stop stop-color="blue"/><stop offset="1" stop-color="red"/>
+            </radialGradient>
+            <rect width="200" height="41" fill="url(#r)"/>
+        </svg>"##);
+        let image = SvgTree::parse(&svg).unwrap().rasterize(&fonts, 200, 41);
+        assert_eq!(image.pixel(106, 20), image.pixel(sample, 20), "{spread}");
+        assert_eq!(image.pixel(106, 20), image.pixel(156, 20), "{spread}");
+        assert_ne!(image.pixel(106, 20), image.pixel(137, 20), "{spread}");
+    }
+}
