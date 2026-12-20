@@ -2669,3 +2669,37 @@ fn sizing_properties_drop_invalid_values_and_keep_computed_percentages() {
         out.join(' ')";
     assert_eq!(eval(&e, &mut page, js), "ok ok ok ok ok ok ok ok ok ok ok ok ok ok ok 0px 0px 0px none true 20% calc(10% + 40px) fit-content(30px)");
 }
+
+#[test]
+fn flex_flow_is_a_shorthand_and_flex_keywords_are_validated() {
+    // CSS Flexbox 1 §5.1 (`flex-flow`), §5.2 (`flex-wrap`), §5.1 (`flex-direction`)
+    // and Compatibility §3 (`-webkit-` aliases).
+    let (e, mut page) = load("<!doctype html><div id=t></div><style>#t { flex-flow: wrap column }</style>");
+    let js = r#"
+        const out = [];
+        const s = document.createElement('div').style;
+        for (const v of ['column nowrap', 'nowrap column', 'wrap row-reverse', 'nowrap', 'row nowrap', 'wrap', 'row wrap']) {
+          s.cssText = '';
+          s.flexFlow = v;
+          out.push(s.flexFlow + '/' + s.flexDirection + '/' + s.flexWrap);
+        }
+        for (const bad of ['nowrap row nowrap', 'column wrap column', 'auto']) {
+          s.cssText = 'flex-flow: wrap';
+          s.flexFlow = bad;
+          out.push(s.flexFlow);
+        }
+        s.cssText = ''; s.flexDirection = 'auto'; out.push('[' + s.flexDirection + ']');
+        s.flexWrap = 'nowrap wrap'; out.push('[' + s.flexWrap + ']');
+        const a = document.createElement('div').style;
+        for (const n of ['-webkit-flex', '-webkit-flex-flow', '-webkit-order', '-webkit-align-self', '-webkit-justify-content']) {
+          a.cssText = '';
+          a.setProperty(n, 'inherit');
+          out.push(a.cssText);
+        }
+        const rule = document.styleSheets[0].cssRules[0].style;
+        out.push(rule.flexFlow + '/' + rule.flexDirection + '/' + rule.flexWrap + '/' + rule.cssText);
+        out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js),
+        "column/column/nowrap|column/column/nowrap|row-reverse wrap/row-reverse/wrap|row/row/nowrap|row/row/nowrap|wrap/row/wrap|wrap/row/wrap|wrap|wrap|wrap|[]|[]|flex: inherit;|flex-flow: inherit;|order: inherit;|align-self: inherit;|justify-content: inherit;|column wrap/column/wrap/flex-flow: column wrap;");
+}

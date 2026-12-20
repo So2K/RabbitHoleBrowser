@@ -157,6 +157,8 @@
     'view-timeline', 'view-timeline-name', 'view-timeline-axis', 'view-timeline-inset', 'timeline-scope']);
   const markerLonghands = ['marker-start', 'marker-mid', 'marker-end'];
   const flexLonghands = ['flex-grow', 'flex-shrink', 'flex-basis'];
+  const flexFlowLonghands = ['flex-direction', 'flex-wrap'];
+  const flexFlowText = (direction, wrap) => [direction === 'row' ? '' : direction, wrap === 'nowrap' ? '' : wrap].filter(Boolean).join(' ') || 'row';
   const sideLonghands = new Map();
   const topSides = new Map();
   for (const name of ['margin', 'padding', 'inset', 'scroll-margin', 'scroll-padding']) {
@@ -182,7 +184,7 @@
       for (const k of markerLonghands) list.push([k,value,important]);
       return;
     }
-    const parts = (name === 'flex' || name === 'border-image' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
+    const parts = (name === 'flex' || name === 'flex-flow' || name === 'border-image' || sideLonghands.has(name) || pairedLonghands.has(name) || cornerCandidate(name)) && N.cssomExpandPlace(name,value);
     if (parts) {
       for (let i=0; i<parts.length; i+=2) list.push([parts[i],parts[i+1],important]);
     }
@@ -190,7 +192,7 @@
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : name === 'border-image' ? borderImageLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
+    const pair = name === 'marker' ? markerLonghands : name === 'flex' ? flexLonghands : name === 'flex-flow' ? flexFlowLonghands : name === 'border-image' ? borderImageLonghands : sideLonghands.get(name) || pairedLonghands.get(name) || cornerLonghands(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function textStroke(width, color) {
@@ -228,6 +230,13 @@
       if (parts.every(p => p && p[2] === parts[0][2])) {
         if (parts.every(p => !cssWide.has(p[1]))) return [name,N.cssomExpandPlace(name, ...parts.map(p => p[1])),parts[0][2]];
         if (parts.every(p => p[1] === parts[0][1])) return [name,parts[0][1],parts[0][2]];
+      }
+    }
+    if (name === 'flex-flow') {
+      const parts = flexFlowLonghands.map(direct);
+      if (parts.every(p => p && p[2] === parts[0][2])) {
+        if (parts.every(p => !cssWide.has(p[1]))) return [name, flexFlowText(parts[0][1], parts[1][1]), parts[0][2]];
+        if (parts.every(p => p[1] === parts[0][1])) return [name, parts[0][1], parts[0][2]];
       }
     }
     if (name === 'flex') {
@@ -282,6 +291,10 @@
       if (name === 'flex-grow' && other?.[0] === 'flex-shrink' && list[i+2]?.[0] === 'flex-basis') {
         const flex = declarationValue(list.slice(i,i+3), 'flex');
         if (flex[1]) { name = 'flex'; value = flex[1]; i += 2; }
+      }
+      if (name === 'flex-direction' && other?.[0] === 'flex-wrap' && other[2] === priority) {
+        const flow = declarationValue(list.slice(i,i+2), 'flex-flow');
+        if (flow[1]) { name = 'flex-flow'; value = flow[1]; i++; }
       }
       if (name === 'marker-start' && markerLonghands.every((k, j) => list[i+j]?.[0] === k &&
           list[i+j][1] === value && list[i+j][2] === priority)) {

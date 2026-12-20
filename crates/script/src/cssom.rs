@@ -278,6 +278,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
         "border-image" => &[(BORDER_IMAGE[0], None), (BORDER_IMAGE[1], None), (BORDER_IMAGE[2], None),
             (BORDER_IMAGE[3], None), (BORDER_IMAGE[4], None)],
         "flex" => &[("flex-grow", None), ("flex-shrink", None), ("flex-basis", None)],
+        "flex-flow" => &[("flex-direction", Some("row")), ("flex-wrap", Some("nowrap"))],
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
         "-webkit-text-stroke" => &[("-webkit-text-stroke-width", Some("0px")), ("-webkit-text-stroke-color", Some("currentcolor"))],
@@ -288,7 +289,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker", "flex", "-webkit-text-stroke", "border-image"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "flex", "flex-flow", "-webkit-text-stroke", "border-image"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -527,6 +528,35 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
 
 const FLEX: [&str; 3] = ["flex-grow", "flex-shrink", "flex-basis"];
 
+/// The `flex-direction` and `flex-wrap` values of a `flex-flow` value
+/// (`<flex-direction> || <flex-wrap>`; each longhand at most once, an omitted
+/// one takes its initial value). A CSS-wide keyword goes to both.
+fn flex_flow_values(tokens: &[Token]) -> Option<[String; 2]> {
+    let parts = rabbithole_style::values::components(tokens);
+    if let [c] = parts.as_slice() {
+        if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
+            return Some([k.clone(), k]);
+        }
+    }
+    if parts.is_empty() || parts.len() > 3 { return None; }
+    let mut direction: Option<String> = None;
+    let mut wrap: Vec<String> = Vec::new();
+    for c in &parts {
+        let k = rabbithole_style::values::ident(c)?;
+        match k.as_str() {
+            "row" | "row-reverse" | "column" | "column-reverse" => {
+                if direction.replace(k).is_some() { return None; }
+            }
+            "nowrap" | "wrap" | "wrap-reverse" | "balance" => wrap.push(k),
+            _ => return None,
+        }
+    }
+    let wrap = if wrap.is_empty() { "nowrap".to_string() } else { wrap.join(" ") };
+    rabbithole_style::install_supports_validator();
+    if rabbithole_style::cascade::supports_declaration("flex-wrap", &rabbithole_css::Tokenizer::tokenize(&wrap)) != Some(true) { return None; }
+    Some([direction.unwrap_or_else(|| "row".into()), wrap])
+}
+
 fn flex_component(name: &str, c: &[Token]) -> Option<String> {
     if name == "flex-basis" && matches!(c, [Token::Number(n, _)] if *n == 0.0) {
         return Some("0px".into());
@@ -596,6 +626,11 @@ pub(crate) fn cssom_expand_place(realm: &mut Realm, _: Value, args: &[Value]) ->
     if box_longhands(&name).is_some() {
         let Some(values) = expand_box(&name, &value) else { return Ok(Value::Null) };
         let items = values.into_iter().flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
+        return Ok(realm.new_array_value(items));
+    }
+    if name == "flex-flow" {
+        let Some(values) = flex_flow_values(&rabbithole_css::Tokenizer::tokenize(&value)) else { return Ok(Value::Null) };
+        let items = ["flex-direction", "flex-wrap"].iter().zip(values).flat_map(|(name, value)| [Value::str(name), Value::str(&value)]).collect();
         return Ok(realm.new_array_value(items));
     }
     if name == "flex" {
@@ -786,6 +821,13 @@ impl DeclList {
             if let Some(values) = flex_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
                 self.items.retain(|(n, _, _)| n != "flex" && !FLEX.contains(&n.as_str()));
                 self.items.extend(FLEX.into_iter().zip(values).map(|(k, v)| (k.into(), v, important)));
+                return;
+            }
+        }
+        if name == "flex-flow" {
+            if let Some(values) = flex_flow_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
+                self.items.retain(|(n, _, _)| n != "flex-flow" && n != "flex-direction" && n != "flex-wrap");
+                self.items.extend(["flex-direction", "flex-wrap"].into_iter().zip(values).map(|(k, v)| (k.into(), v, important)));
                 return;
             }
         }
@@ -1024,7 +1066,7 @@ impl DeclList {
                 parts.push(v);
             }
             if parts.is_empty() {
-                let initial = if prop == "-webkit-text-stroke" { 0 } else { 1 };
+                let initial = if prop == "-webkit-text-stroke" || prop == "flex-flow" { 0 } else { 1 };
                 parts.push(values[initial].0);
             }
             parts.join(" ")
@@ -1493,7 +1535,7 @@ fn checked_property(name: &str) -> bool {
         || rabbithole_style::cascade::svg_marker_property(name)
         || name.starts_with("corner") || corner_groups::shorthand(name).is_some()
         || matches!(name, "page" | "page-orientation")
-        || matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis")
+        || matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis" | "flex-direction" | "flex-wrap" | "flex-flow")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
@@ -1696,6 +1738,21 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return specified_flex(name, tokens);
+    }
+    if matches!(name, "flex-direction" | "flex-wrap" | "flex-flow") {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        if rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
+        if name == "flex-flow" {
+            let [direction, wrap] = flex_flow_values(tokens)?;
+            let kept: Vec<&str> = [direction.as_str(), wrap.as_str()].into_iter().zip(["row", "nowrap"]).filter(|(v, i)| v != i).map(|(v, _)| v).collect();
+            return Some(if kept.is_empty() { "row".to_string() } else { kept.join(" ") });
+        }
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        return Some(tokens_to_css(tokens).to_ascii_lowercase());
     }
     if let Some(v) = textdecor::specified(name, tokens) {
         return v;
