@@ -34,7 +34,7 @@
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:allowNativeHeapPointerTagging="false"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.RabbitHole.Starting">
         <profileable android:shell="true" />
         <activity
             android:name="dev.i234.rabbithole.PreviewActivity"

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Base theme: Void behind everything so no light flash shows before the first frame. -->
+    <style name="Theme.RabbitHole" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/rh_void</item>
+        <item name="android:statusBarColor">@color/rh_void</item>
+        <item name="android:navigationBarColor">@color/rh_void</item>
+    </style>
+    <!-- Launch theme: the starting window shows the logo until the native surface draws. -->
+    <style name="Theme.RabbitHole.Starting" parent="Theme.RabbitHole">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+    </style>
+</resources>

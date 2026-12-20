@@ -131,6 +131,9 @@ public class MainActivity extends RendererActivity {
         forwardLink(getIntent());
         setIntent(new Intent(this, getClass()).setAction(Intent.ACTION_MAIN));
         super.onCreate(state);
+        // Replace the launch screen logo (the starting window background)
+        // with plain Void so it never shows behind the native surface.
+        getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(0xFF090F19));
     }
 
     @Override

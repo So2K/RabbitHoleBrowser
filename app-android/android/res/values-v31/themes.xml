@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12 and later: the system splash screen with the symbol, no extra delay. -->
+    <style name="Theme.RabbitHole.Starting" parent="Theme.RabbitHole">
+        <item name="android:windowSplashScreenBackground">@color/rh_void</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/splash_icon</item>
+    </style>
+</resources>

@@ -13,7 +13,7 @@
         android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:allowNativeHeapPointerTagging="false"
-        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        android:theme="@style/Theme.RabbitHole.Starting">
         <activity
             android:name="dev.i234.rabbithole.LabActivity"
             android:exported="true"
