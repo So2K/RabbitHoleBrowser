@@ -737,9 +737,6 @@ impl<'a> Painter<'a> {
 
     fn make_paint(&self, spec: &PaintSpec, opacity: f32, space: PaintSpace) -> Option<Paint> {
         match spec {
-            PaintSpec::None | PaintSpec::ContextFill | PaintSpec::ContextStroke => None,
-            PaintSpec::Color(c) => Some(Paint::Solid(c.scale_alpha(opacity))),
-            PaintSpec::CurrentColor => Some(Paint::Solid(space.color.scale_alpha(opacity))),
             PaintSpec::Url(url) => {
                 if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
                     match &self.tree.nodes[idx].kind {
@@ -751,6 +748,7 @@ impl<'a> Painter<'a> {
                 }
                 url.fallback(space.color).map(|c| Paint::Solid(c.scale_alpha(opacity)))
             }
+            _ => spec.resolve_color(space.color).map(|c| Paint::Solid(c.scale_alpha(opacity))),
         }
     }
 
@@ -913,9 +911,6 @@ impl<'a> Painter<'a> {
     fn text_color(&self, p: &Props) -> Option<Color> {
         let (spec, space) = self.source(&p.fill, self.space(p, Rect::new(0.0, 0.0, 0.0, 0.0)));
         match spec {
-            PaintSpec::None | PaintSpec::ContextFill | PaintSpec::ContextStroke => None,
-            PaintSpec::Color(c) => Some(c.scale_alpha(p.fill_opacity)),
-            PaintSpec::CurrentColor => Some(space.color.scale_alpha(p.fill_opacity)),
             PaintSpec::Url(url) => {
                 if let Some(&idx) = self.tree.ids.get(url.id.as_ref()) {
                     if let Kind::Gradient(g) = &self.tree.nodes[idx].kind {
@@ -926,6 +921,7 @@ impl<'a> Painter<'a> {
                 }
                 url.fallback(space.color).map(|c| c.scale_alpha(p.fill_opacity))
             }
+            _ => spec.resolve_color(space.color).map(|c| c.scale_alpha(p.fill_opacity)),
         }
     }
 }
