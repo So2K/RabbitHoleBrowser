@@ -2,7 +2,18 @@
 //! marker within the clipped content box. Input uses exactly the pixels
 //! copied, so an overlaid foreground or an occluded sibling wins hit tests.
 
-use rabbithole_engine::{RemoteAnchor, gfx::{Canvas, Rect}};
+use rabbithole_engine::{RemoteAnchor, RemoteMatte, gfx::{Canvas, Rect}};
+
+/// How far (per channel) the owner's pixel may be from what its matte
+/// predicts and still count as "composed as the matte says".
+const MATTE_TOLERANCE: u32 = 3;
+
+/// `t * c / 255`, rounded: one channel of a transmittance applied to a colour.
+fn mul(t: u32, c: u32) -> u32 { (t * c + 127) / 255 }
+
+fn channels(rgb: u32) -> [u32; 3] { [(rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255] }
+
+fn pack([r, g, b]: [u32; 3]) -> u32 { (r.min(255) << 16) | (g.min(255) << 8) | b.min(255) }
 
 /// Locate the subframe and its clip on the same pixel grid as the
 /// owner's raster. A fixed subframe is still confined to the owner.
@@ -27,6 +38,20 @@ pub(super) struct Surface {
     columns: Vec<usize>,
     /// Full rows that may carry ownership tags from the last composition.
     written: Option<std::ops::Range<usize>>,
+    /// Per-pixel accumulation for documents composed through a matte that
+    /// have children of their own: what the pixel shows is
+    /// `A + T * (the document's raster)`, per channel. `T` is `0x00RRGGBB`
+    /// and zero (the cleared value) means "not recorded": identity, that is
+    /// `A == 0` and `T == 255`. Allocated on the first matte write that asks
+    /// for it, cleared with the ownership rows, never per frame.
+    plane_a: Vec<u32>,
+    plane_t: Vec<u32>,
+    /// Rows of `plane_t` that may be non-zero.
+    plane_rows: Option<std::ops::Range<usize>>,
+    /// Tokens (bit set) with at least one recorded pixel this composition.
+    planar: [u128; 2],
+    /// The occluders of the matte being composed, as absolute pixel rects.
+    occluders: Vec<(i64, i64, i64, i64)>,
 }
 
 impl Surface {
@@ -37,13 +62,20 @@ impl Surface {
             if let Some(rows) = self.written.take() {
                 self.ownership[rows].fill(0);
             }
+            if let Some(rows) = self.plane_rows.take() {
+                self.plane_t[rows].fill(0);
+            }
         } else {
+            self.plane_a = Vec::new();
+            self.plane_t = Vec::new();
+            self.plane_rows = None;
             self.width = canvas.width as usize;
             self.height = canvas.height as usize;
             self.ownership.clear();
             self.ownership.resize(len, 0);
             self.written = None;
         }
+        self.planar = [0; 2];
         true
     }
 
@@ -70,7 +102,11 @@ impl Surface {
         })
     }
 
-    pub(super) fn bytes(&self) -> usize { self.ownership.capacity() + self.columns.capacity() * std::mem::size_of::<usize>() }
+    pub(super) fn bytes(&self) -> usize {
+        self.ownership.capacity() + self.columns.capacity() * std::mem::size_of::<usize>()
+            + (self.plane_a.capacity() + self.plane_t.capacity()) * 4
+            + self.occluders.capacity() * std::mem::size_of::<(i64, i64, i64, i64)>()
+    }
 
     #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
@@ -81,6 +117,34 @@ impl Surface {
         self.put_sized(dst, src, (src.width, src.height), origin, clip, marker, owner, token)
     }
 
+    /// The integer origin and the destination box (device px) a child at
+    /// `origin` of `size` may write, or `None` when nothing can be written.
+    /// Remembers the rows as possibly tagged for the next reset.
+    #[allow(clippy::too_many_arguments)]
+    fn bounds(&mut self, dst: &Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect, owner: u8, token: u8)
+        -> Option<(i64, i64, i64, i64, i64, i64)>
+    {
+        if size.0 == 0 || size.1 == 0 || token == 0 || token == owner || self.width != dst.width as usize || self.height != dst.height as usize
+            || ![origin.0, origin.1, clip.x, clip.y, clip.w, clip.h].iter().all(|f| f.is_finite())
+            || clip.is_empty() || src.width == 0 || src.height == 0 {
+            return None;
+        }
+        let (x, y) = (origin.0.round() as i64, origin.1.round() as i64);
+        let x0 = (clip.x.ceil() as i64).max(x).max(0);
+        let y0 = (clip.y.ceil() as i64).max(y).max(0);
+        let x1 = (clip.right().floor() as i64).min(x.saturating_add(i64::from(size.0))).min(self.width as i64);
+        let y1 = (clip.bottom().floor() as i64).min(y.saturating_add(i64::from(size.1))).min(self.height as i64);
+        if x1 <= x0 || y1 <= y0 { return None; }
+        // Clear all possibly written rows on the next reset, including
+        // those of clipped siblings, before using any tags for input.
+        let rows = y0 as usize * self.width..y1 as usize * self.width;
+        self.written = Some(match self.written.take() {
+            Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
+            None => rows,
+        });
+        Some((x, y, x0, y0, x1, y1))
+    }
+
     /// The clip, ownership tags and origin are always in device pixels.
     /// Sample only the child image. Even for a smaller raster every
     /// destination pixel must still be a marker owned by the parent.
@@ -89,24 +153,7 @@ impl Surface {
         &mut self, dst: &mut Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
         marker: u32, owner: u8, token: u8,
     ) -> bool {
-        if size.0 == 0 || size.1 == 0 || token == 0 || token == owner || self.width != dst.width as usize || self.height != dst.height as usize
-            || ![origin.0, origin.1, clip.x, clip.y, clip.w, clip.h].iter().all(|f| f.is_finite())
-            || clip.is_empty() || src.width == 0 || src.height == 0 {
-            return false;
-        }
-        let (x, y) = (origin.0.round() as i64, origin.1.round() as i64);
-        let x0 = (clip.x.ceil() as i64).max(x).max(0);
-        let y0 = (clip.y.ceil() as i64).max(y).max(0);
-        let x1 = (clip.right().floor() as i64).min(x.saturating_add(i64::from(size.0))).min(self.width as i64);
-        let y1 = (clip.bottom().floor() as i64).min(y.saturating_add(i64::from(size.1))).min(self.height as i64);
-        if x1 <= x0 || y1 <= y0 { return false; }
-        // Clear all possibly written rows on the next reset, including
-        // those of clipped siblings, before using any tags for input.
-        let rows = y0 as usize * self.width..y1 as usize * self.width;
-        self.written = Some(match self.written.take() {
-            Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
-            None => rows,
-        });
+        let Some((x, y, x0, y0, x1, y1)) = self.bounds(dst, src, size, origin, clip, owner, token) else { return false };
         let mut any = false;
         let scaled = size != (src.width, src.height);
         let sample = |at: i64, from: u32, to: u32| {
@@ -155,6 +202,131 @@ impl Surface {
                 any |= mine;
             }
         }
+        any
+    }
+
+    pub(super) fn is_planar(&self, token: u8) -> bool { self.planar[usize::from(token >> 7)] >> (token & 127) & 1 != 0 }
+
+    /// Compose a child like [`put_sized`](Self::put_sized) and, where the
+    /// owner's `matte` says how the owner's own layers changed the child's
+    /// marker, under them too. Without a matte and under an owner that was
+    /// not itself composed through one, this is exactly `put_sized`.
+    ///
+    /// Everything is per pixel and only on pixels tagged `owner`. Let `D` be
+    /// the destination pixel, `M` the marker, `c` the child's sample, and
+    /// `(A, Tp)` what the owner's own composition recorded for the pixel
+    /// (zero `Tp` means identity: `A = 0`, `Tp = 255`; see `plane_t`).
+    /// - Inside the matte `(K, Tm)`: when `Tm == 0` the owner covers the
+    ///   child completely, leave `D` and the tag. When `D` is not within
+    ///   [`MATTE_TOLERANCE`] of `A + Tp * (K + Tm * M)` the owner composed
+    ///   something the matte does not explain (a scroll ahead of a repaint):
+    ///   leave `D` and the tag. Otherwise `D = A + Tp * (K + Tm * c)` and,
+    ///   outside `occluders`, the pixel is the child's (token). With
+    ///   `record` the pixel then remembers `A' = A + Tp * K` and
+    ///   `Tp' = Tp * Tm`, so a grandchild with its own matte composes as
+    ///   `A' + Tp' * (K2 + Tm2 * g)`.
+    /// - Outside the matte: identity pixels follow the old rule (exactly the
+    ///   marker); a recorded pixel `(A, Tp)` must be within tolerance of
+    ///   `A + Tp * M` and becomes `A + Tp * c`, inheriting `(A, Tp)`, so the
+    ///   marker rule below a matte-composed parent composes as `A + Tp * g`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_composed(
+        &mut self, dst: &mut Canvas, src: &Canvas, size: (u32, u32), origin: (f32, f32), clip: Rect,
+        marker: u32, owner: u8, token: u8, matte: Option<&RemoteMatte>, record: bool,
+    ) -> bool {
+        let planar = self.is_planar(owner);
+        if matte.is_none() && !planar { return self.put_sized(dst, src, size, origin, clip, marker, owner, token); }
+        let Some((x, y, x0, y0, x1, y1)) = self.bounds(dst, src, size, origin, clip, owner, token) else { return false };
+        let width = self.width;
+        let m = channels(marker);
+        // The matte rectangle (absolute px) and its occluders, once per call.
+        let placed = matte.filter(|m| m.width > 0 && m.height > 0
+            && m.pixels.len() as u64 == u64::from(m.width) * u64::from(m.height)
+            && m.tint.as_ref().is_none_or(|t| t.len() == m.pixels.len()))
+            .map(|m| (m, x + i64::from(m.offset.0), y + i64::from(m.offset.1)));
+        self.occluders.clear();
+        if let Some((m, mx, my)) = placed {
+            self.occluders.extend(m.occluders.iter().map(|&(ox, oy, ow, oh)|
+                (mx + i64::from(ox), my + i64::from(oy), mx + i64::from(ox) + i64::from(ow), my + i64::from(oy) + i64::from(oh))));
+        }
+        if (record || planar) && self.plane_t.len() != width * self.height {
+            self.plane_a = vec![0; width * self.height];
+            self.plane_t = vec![0; width * self.height];
+        }
+        if record || planar {
+            let rows = y0 as usize * width..y1 as usize * width;
+            self.plane_rows = Some(match self.plane_rows.take() {
+                Some(old) => old.start.min(rows.start)..old.end.max(rows.end),
+                None => rows,
+            });
+        }
+        let scaled = size != (src.width, src.height);
+        let sample = |at: i64, from: u32, to: u32| ((at as u64 * u64::from(from) + u64::from(from / 2)) / u64::from(to)) as usize;
+        if scaled {
+            self.columns.clear();
+            self.columns.extend((x0..x1).map(|dx| sample(dx - x, src.width, size.0)));
+        }
+        let mut any = false;
+        let mut recorded = false;
+        for dy in y0..y1 {
+            let srow = (if scaled { sample(dy - y, src.height, size.1) } else { (dy - y) as usize }) * src.width as usize;
+            for dx in x0..x1 {
+                let i = dy as usize * width + dx as usize;
+                if self.ownership[i] != owner { continue; }
+                let col = if scaled { self.columns[(dx - x0) as usize] } else { (dx - x) as usize };
+                let c = src.data[srow + col];
+                let d = dst.data[i];
+                let identity = !planar || self.plane_t[i] == 0;
+                let (a, tp) = if identity { ([0; 3], [255; 3]) } else { (channels(self.plane_a[i]), channels(self.plane_t[i])) };
+                let inside = placed.filter(|&(m, mx, my)| dx >= mx && dy >= my && dx < mx + i64::from(m.width) && dy < my + i64::from(m.height));
+                let Some((matte, mx, my)) = inside else {
+                    // The old marker rule, composed under a recorded parent pixel.
+                    if identity {
+                        if d & 0x00ff_ffff != marker { continue; }
+                        dst.data[i] = c;
+                        self.ownership[i] = token;
+                        any = true;
+                        continue;
+                    }
+                    let want = [0, 1, 2].map(|k| a[k] + mul(tp[k], m[k]));
+                    let have = channels(d);
+                    if (0..3).any(|k| have[k].abs_diff(want[k].min(255)) > MATTE_TOLERANCE) { continue; }
+                    let cc = channels(c);
+                    dst.data[i] = (d & 0xff00_0000) | pack([0, 1, 2].map(|k| a[k] + mul(tp[k], cc[k])));
+                    self.ownership[i] = token;
+                    if record {
+                        self.plane_a[i] = pack(a);
+                        self.plane_t[i] = pack(tp);
+                        recorded = true;
+                    }
+                    any = true;
+                    continue;
+                };
+                let at = (dy - my) as usize * matte.width as usize + (dx - mx) as usize;
+                let word = matte.pixels[at];
+                let tt = word >> 24;
+                if tt == 0 { continue; }
+                let k = channels(word);
+                let tm = match &matte.tint { Some(t) => channels(t[at]), None => [tt; 3] };
+                let want = [0, 1, 2].map(|j| a[j] + mul(tp[j], (k[j] + mul(tm[j], m[j])).min(255)));
+                let have = channels(d);
+                if (0..3).any(|j| have[j].abs_diff(want[j].min(255)) > MATTE_TOLERANCE) { continue; }
+                let cc = channels(c);
+                let shown = [0, 1, 2].map(|j| (k[j] + mul(tm[j], cc[j])).min(255));
+                dst.data[i] = (d & 0xff00_0000) | pack([0, 1, 2].map(|j| a[j] + mul(tp[j], shown[j])));
+                let occluded = self.occluders.iter().any(|&(l, t, r, b)| dx >= l && dy >= t && dx < r && dy < b);
+                if occluded { continue; }
+                self.ownership[i] = token;
+                if record {
+                    let t = [0, 1, 2].map(|j| mul(tp[j], tm[j]));
+                    self.plane_a[i] = pack([0, 1, 2].map(|j| a[j] + mul(tp[j], k[j])));
+                    self.plane_t[i] = if t == [0; 3] { 1 } else { pack(t) };
+                    recorded = true;
+                }
+                any = true;
+            }
+        }
+        if recorded { self.planar[usize::from(token >> 7)] |= 1 << (token & 127); }
         any
     }
 }
@@ -372,5 +544,244 @@ mod tests {
         assert!(!map.put(&mut dst, &same, (f32::MAX, 0.0), full, 99, 0, 3));
         assert!(map.reset(&dst));
         assert_eq!(map.hit(1.0, 1.0), Some(0));
+    }
+
+    // ---- mattes: composing a child under the owner's own layers
+
+    const MARKER: u32 = 0x157192;
+
+    fn matte(offset: (i32, i32), width: u32, height: u32, pixels: Vec<u32>) -> RemoteMatte {
+        assert_eq!(pixels.len(), (width * height) as usize);
+        RemoteMatte { id: 1, offset, width, height, pixels: pixels.into(), tint: None, occluders: Vec::new() }
+    }
+
+    /// What the owner composes over a marker: `K + T * M`.
+    fn owner_pixel(k: u32, t: [u32; 3], marker: u32) -> u32 {
+        let (k, m) = (channels(k), channels(marker));
+        pack([0, 1, 2].map(|j| k[j] + mul(t[j], m[j])))
+    }
+
+    /// An owner canvas of `w x h` with `D = K + T * M` where the matte says so.
+    fn owner(w: u32, h: u32, matte: &RemoteMatte, origin: (i32, i32)) -> Canvas {
+        let mut dst = fill(w, h, MARKER);
+        for dy in 0..h as i32 {
+            for dx in 0..w as i32 {
+                let (mx, my) = (dx - origin.0 - matte.offset.0, dy - origin.1 - matte.offset.1);
+                if mx < 0 || my < 0 || mx >= matte.width as i32 || my >= matte.height as i32 { continue; }
+                let at = (my as u32 * matte.width + mx as u32) as usize;
+                let word = matte.pixels[at];
+                let t = match &matte.tint { Some(t) => channels(t[at]), None => [word >> 24; 3] };
+                dst.data[(dy as u32 * w + dx as u32) as usize] = owner_pixel(word, t, MARKER);
+            }
+        }
+        dst
+    }
+
+    fn compose(dst: &mut Canvas, map: &mut Surface, child: &Canvas, size: (u32, u32), origin: (f32, f32), m: Option<&RemoteMatte>, owner: u8, token: u8, record: bool) -> bool {
+        let clip = Rect::new(0.0, 0.0, dst.width as f32, dst.height as f32);
+        map.put_composed(dst, child, size, origin, clip, MARKER, owner, token, m, record)
+    }
+
+    #[test]
+    fn a_translucent_overlay_composes_exactly_k_plus_t_times_the_child() {
+        // A 0.2 black dimmer (K = 0, T = 204) on the left half, a white
+        // sheet at 25% (K = 0x40, T = 191) on the right half.
+        let m = matte((0, 0), 4, 2, [204 << 24, 204 << 24, 0x0040_4040 | 191 << 24, 0x0040_4040 | 191 << 24].repeat(2));
+        let mut dst = owner(4, 2, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        let child = fill(4, 2, 0xff8000);
+        assert!(compose(&mut dst, &mut map, &child, (4, 2), (0.0, 0.0), Some(&m), 0, 1, false));
+        let want = |k: u32, t: u32| pack(channels(0xff8000).map(|c| k + mul(t, c)));
+        assert_eq!(dst.data[0], want(0, 204));
+        assert_eq!(dst.data[2], want(0x40, 191));
+        assert_eq!(channels(dst.data[0]), [204, mul(204, 0x80), 0]);
+        assert!((0..8).all(|i| map.hit((i % 4) as f32, (i / 4) as f32) == Some(1)));
+    }
+
+    #[test]
+    fn a_pixel_the_matte_does_not_explain_keeps_its_colour_and_owner() {
+        let m = matte((0, 0), 3, 1, vec![204 << 24; 3]);
+        let mut dst = owner(3, 1, &m, (0, 0));
+        dst.data[1] = 0x00ff_0000; // the owner painted something else (a stale matte)
+        dst.data[2] = owner_pixel(0, [196; 3], MARKER); // just outside the tolerance
+        let before = dst.data.clone();
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(3, 1, 0xffffff), (3, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(dst.data[0], 0xcccccc);
+        assert_eq!(&dst.data[1..], &before[1..]);
+        assert_eq!([map.hit(0.0, 0.0), map.hit(1.0, 0.0), map.hit(2.0, 0.0)], [Some(1), Some(0), Some(0)]);
+        // Within the tolerance it still composes.
+        let mut dst = owner(3, 1, &m, (0, 0));
+        dst.data[1] = owner_pixel(0, [204 + 3; 3], MARKER);
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(3, 1, 0xffffff), (3, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(map.hit(1.0, 0.0), Some(1));
+    }
+
+    #[test]
+    fn a_fully_covered_pixel_is_left_to_the_owner() {
+        let m = matte((0, 0), 2, 1, vec![0x0012_3456, 0x8000_0000 | 0x0012_3456]);
+        let mut dst = owner(2, 1, &m, (0, 0));
+        let before = dst.data.clone();
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(2, 1, 0xffffff), (2, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(dst.data[0], before[0]);
+        assert_eq!(map.hit(0.0, 0.0), Some(0));
+        assert_eq!(map.hit(1.0, 0.0), Some(1));
+        // Nothing visible at all: nothing is claimed.
+        let m = matte((0, 0), 2, 1, vec![0x0012_3456; 2]);
+        let mut dst = owner(2, 1, &m, (0, 0));
+        assert!(map.reset(&dst));
+        assert!(!compose(&mut dst, &mut map, &fill(2, 1, 0xffffff), (2, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+    }
+
+    #[test]
+    fn an_occluder_keeps_the_owners_input_but_the_pixel_is_still_composed() {
+        let mut m = matte((0, 0), 4, 1, vec![204 << 24; 4]);
+        m.occluders = vec![(1, 0, 2, 1)];
+        let mut dst = owner(4, 1, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(4, 1, 0xffffff), (4, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(dst.data, vec![0xcccccc; 4]);
+        assert_eq!((0..4).map(|x| map.hit(x as f32, 0.0)).collect::<Vec<_>>(), vec![Some(1), Some(0), Some(0), Some(1)]);
+    }
+
+    #[test]
+    fn a_tint_gives_each_channel_its_own_transmittance() {
+        let mut m = matte((0, 0), 2, 1, vec![0x8000_0000 | 0x0010_0000; 2]);
+        m.tint = Some(vec![0x00ff_8000; 2].into());
+        let mut dst = owner(2, 1, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(2, 1, 0x80_80_ff), (2, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(channels(dst.data[0]), [0x10 + 0x80, mul(0x80, 0x80), 0]);
+    }
+
+    #[test]
+    fn a_scaled_child_is_sampled_like_the_marker_rule_samples_it() {
+        // A 2x1 child shown at 6x2, under a half-transparent matte at an offset.
+        let m = matte((1, 0), 4, 2, vec![128 << 24; 8]);
+        let mut child = fill(2, 1, 0x000000);
+        child.data[1] = 0xffffff;
+        let mut a = owner(6, 2, &m, (0, 0));
+        let mut map = Surface::default();
+        assert!(map.reset(&a));
+        assert!(compose(&mut a, &mut map, &child, (6, 2), (0.0, 0.0), Some(&m), 0, 1, false));
+        // The same geometry with the plain rule: which pixels are the right half.
+        let mut plain = fill(6, 2, MARKER);
+        let mut map2 = Surface::default();
+        assert!(map2.reset(&plain));
+        assert!(map2.put_sized(&mut plain, &child, (6, 2), (0.0, 0.0), Rect::new(0.0, 0.0, 6.0, 2.0), MARKER, 0, 1));
+        for dy in 0..2usize {
+            for dx in 1..5usize {
+                let right = plain.data[dy * 6 + dx] == 0xffffff;
+                assert_eq!(a.data[dy * 6 + dx], if right { mul(128, 255) * 0x010101 } else { 0 }, "({dx}, {dy})");
+            }
+            // Outside the matte the marker rule applies unchanged.
+            assert_eq!(a.data[dy * 6], plain.data[dy * 6]);
+            assert_eq!(a.data[dy * 6 + 5], plain.data[dy * 6 + 5]);
+        }
+    }
+
+    #[test]
+    fn a_matte_partly_outside_the_canvas_or_at_a_negative_offset_is_safe() {
+        let m = matte((-2, -1), 6, 4, vec![204 << 24; 24]);
+        let mut dst = owner(3, 3, &m, (1, 1));
+        let dimmed = dst.data[0];
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        // The child starts at (1, 1): the matte covers x -1..5, y 0..4 around it.
+        let clipped = Rect::new(1.0, 1.0, 5.0, 5.0);
+        assert!(map.put_composed(&mut dst, &fill(6, 6, 0xffffff), (6, 6), (1.0, 1.0), clipped, MARKER, 0, 1, Some(&m), false));
+        assert_eq!(dst.data[3 + 1], 0xcccccc);
+        assert_eq!(dst.data[0], dimmed, "outside the child's clip");
+        // A matte far away, a child far outside, and a hostile matte size do nothing.
+        let far = matte((1000, -1000), 2, 2, vec![204 << 24; 4]);
+        assert!(map.reset(&dst));
+        assert!(!compose(&mut dst, &mut map, &fill(3, 3, 0xffffff), (3, 3), (0.0, 0.0), Some(&far), 0, 1, false));
+        let mut bad = matte((0, 0), 2, 2, vec![204 << 24; 4]);
+        bad.pixels = vec![204 << 24; 3].into();
+        let mut dst = fill(2, 2, MARKER);
+        assert!(map.reset(&dst));
+        // A matte whose pixel count lies is ignored: the plain rule composes the child.
+        assert!(compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&bad), 0, 1, false));
+        assert_eq!(dst.data, vec![0x112233; 4]);
+        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)] };
+        assert!(map.reset(&dst));
+        let _ = compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&wide), 0, 1, false);
+    }
+
+    #[test]
+    fn nested_children_compose_under_a_matte_composed_parent() {
+        // Parent p (token 1): K = (0x10, 0x20, 0x30), T = 200. Its raster shows
+        // the grandchild's marker plainly, or a 50% white veil over it.
+        let kp = 0x102030;
+        let mp = matte((0, 0), 2, 1, vec![kp | 200 << 24; 2]);
+        let compose_parent = |dst: &mut Canvas, map: &mut Surface, raster: &Canvas| {
+            assert!(map.reset(dst));
+            assert!(compose(dst, map, raster, (2, 1), (0.0, 0.0), Some(&mp), 0, 1, true));
+        };
+        let g = 0xff00ff;
+        let tp = [200; 3];
+        let under_parent = |r: u32| { let (k, r) = (channels(kp), channels(r)); pack([0, 1, 2].map(|j| k[j] + mul(tp[j], r[j]))) };
+
+        // (1) a grandchild with only the marker rule: A + Tp * g.
+        let mut dst = owner(2, 1, &mp, (0, 0));
+        let mut map = Surface::default();
+        compose_parent(&mut dst, &mut map, &fill(2, 1, MARKER));
+        assert_eq!(dst.data, vec![under_parent(MARKER); 2]);
+        assert!(map.is_planar(1));
+        assert!(compose(&mut dst, &mut map, &fill(2, 1, g), (2, 1), (0.0, 0.0), None, 1, 2, false));
+        assert_eq!(dst.data, vec![under_parent(g); 2]);
+        assert_eq!(map.hit(0.0, 0.0), Some(2));
+
+        // (2) a grandchild with its own matte (K = 0x80 grey veil, T = 128) in the
+        // parent's raster: A + Tp * (K + Tc * g).
+        let mc = matte((0, 0), 2, 1, vec![0x0080_8080 | 128 << 24; 2]);
+        let veil = owner(2, 1, &mc, (0, 0));
+        let mut dst = owner(2, 1, &mp, (0, 0));
+        compose_parent(&mut dst, &mut map, &veil);
+        assert_eq!(dst.data, vec![under_parent(veil.data[0]); 2]);
+        assert!(compose(&mut dst, &mut map, &fill(2, 1, g), (2, 1), (0.0, 0.0), Some(&mc), 1, 2, false));
+        let shown = pack(channels(g).map(|c| 0x80 + mul(128, c)));
+        assert_eq!(dst.data, vec![under_parent(shown); 2]);
+        assert_eq!(map.hit(1.0, 0.0), Some(2));
+
+        // (3) the grandchild's matte does not explain the pixel: nothing changes.
+        let mut dst = owner(2, 1, &mp, (0, 0));
+        compose_parent(&mut dst, &mut map, &fill(2, 1, MARKER)); // parent shows no veil
+        let before = dst.data.clone();
+        assert!(!compose(&mut dst, &mut map, &fill(2, 1, g), (2, 1), (0.0, 0.0), Some(&mc), 1, 2, false));
+        assert_eq!(dst.data, before);
+
+        // (4) the records are cleared with the next composition.
+        assert!(map.reset(&dst));
+        assert!(!map.is_planar(1) && map.plane_t.iter().all(|&t| t == 0));
+    }
+
+    #[test]
+    fn without_a_matte_or_a_recorded_parent_it_is_the_old_rule_bit_for_bit() {
+        let mut state = 0x1234_5678u32;
+        let mut next = move || { state = state.wrapping_mul(1664525).wrapping_add(1013904223); state };
+        for scaled in [false, true] {
+            let mut base = fill(9, 5, MARKER);
+            for p in base.data.iter_mut() { if next() % 3 == 0 { *p = next() & 0xffffff; } }
+            let child = fill(3, 2, 0x445566);
+            let size = if scaled { (6, 4) } else { (3, 2) };
+            let clip = Rect::new(1.0, 0.0, 7.0, 5.0);
+            let copy = |c: &Canvas| { let mut n = Canvas::new(c.width, c.height); n.data.copy_from_slice(&c.data); n };
+            let (mut a, mut b) = (copy(&base), copy(&base));
+            let (mut ma, mut mb) = (Surface::default(), Surface::default());
+            assert!(ma.reset(&a) && mb.reset(&b));
+            let got = ma.put_sized(&mut a, &child, size, (2.0, 1.0), clip, MARKER, 0, 1);
+            assert_eq!(got, mb.put_composed(&mut b, &child, size, (2.0, 1.0), clip, MARKER, 0, 1, None, true));
+            assert_eq!(a.data, b.data);
+            assert!((0..45).all(|i| ma.hit((i % 9) as f32, (i / 9) as f32) == mb.hit((i % 9) as f32, (i / 9) as f32)));
+            assert!(mb.plane_t.is_empty(), "no planes without a matte");
+        }
     }
 }
