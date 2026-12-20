@@ -248,10 +248,17 @@ pub fn parse_gradient(c: &[Token], current: Color, ctx: &LengthContext) -> Optio
                             _ => return None,
                         }
                     } else if let Some(l) = super::len_no_auto(t, ctx) {
-                        if keyword_size {
+                        if keyword_size || values::negative_literal(t) {
                             return None;
                         }
-                        lens.push(l);
+                        // A literal negative radius is invalid. Math values
+                        // clamp at computed time, or at used time for a mix
+                        // of lengths and percentages.
+                        lens.push(match l {
+                            Length::Px(px) => Length::Px(px.max(0.0)),
+                            Length::Percent(p) => Length::Percent(p.max(0.0)),
+                            other => other,
+                        });
                     } else {
                         return None;
                     }

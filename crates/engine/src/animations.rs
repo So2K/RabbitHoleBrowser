@@ -380,7 +380,7 @@ macro_rules! discrete_props {
     };
 }
 discrete_props![
-    "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "text-overflow",
+    "clear", "object-fit", "resize", "user-select", "flex-wrap", "list-style-position", "list-style-image", "text-overflow",
     "word-break", "overflow-wrap", "text-decoration-style", "overscroll-behavior-x", "overscroll-behavior-y",
     "box-decoration-break", "isolation", "mix-blend-mode", "image-rendering", "outline-style", "hyphens", "text-justify", "text-align-last",
     "float", "position", "flex-direction", "box-sizing", "text-align", "white-space", "text-transform",
@@ -432,7 +432,7 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "border-left" => &["border-left-style"],
         "outline" => &["outline-style"],
         "position-try" => &["position-try-order", "position-try-fallbacks"],
-        "list-style" => &["list-style-type", "list-style-position"],
+        "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
         "background" => &["background-image", "background-clip", "background-origin"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
@@ -2432,6 +2432,13 @@ fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
     }
 }
 
+fn animation_url(page: &Page, stylesheet: Option<&str>, raw: &str) -> Option<String> {
+    match stylesheet {
+        Some(base) => crate::resolve_url(base, raw),
+        None => crate::resolve_url(&page.base_url.to_string(), raw),
+    }
+}
+
 /// Identity transform function of the same kind as `op`.
 fn identity_of(op: &TransformOp) -> TransformOp {
     match op {
@@ -3511,6 +3518,9 @@ impl AnimationState {
             match value {
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
+                Val::Discrete(d) if d.name == "list-style-image" => {
+                    if let Some(i) = d.style.list_style_image.as_deref() { i.for_each_url(visit); }
+                }
                 Val::Discrete(d) if d.name == "background-image" => {
                     d.style.background_layers.iter().for_each(|l| l.image.for_each_url(visit));
                 }
@@ -3942,7 +3952,8 @@ impl Engine {
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
                     |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
                 );
-                let styled = rabbithole_style::cascade::apply_over(after, &parent, &decls, root_fs, viewport);
+                let styled = rabbithole_style::cascade::apply_over_resolving(after, &parent, &decls, root_fs, viewport,
+                    &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, &spec.name), raw));
                 let mut declared: Vec<Prop> = Vec::new();
                 for d in decls.iter() {
                     props_declared(&d.name, &mut declared);
@@ -4189,7 +4200,8 @@ impl Engine {
             .map(|f| {
                 let text: String = f.decls.iter().filter(|(p, _)| !p.starts_with("--")).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
-                let styled = rabbithole_style::cascade::apply_over(base, &parent, &decls, root_fs, viewport);
+                let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
+                    &|raw| animation_url(page, None, raw));
                 let mut declared: Vec<Prop> = Vec::new();
                 for d in decls.iter() {
                     props_declared(&d.name, &mut declared);
@@ -4345,7 +4357,8 @@ impl Engine {
                     _ => kept.push(d.clone()),
                 }
             }
-            let styled = rabbithole_style::cascade::apply_over(&base, &parent, &kept, root_fs, viewport);
+            let styled = rabbithole_style::cascade::apply_over_resolving(&base, &parent, &kept, root_fs, viewport,
+                &|raw| animation_url(page, page.styles.keyframe_base(scope, &a.name), raw));
             let mut block: Vec<Prop> = Vec::new();
             for d in &kept {
                 props_declared(&d.name, &mut block);

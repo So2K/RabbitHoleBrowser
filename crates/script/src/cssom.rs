@@ -612,6 +612,11 @@ impl DeclList {
                 }
                 None => self.items.push((name,value,important)),
             }
+        } else if let Some(longhands) = generated::expand_list(&name, &value) {
+            for (k, v) in longhands {
+                self.items.retain(|(n, _, _)| n != k);
+                self.items.push((k.into(), v, important));
+            }
         } else if let Some(longhands) = expand_box(&name,&value) {
             for (k,v) in longhands {
                 self.items.retain(|(n,_,_)| n != k);
@@ -738,7 +743,9 @@ impl DeclList {
             let first = values[0].0;
             return (css_wide(first) && values.iter().all(|(v,_)| *v == first)).then(|| (first.to_string(), important));
         }
-        let text = if prop == "overflow" {
+        let text = if prop == "list-style" {
+            generated::list_shorthand(values[0].0, values[1].0, values[2].0)
+        } else if prop == "overflow" {
             if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
         } else {
             let mut parts: Vec<&str> = Vec::new();
@@ -746,7 +753,7 @@ impl DeclList {
                 if initial.is_some_and(|i| i.eq_ignore_ascii_case(v)) { continue; }
                 parts.push(v);
             }
-            if parts.is_empty() { parts.push(values[1 - usize::from(prop == "list-style")].0); }
+            if parts.is_empty() { parts.push(values[1].0); }
             parts.join(" ")
         };
         Some((text, important))
@@ -1120,7 +1127,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
-        || matches!(name, "object-position" | "content")
+        || matches!(name, "object-position" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
@@ -1308,6 +1315,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if matches!(name, "quotes" | "list-style" | "list-style-position" | "list-style-type" | "list-style-image") && !wide && !substituted {
+            return generated::specified_marker(name, &parts);
+        }
         if name == "content" && !wide {
             return generated::specified(tokens, &parts);
         }
@@ -3301,18 +3311,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 _ => format!("{} {}", word(ox), word(oy)),
             }
         }
-        "list-style-type" => {
-            use rabbithole_style::ListStyleType::*;
-            match s.list_style_type {
-                None => "none", Disc => "disc", Circle => "circle", Square => "square",
-                Decimal => "decimal", DecimalLeadingZero => "decimal-leading-zero",
-                LowerAlpha => "lower-alpha", UpperAlpha => "upper-alpha",
-                LowerRoman => "lower-roman", UpperRoman => "upper-roman",
-                LowerGreek => "lower-greek", Armenian => "armenian", LowerArmenian => "lower-armenian", Georgian => "georgian",
-                Named => return s.list_style_name().map_or("decimal".to_string(), |n| n.to_string()),
-                Str => return format!("\"{}\"", s.list_style_name().map_or("", |n| &**n).replace('\\', "\\\\").replace('"', "\\\"")),
-            }.into()
-        }
+        "list-style-type" | "list-style-image" | "list-style" => generated::computed_marker(prop, s),
         "text-align" => match s.text_align {
             rabbithole_style::TextAlign::Start => "start",
             rabbithole_style::TextAlign::End => "end",

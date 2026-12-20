@@ -222,7 +222,15 @@ fn specified_gradient(c: &[Token]) -> Option<String> {
         head.push_str("in ");
         head.push_str(&m);
     }
-    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(|p| tokens_to_css(p)).collect::<Vec<_>>().join(" ")).collect();
+    let stop_component = |p: &&[Token]| {
+        if matches!(*p, [Token::Hash(_) | Token::HashUnrestricted(_)]) {
+            if let Some(rabbithole_style::values::ColorValue::Color(c)) = rabbithole_style::values::parse_color_component(p) {
+                return color_css(c);
+            }
+        }
+        tokens_to_css(p)
+    };
+    let stops: Vec<String> = stops.iter().map(|s| s.iter().map(stop_component).collect::<Vec<_>>().join(" ")).collect();
     let mut all = Vec::new();
     if !head.is_empty() {
         all.push(head);

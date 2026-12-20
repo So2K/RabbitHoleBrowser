@@ -75,6 +75,11 @@ pub struct FontFace {
     pub metric_overrides: rabbithole_gfx::MetricOverrides,
 }
 
+pub(crate) struct Keyframes {
+    frames: Rc<[(Vec<f32>, Vec<Declaration>)]>,
+    base_url: Option<Rc<str>>,
+}
+
 /// Styles indexed by `NodeId`. Non-element nodes and `display: none`
 /// subtrees have `None`.
 pub struct StyledTree {
@@ -107,7 +112,7 @@ pub struct StyledTree {
     /// `@color-profile` rules: (name, absolute URL of the profile).
     pub color_profiles: Vec<(String, String)>,
     /// Raw `@keyframes` by tree root and name: (offsets, declarations) per frame.
-    pub(crate) keyframes: HashMap<NodeId, HashMap<String, Rc<[(Vec<f32>, Vec<Declaration>)]>>>,
+    pub(crate) keyframes: HashMap<NodeId, HashMap<String, Keyframes>>,
     /// Computed font size of the root element (px).
     pub root_font_size: f32,
 }
@@ -128,11 +133,17 @@ impl StyledTree {
         loop {
             let root = scope.unwrap_or(Document::ROOT);
             if let Some(frames) = self.keyframes.get(&root).and_then(|rules| rules.get(name)) {
-                return Some((scope, frames.as_ref()));
+                return Some((scope, frames.frames.as_ref()));
             }
             let host = doc.shadow_host(scope?)?;
             scope = doc.containing_shadow_root(host);
         }
+    }
+
+    /// The defining stylesheet is the base for relative URLs, even
+    /// when a shadow host supplied the winning keyframes.
+    pub fn keyframe_base(&self, definition_scope: Option<NodeId>, name: &str) -> Option<&str> {
+        self.keyframes.get(&definition_scope.unwrap_or(Document::ROOT))?.get(name)?.base_url.as_deref()
     }
 
     /// Style of a generated pseudo-element of `id`, if it generates a box.
