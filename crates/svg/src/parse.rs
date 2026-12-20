@@ -1111,12 +1111,11 @@ impl<'a> Builder<'a> {
         // final space at a forced break. Its slot still anchors ranges.
         {
             let chunks = &mut text.chunks;
-            if let Some(first) = chunks.first_mut().filter(|c| c.flow.trims_edges()) {
-                let trim = first.text.len() - first.text.trim_start_matches(' ').len();
-                first.text.drain(..trim);
-            }
-            if let Some(last) = chunks.last_mut().filter(|c| c.flow.trims_edges()) {
+            // Trailing whitespace can straddle comments and spans.
+            for last in chunks.iter_mut().rev() {
+                if !last.flow.trims_edges() { break; }
                 last.text.truncate(last.text.trim_end_matches(' ').len());
+                if !last.text.is_empty() { break; }
             }
             let keep = |c: &Chunk| !c.text.is_empty() || c.x.is_some() || c.y.is_some();
             let shift = usize::from(chunks.first().is_some_and(|c| !keep(c)));
@@ -1174,7 +1173,13 @@ impl<'a> Builder<'a> {
         for c in self.doc.children(n) {
             match &self.doc.node(c).data {
                 NodeData::Text(t) => {
-                    flow.split(t, pending, |text, breaks| {
+                    flow.split(t, pending, |mut text, breaks| {
+                        // Omitted leading space consumes neither a position
+                        // nor the first-character offset of an ancestor.
+                        if out.chunks.is_empty() && flow.trims_edges() && text.starts_with(' ') {
+                            text.remove(0);
+                            if text.is_empty() { return; }
+                        }
                         if breaks > 0 {
                             // A line can end just outside its last styled span.
                             if let Some(last) = out.chunks.last_mut().filter(|c| c.flow.trims_edges() && c.text.ends_with(' ')) {

@@ -140,7 +140,10 @@ fn visit_clusters(fonts: &FontContext, run: &TextRun, mut index: usize, range: &
             i += 1;
         }
         let end = glyphs.get(i).map_or(run.text.len(), |g| g.byte_index);
-        let Some(cluster) = run.text.get(first..end) else { break };
+        // The shaper can consume a leading direction control without
+        // emitting a glyph. It addresses the first visible cell too.
+        let begin = if start == 0 { 0 } else { first };
+        let Some(cluster) = run.text.get(begin..end) else { break };
         let next = index + utf16_len(cluster);
         if next > range.start {
             include(index..next, left * run.scale_x, (right - left) * run.scale_x, &glyphs[start..i]);

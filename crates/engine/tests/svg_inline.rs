@@ -2103,3 +2103,35 @@ fn svg_text_path_clips_and_hits_follow_the_same_rotated_outline() {
     assert!(c > 130 && d >= 60, "({a},{b}) -> ({c},{d})");
     assert_svg_clip(&mut e, &mut p, &[(c, d, true), (a, b, false)]);
 }
+
+#[test]
+fn svg_text_edges_collapse_across_spans_and_comments_before_positioning() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="120"><text id="line" x="20" y="12" dx="3" dy="4"> <tspan> </tspan><textPath
+            id="path" path="M50 50H260"> <!-- boundary --> AB  </textPath> </text></svg>"#));
+    let before = eval(&mut e, &mut p, r#"var line = document.getElementById('line'), tp = document.getElementById('path');
+        function details() {
+            const a = tp.getStartPositionOfChar(0);
+            return [line.getNumberOfChars(), tp.getNumberOfChars(), a.x, a.y].map(Math.round).join();
+        }
+        details()"#);
+    assert_eq!(before, "2,2,73,54");
+    assert_eq!(eval(&mut e, &mut p, "line.style.whiteSpace='pre'; details()"), "9,6,50,50");
+    assert_eq!(eval(&mut e, &mut p, "line.style.whiteSpace='normal'; details()"), before);
+}
+
+#[test]
+fn svg_text_edges_keep_the_first_bidi_control_at_the_start_of_the_shaped_run() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="100"><text font-size="24"> <textPath id="tp"
+            path="M12 60H288"> <!-- start --> &#x202e;abc </textPath> </text></svg>"#));
+    let initial = e.snapshot(&p);
+    let pos = eval(&mut e, &mut p, r#"var tp = document.getElementById('tp');
+        const x = i => tp.getStartPositionOfChar(i).x;
+        [tp.getNumberOfChars(), x(0) === x(1), x(1) > x(2), x(2) > x(3)].join(',')"#);
+    assert_eq!(pos, "4,true,true,true");
+    eval(&mut e, &mut p, "tp.textContent='cba'");
+    assert!(initial.rgba == e.snapshot(&p).rgba);
+}
