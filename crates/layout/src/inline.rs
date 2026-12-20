@@ -1612,7 +1612,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if o.started_here && style.vertical_align == VerticalAlign::Baseline && !needs_bg(&style) && (style.line_height != self.cstyle.line_height || style.font_size != self.cstyle.font_size) && !self.cstyle.line_height_tight {
             self.cur.struts.push(i);
         }
-        if needs_bg(&style) {
+        // An empty inline on a real line has a zero-width box, even
+        // without decoration. Record it here, before bidi and alignment,
+        // so its offsets track the text. Do not make a line for it.
+        if needs_bg(&style) || (o.started_here && end == o.start_x && item_elem(self.items, i).is_some()) {
             let tail_space = end == self.cur.x && mr == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
             self.cur.bg.push(BgFrag {
                 x: o.start_x,
@@ -2683,6 +2686,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         // L2: reverse runs of level ≥ k, highest k first. A whole-line
         // reversal (right-to-left paragraphs) mirrors the line box.
         let max = units.iter().map(|u| u.1).max().unwrap_or(0);
+        // Zero-width boxes have no bidi unit. Keep their positions
+        // ordered so each level visits them at most once.
+        let mut empty: Vec<usize> = self.cur.bg.iter().enumerate().filter_map(|(i, b)| (b.w == 0.0).then_some(i)).collect();
+        empty.sort_unstable_by(|&a, &b| self.cur.bg[a].x.total_cmp(&self.cur.bg[b].x));
         let mut k = max;
         while k >= 1 {
             if k == 1 && base_rtl {
@@ -2696,6 +2703,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let mut idx: Vec<usize> = (0..units.len()).collect();
             idx.sort_by(|&a, &b| units[a].0.x.total_cmp(&units[b].0.x));
             let mut i = 0;
+            let mut next_empty = 0;
             while i < idx.len() {
                 if units[idx[i]].1 < k {
                     i += 1;
@@ -2707,6 +2715,17 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
                 let s = units[idx[i]].0.x;
                 let e = units[idx[j - 1]].0.x + units[idx[j - 1]].0.w;
+                // Reverse only stops strictly inside the directional run.
+                while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x <= s {
+                    next_empty += 1;
+                }
+                let first = next_empty;
+                while next_empty < empty.len() && self.cur.bg[empty[next_empty]].x < e {
+                    let bg = &mut self.cur.bg[empty[next_empty]];
+                    bg.x = s + e - bg.x;
+                    next_empty += 1;
+                }
+                empty[first..next_empty].reverse();
                 for &u in &idx[i..j] {
                     let f = &mut units[u].0;
                     f.x = s + e - (f.x + f.w);
@@ -3349,6 +3368,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         for bg in &self.cur.bg {
             let style = self.style(bg.item).clone();
+            // The struts below already account for undecorated inlines.
+            if bg.w == 0.0 && !needs_bg(&style) {
+                continue;
+            }
             let tm = self.lay.text_metrics(&style);
             let c = central_shift(&tm);
             a = a.max(tm.above - c);
