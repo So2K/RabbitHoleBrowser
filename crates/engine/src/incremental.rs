@@ -1297,9 +1297,13 @@ impl Engine {
         if page.incr.video_frame_pending {
             return false;
         }
+        // A GIF that showed another frame since the paint is a change the list
+        // does not show (the frame is behind a shared `Arc`). Without one, a
+        // picture that animates must not stop a spinner from being followed.
+        let pictures_moved = !page.incr.animated.is_empty();
         match (page.incr.canvas, page.incr.painted_dl.as_ref()) {
-            (CanvasSync::Current(_), _) => true,
-            (CanvasSync::Stale(_), Some(prev)) => page.display_list.same_but_animation(prev),
+            (CanvasSync::Current(_), _) => !pictures_moved,
+            (CanvasSync::Stale(_), Some(prev)) => page.display_list.same_but_animation_with(prev, pictures_moved),
             _ => false,
         }
     }

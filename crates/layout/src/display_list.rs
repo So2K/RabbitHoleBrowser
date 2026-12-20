@@ -336,6 +336,16 @@ impl DisplayList {
     /// `old` only needs new layer properties. Anything the item comparison
     /// cannot vouch for counts as a difference.
     pub fn same_but_animation(&self, old: &DisplayList) -> bool {
+        self.same_but_animation_with(old, true)
+    }
+
+    /// [`DisplayList::same_but_animation`] where `pictures_moved` says whether
+    /// an animated picture (a GIF) shows another frame than the one `old` was
+    /// painted with. The frame lives behind the picture's shared `Arc`, so the
+    /// items cannot tell: the caller knows (the engine records the pictures
+    /// that advanced since the last paint). With no picture moved, an animated
+    /// picture is an item like any other; with `true` it counts as a difference.
+    pub fn same_but_animation_with(&self, old: &DisplayList, pictures_moved: bool) -> bool {
         use DisplayItem::*;
         if self.items.len() != old.items.len()
             || self.animated != old.animated
@@ -358,8 +368,20 @@ impl DisplayList {
                 }
                 continue;
             }
-            match b {
-                Image { image, .. } | ImageTiled { image, .. } if image.is_animated() => return false,
+            match (a, b) {
+                (_, Image { image, .. } | ImageTiled { image, .. }) if pictures_moved && image.is_animated() => return false,
+                // `item_eq` never vouches for an animated picture (its frame is not in the item).
+                // Nothing moved: the same picture in the same place shows what it showed.
+                (Image { rect: r1, src: s1, image: i1, opacity: o1, zoom: z1, pixelated: p1 }, Image { rect: r2, src: s2, image: i2, opacity: o2, zoom: z2, pixelated: p2 }) if i1.is_animated() => {
+                    if !(r1 == r2 && s1 == s2 && std::sync::Arc::ptr_eq(i1, i2) && o1 == o2 && z1 == z2 && p1 == p2) {
+                        return false;
+                    }
+                }
+                (ImageTiled { image: i1, area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, zoom: z1, pixelated: p1 }, ImageTiled { image: i2, area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, zoom: z2, pixelated: p2 }) if i1.is_animated() => {
+                    if !(std::sync::Arc::ptr_eq(i1, i2) && a1 == a2 && g1 == g2 && t1 == t2 && x1 == x2 && y1 == y2 && o1 == o2 && z1 == z2 && p1 == p2) {
+                        return false;
+                    }
+                }
                 _ if !crate::damage::item_eq(a, b) => return false,
                 _ => {}
             }

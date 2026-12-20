@@ -190,3 +190,77 @@ fn animated_overflow_includes_descendant_transforms_and_line_fragments() {
         }
     }
 }
+
+/// A two-frame GIF as a `data:` URI; every frame shows for `delay_ms`.
+fn gif_uri(delay_ms: u32) -> String {
+    use image::codecs::gif::{GifEncoder, Repeat};
+    let mut bytes = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut bytes);
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        for c in [[255u8, 0, 0, 255], [0, 0, 255, 255]] {
+            let mut b = image::RgbaImage::new(8, 8);
+            b.pixels_mut().for_each(|p| *p = image::Rgba(c));
+            enc.encode_frame(image::Frame::from_parts(b, 0, 0, image::Delay::from_numer_denom_ms(delay_ms, 1))).unwrap();
+        }
+    }
+    const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::from("data:image/gif;base64,");
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |acc, (i, b)| acc | (*b as u32) << (16 - 8 * i));
+        for k in 0..4 {
+            out.push(if k <= chunk.len() { ABC[(n >> (18 - 6 * k) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
+}
+
+/// A compositor follows a spinner with layer properties alone, as long as nothing else changed
+/// since the paint. A GIF in the page must not count as a change on every step: only a step that
+/// really shows another frame of it does. Returns, per step, (the GIF moved, the step is followable).
+fn follow_steps(delay_ms: u32, pause_ms: u64) -> Vec<(bool, bool)> {
+    let html = format!("<!doctype html><body style='margin:0'>{SPINNER}<header style='height:120px;padding:8px'><span id=s></span> <img src=\"{}\" width=24 height=24></header>", gif_uri(delay_ms));
+    let mut engine = Engine::new_bundled_fonts_only();
+    let mut page = engine.load_html(&html, Url::parse("https://example.test/").unwrap(), Viewport { width: 600.0, height: 400.0 });
+    engine.set_compositor_layers(&mut page, true);
+    let mut canvas = Canvas::new(600, 400);
+    let _ = engine.render_damage(&mut page, &mut canvas);
+    let frame = |page: &rabbithole_engine::Page| page.display_list.items.iter().find_map(|i| match i {
+        rabbithole_engine::layout::DisplayItem::Image { image, .. } if image.is_animated() => Some(image.current_frame()),
+        _ => None,
+    });
+    assert!(frame(&page).is_some(), "the GIF is in the list");
+    assert_eq!(page.display_list.animated.len(), 1, "the spinner is a promoted run");
+    let mut out = Vec::new();
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(pause_ms));
+        let before = frame(&page);
+        let _ = engine.tick(&mut page);
+        let moved = frame(&page) != before;
+        let followable = engine.only_animation_changed(&mut page);
+        if !followable {
+            // Painted again, as the worker does.
+            let _ = engine.render_damage(&mut page, &mut canvas);
+        }
+        out.push((moved, followable));
+    }
+    out
+}
+
+#[test]
+fn a_gif_that_shows_the_same_frame_does_not_stop_a_spinner_from_following() {
+    // Frames last ten seconds: no step shows another one.
+    let steps = follow_steps(10_000, 20);
+    assert!(steps.iter().all(|s| !s.0));
+    let followed = steps.iter().filter(|s| s.1).count();
+    assert!(followed + 1 >= steps.len(), "followed {followed} of {} steps", steps.len());
+}
+
+#[test]
+fn a_gif_that_advances_is_painted_again() {
+    // Frames last 100 ms and steps come every 60 ms: some steps show another frame, some do not.
+    // A step is followable exactly when the GIF did not move in it.
+    let steps = follow_steps(100, 60);
+    assert!(steps.iter().any(|s| s.0) && steps.iter().any(|s| !s.0), "{steps:?}");
+    assert!(steps.iter().all(|&(moved, followable)| followable != moved), "{steps:?}");
+}
