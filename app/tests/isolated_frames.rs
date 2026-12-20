@@ -405,6 +405,39 @@ const CHANNEL_CHILD: &str = r#"<!doctype html><script>
     b.port1.postMessage('ready');
 </script>"#;
 
+// A consent prompt like the AMP component's: a cross-origin frame in a
+// fixed container at the top stacking level announces itself with a
+// "consent-ui" message, then the owner reveals it and appends a dimming
+// mask to the body one level below. The mask must stay under the frame.
+const CONSENT_OWNER: &str = r#"<!doctype html>
+<style>
+html,body{margin:0;background:#2468ac;height:1200px}
+#prompt{position:fixed;left:40px;top:40px;width:300px;height:200px;z-index:2147483647}
+#prompt iframe{position:absolute;left:0;top:0;width:100%;height:100%;border:0;visibility:hidden}
+.mask{position:fixed;left:0;top:0;width:100vw;height:100vh;background:#000;opacity:.2;z-index:2147483644}
+</style>
+<script>
+window.consentState = 'waiting';
+addEventListener('message', e => {
+    const frame = document.querySelector('#prompt iframe');
+    if (e.origin !== '$B' || e.source !== frame.contentWindow || !e.data || e.data.type !== 'consent-ui') return;
+    if (e.data.action !== 'ready') { window.consentState = 'unexpected ' + e.data.action; return; }
+    frame.style.visibility = 'visible';
+    const mask = document.createElement('div');
+    mask.className = 'mask';
+    document.body.appendChild(mask);
+    window.consentState = getComputedStyle(mask).zIndex === '2147483644' ? 'shown' : 'z ' + getComputedStyle(mask).zIndex;
+});
+</script>
+<body><div id="prompt"><iframe src="$B/consent-ui"></iframe></div>"#;
+
+const CONSENT_UI: &str = r#"<!doctype html>
+<style>html,body{margin:0;background:#fff}
+#backdrop{position:fixed;left:0;top:0;right:0;bottom:0;background:rgba(255,255,255,.8);display:flex}
+#dialog{margin:auto;width:200px;height:100px;background:#33aa33}</style>
+<body><div id="backdrop"><div id="dialog"></div></div>
+<script>parent.postMessage({type: 'consent-ui', action: 'ready', initialHeight: '60vh'}, '*');</script>"#;
+
 // Named peer frames share an origin, with a different origin for the
 // embedder. The second frame posts during its very first script.
 const PEER_OWNER: &str = r#"<!doctype html><script>
@@ -628,6 +661,8 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             headers = "Set-Cookie: network_slot=frame; Path=/; HttpOnly; Secure; SameSite=None\r\n";
             FIRST.into()
         }
+        "/consent-owner" => CONSENT_OWNER.into(),
+        "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
         "/channel-child" => CHANNEL_CHILD.into(),
         "/peer-owner" => PEER_OWNER.into(),
@@ -1020,6 +1055,31 @@ fn check_frame_channels(multiprocess: &str) {
         assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
         report
     });
+}
+
+#[test]
+fn desktop_consent_frame_is_revealed_above_the_owner_mask() {
+    let script = r#"open $A/consent-owner
+wait-load 20
+expect-frames 1 20
+wait-eval window.consentState shown
+wait 1
+shot consent"#;
+    let (report, _, requests) = loopback_session(script, 12, |dir| {
+        let shot = image::open(dir.join("consent.png")).unwrap().into_rgb8();
+        // The owner's background, dimmed by the mask (0.8 of #2468ac).
+        let dimmed = |c: u8| (f32::from(c) * 0.8).round() as i32;
+        let near = |p: [u8; 3], q: [i32; 3]| p.iter().zip(q).all(|(&a, b)| (i32::from(a) - b).abs() <= 3);
+        let owner = [dimmed(0x24), dimmed(0x68), dimmed(0xac)];
+        let top = (0..shot.height()).find(|&y| near(shot.get_pixel(600, y).0, owner)).expect("owner viewport");
+        assert!(near(shot.get_pixel(20, top + 20).0, owner), "mask over the owner");
+        // The dialog at the centre of the frame, undimmed, and the frame's
+        // own translucent backdrop over its white page.
+        assert_eq!(shot.get_pixel(190, top + 140).0, [0x33, 0xaa, 0x33], "dialog above the mask");
+        assert_eq!(shot.get_pixel(60, top + 60).0, [0xff, 0xff, 0xff], "frame page above the mask");
+    });
+    assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    assert_eq!(requests.iter().filter(|r| r.path == "/consent-ui").count(), 1, "{requests:?}");
 }
 
 #[test]
