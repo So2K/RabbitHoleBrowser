@@ -9,6 +9,8 @@ pub(crate) struct FloatInfo {
     /// Margin box.
     rect: Rect,
     left: bool,
+    /// A box outline includes the shared tip of two opposing cutouts.
+    box_outline: bool,
     /// Flattened contours in local margin-box coordinates, shared with layout caches.
     outline: Option<Arc<[Vec<Point>]>>,
     shape_margin: f32,
@@ -29,8 +31,26 @@ impl FloatInfo {
         let sign = if self.left { 1.0 } else { -1.0 };
         let mut edge = f32::NEG_INFINITY;
         for points in contours.iter() {
+            let mut extent = None;
             for (a, b) in points.iter().zip(points.iter().cycle().skip(1)) {
-                if a.y.max(b.y) + radius <= top || a.y.min(b.y) - radius >= bottom { continue; }
+                if a.y.max(b.y) + radius <= top || a.y.min(b.y) - radius >= bottom {
+                    // When adjacent cutouts meet, the only segment reaching
+                    // the outer edge can lie exactly between two line bands.
+                    // Exclude the exterior top and bottom as usual.
+                    // A step in a polygon instead belongs to just the band
+                    // containing its interior.
+                    if self.box_outline && radius == 0.0 && a.y == b.y && a.x != b.x
+                        && (a.y == top || a.y == bottom)
+                    {
+                        let (lo, hi) = *extent.get_or_insert_with(|| {
+                            points.iter().fold((a.y, a.y), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)))
+                        });
+                        if a.y > lo && a.y < hi {
+                            edge = edge.max(sign * a.x).max(sign * b.x);
+                        }
+                    }
+                    continue;
+                }
                 // Project the segment and its circular expansion onto the line band.
                 let (dx, dy) = (sign * (b.x-a.x), b.y-a.y);
                 let len = dx.hypot(dy);
@@ -165,6 +185,7 @@ impl Bfc {
         let float = self.floats.last_mut().expect("just placed a float");
         let matrix = [1.0, 0.0, 0.0, 1.0, -float.rect.x, -float.rect.y];
         let poly = rabbithole_gfx::path::flatten(&geometry.path, &matrix, 0.1);
+        float.box_outline = matches!(shape, rabbithole_style::ClipPath::Box(_));
         float.outline = Some(poly.contours.into_iter().filter(|c| c.points.len() >= 3)
             .map(|c| c.points).collect::<Vec<_>>().into());
         float.shape_margin = b.style.shape_margin.resolve_or_zero(containing_width).max(0.0);
@@ -222,6 +243,7 @@ impl Bfc {
         self.floats.push(FloatInfo {
             rect: Rect::new(x, y, w, h),
             outline: None,
+            box_outline: false,
             shape_margin: 0.0,
             left,
         });

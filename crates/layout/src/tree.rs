@@ -922,8 +922,7 @@ impl LayoutBox {
         if self.style.border_shape.is_some() || self.col_pieces.is_some() {
             return true;
         }
-        let radii = crate::background::round_corners(&self.style, crate::background::box_radii(self));
-        crate::background::inside_corners(self.rect, radii, x, y)
+        crate::background::inside_border(&self.style, self.rect, crate::background::box_radii(self), x, y)
     }
 
     fn overflow_contains(&self, x: f32, y: f32) -> bool {
@@ -2245,7 +2244,7 @@ impl Hit {
                         }
                         FragmentKind::InlineBox { style, left_edge, right_edge } => {
                             let radii = crate::background::inline_radii(style, f.rect, *left_edge, *right_edge);
-                            if f.node.is_some() && !transparent && crate::background::inside_corners(f.rect, radii, x, y) {
+                            if f.node.is_some() && !transparent && crate::background::inside_border(style, f.rect, radii, x, y) {
                                 return f.node;
                             }
                         }

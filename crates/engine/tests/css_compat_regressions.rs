@@ -1327,3 +1327,71 @@ fn css_corners_round_trip_priority_and_keep_partial_cascade_order() {
     })()"#);
     assert_eq!(out, "bevel 5px|bevel|||superellipse(-infinity) 8px|superellipse(-infinity) 3px|var(--shape)|6px|2px 11%|scoop 2px / 11%");
 }
+
+#[test]
+fn css_corners_non_round_edges_exclude_unpainted_points_after_transform() {
+    let (e, mut page) = load(r#"<style>body{margin:0}div{width:120px;height:120px;border-radius:50px;
+        corner-shape:bevel notch scoop square; background:red;transform:translate(12px,8px)}</style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div');
+        const hit = (x,y) => document.elementFromPoint(x+12,y+8) === d;
+        const before = [hit(22,22),hit(27,27),hit(80,40),hit(80,80),hit(100,100),hit(1,119)];
+        d.style.cornerShape = 'superellipse(2) superellipse(-2)';
+        return [...before,hit(9,9),hit(80,40),hit(65,40)].join(' ');
+    })()"#);
+    assert_eq!(out, "false true false true false true true false true");
+}
+
+#[test]
+fn css_corners_inset_reference_uses_the_outer_shape_normal() {
+    let (e, mut page) = load(r#"<style>body{margin:0}div{box-sizing:border-box;width:200px;height:200px;
+        border:10px solid; padding:10px; border-radius:70px; corner-shape:notch; background:red;clip-path:content-box}</style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div');
+        const hit = (x,y) => document.elementFromPoint(x,y) === d;
+        const tests = [hit(81,81),hit(93,81),hit(100,15),hit(100,25)];
+        d.style.cornerShape = 'bevel';
+        tests.push(hit(46,46),hit(51,51));
+        d.style.cornerShape = 'scoop';
+        tests.push(hit(60,60),hit(68,68));
+        d.style.clipPath = 'padding-box';
+        tests.push(hit(60,60),hit(50,50));
+        return tests.join(' ');
+    })()"#);
+    assert_eq!(out, "false true false true false true false true true false");
+}
+
+#[test]
+fn css_corners_shape_outside_follows_inset_corners_and_coincident_notches() {
+    let (e, mut page) = load(r#"<style>body{margin:0;line-height:0}main{width:260px}
+        aside{float:left;box-sizing:border-box;width:200px;height:200px;
+          border:10px solid;padding:10px;border-radius:70px;corner-shape:notch;shape-outside:content-box}
+        i{display:inline-block;width:40px;height:44px}</style>
+        <main><aside></aside><i></i><i></i></main>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const f = document.querySelector('aside'), marker = document.querySelector('i');
+        const read = () => Math.round(marker.getBoundingClientRect().x);
+        const first = read();
+        f.style.cornerShape = 'bevel';
+        const second = read();
+        f.style.cornerShape = 'scoop';
+        const third = read();
+        f.style.cssText = 'corner-shape:notch;border-radius:50%;shape-outside:border-box';
+        marker.style.height = '100px';
+        return [first,Math.abs(second-146)<2,Math.abs(third-121)<2,read()].join(' ');
+    })()"#);
+    assert_eq!(out, "110 true true 200");
+}
+
+#[test]
+fn css_corners_polygon_steps_only_exclude_ink_within_the_band() {
+    let (e, mut page) = load(r#"<style>body{margin:0;line-height:0}main{width:200px}
+        aside{float:left;width:200px;height:120px;
+          shape-outside:polygon(0 0,120px 0,120px 40px,80px 40px,80px 80px,160px 80px,160px 120px,0 120px)}
+        i{display:inline-block;width:40px;height:40px}</style>
+        <main><aside></aside><i></i><br><i></i><br><i></i></main>"#);
+    let edges = eval(&e, &mut page, r#"
+        Array.from(document.querySelectorAll('i'), el => el.getBoundingClientRect().x).join(' ')
+    "#);
+    assert_eq!(edges, "120 80 160");
+}
