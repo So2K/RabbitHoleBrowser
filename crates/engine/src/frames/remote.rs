@@ -168,6 +168,11 @@ pub struct RemoteFrame {
 /// - delivered to an ancestor (id != 0): `hop` is the receiving frame's
 ///   level above the owner of the child, `desc` the sender's token (0 when
 ///   the sender is that child).
+/// Largest serialized cross-process frame message, header included. Pages
+/// post megabyte-sized payloads (encoded scripts, attestations, images)
+/// between frames; Chromium accepts them. A larger message is dropped.
+pub const MAX_REMOTE_MESSAGE: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, Default)]
 pub struct RemoteMessage {
     /// Nonzero for direct, same-origin sibling messages only. This is
@@ -201,7 +206,7 @@ struct DescendantProxy {
 // Above the browser's frame limit, so no legitimate page loses a source.
 const MAX_DESCENDANT_PROXIES: usize = 64;
 const MAX_QUEUED_MESSAGES: usize = 512;
-const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_QUEUED_BYTES: usize = 2 * MAX_REMOTE_MESSAGE;
 
 #[derive(Default)]
 pub(crate) struct FrameIsolation {
@@ -869,7 +874,7 @@ impl Engine {
         // all of them in order. Bound the count and the bytes held.
         let queued: usize = queue.iter().map(|m| m.data.len()).sum();
         if queue.len() < MAX_QUEUED_MESSAGES && queued + message.data.len() <= MAX_QUEUED_BYTES
-            && message.data.len() <= 256 * 1024 && message.target_origin.len() <= 4096 {
+            && message.data.len() <= MAX_REMOTE_MESSAGE && message.target_origin.len() <= 4096 {
             queue.push(RemoteMessage {
                 sibling, id: route.0, navigation: route.1, data: message.data.clone(), target_origin,
                 hop: route.2, desc: route.3, proof: route.4, frame: route.5,
@@ -885,7 +890,7 @@ impl Engine {
     /// The browser supplies the committed sender origin. Recheck the
     /// receiver and targetOrigin after any pending navigation here.
     pub fn deliver_remote_message(&self, page: &mut Page, message: RemoteMessage, origin: String) -> ScriptOutcome {
-        if message.data.len() > 256 * 1024 || message.target_origin.len() > 4096
+        if message.data.len() > MAX_REMOTE_MESSAGE || message.target_origin.len() > 4096
             || (origin != "null" && !Url::parse_absolute(&origin).is_some_and(|url| url.is_http() && url.origin() == origin)) {
             return ScriptOutcome::default();
         }

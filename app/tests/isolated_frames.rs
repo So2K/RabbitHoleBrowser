@@ -354,13 +354,16 @@ if (d > 0) {
 
 // A window message transfers two endpoints. The other ends already
 // have queued data. Send a channel back inside a port message as well.
+// The window message and the final reply carry payloads of several
+// hundred KiB, like the encoded tokens embedded widgets exchange.
 const CHANNEL_OWNER: &str = r#"<!doctype html><script>
     window.statusText = 'waiting';
     const log = [];
     window.namedContext = 'waiting';
     addEventListener('message', event => {
         if (event.origin !== '$B' || event.source !== frames[0] || event.ports.length !== 2 ||
-                event.data.first !== event.ports[0] || event.data.second !== event.ports[1]) {
+                event.data.first !== event.ports[0] || event.data.second !== event.ports[1] ||
+                event.data.pad !== 'p'.repeat(300000)) {
             window.statusText = 'invalid window event';
             return;
         }
@@ -375,7 +378,7 @@ const CHANNEL_OWNER: &str = r#"<!doctype html><script>
             if (e.data === 'continue') {
                 const channel = new MessageChannel();
                 channel.port1.onmessage = m => {
-                    if (m.data === 42 && log.join() === 'begin') {
+                    if (m.data.n === 42 && m.data.big === 'b'.repeat(1 << 20) && log.join() === 'begin') {
                         window.statusText = 'ok';
                         channel.port1.close(); first.close(); second.close();
                     }
@@ -391,14 +394,14 @@ const CHANNEL_CHILD: &str = r#"<!doctype html><script>
     a.port1.onmessage = e => {
         if (e.data === 'continue') a.port1.postMessage(e.data);
         else if (e.ports.length === 1 && e.data.reply === e.ports[0]) {
-            e.data.reply.postMessage(e.data.n + 1);
+            e.data.reply.postMessage({n: e.data.n + 1, big: 'b'.repeat(1 << 20)});
             e.data.reply.close();
         }
     };
     a.port1.postMessage('begin');
     let matches = false;
     try { matches = parent.frames[window.name] === window; } catch (_) {}
-    parent.postMessage({name: window.name, matches, first:a.port2, second:b.port2}, '$A', [a.port2, b.port2]);
+    parent.postMessage({name: window.name, matches, first:a.port2, second:b.port2, pad: 'p'.repeat(300000)}, '$A', [a.port2, b.port2]);
     b.port1.postMessage('ready');
 </script>"#;
 

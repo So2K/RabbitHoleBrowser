@@ -11,7 +11,7 @@ use rabbithole_engine::RemoteMessage;
 use std::fmt::Write;
 use std::sync::Arc;
 
-const MAX_PACKET: usize = 256 * 1024;
+const MAX_PACKET: usize = rabbithole_engine::MAX_REMOTE_MESSAGE;
 const MAX_TRANSFER: usize = 32;
 const MAX_LIVE: usize = 1024;
 const MAX_CREATOR: usize = 256;
@@ -207,6 +207,19 @@ mod tests {
         assert!(t.live.is_empty());
         assert!(relay(&mut t, CHILD, TOP, 0, 0, "@s,l1:0\n42").is_some());
         assert!(relay(&mut t, CHILD, TOP, 0, 0, "@s,l1:1\n42").is_none());
+        assert_eq!(t.live.len(), 1);
+    }
+
+    #[test]
+    fn packets_up_to_the_message_limit_pass_and_larger_ones_are_refused() {
+        let mut t = Table::default();
+        let big = format!("@s,l1:0\n{}", "x".repeat(1 << 20));
+        assert!(relay(&mut t, CHILD, TOP, 0, 0, &big).is_some_and(|d| d.starts_with("@d,r1\n") && d.len() == big.len() - 2));
+        // The delivery header "@dl1:0" is two bytes longer than "@sr1".
+        let reply = format!("@sr1\n{}", "y".repeat(MAX_PACKET - 7));
+        assert_eq!(relay(&mut t, TOP, CHILD, 0, 0, &reply).map(|d| d.len()), Some(MAX_PACKET));
+        let over = format!("@sr1\n{}", "y".repeat(MAX_PACKET - 6));
+        assert!(relay(&mut t, TOP, CHILD, 0, 0, &over).is_none());
         assert_eq!(t.live.len(), 1);
     }
 

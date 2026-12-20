@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 pub(crate) const MAX_DEPTH: usize = 4;
 pub(crate) const MAX_FRAMES: usize = 48;
-const MAX_MESSAGE: usize = 256 * 1024;
+const MAX_MESSAGE: usize = rabbithole_engine::MAX_REMOTE_MESSAGE;
 const MAX_NAME: usize = 4096;
 const MAX_FORM: usize = 512 * 1024;
 const MAX_SNAPSHOT: usize = 2 * 1024 * 1024;

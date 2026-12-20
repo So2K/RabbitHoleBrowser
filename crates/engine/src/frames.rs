@@ -26,7 +26,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::sync::Arc;
 
 mod remote;
-pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, REMOTE_FRAME_REDIRECT};
+pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
 /// Most frames one document hosts, and deepest nesting.
@@ -1831,7 +1831,8 @@ impl Engine {
             let loading = c.auto_lazy == Some(true) && (c.pending.is_some() || c.remote_loading());
             if !deferred && !loading && !c.holding { return false; }
             c.holding = true;
-            if m.data.len() <= 256 * 1024 && c.held.len() < MAX_HELD_MESSAGES { c.held.push(m.clone()); }
+            let held: usize = c.held.iter().map(|h| h.data.len()).sum();
+            if held + m.data.len() <= 2 * MAX_REMOTE_MESSAGE && c.held.len() < MAX_HELD_MESSAGES { c.held.push(m.clone()); }
             if deferred {
                 // From now on the frame is eager.
                 c.auto_lazy = Some(false);

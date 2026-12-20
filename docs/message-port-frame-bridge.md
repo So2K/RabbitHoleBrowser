@@ -65,7 +65,7 @@ WindowProxy source, while a port message has a null source.
 
 The browser allows 32 new endpoints per message, 256 open channels per
 creating renderer and 1,024 per frame tree. Each packet, including its
-header, fits the 256 KiB message limit. The browser rejects the whole
+header, fits the 16 MiB message limit (`MAX_REMOTE_MESSAGE`). The browser rejects the whole
 transfer if a name, route, origin or limit check fails. A close follows
 previously queued messages. Detaching either document releases its
 browser links. The realm also reclaims entries for closed frames and
