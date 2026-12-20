@@ -29,13 +29,13 @@ pub(crate) fn item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
             D::Text { x: x1, y: y1, font: f1, size: z1, color: c1, text: t1, letter_spacing: l1, word_spacing: w1, shadows: h1, small_caps: s1, oblique: o1 },
             D::Text { x: x2, y: y2, font: f2, size: z2, color: c2, text: t2, letter_spacing: l2, word_spacing: w2, shadows: h2, small_caps: s2, oblique: o2 },
         ) => w1 == w2 && x1 == x2 && y1 == y2 && f1 == f2 && z1 == z2 && c1 == c2 && t1 == t2 && l1 == l2 && h1 == h2 && s1 == s2 && o1 == o2,
-        (D::Image { rect: r1, src: s1, image: i1, opacity: o1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, pixelated: p2 }) => {
-            r1 == r2 && s1 == s2 && Arc::ptr_eq(i1, i2) && !i1.is_animated() && o1 == o2 && p1 == p2
+        (D::Image { rect: r1, src: s1, image: i1, opacity: o1, zoom: z1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, zoom: z2, pixelated: p2 }) => {
+            r1 == r2 && s1 == s2 && D::same_image_pixels(i1, *z1, i2, *z2) && o1 == o2 && p1 == p2
         }
         (
-            D::ImageTiled { image: i1, area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, pixelated: p1 },
-            D::ImageTiled { image: i2, area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, pixelated: p2 },
-        ) => Arc::ptr_eq(i1, i2) && !i1.is_animated() && a1 == a2 && g1 == g2 && t1 == t2 && x1 == x2 && y1 == y2 && o1 == o2 && p1 == p2,
+            D::ImageTiled { image: i1, area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, zoom: z1, pixelated: p1 },
+            D::ImageTiled { image: i2, area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, zoom: z2, pixelated: p2 },
+        ) => D::same_image_pixels(i1, *z1, i2, *z2) && a1 == a2 && g1 == g2 && t1 == t2 && x1 == x2 && y1 == y2 && o1 == o2 && p1 == p2,
         (D::Line { x0: a0, y0: b0, x1: a1, y1: b1, width: w1, color: c1, style: s1 }, D::Line { x0: a2, y0: b2, x1: a3, y1: b3, width: w2, color: c2, style: s2 }) => {
             a0 == a2 && b0 == b2 && a1 == a3 && b1 == b3 && w1 == w2 && c1 == c2 && s1 == s2
         }
@@ -564,7 +564,7 @@ pub fn merge_rects(rects: Vec<Rect>) -> Vec<Rect> {
 /// inner None: the pixels are the same).
 fn changed_picture_area(old: &[DisplayItem], new: &[DisplayItem], at: usize, scroll: (f32, f32)) -> Option<Option<Rect>> {
     use DisplayItem as D;
-    let (D::Image { rect: r1, src: s1, image: i1, opacity: o1, pixelated: p1 }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, pixelated: p2 }) = (&old[at], &new[at]) else { return None };
+    let (D::Image { rect: r1, src: s1, image: i1, opacity: o1, pixelated: p1, .. }, D::Image { rect: r2, src: s2, image: i2, opacity: o2, pixelated: p2, .. }) = (&old[at], &new[at]) else { return None };
     if r1 != r2 || s1 != s2 || o1 != o2 || p1 != p2 || (i1.width, i1.height) != (i2.width, i2.height) || i1.rgba.len() != i2.rgba.len()
         || i1.is_animated() || i2.is_animated() || i1.vector.is_some() || i2.vector.is_some() || s1.w <= 0.0 || s1.h <= 0.0 {
         return None;
@@ -616,10 +616,38 @@ mod picture_tests {
     use super::*;
     use rabbithole_gfx::Image;
 
+    #[test]
+    fn changing_the_vector_viewport_damages_the_existing_destination() {
+        use rabbithole_gfx::{image::{Vector, VectorRender}, Point};
+        struct Probe;
+        impl VectorRender for Probe {
+            fn render(&self, _: f32, _: f32, _: f32) -> Option<Image> { None }
+        }
+        let mut image = Image::new(1, 1, vec![0; 4]);
+        image.vector = Some(Arc::new(Vector::new(None, None, None, Box::new(Probe))));
+        let image = Arc::new(image);
+        let rect = Rect::new(10.0, 20.0, 40.0, 20.0);
+        let src = Rect::new(0.0, 0.0, 1.0, 1.0);
+        let items = |zoom| [
+            DisplayItem::Image { rect, src, image: image.clone(), opacity: 1.0, zoom, pixelated: false },
+            DisplayItem::ImageTiled {
+                image: image.clone(), area: rect, origin: Point { x: 10.0, y: 20.0 }, tile: (10.0, 10.0),
+                repeat_x: true, repeat_y: true, opacity: 1.0, zoom, pixelated: false,
+            },
+        ];
+        for (old, new) in items(1.0).into_iter().zip(items(2.0)) {
+            let old = [old];
+            assert!(items_damage(&old, &old, (0.0, 0.0)).unwrap().is_empty());
+            let damage = items_damage(&old, &[new], (0.0, 0.0)).unwrap();
+            assert_eq!(damage.len(), 1);
+            assert_eq!(damage[0].intersect(&rect), rect);
+        }
+    }
+
     fn list(image: Image) -> DisplayList {
         let mut l = DisplayList::default();
         l.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 100.0, 100.0), color: rabbithole_gfx::Color::WHITE, radius: 0.0 });
-        l.items.push(DisplayItem::Image { rect: Rect::new(10.0, 20.0, 40.0, 20.0), src: Rect::new(0.0, 0.0, 80.0, 40.0), image: Arc::new(image), opacity: 1.0, pixelated: false });
+        l.items.push(DisplayItem::Image { rect: Rect::new(10.0, 20.0, 40.0, 20.0), src: Rect::new(0.0, 0.0, 80.0, 40.0), image: Arc::new(image), opacity: 1.0, zoom: 1.0, pixelated: false });
         l.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 90.0, 100.0, 10.0), color: rabbithole_gfx::Color::WHITE, radius: 0.0 });
         l
     }
@@ -971,7 +999,7 @@ mod anim_table_tests {
     }
 
     fn pic(image: &Arc<rabbithole_gfx::Image>, x: f32, y: f32) -> DisplayItem {
-        DisplayItem::Image { rect: Rect::new(x, y, 60.0, 40.0), src: Rect::new(0.0, 0.0, 2.0, 2.0), image: image.clone(), opacity: 1.0, pixelated: false }
+        DisplayItem::Image { rect: Rect::new(x, y, 60.0, 40.0), src: Rect::new(0.0, 0.0, 2.0, 2.0), image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: false }
     }
 
     fn list(items: Vec<DisplayItem>) -> DisplayList {

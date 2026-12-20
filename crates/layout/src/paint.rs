@@ -200,7 +200,7 @@ pub fn video_plane_checked(list: &DisplayList, target: &std::sync::Arc<rabbithol
                 layers.push(clip.intersect(&bounds));
             }
             D::PopLayer(_) => { layers.pop().ok_or("unbalanced-layers")?; }
-            D::Image { rect, src, image, opacity, pixelated } if std::sync::Arc::ptr_eq(image, target) => {
+            D::Image { rect, src, image, opacity, pixelated, .. } if std::sync::Arc::ptr_eq(image, target) => {
                 let Some(a) = origin else { fallback!("transformed-video", index) };
                 // A scaled video is placed by the transform, unsnapped.
                 let dest = if a.0 == 1.0 && a.1 == 1.0 { image_rect(map_rect(a, *rect)) } else { map_rect(a, *rect) };
@@ -1452,6 +1452,18 @@ fn vector_scale(m: &Matrix, w: f32, h: f32) -> f32 {
     if w.max(h) * s < 1024.0 { s * 2.0 } else { s }
 }
 
+/// CSS zoom enlarges the finished drawing, including non-scaling strokes.
+/// Separate it from the SVG viewport without changing the pixel budget.
+pub(crate) fn vector_at_size(
+    image: &std::sync::Arc<rabbithole_gfx::Image>, w: f32, h: f32, scale: f32, zoom: f32,
+) -> std::sync::Arc<rabbithole_gfx::Image> {
+    if zoom != 1.0 && zoom > 0.0 && (w / zoom).is_finite() && (h / zoom).is_finite() && (scale * zoom).is_finite() {
+        image.for_size(w / zoom, h / zoom, scale * zoom)
+    } else {
+        image.for_size(w, h, scale)
+    }
+}
+
 fn is_translation(m: &Matrix) -> bool {
     (m[0] - 1.0).abs() < 1e-6 && m[1].abs() < 1e-6 && m[2].abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6
 }
@@ -2619,7 +2631,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                 draw_text_basic(canvas, fonts, *font, *size, text, px, py, *color, *letter_spacing);
             }
         }
-        DisplayItem::Image { rect, src, image, opacity, pixelated } => {
+        DisplayItem::Image { rect, src, image, opacity, zoom, pixelated } => {
             let placed = if image.frame_raster { frame_raster_rect(rect.translate(dx, dy), image, canvas, st.ext) } else { None };
             let (r, crop) = match placed {
                 Some((r, crop)) => (r, crop),
@@ -2639,7 +2651,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                 // Render vector images at the device size they cover.
                 let m = canvas.transform();
                 let whole = (rect.w / src.w * image.width as f32, rect.h / src.h * image.height as f32);
-                let sized = image.for_size(whole.0, whole.1, vector_scale(&m, whole.0, whole.1));
+                let sized = vector_at_size(image, whole.0, whole.1, vector_scale(&m, whole.0, whole.1), *zoom);
                 let (fx, fy) = (sized.width as f32 / image.width as f32, sized.height as f32 / image.height as f32);
                 let src2 = Rect::new(src.x * fx, src.y * fy, src.w * fx, src.h * fy);
                 if full && st.ext {
@@ -2665,6 +2677,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             repeat_x,
             repeat_y,
             opacity,
+            zoom,
             pixelated,
         } => {
             let a = snap(area.translate(dx, dy), canvas);
@@ -2675,7 +2688,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             canvas.image_smoothing = !*pixelated;
             let image = if image.vector.is_some() {
                 let m = canvas.transform();
-                image.for_size(tile.0, tile.1, vector_scale(&m, tile.0, tile.1))
+                vector_at_size(image, tile.0, tile.1, vector_scale(&m, tile.0, tile.1), *zoom)
             } else {
                 image.clone()
             };
@@ -2839,7 +2852,7 @@ mod video_plane_tests {
         list.items = vec![
             DisplayItem::PushFixed,
             DisplayItem::PushClip(Rect::new(5.0, 5.0, 10.0, 9.0)),
-            DisplayItem::Image { rect, src, image: image.clone(), opacity: 1.0, pixelated: true },
+            DisplayItem::Image { rect, src, image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: true },
             DisplayItem::PopClip, DisplayItem::PopFixed,
         ];
         let plane = video_plane(&list, &image, viewport, 2.0, &FontContext::new()).unwrap();
@@ -2881,7 +2894,7 @@ mod video_plane_tests {
                             color: Color::rgb(187, 91, 29), radius: 0.0 });
                         list.items.push(DisplayItem::PushClip(Rect::new(4.25, 8.0, 38.0, 33.75)));
                         list.items.push(DisplayItem::Image { rect, src,
-                            image, opacity: 1.0, pixelated });
+                            image, opacity: 1.0, zoom: 1.0, pixelated });
                         if controls {
                             list.items.push(DisplayItem::Rect { rect: Rect::new(13.5, 16.0, 22.0, 7.5),
                                 color: Color::rgba(170, 80, 10, 140), radius: 1.0 });
@@ -2933,7 +2946,7 @@ mod video_plane_tests {
             if fixed { list.items.push(DisplayItem::PushFixed); }
             list.items.push(DisplayItem::PushClip(Rect::new(2.5, 3.75, 21.5, 24.75)));
             list.items.push(DisplayItem::Image { rect: Rect::new(1.75, 4.5, 18.5, 15.25),
-                src: Rect::new(0.0, 0.0, 8.0, 6.0), image: picture.clone(), opacity: 1.0, pixelated: false });
+                src: Rect::new(0.0, 0.0, 8.0, 6.0), image: picture.clone(), opacity: 1.0, zoom: 1.0, pixelated: false });
             list.items.push(DisplayItem::PopClip);
             if fixed { list.items.push(DisplayItem::PopFixed); }
             list.items.push(DisplayItem::PushFixed);
@@ -2984,7 +2997,7 @@ mod video_plane_tests {
         let rect = Rect::new(4.0, 12.0, 48.0, 32.0);
         let viewport = Rect::new(0.0, 8.0, 64.0, 48.0);
         let mut list = DisplayList::default();
-        list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image: image.clone(), opacity: 1.0, pixelated: true });
+        list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: true });
         list.items.push(DisplayItem::PushLayer(rect));
         list.items.push(DisplayItem::Rect { rect: Rect::new(6.0, 21.0, 38.0, 19.0), color: Color::rgba(10, 40, 90, 148), radius: 2.0 });
         list.items.push(DisplayItem::Text {
@@ -3035,7 +3048,7 @@ mod video_plane_tests {
             let mut list = DisplayList::default();
             list.items.push(DisplayItem::Rect { rect: viewport, color: Color::rgb(20, 60, 200), radius: 0.0 });
             list.items.push(DisplayItem::PushClipRounded(rect, [(12.0, 12.0); 4]));
-            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, pixelated: false });
+            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, zoom: 1.0, pixelated: false });
             list.items.push(DisplayItem::Rect { rect: Rect::new(14.0, 30.0, 20.0, 6.0), color: Color::rgb(200, 30, 30), radius: 0.0 });
             list.items.push(DisplayItem::PopClip);
             list
@@ -3075,7 +3088,7 @@ mod video_plane_tests {
     fn backdrop_scene(image: Arc<Image>, bar: Rect, filters: Vec<rabbithole_style::FilterOp>) -> DisplayList {
         let mut list = DisplayList::default();
         list.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 120.0, 90.0), color: Color::rgb(27, 53, 91), radius: 0.0 });
-        list.items.push(DisplayItem::Image { rect: Rect::new(10.0, 8.0, 100.0, 70.0), src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, pixelated: false });
+        list.items.push(DisplayItem::Image { rect: Rect::new(10.0, 8.0, 100.0, 70.0), src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, zoom: 1.0, pixelated: false });
         list.items.push(DisplayItem::BackdropFilter { rect: bar, radii: [(0.0, 0.0); 4], filters, svg: None });
         list.items.push(DisplayItem::Rect { rect: bar, color: Color::rgba(0, 0, 0, 77), radius: 0.0 });
         list.items.push(DisplayItem::Rect { rect: Rect::new(bar.x + 6.0, bar.y + 4.0, 12.0, bar.h - 8.0), color: Color::rgba(240, 240, 240, 230), radius: 2.0 });
@@ -3199,7 +3212,7 @@ mod video_plane_tests {
         let image = Arc::new(image);
         let (ox, oy) = (3.3f32, 4.04f32); // 10.6 device px down: the box ends a row before the raster does
         let mut list = DisplayList::default();
-        list.items.push(DisplayItem::Image { rect: Rect::new(ox, oy, width, height), src: Rect::new(0.0, 0.0, w as f32, h as f32), image: image.clone(), opacity: 1.0, pixelated: false });
+        list.items.push(DisplayItem::Image { rect: Rect::new(ox, oy, width, height), src: Rect::new(0.0, 0.0, w as f32, h as f32), image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: false });
         let viewport = Rect::new(0.0, 0.0, 60.0, 50.0);
         let plane = video_plane_checked(&list, &image, viewport, scale, &fonts, Color::WHITE, 0.0).expect("a fractional frame is placed 1:1");
         let (x0, y0) = ((ox * scale).round(), (oy * scale).round());
@@ -3232,7 +3245,7 @@ mod video_plane_tests {
     fn plane_scene(image: Arc<Image>, rect: Rect, body: impl FnOnce(&mut DisplayList, DisplayItem)) -> DisplayList {
         let mut list = DisplayList::default();
         list.items.push(DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 120.0, 90.0), color: Color::rgb(27, 53, 91), radius: 0.0 });
-        let video = DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, pixelated: false };
+        let video = DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 72.0, 48.0), image, opacity: 1.0, zoom: 1.0, pixelated: false };
         body(&mut list, video);
         list
     }
@@ -3445,7 +3458,7 @@ mod video_plane_tests {
         let image = pattern(0);
         let scene = |filters: Vec<FilterOp>| {
             let mut list = DisplayList::default();
-            list.items.push(DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 72.0, 48.0), image: image.clone(), opacity: 1.0, pixelated: false });
+            list.items.push(DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 72.0, 48.0), image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: false });
             let bar = Rect::new(0.0, h - 44.0, w, 44.0);
             if !filters.is_empty() { list.items.push(DisplayItem::BackdropFilter { rect: bar, radii: [(0.0, 0.0); 4], filters, svg: None }); }
             list.items.push(DisplayItem::Rect { rect: bar, color: Color::rgba(0, 0, 0, 77), radius: 0.0 });
@@ -3471,7 +3484,7 @@ mod video_plane_tests {
         let mut list = DisplayList::default();
         list.items = vec![
             DisplayItem::PushLayer(viewport),
-            DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 4.0, 4.0), image: image.clone(), opacity: 1.0, pixelated: true },
+            DisplayItem::Image { rect: viewport, src: Rect::new(0.0, 0.0, 4.0, 4.0), image: image.clone(), opacity: 1.0, zoom: 1.0, pixelated: true },
             DisplayItem::PopLayer(0.5),
         ];
         let fonts = FontContext::new();
@@ -3497,7 +3510,7 @@ mod video_plane_tests {
             list.items.push(DisplayItem::Rect { rect: viewport, color: Color::rgb(20, 60, 200), radius: 0.0 });
             list.items.push(DisplayItem::PushClip(Rect::new(0.0, 0.0, 80.0, 50.0)));
             list.items.push(DisplayItem::PushTransform([1.1, 0.0, 0.0, 1.1, -3.0, -2.0]));
-            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, pixelated: false });
+            list.items.push(DisplayItem::Image { rect, src: Rect::new(0.0, 0.0, 16.0, 16.0), image, opacity: 1.0, zoom: 1.0, pixelated: false });
             list.items.push(DisplayItem::Rect { rect: Rect::new(14.0, 30.0, 20.0, 6.0), color: Color::rgb(200, 30, 30), radius: 0.0 });
             list.items.push(DisplayItem::PopTransform);
             list.items.push(DisplayItem::PopClip);

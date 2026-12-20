@@ -358,7 +358,7 @@ fn raster_premul(image: &LayerImage, w: u32, h: u32, images: &HashMap<String, Ar
     };
     match image {
         LayerImage::Raster(img, _) => {
-            let img = if img.vector.is_some() { img.for_size(w as f32, h as f32, 1.0) } else { img.clone() };
+            let img = if img.vector.is_some() { crate::paint::vector_at_size(img, w as f32, h as f32, 1.0, style.effective_zoom) } else { img.clone() };
             let scaled = if img.width == w && img.height == h { None } else { Some(img.resized(w, h)) };
             let px = scaled.as_ref().map_or(img.pixels(), |s| s.pixels());
             if px.len() < n * 4 {
@@ -534,6 +534,7 @@ fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLay
                                 src: Rect::new(0.0, 0.0, img.width as f32, img.height as f32),
                                 image: img.clone(),
                                 opacity: 1.0,
+                                zoom: style.effective_zoom,
                                 pixelated,
                             });
                         }
@@ -548,6 +549,7 @@ fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLay
                     repeat_x,
                     repeat_y,
                     opacity: 1.0,
+                    zoom: style.effective_zoom,
                     pixelated,
                 });
             } else {
@@ -559,7 +561,7 @@ fn paint_layer(list: &mut DisplayList, geom: &BoxGeometry, layer: &BackgroundLay
                         shown.w / tw * img.width as f32,
                         shown.h / th * img.height as f32,
                     );
-                    list.items.push(DisplayItem::Image { rect: shown, src, image: img, opacity: 1.0, pixelated });
+                    list.items.push(DisplayItem::Image { rect: shown, src, image: img, opacity: 1.0, zoom: style.effective_zoom, pixelated });
                 }
             }
         }

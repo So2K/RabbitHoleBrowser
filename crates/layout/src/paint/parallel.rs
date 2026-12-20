@@ -550,7 +550,7 @@ mod tests {
         let key = Arc::as_ptr(&image) as usize;
         let rect = Rect::new(0.0, 0.0, 130.0, 130.0);
         let src = Rect::new(0.0, 0.0, w as f32, h as f32);
-        (vec![DisplayItem::Image { rect, src, image, opacity: 1.0, pixelated: false }], key)
+        (vec![DisplayItem::Image { rect, src, image, opacity: 1.0, zoom: 1.0, pixelated: false }], key)
     }
 
     fn grid_jobs() -> Vec<TileJob> {

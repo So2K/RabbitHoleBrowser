@@ -79,7 +79,7 @@ fn leaf(r: &mut Rng, fonts: &FontContext, area: (f32, f32)) -> D {
         _ => {
             if r.n(2) == 0 {
                 let rgba: Vec<u8> = (0..16 * 16 * 4).map(|i| (i * 7 % 251) as u8).collect();
-                D::Image { rect: rect(r, area, 120.0), src: Rect::new(0.0, 0.0, 16.0, 16.0), image: Arc::new(Image::new(16, 16, rgba)), opacity: 1.0, pixelated: r.n(2) == 0 }
+                D::Image { rect: rect(r, area, 120.0), src: Rect::new(0.0, 0.0, 16.0, 16.0), image: Arc::new(Image::new(16, 16, rgba)), opacity: 1.0, zoom: 1.0, pixelated: r.n(2) == 0 }
             } else {
                 let (x0, y0) = (r.f(0.0, area.0), r.f(0.0, area.1));
                 D::Line { x0, y0, x1: x0 + r.f(-200.0, 200.0), y1: y0 + r.f(-5.0, 5.0), width: r.f(1.0, 4.0), color: color(r), style: rabbithole_style::TextDecorationStyle::Solid }

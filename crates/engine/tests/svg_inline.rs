@@ -1081,3 +1081,38 @@ fn svg_zoom_below_one_is_distinct_from_the_viewbox_scale() {
     assert_eq!(rgb(&e, &p, 60, 25), (0, 0, 255));
     assert_eq!(rgb(&e, &p, 60, 33), (255, 255, 255));
 }
+
+const VECTOR_LINE: &str = "data:image/svg+xml,%3Csvg viewBox='0 0 50 50'%3E%3Cpath d='M0 25H50' stroke='lime' stroke-width='50' vector-effect='non-scaling-stroke'/%3E%3C/svg%3E";
+
+#[test]
+fn svg_image_zoom_distinguishes_cached_images_of_the_same_pixel_size() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <style>
+          img {{ display:block; width:100px; height:100px; background:red }}
+          .twice {{ width:50px; height:50px; zoom:2 }}
+        </style>
+        <img id="a" class="twice" src="{VECTOR_LINE}"><img id="b" src="{VECTOR_LINE}">"#));
+    let samples = |p: &Page, e: &Engine| [10, 50, 90, 110, 150, 190].map(|y| rgb(e, p, 50, y));
+    let green = (0, 255, 0);
+    let red = (255, 0, 0);
+    assert_eq!(samples(&p, &e), [green, green, green, red, green, red]);
+    eval(&mut e, &mut p, "document.getElementById('a').className=''; document.getElementById('b').className='twice'");
+    e.present(&mut p);
+    assert_eq!(samples(&p, &e), [red, green, red, green, green, green]);
+}
+
+#[test]
+fn svg_image_zoom_applies_to_single_and_repeated_background_tiles() {
+    let mut e = engine();
+    let p = load(&mut e, &format!(r#"{STYLE}
+        <style>
+          section {{ zoom:2 }}
+          div {{ width:100px; height:50px; background:red url("{VECTOR_LINE}") 0 0/50% 100% }}
+          .single {{ background-repeat:no-repeat }}
+        </style><section><div></div><div class="single"></div></section>"#));
+    for (x,y) in [(25,10), (125,10), (125,90), (25,110), (25,190)] {
+        assert_eq!(rgb(&e, &p, x, y), (0, 255, 0), "background at {x},{y}");
+    }
+    assert_eq!(rgb(&e, &p, 125, 150), (255, 0, 0));
+}

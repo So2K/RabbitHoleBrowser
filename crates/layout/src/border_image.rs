@@ -92,7 +92,7 @@ pub(crate) fn paint_border_image(list: &mut DisplayList, geom: &BoxGeometry, bi:
     let ratio = |d: f32, s: f32| if s > 0.0 && d > 0.0 { Some(d / s) } else { None };
     let (top_s, bottom_s) = (ratio(wt, st), ratio(wb, sb));
     let (left_s, right_s) = (ratio(wl, sl), ratio(wr, sr));
-    let mut draw = Drawer { list, source: &source, iw, ih, pixelated };
+    let mut draw = Drawer { list, source: &source, iw, ih, zoom: style.effective_zoom, pixelated };
     for row in 0..3 {
         for col in 0..3 {
             if row == 1 && col == 1 && !bi.fill {
@@ -196,6 +196,7 @@ struct Drawer<'a, 'b> {
     /// Concrete image size (CSS px).
     iw: f32,
     ih: f32,
+    zoom: f32,
     pixelated: bool,
 }
 
@@ -213,6 +214,7 @@ impl Drawer<'_, '_> {
                     src: Rect::new(src.x * fx, src.y * fy, src.w * fx, src.h * fy),
                     image: img.clone(),
                     opacity: 1.0,
+                    zoom: self.zoom,
                     pixelated: self.pixelated,
                 });
             }
