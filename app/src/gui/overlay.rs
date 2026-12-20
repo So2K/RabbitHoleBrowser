@@ -276,12 +276,12 @@ impl App {
         let (line_h, pad) = (size * 1.3, 6.0 * s);
         let fonts = self.engine.fonts.clone();
         // Dark plate with light text reads on light and dark pages alike.
-        self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x10, 0x12, 0x16, 230));
+        self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x09, 0x0f, 0x19, 230));
         for (i, l) in text.iter().enumerate() {
             let row = Rect::new(r.x + pad, r.y + pad + i as f32 * line_h, r.w - 2.0 * pad, line_h);
             let baseline = super::chrome::baseline_in(&fonts, self.ui_font, size, row);
             let label = super::chrome::ellipsize(&fonts, self.ui_font, size, l, row.w);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, row.x, baseline, Color::rgb(0xf2, 0xf4, 0xf8));
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, row.x, baseline, Color::rgb(0xf0, 0xf7, 0xf9));
         }
     }
 }

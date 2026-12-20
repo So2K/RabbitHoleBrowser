@@ -439,8 +439,17 @@ impl App {
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
-        let ui_font = engine.fonts.select(Family::Sans, 400, false);
-        let ui_font_bold = engine.fonts.select(Family::Sans, 700, false);
+        // The brand interface face (Inter); the DejaVu sans if it cannot load.
+        let brand = |weight: u16| {
+            let f = engine.fonts.select_ui(weight);
+            if engine.fonts.is_face_available(f) {
+                f
+            } else {
+                engine.fonts.select(Family::Sans, weight, false)
+            }
+        };
+        let ui_font = brand(400);
+        let ui_font_bold = brand(700);
         let mono_font = engine.fonts.select(Family::Mono, 400, false);
         let history = if options.private { History::default() } else { History::load(&profile.history_path()) };
         let bookmarks = Bookmarks::load(&profile.bookmarks_path());

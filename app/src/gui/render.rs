@@ -443,10 +443,10 @@ impl App {
         let s = self.chrome().s;
         let fonts = self.engine.fonts.clone();
         let size = 12.0 * s;
-        self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x20, 0x21, 0x24, 220));
+        self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x09, 0x0f, 0x19, 225));
         let baseline = baseline_in(&fonts, self.ui_font, size, r);
         let label = ellipsize(&fonts, self.ui_font, size, &text, r.w - 16.0 * s);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 8.0 * s, baseline, Color::WHITE);
+        self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 8.0 * s, baseline, Color::rgb(0xf0, 0xf7, 0xf9));
     }
 
     fn draw_tab_bar(&mut self) {
@@ -467,7 +467,7 @@ impl App {
             order.retain(|i| *i != d.index);
             order.push(d.index);
         }
-        let private_text = if self.options.private { Some(Color::rgb(0xe8, 0xe0, 0xf8)) } else { None };
+        let private_text = if self.options.private { Some(pal().private_fg) } else { None };
         for i in order {
             let mut r = rects[i];
             if let Some(d) = drag.filter(|d| d.index == i) {
@@ -532,7 +532,7 @@ impl App {
             let x = bar.right() - w - 12.0 * s;
             if x > plus.right() + 8.0 * s {
                 let baseline = baseline_in(&fonts, self.ui_font_bold, size, bar);
-                self.canvas.draw_text(&fonts, self.ui_font_bold, size, label, x, baseline, Color::rgb(0xe8, 0xe0, 0xf8));
+                self.canvas.draw_text(&fonts, self.ui_font_bold, size, label, x, baseline, pal().private_fg);
             }
         }
     }
@@ -777,7 +777,7 @@ impl App {
         self.canvas.fill_rounded_rect(Rect::new(b.x - 1.0 * s, b.y - 1.0 * s, b.w + 2.0 * s, b.h + 2.0 * s), 5.5 * s, p.field_bg);
         self.canvas.fill_rounded_rect(b, 4.5 * s, badge);
         let fonts = self.engine.fonts.clone();
-        draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 7.0 * s, glyph, b, Color::WHITE);
+        draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 7.0 * s, glyph, b, p.on_accent);
     }
 
     /// Tooltip of the cookie indicator (status bar) when hovered.
@@ -918,7 +918,7 @@ impl App {
         for (r, label, primary) in [(ok, "Save", true), (cancel, "Cancel", false)] {
             self.canvas.fill_rounded_rect(r, 4.0 * s, if primary { p.accent } else { p.field_bg });
             self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if primary { Color::WHITE } else { p.text });
+            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if primary { p.on_accent } else { p.text });
         }
     }
 
@@ -943,10 +943,10 @@ impl App {
         for (text, r) in texts.into_iter().zip(self.toast_rects(area)) {
             let w = r.w;
             self.canvas.fill_rounded_rect(Rect::new(r.x + 1.0 * s, r.y + 2.0 * s, r.w, r.h), 6.0 * s, pal().shadow);
-            self.canvas.fill_rounded_rect(r, 6.0 * s, Color::rgb(0x30, 0x33, 0x36));
+            self.canvas.fill_rounded_rect(r, 6.0 * s, pal().toast_bg);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, &text, w - 24.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 12.0 * s, baseline, Color::WHITE);
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 12.0 * s, baseline, pal().toast_fg);
         }
     }
 
