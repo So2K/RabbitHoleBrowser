@@ -45,75 +45,79 @@ td.k{width:auto}
 }";
 
 const STYLE_LIGHT: &str = "<style>
-body{font-family:sans-serif;margin:0;background:#f8f9fa;color:#202124}
-header{background:#1f1b2e;color:#f4efe6;padding:18px 32px;border-bottom:4px solid #e0a84a}
-header h1{margin:0;font-size:22px}
+body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#f7fbfc;color:#142733}
+header{background:#f0f7f9;color:#142733;padding:14px 32px;border-bottom:1px solid #c9d8de;display:flex;align-items:center}
+header svg{width:32px;height:32px;margin-right:14px;flex:none}
+header h1{margin:0;font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:22px;font-weight:bold;letter-spacing:0}
 main{max-width:920px;margin:0 auto;padding:20px 32px}
-h2{font-size:16px;color:#5f6368;margin:24px 0 8px 0;border-bottom:1px solid #dadce0;padding-bottom:4px}
+h2{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:16px;color:#456072;margin:24px 0 8px 0;border-bottom:1px solid #c9d8de;padding-bottom:4px}
 h3{font-size:14px;margin:18px 0 6px 0}
 ul{list-style:none;padding:0;margin:0}
-li{padding:7px 10px;border-bottom:1px solid #eceff1;background:#fff}
-a{color:#1a0dab;text-decoration:none}
-li .u{color:#5f6368;font-size:12px;margin-left:8px}
-.muted{color:#5f6368}
-.empty{padding:24px;text-align:center;color:#5f6368;background:#fff;border:1px dashed #dadce0}
-.bar{height:6px;background:#e8eaed;border-radius:3px;overflow:hidden;margin-top:4px}
-.bar div{height:100%;background:#1a73e8}
-pre{background:#fff;border:1px solid #dadce0;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+li{padding:7px 10px;border-bottom:1px solid #c9d8de;background:#ffffff}
+a{color:#0a7149;text-decoration:none}
+li .u{color:#456072;font-size:12px;margin-left:8px}
+.muted{color:#456072}
+.empty{padding:24px;text-align:center;color:#456072;background:#ffffff;border:1px dashed #738b9a}
+.bar{height:6px;background:#c9d8de;border-radius:3px;overflow:hidden;margin-top:4px}
+.bar div{height:100%;background:#0a7149}
+pre{background:#ffffff;border:1px solid #c9d8de;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:#142733}
 .actions{float:right}
-.actions a{color:#c5221f;font-size:12px;margin-left:10px}
-.actions a.n{color:#1a73e8}
-table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #eceff1;vertical-align:middle}
-td.k{width:38%;color:#3c4043}
-.card{background:#fff;border:1px solid #dadce0;border-radius:8px;padding:6px 14px;margin-bottom:14px}
-input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #c4c7cc;border-radius:4px;font-size:13px;background:#fff;color:#202124}
+.actions a{color:#b3261e;font-size:12px;margin-left:10px}
+.actions a.n{color:#0a7149}
+table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #c9d8de;vertical-align:middle}
+td.k{width:38%;color:#456072}
+.card{background:#ffffff;border:1px solid #c9d8de;border-radius:8px;padding:6px 14px;margin-bottom:14px}
+input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #738b9a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;font-size:13px;background:#ffffff;color:#142733}
 input[type=text]{width:280px}
-button,input[type=submit]{padding:5px 12px;border:1px solid #c4c7cc;border-radius:4px;background:#f1f3f4;color:#202124;font-size:13px}
-.on{color:#188038;font-weight:bold}.off{color:#c5221f;font-weight:bold}
-.toggle{padding:3px 10px;border:1px solid #c4c7cc;border-radius:12px;font-size:12px;margin-left:8px;color:#202124;background:#f1f3f4}
+button,input[type=submit]{padding:5px 12px;border:1px solid #738b9a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;background:#f0f7f9;color:#142733;font-size:13px}
+.on{color:#0a7149;font-weight:bold}.off{color:#b3261e;font-weight:bold}
+.toggle{padding:3px 10px;border:1px solid #738b9a;border-radius:12px;font-size:12px;margin-left:8px;color:#142733;background:#f0f7f9}
+.toggle.sel{background:#0a7149;color:#ffffff;border-color:#0a7149}
 .err{max-width:640px;margin:60px auto;padding:0 24px}
-.err .icon{font-size:48px;color:#5f6368}
-.err h1{font-size:24px;font-weight:normal;margin:12px 0}
-.err .btn{display:inline-block;background:#1a73e8;color:#fff;padding:8px 18px;border-radius:4px;margin-right:10px}
-.err .btn2{display:inline-block;color:#1a73e8;padding:8px 6px}
-.err details,.err .details{margin-top:24px;color:#5f6368;font-size:13px}
-.err code{background:#eceff1;padding:1px 4px;border-radius:3px}
+.err .icon{font-size:48px;color:#456072}
+.err h1{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:24px;font-weight:normal;margin:12px 0}
+.err .btn{display:inline-block;background:#0a7149;color:#ffffff;padding:8px 18px;border-radius:4px;margin-right:10px}
+.err .btn2{display:inline-block;color:#0a7149;padding:8px 6px}
+.err details,.err .details{margin-top:24px;color:#456072;font-size:13px}
+.err code{background:#c9d8de;padding:1px 4px;border-radius:3px}
 ";
 
 const STYLE_DARK: &str = "<style>
-body{font-family:sans-serif;margin:0;background:#1e1f22;color:#e8eaed}
-header{background:#141218;color:#f4efe6;padding:18px 32px;border-bottom:4px solid #e0a84a}
-header h1{margin:0;font-size:22px}
+body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#090f19;color:#f0f7f9}
+header{background:#090f19;color:#f0f7f9;padding:14px 32px;border-bottom:1px solid #243746;display:flex;align-items:center}
+header svg{width:32px;height:32px;margin-right:14px;flex:none}
+header h1{margin:0;font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:22px;font-weight:bold;letter-spacing:0}
 main{max-width:920px;margin:0 auto;padding:20px 32px}
-h2{font-size:16px;color:#9aa0a6;margin:24px 0 8px 0;border-bottom:1px solid #3c4043;padding-bottom:4px}
+h2{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:16px;color:#9baebd;margin:24px 0 8px 0;border-bottom:1px solid #243746;padding-bottom:4px}
 h3{font-size:14px;margin:18px 0 6px 0}
 ul{list-style:none;padding:0;margin:0}
-li{padding:7px 10px;border-bottom:1px solid #303134;background:#28292c}
-a{color:#8ab4f8;text-decoration:none}
-li .u{color:#9aa0a6;font-size:12px;margin-left:8px}
-.muted{color:#9aa0a6}
-.empty{padding:24px;text-align:center;color:#9aa0a6;background:#28292c;border:1px dashed #3c4043}
-.bar{height:6px;background:#3c4043;border-radius:3px;overflow:hidden;margin-top:4px}
-.bar div{height:100%;background:#8ab4f8}
-pre{background:#28292c;border:1px solid #3c4043;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:#e8eaed}
+li{padding:7px 10px;border-bottom:1px solid #243746;background:#111d2a}
+a{color:#70edb0;text-decoration:none}
+li .u{color:#9baebd;font-size:12px;margin-left:8px}
+.muted{color:#9baebd}
+.empty{padding:24px;text-align:center;color:#9baebd;background:#111d2a;border:1px dashed #58708a}
+.bar{height:6px;background:#243746;border-radius:3px;overflow:hidden;margin-top:4px}
+.bar div{height:100%;background:#70edb0}
+pre{background:#111d2a;border:1px solid #243746;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:#f0f7f9}
 .actions{float:right}
 .actions a{color:#f28b82;font-size:12px;margin-left:10px}
-.actions a.n{color:#8ab4f8}
-table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #303134;vertical-align:middle}
-td.k{width:38%;color:#bdc1c6}
-.card{background:#28292c;border:1px solid #3c4043;border-radius:8px;padding:6px 14px;margin-bottom:14px}
-input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #5f6368;border-radius:4px;font-size:13px;background:#202124;color:#e8eaed}
+.actions a.n{color:#70edb0}
+table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #243746;vertical-align:middle}
+td.k{width:38%;color:#9baebd}
+.card{background:#111d2a;border:1px solid #243746;border-radius:8px;padding:6px 14px;margin-bottom:14px}
+input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #58708a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;font-size:13px;background:#090f19;color:#f0f7f9}
 input[type=text]{width:280px}
-button,input[type=submit]{padding:5px 12px;border:1px solid #5f6368;border-radius:4px;background:#3c4043;color:#e8eaed;font-size:13px}
-.on{color:#81c995;font-weight:bold}.off{color:#f28b82;font-weight:bold}
-.toggle{padding:3px 10px;border:1px solid #5f6368;border-radius:12px;font-size:12px;margin-left:8px;color:#e8eaed;background:#3c4043}
+button,input[type=submit]{padding:5px 12px;border:1px solid #58708a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;background:#1b2b3b;color:#f0f7f9;font-size:13px}
+.on{color:#70edb0;font-weight:bold}.off{color:#f28b82;font-weight:bold}
+.toggle{padding:3px 10px;border:1px solid #58708a;border-radius:12px;font-size:12px;margin-left:8px;color:#f0f7f9;background:#1b2b3b}
+.toggle.sel{background:#70edb0;color:#090f19;border-color:#70edb0}
 .err{max-width:640px;margin:60px auto;padding:0 24px}
-.err .icon{font-size:48px;color:#9aa0a6}
-.err h1{font-size:24px;font-weight:normal;margin:12px 0}
-.err .btn{display:inline-block;background:#8ab4f8;color:#202124;padding:8px 18px;border-radius:4px;margin-right:10px}
-.err .btn2{display:inline-block;color:#8ab4f8;padding:8px 6px}
-.err details,.err .details{margin-top:24px;color:#9aa0a6;font-size:13px}
-.err code{background:#303134;padding:1px 4px;border-radius:3px}
+.err .icon{font-size:48px;color:#9baebd}
+.err h1{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:24px;font-weight:normal;margin:12px 0}
+.err .btn{display:inline-block;background:#70edb0;color:#090f19;padding:8px 18px;border-radius:4px;margin-right:10px}
+.err .btn2{display:inline-block;color:#70edb0;padding:8px 6px}
+.err details,.err .details{margin-top:24px;color:#9baebd;font-size:13px}
+.err code{background:#243746;padding:1px 4px;border-radius:3px}
 ";
 
 /// The stylesheet for the current theme.
@@ -125,8 +129,13 @@ pub fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
 }
 
+/// The small brand symbol shown in the header of every internal page.
+const BRAND_SYMBOL: &str = include_str!("brand-symbol-small.svg");
+
 fn shell(title: &str, body: &str) -> String {
-    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body><header><h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), escape(title))
+    // The mint symbol is for dark surfaces; the light theme uses the ink one.
+    let symbol = if is_dark() { BRAND_SYMBOL.to_string() } else { BRAND_SYMBOL.replace("#70EDB0", "#142733") };
+    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body><header>{}<h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), symbol, escape(title))
 }
 
 /// Parse `a=1&b=2` (form encoding: `+` is a space).
@@ -554,7 +563,7 @@ pub fn autocookies_page(a: &AutoCookies, mode: ConsentMode, query: &str, notice:
     body.push_str("<h2>Cookie dialogs</h2><div class=\"card\"><table><tr><td class=\"k\">When a site shows a cookie-consent dialog<br><span class=\"muted\" style=\"font-size:12px\">Only buttons inside the consent dialog are ever clicked</span></td><td>");
     for m in ConsentMode::ALL {
         if m == mode {
-            body.push_str(&format!("<span class=\"toggle\" style=\"background:#1a73e8;color:#fff;border-color:#1a73e8\">{}</span>", m.label()));
+            body.push_str(&format!("<span class=\"toggle sel\">{}</span>", m.label()));
         } else {
             body.push_str(&format!("<a class=\"toggle\" href=\"rabbithole://autocookies/mode?value={}\">{}</a>", m.id(), m.label()));
         }
@@ -612,7 +621,7 @@ pub fn autocookies_page(a: &AutoCookies, mode: ConsentMode, query: &str, notice:
             let opts: [(Option<SiteRule>, &str); 4] = [(None, "Default"), (Some(SiteRule::Reject), "Always reject"), (Some(SiteRule::Accept), "Always accept"), (Some(SiteRule::Never), "Never touch")];
             for (r, label) in opts {
                 if r == cur {
-                    links.push_str(&format!("<span class=\"toggle\" style=\"background:#1a73e8;color:#fff;border-color:#1a73e8\">{label}</span>"));
+                    links.push_str(&format!("<span class=\"toggle sel\">{label}</span>"));
                 } else {
                     links.push_str(&format!("<a class=\"toggle\" href=\"rabbithole://autocookies/site?host={}&amp;rule={}\">{label}</a>", escape(&percent_encode(h)), r.map(|r| r.id()).unwrap_or("default")));
                 }
