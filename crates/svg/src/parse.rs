@@ -90,7 +90,8 @@ pub enum Kind {
         width: Option<f32>,
         height: Option<f32>,
     },
-    Shape(Vec<PathSeg>),
+    Shape { path: Vec<PathSeg>, markable: bool },
+    Marker(Box<crate::marker::Marker>),
     Text(TextNode),
     Image {
         image: Image,
@@ -186,6 +187,8 @@ pub struct Built {
     /// `transform()` of an `svgView()` fragment, applied inside the root's
     /// viewBox transform.
     pub view_transform: Option<rabbithole_gfx::Matrix>,
+    pub context_paint: bool,
+    pub has_markers: bool,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -302,7 +305,13 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     b.resolve_patterns();
     let overflow_visible = b.nodes[root_idx].spec.overflow_visible.unwrap_or(false);
     let zero_viewbox = attr_ci(doc, root, "viewbox").map(crate::units::parse_number_list).is_some_and(|n| n.len() == 4 && n[2] >= 0.0 && n[3] >= 0.0 && (n[2] == 0.0 || n[3] == 0.0));
-    let mut built = Built { nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
+    let contextual = |spec: &Specified| {
+        use crate::style::PaintSpec::{ContextFill, ContextStroke};
+        matches!(spec.fill, Some(ContextFill | ContextStroke)) || matches!(spec.stroke, Some(ContextFill | ContextStroke))
+    };
+    let context_paint = b.nodes.iter().any(|node| contextual(&node.spec)
+        || matches!(&node.kind, Kind::Text(t) if t.chunks.iter().any(|c| contextual(&c.spec))));
+    let mut built = Built { context_paint, has_markers: false, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
     compute_bboxes(&mut built);
     if built.nodes.iter().any(|n| n.xform.is_some()) {
         for i in 0..built.nodes.len() {
@@ -322,7 +331,63 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
         // Ancestors' boxes include the transformed children.
         compute_bboxes(&mut built);
     }
+    built.resolve_markers(doc, &b.built);
     Some(built)
+}
+
+impl Built {
+    /// Marker contents inherit the definition's actual ancestors, never
+    /// the element referencing the marker. Resolve those properties once.
+    fn resolve_markers(&mut self, doc: &Document, built: &HashMap<NodeId, usize>) {
+        let mut chain = Vec::new();
+        for &idx in self.ids.values() {
+            let Kind::Marker(marker) = &self.nodes[idx].kind else { continue };
+            let (w, h) = marker.size();
+            let diag = ((w * w + h * h) / 2.0).sqrt();
+            chain.clear();
+            let mut dom = self.nodes[idx].dom;
+            while let Some(n) = dom {
+                let Some(&node) = built.get(&n) else { break };
+                chain.push(node);
+                dom = doc.parent(n);
+            }
+            let mut props = crate::style::Props::default();
+            for node in chain.iter().rev() {
+                props = props.inherit(&self.nodes[*node].spec, diag);
+            }
+            // Clipping a fill already inside the viewport would apply
+            // edge coverage twice where it meets the clip boundary.
+            let view = marker.viewbox.map_or(crate::units::translate(marker.viewport.x, marker.viewport.y),
+                |vb| crate::units::viewbox_transform(vb, marker.viewport, marker.par));
+            let bounds = marker.viewport;
+            let visible = self.nodes[idx].spec.overflow_visible.unwrap_or(false);
+            let mut extent = Some(bounds);
+            let mut clip = false;
+            for &i in &self.nodes[idx].children {
+                let child = &self.nodes[i];
+                let Some(bbox) = child.bbox else { clip = true; continue };
+                let p = props.inherit(&child.spec, diag);
+                let stroked = p.stroke != crate::style::PaintSpec::None;
+                let pad = if stroked { p.stroke_width * p.stroke_miterlimit.max(1.0) / 2.0 } else { 0.0 };
+                let b = transform_rect_bounds(&multiply(&view, &child.transform), bbox.inset(-pad, -pad, -pad, -pad));
+                if visible {
+                    extent = union(extent, Some(b));
+                } else if !matches!(child.kind, Kind::Shape { .. }) || p.markers.is_some() || child.spec.filter.is_some()
+                    || b.x < bounds.x || b.y < bounds.y || b.right() > bounds.right() || b.bottom() > bounds.bottom()
+                {
+                    clip = true;
+                    break;
+                }
+            }
+            if let Kind::Marker(marker) = &mut self.nodes[idx].kind {
+                self.has_markers = true;
+                marker.props = props;
+                marker.clip = (clip && !visible).then(|| rabbithole_gfx::path::rect_path(bounds));
+                let b = extent.unwrap_or(bounds);
+                marker.radius = b.x.abs().max(b.right().abs()).hypot(b.y.abs().max(b.bottom().abs()));
+            }
+        }
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -417,7 +482,9 @@ impl<'a> Builder<'a> {
         if let Some(style) = self.attr(n, "style") {
             for d in rabbithole_css::parse_declaration_list(style) {
                 let page = PRESENTATION_ATTRS.iter().position(|p| *p == d.name).is_some_and(|i| from_page & (1 << i) != 0);
-                if !page {
+                let shorthand = d.name == "marker" && PRESENTATION_ATTRS.iter().enumerate()
+                    .any(|(i, name)| name.starts_with("marker-") && from_page & (1 << i) != 0);
+                if !page && !shorthand {
                     spec.apply(&d.name, &tokens_to_string(&d.value));
                 }
             }
@@ -520,6 +587,14 @@ impl<'a> Builder<'a> {
                 let children = self.build_children(n, depth);
                 mk(Kind::Defs, children)
             }
+            "marker" => {
+                let marker = crate::marker::Marker::parse(|name| self.attr(n, name), self.viewport)?;
+                let saved = self.viewport;
+                self.viewport = marker.size();
+                let children = self.build_children(n, depth);
+                self.viewport = saved;
+                mk(Kind::Marker(Box::new(marker)), children)
+            }
             "symbol" => {
                 let viewbox = self.attr(n, "viewbox").and_then(parse_viewbox);
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
@@ -561,7 +636,7 @@ impl<'a> Builder<'a> {
                 if path.is_empty() {
                     return None;
                 }
-                mk(Kind::Shape(path), Vec::new())
+                mk(Kind::Shape { path, markable: true }, Vec::new())
             }
             "rect" => {
                 let x = self.geo(n, "x", vw).unwrap_or(0.0);
@@ -576,7 +651,7 @@ impl<'a> Builder<'a> {
                 let rx = rx_attr.or(ry_attr).unwrap_or(0.0).clamp(0.0, w / 2.0);
                 let ry = ry_attr.or(rx_attr).unwrap_or(0.0).clamp(0.0, h / 2.0);
                 let path = rect_path(Rect::new(x, y, w, h), rx, ry);
-                mk(Kind::Shape(path), Vec::new())
+                mk(Kind::Shape { path, markable: false }, Vec::new())
             }
             "circle" => {
                 let cx = self.geo(n, "cx", vw).unwrap_or(0.0);
@@ -585,7 +660,7 @@ impl<'a> Builder<'a> {
                 if r <= 0.0 {
                     return None;
                 }
-                mk(Kind::Shape(ellipse(cx, cy, r, r)), Vec::new())
+                mk(Kind::Shape { path: ellipse(cx, cy, r, r), markable: false }, Vec::new())
             }
             "ellipse" => {
                 let cx = self.geo(n, "cx", vw).unwrap_or(0.0);
@@ -597,7 +672,7 @@ impl<'a> Builder<'a> {
                 if rx <= 0.0 || ry <= 0.0 {
                     return None;
                 }
-                mk(Kind::Shape(ellipse(cx, cy, rx, ry)), Vec::new())
+                mk(Kind::Shape { path: ellipse(cx, cy, rx, ry), markable: false }, Vec::new())
             }
             "line" => {
                 let x1 = length_or(self.attr(n, "x1"), vw, 0.0);
@@ -605,10 +680,9 @@ impl<'a> Builder<'a> {
                 let x2 = length_or(self.attr(n, "x2"), vw, 0.0);
                 let y2 = length_or(self.attr(n, "y2"), vh, 0.0);
                 let path = vec![PathSeg::MoveTo(Point { x: x1, y: y1 }), PathSeg::LineTo(Point { x: x2, y: y2 })];
-                let mut node = mk(Kind::Shape(path), Vec::new());
-                // Lines have no interior.
-                node.spec.fill = Some(crate::style::PaintSpec::None);
-                node
+                // Lines have no interior, but their fill can still be
+                // referenced by a marker through context-fill.
+                mk(Kind::Shape { path, markable: true }, Vec::new())
             }
             "polyline" | "polygon" => {
                 let pts = crate::style::parse_points(self.attr(n, "points").unwrap_or(""));
@@ -623,7 +697,7 @@ impl<'a> Builder<'a> {
                 if tag == "polygon" {
                     path.push(PathSeg::Close);
                 }
-                mk(Kind::Shape(path), Vec::new())
+                mk(Kind::Shape { path, markable: true }, Vec::new())
             }
             "text" => {
                 let text = self.build_text(n);
@@ -684,7 +758,7 @@ impl<'a> Builder<'a> {
                 return None;
             }
             // Never rendered / unsupported.
-            "title" | "desc" | "metadata" | "style" | "script" | "marker" | "foreignobject"
+            "title" | "desc" | "metadata" | "style" | "script" | "foreignobject"
             | "font" | "font-face" | "animate" | "animatetransform" | "animatemotion" | "set" | "view" | "cursor" => {
                 return None;
             }
@@ -1184,7 +1258,7 @@ fn compute_bboxes(b: &mut Built) {
         }
         let node = &b.nodes[idx];
         let own = match &node.kind {
-            Kind::Shape(p) => path_bbox(p),
+            Kind::Shape { path, .. } => path_bbox(path),
             Kind::Text(t) => t.approx_bbox(),
             Kind::Image { rect, .. } => Some(*rect),
             Kind::Svg { rect, .. } => Some(*rect),
@@ -1199,13 +1273,13 @@ fn compute_bboxes(b: &mut Built) {
                 };
                 inner.map(|r| r.translate(*x, *y))
             }
-            Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Defs => None,
+            Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Marker(_) | Kind::Defs => None,
             Kind::Root | Kind::Group | Kind::Symbol { .. } => None,
         };
         let mut acc = own;
-        if !matches!(node.kind, Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_)) {
+        if !matches!(node.kind, Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_)) {
             for &c in &node.children {
-                if matches!(b.nodes[c].kind, Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. }) {
+                if matches!(b.nodes[c].kind, Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. }) {
                     continue;
                 }
                 if let Some(r) = bbox_of(b, c, depth + 1, memo) {

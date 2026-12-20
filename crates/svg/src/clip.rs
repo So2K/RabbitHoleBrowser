@@ -137,7 +137,7 @@ impl<'a, 'f> Resolver<'a, 'f> {
         let rule = node.spec.clip_rule.unwrap_or(rule);
         let m = multiply(&m, &node.transform);
         let shape = match &node.kind {
-            Kind::Shape(path) if visible => {
+            Kind::Shape { path, .. } if visible => {
                 self.charge_path(path.len())?;
                 ClipShape::Path(path.as_slice().into(), m, rule)
             }
@@ -163,7 +163,7 @@ impl<'a, 'f> Resolver<'a, 'f> {
             Kind::Use { href, x, y, .. } => {
                 let &target = self.tree.ids.get(href)?;
                 // Only a direct reference to a graphics shape is valid.
-                if !matches!(self.tree.nodes[target].kind, Kind::Shape(_) | Kind::Text(_)) {
+                if !matches!(self.tree.nodes[target].kind, Kind::Shape { .. } | Kind::Text(_)) {
                     return None;
                 }
                 self.child(target, multiply(&m, &translate(*x, *y)), rule, visible)?

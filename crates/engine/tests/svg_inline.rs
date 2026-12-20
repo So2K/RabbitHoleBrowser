@@ -823,3 +823,22 @@ fn svg_geometry_declarations_reject_invalid_lengths_and_clamp_calculations() {
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 11, 11), (255, 0, 0));
 }
+
+#[test]
+fn svg_markers_follow_page_rules_and_live_changes_without_creating_hit_targets() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <style>.marked {{ marker-start: url('#cap') }}</style>
+        <svg id="icon" width="100" height="80">
+          <defs><marker id="cap" markerUnits="userSpaceOnUse" markerWidth="20" markerHeight="20">
+            <rect id="decoration" width="20" height="20" fill="red"/>
+          </marker></defs>
+          <path id="line" d="M10 10H70" fill="none" stroke="blue" class="marked"/>
+        </svg>"##));
+    assert_eq!(rgb(&e, &p, 20, 20), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20, 20).id"), "icon");
+    eval(&mut e, &mut p, "document.getElementById('decoration').setAttribute('fill', 'lime')");
+    assert_eq!(rgb(&e, &p, 20, 20), (0, 255, 0));
+    eval(&mut e, &mut p, "document.getElementById('line').style.setProperty('marker-start', 'none')");
+    assert_eq!(rgb(&e, &p, 20, 20), (255, 255, 255));
+}

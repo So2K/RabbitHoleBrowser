@@ -16,7 +16,7 @@ const MAX_USE_DEPTH: usize = 16;
 /// The elements hit at `point` (in the space `m` maps the root's user
 /// space to), topmost first.
 pub(crate) fn hit_test(tree: &Built, fonts: &FontContext, m: Matrix, viewport: (f32, f32), point: (f32, f32)) -> Vec<NodeId> {
-    let mut h = Hitter { tree, fonts, point: Point { x: point.0, y: point.1 }, out: Vec::new(), use_depth: 0 };
+    let mut h = Hitter { tree, fonts, point: Point { x: point.0, y: point.1 }, out: Vec::new(), use_depth: 0, context: (false, false) };
     let root = &tree.nodes[tree.root];
     let props = Props::default().inherit(&root.spec, diag(viewport));
     h.children(&root.children, &props, m, viewport, None);
@@ -101,9 +101,19 @@ struct Hitter<'a> {
     point: Point,
     out: Vec<NodeId>,
     use_depth: usize,
+    context: (bool, bool),
 }
 
 impl Hitter<'_> {
+    fn painted(&self, spec: &PaintSpec) -> bool {
+        match spec {
+            PaintSpec::ContextFill => self.context.0,
+            PaintSpec::ContextStroke => self.context.1,
+            PaintSpec::None => false,
+            _ => true,
+        }
+    }
+
     /// The point in the user space `m` maps from.
     fn local(&self, m: &Matrix) -> Option<Point> {
         invert(m).map(|inv| transform_point(&inv, self.point))
@@ -129,7 +139,7 @@ impl Hitter<'_> {
             return;
         }
         match node.kind {
-            Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => return,
+            Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => return,
             _ => {}
         }
         let props = parent.inherit(&node.spec, diag(viewport));
@@ -156,7 +166,7 @@ impl Hitter<'_> {
                 let view = viewbox.map_or((rect.w, rect.h), |vb| (vb.w, vb.h));
                 self.children(&node.children, &props, multiply(&m, &inner), view, host);
             }
-            Kind::Shape(path) => {
+            Kind::Shape { path, .. } => {
                 let pe = props.pointer_events;
                 let Some(p) = self.local(&m) else { return };
                 if pe == PointerEvents::BoundingBox {
@@ -165,7 +175,7 @@ impl Hitter<'_> {
                     }
                     return;
                 }
-                let (fill, stroke) = hit_areas(pe, props.visible, props.fill != PaintSpec::None, props.stroke != PaintSpec::None);
+                let (fill, stroke) = hit_areas(pe, props.visible, self.painted(&props.fill), self.painted(&props.stroke));
                 let (to_stroke, point) = if props.non_scaling_stroke { (&m, self.point) } else { (&rabbithole_gfx::IDENTITY, p) };
                 if (fill && in_fill(path, props.fill_rule, p)) || (stroke && in_stroke(path, &props, to_stroke, point, diag(viewport))) {
                     target.map(|t| self.record(t));
@@ -182,7 +192,7 @@ impl Hitter<'_> {
                     }
                     let rp = &run.props;
                     let element = chunk.dom.or(node.dom);
-                    let (fill, stroke) = hit_areas(rp.pointer_events, rp.visible, rp.fill != PaintSpec::None, rp.stroke != PaintSpec::None);
+                    let (fill, stroke) = hit_areas(rp.pointer_events, rp.visible, self.painted(&rp.fill), self.painted(&rp.stroke));
                     if !fill && !stroke {
                         continue;
                     }
@@ -212,6 +222,8 @@ impl Hitter<'_> {
                     return;
                 }
                 self.use_depth += 1;
+                let context = self.context;
+                self.context = (self.painted(&props.fill), self.painted(&props.stroke));
                 let m = multiply(&m, &translate(*x, *y));
                 match &tnode.kind {
                     Kind::Symbol { viewbox, par, width: sw, height: sh, overflow_visible } => {
@@ -227,9 +239,10 @@ impl Hitter<'_> {
                     }
                     _ => self.node(t, &props, m, viewport, target),
                 }
+                self.context = context;
                 self.use_depth -= 1;
             }
-            Kind::Defs | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => {}
+            Kind::Defs | Kind::Marker(_) | Kind::Gradient(_) | Kind::ClipPath { .. } | Kind::Mask { .. } | Kind::Pattern(_) | Kind::Symbol { .. } => {}
         }
     }
 

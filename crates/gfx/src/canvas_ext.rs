@@ -241,9 +241,15 @@ impl Canvas {
     /// Fill an arbitrary path (anti-aliased scanline rasterization with
     /// coverage accumulation; curves flattened adaptively).
     pub fn fill_path(&mut self, path: &[PathSeg], rule: FillRule, paint: &Paint) {
+        self.fill_path_with_paint_transform(path, rule, paint, &self.surface_transform());
+    }
+
+    /// The geometry uses the current transform, while a contextual SVG
+    /// paint server remains in the referencing element's coordinate space.
+    pub fn fill_path_with_paint_transform(&mut self, path: &[PathSeg], rule: FillRule, paint: &Paint, paint_transform: &Matrix) {
         let poly = flatten(path, &self.surface_transform(), TOLERANCE);
         let mask = self.rasterize_on_surface(&poly, rule);
-        let shader = Shader::on_surface(paint, &self.surface_transform(), self.origin);
+        let shader = Shader::on_surface(paint, paint_transform, self.origin);
         self.fill_mask(&mask, &shader);
     }
 
@@ -256,6 +262,12 @@ impl Canvas {
     /// Build the outline in a separate coordinate space. The paint server
     /// stays in the path's user space, even for an SVG non-scaling stroke.
     pub fn stroke_path_in_space(&mut self, path: &[PathSeg], style: &StrokeStyle, paint: &Paint, to_stroke: &Matrix, sm: &Matrix) {
+        self.stroke_path_with_paint_transform(path, style, paint, to_stroke, sm, &self.surface_transform());
+    }
+
+    /// As in [`Self::stroke_path_in_space`], with an independent transform
+    /// for the paint server, including when the outline is non-scaling.
+    pub fn stroke_path_with_paint_transform(&mut self, path: &[PathSeg], style: &StrokeStyle, paint: &Paint, to_stroke: &Matrix, sm: &Matrix, paint_transform: &Matrix) {
         if style.width <= 0.0 {
             return;
         }
@@ -269,7 +281,7 @@ impl Canvas {
             }
         }
         let mask = self.rasterize_on_surface(&outline, FillRule::NonZero);
-        let shader = Shader::on_surface(paint, &self.surface_transform(), self.origin);
+        let shader = Shader::on_surface(paint, paint_transform, self.origin);
         self.fill_mask(&mask, &shader);
     }
 

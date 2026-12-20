@@ -3,13 +3,14 @@
 //! Supports the SVG 1.1 / SVG 2 subset used by icons, logos and charts:
 //! structure (`svg`, `g`, `defs`, `symbol`, `use`, `switch`, `a`), shapes,
 //! `text`/`tspan`, embedded `image` data URLs, presentation attributes +
-//! CSS (inline, internal `<style>`, page cascade), gradients, clip paths,
+//! CSS (inline, internal `<style>`, page cascade), gradients, markers, clip paths,
 //! opacity, transforms, `viewBox`/`preserveAspectRatio`.
 
 mod clip;
 mod color;
 pub mod filter;
 mod hit;
+mod marker;
 mod paint;
 mod parse;
 mod style;
