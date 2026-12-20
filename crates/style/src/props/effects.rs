@@ -291,7 +291,8 @@ fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Opt
             ("scaley", 1) => TransformOp::Scale(1.0, scl(0)?),
             ("scalez", 1) => TransformOp::Scale3d(1.0, 1.0, scl(0)?),
             ("scale3d", 3) => TransformOp::Scale3d(scl(0)?, scl(1)?, scl(2)?),
-            ("rotate" | "rotatez", 1) => TransformOp::Rotate(ang(0)?),
+            ("rotate", 1) => TransformOp::Rotate(ang(0)?),
+            ("rotatez", 1) => TransformOp::Rotate3d(0.0, 0.0, 1.0, ang(0)?),
             ("rotatex", 1) => TransformOp::Rotate3d(1.0, 0.0, 0.0, ang(0)?),
             ("rotatey", 1) => TransformOp::Rotate3d(0.0, 1.0, 0.0, ang(0)?),
             ("rotate3d", 4) => {

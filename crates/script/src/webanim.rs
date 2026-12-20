@@ -390,7 +390,14 @@ fn anim_commit(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let Some(style) = with_env(|env| env.web_animation_style(node, order)) else { return Ok(Value::Null) };
     let mut out = Vec::new();
     for p in props {
-        let v = crate::cssom::computed_value_of_style(&style, &p);
+        let v = if p == "transform" {
+            let reg = registry();
+            let effects = reg.borrow();
+            let effect = effects.effects_of(node).find(|e| e.order == order && e.composite == "replace");
+            crate::cssom::transforms::computed(&style, effect)
+        } else {
+            crate::cssom::computed_value_of_style(&style, &p)
+        };
         out.push(Value::str(&p));
         out.push(Value::str(&v));
     }

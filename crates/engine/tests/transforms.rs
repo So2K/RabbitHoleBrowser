@@ -249,3 +249,36 @@ fn offset_rotation_and_distance_animate_while_closed_paths_wrap() {
         [Math.round(r.x),Math.round(r.y),computed.offsetDistance,computed.offsetRotate].join('|')
     "#),"0|100|25%|90deg");
 }
+
+#[test]
+fn animated_transform_computed_list_is_distinct_from_the_resolved_matrix() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"<div id=t style="width: 200px; height: 100px; zoom: 1.25"></div>"#);
+    assert_eq!(eval(&e, &mut page, r#"const a = t.animate({transform: [
+        'translateX(10%) scale(1)', 'translateX(40%) scale(2)']}, 2000);
+        a.pause(); a.currentTime = 1000;
+        const list = t.computedStyleMap().get('transform');
+        const values = [list.constructor.name, String(list), getComputedStyle(t).transform];
+        a.commitStyles(); values.push(t.style.transform);
+        values.join('|')"#),
+        "CSSTransformValue|translate(25%, 0px) scale(1.5, 1.5)|matrix(1.5, 0, 0, 1.5, 50, 0)|translateX(25%) scale(1.5)");
+}
+
+#[test]
+fn animated_transform_committed_functions_follow_common_primitives() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=t></div>");
+    assert_eq!(eval(&e, &mut page, r#"const a = t.animate({transform: [
+        'translateX(10px) rotate(0deg) scaleX(1)', 'translateY(30px) rotateZ(90deg) scaleX(2)']}, 1000);
+        a.pause(); a.currentTime = 500;
+        a.commitStyles(); t.style.transform.toLowerCase()"#),
+        "translate(5px, 15px) rotate3d(0, 0, 1, 45deg) scalex(1.5)");
+}
+
+#[test]
+fn animated_transform_computed_unzooms_each_matrix_and_length() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, r#"<div id=t style="zoom:2; transform:matrix(1,0,0,1,6,9) translate3d(25%,12px,4px) perspective(none)"></div>"#);
+    assert_eq!(eval(&e, &mut page, "String(t.computedStyleMap().get('transform'))"),
+        "matrix(1, 0, 0, 1, 6, 9) translate3d(25%, 12px, 4px) perspective(none)");
+}

@@ -24,7 +24,7 @@ mod shapes;
 mod textdecor;
 mod ui;
 mod textprops;
-mod transforms;
+pub(crate) mod transforms;
 
 /// Serialize CSS tokens back to text.
 pub(crate) fn tokens_to_css(tokens: &[Token]) -> String {
@@ -2768,7 +2768,7 @@ fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let value = computed_value_inner(n, prop, stage);
     ZOOM_NESTED.with(|z| z.set(false));
     let value = value?;
-    if prop == "zoom" {
+    if prop == "zoom" || (prop == "transform" && stage == ValueStage::Computed) {
         return Some(value);
     }
     let style = match frame_id_of(n.doc) {
@@ -2792,6 +2792,7 @@ fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
 fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::Length;
     let length = match prop {
+        "transform" => return Some(transforms::computed(s, None)),
         "width" => &s.width,
         "height" => &s.height,
         "min-width" => &s.min_width,

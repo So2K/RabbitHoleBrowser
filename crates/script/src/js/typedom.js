@@ -1032,6 +1032,11 @@
       }
       if (j > start) args.push(tokens.slice(start, j));
       i = j + 1;
+      if (f.name === 'perspective' && args.length === 1 && args[0].length === 1 &&
+          args[0][0].type === 'ident' && args[0][0].name === 'none') {
+        out.push(new CSSPerspective('none'));
+        continue;
+      }
       const raw = args.map(parseNumeric);
       if (raw.some((x) => !x)) return null;
       const zero = (u) => new CSSUnitValue(0, u);
