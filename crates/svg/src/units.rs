@@ -377,7 +377,7 @@ pub(crate) fn css_angle(s: &str) -> Option<f32> {
 }
 
 /// A CSS transform list (with units) against the reference box `r`.
-fn parse_css_transform(s: &str, r: Rect) -> Option<Matrix> {
+pub(crate) fn parse_css_transform(s: &str, r: Rect) -> Option<Matrix> {
     let mut m = IDENTITY;
     let mut rest = s.trim();
     while !rest.is_empty() {

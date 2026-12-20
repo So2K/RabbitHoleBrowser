@@ -1176,3 +1176,43 @@ fn svg_text_opacity_tracks_css_without_removing_character_hits() {
     e.present(&mut p);
     assert_eq!(minimum(&e, &p), 0);
 }
+
+#[test]
+fn svg_paint_server_transforms_follow_css_before_template_inheritance() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <style>.stretch {{ transform:scale(2) }}</style>
+        <svg width="100" height="100">
+          <linearGradient id="lg" gradientTransform="scale(1)">
+            <stop offset=".5" stop-color="lime"/><stop offset=".5" stop-color="red"/>
+          </linearGradient>
+          <linearGradient id="g" href="#lg"/>
+          <pattern id="pt" patternUnits="userSpaceOnUse" width="100" height="100" patternTransform="scale(1)">
+            <rect width="100" height="100" fill="red"/><rect width="50" height="100" fill="lime"/>
+          </pattern>
+          <pattern id="pat" href="#pt"/>
+          <rect width="100" height="50" fill="url(#g) blue"/>
+          <rect y="50" width="100" height="50" fill="url(#pat) blue"/>
+        </svg>"##));
+    let check = |e: &Engine, p: &Page, c| {
+        assert_eq!(rgb(e, p, 75, 25), c, "gradient");
+        assert_eq!(rgb(e, p, 75, 75), c, "pattern");
+    };
+    check(&e, &p, (255, 0, 0));
+    eval(&mut e, &mut p, "var lg=document.getElementById('lg'), pt=document.getElementById('pt');
+        lg.setAttribute('class','stretch'); pt.style.transform='translate(0px,0px) scale(2)'");
+    e.present(&mut p);
+    check(&e, &p, (0, 255, 0));
+    eval(&mut e, &mut p, "lg.style.transform=pt.style.transform='scale(0)'");
+    e.present(&mut p);
+    check(&e, &p, (0, 0, 255));
+    eval(&mut e, &mut p, "lg.setAttribute('gradientTransform', 'scale(2)');
+        pt.setAttribute('patternTransform', 'scale(2)');
+        lg.style.transform=pt.style.transform='none'");
+    e.present(&mut p);
+    check(&e, &p, (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "getComputedStyle(lg).transform + ' ' + getComputedStyle(pt).transform"), "none none");
+    eval(&mut e, &mut p, "lg.style.transform=pt.style.transform=''; lg.removeAttribute('class')");
+    e.present(&mut p);
+    check(&e, &p, (0, 255, 0));
+}

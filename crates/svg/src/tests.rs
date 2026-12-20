@@ -724,3 +724,22 @@ fn svg_paint_server_templates_inherit_only_when_the_transform_is_unspecified() {
         }
     }
 }
+
+#[test]
+fn svg_paint_server_styles_override_attributes_in_standalone_images() {
+    let svg = r##"<svg width="100" height="100">
+        <style>.stretch { transform:scale(2) }</style>
+        <linearGradient id="a" gradientTransform="scale(1)" class="stretch">
+            <stop offset=".5" stop-color="lime"/><stop offset=".5" stop-color="red"/>
+        </linearGradient>
+        <pattern id="p" patternUnits="userSpaceOnUse" width="100" height="100"
+            patternTransform="scale(2)" class="stretch" style="transform:none">
+            <rect width="100" height="100" fill="red"/><rect width="50" height="100" fill="lime"/>
+        </pattern>
+        <rect width="100" height="50" fill="url(#a)"/>
+        <rect y="50" width="100" height="50" fill="url(#p)"/>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 100, 100);
+    assert_eq!(image.pixel(75, 25), [0, 255, 0, 255]);
+    assert_eq!(image.pixel(75, 75), [255, 0, 0, 255]);
+}
