@@ -245,22 +245,14 @@ pub fn transform_rect_bounds(m: &Matrix, r: Rect) -> Rect {
     Rect::new(x0, y0, x1 - x0, y1 - y0)
 }
 
-/// Parse an SVG `transform` attribute (list of functions) into a matrix.
-/// The arguments of a transform function: numbers separated by commas
-/// and/or whitespace (SVG 1.1 grammar; a stray comma or a unit makes the
-/// list invalid).
+/// SVG transform arguments must all be numbers separated by comma-wsp.
+/// In particular, skipping a malformed token could turn an invalid
+/// transform into one that accidentally overrides a paint template.
 fn strict_number_list(s: &str) -> Option<Vec<f32>> {
-    let s = s.trim();
-    if s.is_empty() {
-        return Some(Vec::new());
-    }
-    if s.starts_with(',') || s.ends_with(',') || s.contains(",,") || s.split(',').any(|p| p.trim().is_empty()) {
+    if s.split(',').any(|p| p.trim().is_empty()) {
         return None;
     }
-    let v = parse_number_list(s);
-    // Every character must belong to a number or a separator.
-    let ok = s.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E' | ',') || c.is_whitespace());
-    ok.then_some(v)
+    s.split(',').flat_map(str::split_ascii_whitespace).map(parse_number).collect()
 }
 
 /// Parse an SVG `transform` attribute (list of functions) into a matrix;
@@ -269,9 +261,10 @@ pub fn parse_transform(s: &str) -> Matrix {
     parse_transform_strict(s).unwrap_or(IDENTITY)
 }
 
-fn parse_transform_strict(s: &str) -> Option<Matrix> {
+pub(crate) fn parse_transform_strict(s: &str) -> Option<Matrix> {
     let mut m = IDENTITY;
     let mut rest = s.trim();
+    if rest.is_empty() { return None; }
     while !rest.is_empty() {
         let open = rest.find('(')?;
         let name = rest[..open].trim().to_ascii_lowercase();

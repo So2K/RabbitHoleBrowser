@@ -668,3 +668,59 @@ fn svg_text_opacity_includes_strokes_outside_the_scaled_font_box() {
     let alpha = image.rgba.chunks_exact(4).map(|p| p[3]).max().unwrap();
     assert!((126..=129).contains(&alpha), "peak alpha {alpha}");
 }
+
+#[test]
+fn svg_paint_servers_with_singular_matrices_use_the_declared_fallback() {
+    let svg = r##"<svg width="250" height="50">
+        <linearGradient id="l" gradientTransform="scale(0)">
+            <stop stop-color="red"/><stop offset="1" stop-color="red"/>
+        </linearGradient>
+        <radialGradient id="r" gradientTransform="matrix(1 2 3 6 4 5)">
+            <stop stop-color="red"/>
+        </radialGradient>
+        <pattern id="p" width="1" height="1" patternTransform="scale(1 0)">
+            <rect width="200" height="50" fill="red"/>
+        </pattern>
+        <linearGradient id="t" href="#r" gradientTransform="scale(1e-8)"/>
+        <g color="lime">
+            <rect x="200" width="50" height="50" fill="url(#t) lime"/>
+            <rect width="50" height="50" fill="url(#l) currentColor"/>
+            <rect x="50" width="50" height="50" fill="url(#r) lime"/>
+            <rect x="100" width="50" height="50" fill="url(#p) lime"/>
+            <rect x="155" y="5" width="40" height="40" fill="url(#l)" stroke="url(#l) lime" stroke-width="8"/>
+        </g>
+    </svg>"##;
+    let image = SvgTree::parse(svg).unwrap().rasterize(&fonts(), 250, 50);
+    for x in [25, 75, 125, 155] {
+        assert_eq!(image.pixel(x, 25), [0, 255, 0, 255], "x={x}");
+    }
+    assert_eq!(image.pixel(175, 25)[3], 0);
+    assert_eq!(image.pixel(225, 25), [255, 0, 0, 255]);
+}
+
+#[test]
+fn svg_paint_server_templates_inherit_only_when_the_transform_is_unspecified() {
+    let fonts = fonts();
+    for (attr, inherit) in [
+        ("", true), ("  ", true), ("bad", true), ("scale(1) broken", true),
+        ("scale(1 1e)", true), ("scale(1)", false),
+    ] {
+        let svg = format!(r##"<svg width="100" height="100">
+            <linearGradient id="a" gradientTransform="scale(2)">
+                <stop offset=".5" stop-color="lime"/><stop offset=".5" stop-color="red"/>
+            </linearGradient>
+            <linearGradient id="g" href="#a" gradientTransform="{attr}"/>
+            <pattern id="b" patternUnits="userSpaceOnUse" width="100" height="100" patternTransform="scale(2)">
+                <rect width="100" height="100" fill="red"/><rect width="50" height="100" fill="lime"/>
+            </pattern>
+            <pattern id="p" href="#b" patternTransform="{attr}"/>
+            <rect width="100" height="50" fill="url(#g)"/>
+            <rect y="50" width="100" height="50" fill="url(#p)"/>
+        </svg>"##);
+        let image = SvgTree::parse(&svg).unwrap().rasterize(&fonts, 100, 100);
+        for y in [25, 75] {
+            let expected = if inherit { [0, 255, 0, 255] } else { [255, 0, 0, 255] };
+            assert_eq!(image.pixel(75, y), expected, "{attr:?} y={y}");
+        }
+    }
+}
