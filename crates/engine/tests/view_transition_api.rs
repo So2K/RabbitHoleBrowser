@@ -80,3 +80,98 @@ fn elements_without_a_box_do_not_count_as_duplicates() {
     "#);
     assert_eq!(r, "ready");
 }
+
+#[test]
+fn scoped_capture_disconnected_still_runs_callback_and_forwards_its_error() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const node = document.createElement('section');
+        const error = new Error('callback');
+        let calls = 0;
+        const t = node.startViewTransition(() => { ++calls; throw error; });
+        const before = [node.activeViewTransition === null, calls];
+        Promise.all([t.ready.catch(e => e.name), t.updateCallbackDone.catch(e => e === error),
+                     t.finished.catch(e => e === error)])
+          .then(x => result = [...before, ...x, calls].join(','));
+    "#);
+    assert_eq!(r, "true,0,InvalidStateError,true,true,1");
+}
+
+#[test]
+fn scoped_capture_document_element_shares_the_documents_transition() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const root = document.documentElement;
+        const calls = [];
+        const old = document.startViewTransition(() => calls.push(1));
+        const first = root.activeViewTransition === old;
+        const t = root.startViewTransition(() => calls.push(2));
+        const second = t.transitionRoot === root && document.activeViewTransition === t;
+        Promise.all([old.ready.catch(e => e.name), old.finished, t.ready, t.finished])
+          .then(([name]) => result = [first, second, name, calls.join(''),
+              root.activeViewTransition === null, document.activeViewTransition === null].join(','));
+    "#);
+    assert_eq!(r, "true,true,AbortError,12,true,true");
+}
+
+#[test]
+fn scoped_capture_skips_a_removed_scope_and_its_descendant() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const box = document.getElementById('a');
+        const inner = document.getElementById('b');
+        box.appendChild(inner);
+        const outer = box.startViewTransition();
+        const nested = inner.startViewTransition();
+        box.remove();
+        const reason = t => t.ready.then(() => 'ok', e => e.name);
+        Promise.all([reason(nested), reason(outer), outer.finished, nested.finished])
+          .then(([a,b]) => result = a + ',' + b);
+    "#);
+    assert_eq!(r, "InvalidStateError,InvalidStateError");
+}
+
+#[test]
+fn scoped_capture_rechecks_eligibility_after_the_update_callback() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const node = document.getElementById('a');
+        const t = node.startViewTransition(() => { node.style.display = 'none'; });
+        Promise.all([t.ready.then(() => 'ok', e => e.name), t.finished])
+          .then(([name]) => result = name);
+    "#);
+    assert_eq!(r, "InvalidStateError");
+}
+
+#[test]
+fn scoped_capture_in_inactive_frame_preserves_types_and_settles() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const frame = document.createElement('iframe');
+        document.body.appendChild(frame);
+        const doc = frame.contentDocument;
+        frame.remove();
+        let calls = 0;
+        const t = doc.startViewTransition({types: ['slide'], update: () => { ++calls; }});
+        Promise.all([t.ready.then(() => 'ok', e => e.name), t.finished])
+          .then(([name]) => result = [name, t.types.has('slide'), calls].join(','));
+    "#);
+    assert_eq!(r, "AbortError,true,1");
+}
+
+#[test]
+fn scoped_capture_keeps_callbacks_in_creation_order_for_overlapping_roots() {
+    let (e, mut page) = load(PAGE);
+    let r = run(&e, &mut page, r#"
+        const box = document.getElementById('a');
+        const inner = document.getElementById('b');
+        box.appendChild(inner);
+        const log = [];
+        const group = [document, inner, box].map((root, n) =>
+            root.startViewTransition(() => { log.push(n); }));
+        Promise.all(group.map(t => t.ready)).then(
+            () => { result = log.join(''); for (const t of group) t.skipTransition(); },
+            e => { result = e.name; });
+    "#);
+    assert_eq!(r, "012");
+}
