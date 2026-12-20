@@ -232,11 +232,12 @@ impl Tree {
             // children of their own need the per-pixel record for them.
             let matte = owner_frame.mattes.iter().find(|m| m.id == node.spec.id);
             let record = (matte.is_some() || display.surface.is_planar(parent.token)) && self.nodes.iter().any(|n| n.owner == route);
-            if display.surface.put_composed(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte, record) {
+            let (owned, composed) = display.surface.put_composed(dst, scratch, target, (x, y), clip, marker, parent.token, token, matte, record);
+            if composed {
                 display.layers.push(Placement {
                     route, origin: (x, y), clip,
                     scroll: placement_scroll(frame, doc.scroll), revision: frame.remote_revision,
-                    interactive: node.spec.interactive && parent.interactive, token,
+                    interactive: node.spec.interactive && parent.interactive && owned, token,
                 });
             }
         }

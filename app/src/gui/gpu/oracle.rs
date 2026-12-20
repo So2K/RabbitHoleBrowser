@@ -855,7 +855,7 @@ fn a_matte_composed_child_in_a_patch_equals_the_whole_page_on_the_cpu() {
     let compose = |win: &mut Canvas| {
         let mut map = Surface::default();
         assert!(map.reset(win));
-        assert!(map.put_composed(win, &child, (200, 150), (at.0 as f32, at.1 as f32), clip, MARKER, 0, 1, Some(&matte), false));
+        assert!(map.put_composed(win, &child, (200, 150), (at.0 as f32, at.1 as f32), clip, MARKER, 0, 1, Some(&matte), false).0);
     };
     let mut cpu = chrome(target.0, target.1);
     f.present(&mut cpu, area, scroll, 1.0);
