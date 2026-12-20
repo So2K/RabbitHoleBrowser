@@ -449,6 +449,14 @@ impl<'a> Builder<'a> {
             .map(|h| h.trim().to_string())
     }
 
+    fn reference_id(&self, n: NodeId) -> Option<String> {
+        let href = self.href(n)?;
+        Some(match href.strip_prefix('#') {
+            Some(id) => crate::percent_decode(id).into_owned(),
+            None => href,
+        })
+    }
+
     /// Collect the specified presentation properties of an element.
     fn specified(&self, n: NodeId) -> Specified {
         self.specified_values(n, None, None)
@@ -705,8 +713,7 @@ impl<'a> Builder<'a> {
                 mk(Kind::Symbol { viewbox, par, width, height, overflow_visible }, children)
             }
             "use" => {
-                let href = self.href(n)?;
-                let href = href.trim_start_matches('#').to_string();
+                let href = self.reference_id(n)?;
                 if href.is_empty() {
                     return None;
                 }
@@ -849,7 +856,7 @@ impl<'a> Builder<'a> {
                     transform: server_transform,
                     viewbox: self.attr(n, "viewbox").and_then(parse_viewbox),
                     par: self.attr(n, "preserveaspectratio").map(|p| parse_aspect_ratio(Some(p))),
-                    href: self.href(n).map(|h| h.trim_start_matches('#').to_string()),
+                    href: self.reference_id(n),
                 };
                 let children = self.build_children(n, depth);
                 mk(Kind::Pattern(pat), children)
@@ -937,7 +944,7 @@ impl<'a> Builder<'a> {
             "repeat" => Spread::Repeat,
             _ => Spread::Pad,
         });
-        g.href = self.href(n).map(|h| h.trim_start_matches('#').to_string());
+        g.href = self.reference_id(n);
         // Stops
         let mut last_offset = 0.0f32;
         for c in self.element_children(n) {
@@ -1303,14 +1310,14 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-fn percent_decode(s: &str) -> Vec<u8> {
+pub(super) fn percent_decode(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() + 0 && i + 2 <= b.len() - 1 {
-            if let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("zz"), 16) {
-                out.push(v);
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(hi), Some(lo)) = ((b[i + 1] as char).to_digit(16), (b[i + 2] as char).to_digit(16)) {
+                out.push((hi * 16 + lo) as u8);
                 i += 3;
                 continue;
             }

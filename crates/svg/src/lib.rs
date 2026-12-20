@@ -35,23 +35,13 @@ pub trait FilterResources {
     fn local_filter_id(&self, url: &str) -> Option<String>;
 }
 
-/// `%XX` escapes decoded.
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+/// Decode a URL fragment once, preserving literal plus signs and malformed
+/// percent escapes. Most local references can borrow the original string.
+fn percent_decode(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.contains('%') { return std::borrow::Cow::Borrowed(s); }
+    let decoded = String::from_utf8(parse::percent_decode(s))
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    std::borrow::Cow::Owned(decoded)
 }
 
 /// The region (image px) of a spatial media fragment `xywh=[pixel:|percent:]x,y,w,h`,

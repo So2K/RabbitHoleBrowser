@@ -340,7 +340,10 @@ pub fn parse_paint(s: &str) -> Option<PaintSpec> {
     if s.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("url(")) {
         let (url, rest) = parts.split_first()?;
         let url = rabbithole_style::cascade::svg_paint_url(url)?;
-        let id = url.strip_prefix('#').unwrap_or(url).into();
+        let id = match url.strip_prefix('#') {
+            Some(fragment) => crate::percent_decode(fragment).into_owned().into_boxed_str(),
+            None => url.into(),
+        };
         // A fallback may be a color or none, never a chain of paint servers.
         let fallback = match rest {
             [] => None,

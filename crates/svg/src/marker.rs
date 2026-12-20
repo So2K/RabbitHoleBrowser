@@ -20,7 +20,8 @@ pub fn set(refs: &mut Option<Refs>, name: &str, value: &str) {
         let tokens = rabbithole_css::Tokenizer::tokenize(value);
         let Some(url) = rabbithole_style::cascade::svg_marker_value(&tokens) else { return };
         // This tree can resolve only same-document references.
-        Some(Arc::from(url.and_then(|s| s.strip_prefix('#')).unwrap_or("")))
+        let id = url.and_then(|s| s.strip_prefix('#')).unwrap_or("");
+        Some(Arc::from(crate::percent_decode(id).as_ref()))
     };
     let slots = Arc::make_mut(refs.get_or_insert_with(Default::default));
     match name {

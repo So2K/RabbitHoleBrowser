@@ -536,11 +536,17 @@ impl<'a> Painter<'a> {
     /// constant-color fast path. Even a very small nonzero scale is valid.
     fn paint_server(&self, id: &str) -> Option<usize> {
         let &idx = self.tree.ids.get(id)?;
-        let transform = match &self.tree.nodes[idx].kind {
-            Kind::Gradient(g) => g.transform,
-            Kind::Pattern(p) => p.transform,
+        let node = &self.tree.nodes[idx];
+        let (transform, empty, template) = match &node.kind {
+            Kind::Gradient(g) => (g.transform, g.stops.is_empty(), &g.href),
+            Kind::Pattern(p) => (p.transform, node.children.is_empty(), &p.href),
             _ => return None,
         };
+        // A missing template defeats an otherwise empty reference. A
+        // definition with its own stops or tile can still paint normally.
+        if empty && template.as_ref().is_some_and(|id| !self.tree.ids.contains_key(id)) {
+            return None;
+        }
         if let Some(m) = transform {
             let [a, b, c, d, _, _] = m.map(f64::from);
             if !m.iter().all(|v| v.is_finite()) || a * d == b * c {

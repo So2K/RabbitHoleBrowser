@@ -1216,3 +1216,33 @@ fn svg_paint_server_transforms_follow_css_before_template_inheritance() {
     e.present(&mut p);
     check(&e, &p, (0, 255, 0));
 }
+
+#[test]
+fn svg_paint_server_fallback_tracks_missing_and_reinserted_templates() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r##"{STYLE}
+        <svg id="icon" width="100" height="100">
+          <g id="templates">
+            <linearGradient id="source"><stop stop-color="lime"/></linearGradient>
+            <pattern id="tile" width="1" height="1"><rect width="100" height="100" fill="lime"/></pattern>
+          </g>
+          <linearGradient id="g" href="#source"/>
+          <pattern id="pat" href="#tile"/>
+          <pattern id="local" href="#tile" width="1" height="1"><rect width="100" height="100" fill="lime"/></pattern>
+          <rect width="100" height="30" fill="url(#g) blue"/>
+          <rect y="30" width="100" height="30" fill="url(#pat) blue"/>
+          <rect y="60" width="100" height="30" fill="url(#local) red"/>
+        </svg>"##));
+    let check = |e: &Engine, p: &Page, c| {
+        assert_eq!(rgb(e, p, 15, 15), c, "gradient");
+        assert_eq!(rgb(e, p, 15, 45), c, "pattern");
+        assert_eq!(rgb(e, p, 15, 75), (0, 255, 0), "independent local tile");
+    };
+    check(&e, &p, (0, 255, 0));
+    eval(&mut e, &mut p, "var templates=document.getElementById('templates'); templates.remove()");
+    e.present(&mut p);
+    check(&e, &p, (0, 0, 255));
+    eval(&mut e, &mut p, "document.getElementById('icon').appendChild(templates)");
+    e.present(&mut p);
+    check(&e, &p, (0, 255, 0));
+}
