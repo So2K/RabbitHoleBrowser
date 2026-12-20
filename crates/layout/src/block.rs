@@ -1671,9 +1671,9 @@ impl<'a> Layouter<'a> {
             let font = self.font_for(style);
             let m = self.ctx.fonts.line_metrics(font, style.font_size);
             let lh = style.line_height.unwrap_or_else(|| rabbithole_gfx::font::normal_line_height(m));
-            let half_leading = (lh - (m.ascent + m.descent)) / 2.0;
+            let (above, _) = crate::inline::line_extents(m, style.line_height, style.central_baseline());
             let top = b.content_rect.y + (b.content_rect.h - lh) / 2.0;
-            b.baseline = Some(top + half_leading + m.ascent - b.rect.y);
+            b.baseline = Some(top + above - b.rect.y);
         }
     }
 

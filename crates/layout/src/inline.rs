@@ -100,7 +100,7 @@ pub(crate) struct TextMetrics {
 /// Split an explicit line height around the rounded font metrics. The
 /// smaller half of the leading goes above the alphabetic baseline, even
 /// when negative. Keep the line advance exact.
-fn line_extents(m: rabbithole_gfx::font::LineMetrics, height: Option<f32>, central: bool) -> (f32, f32) {
+pub(crate) fn line_extents(m: rabbithole_gfx::font::LineMetrics, height: Option<f32>, central: bool) -> (f32, f32) {
     if let Some(h) = height.filter(|_| !central) {
         let above = ((h + m.ascent.round() - m.descent.round()) * 0.5).floor();
         return (above, h - above);
