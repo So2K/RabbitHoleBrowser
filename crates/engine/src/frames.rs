@@ -390,6 +390,8 @@ pub struct Frames {
     scan: Option<FrameScan>,
     /// When deferred frames were last checked for a new load handler.
     observe_checked: Option<std::time::Instant>,
+    /// The last `remote_frame_mattes` answer and what it was computed for.
+    matte_cache: Option<matte::MatteCache>,
 }
 
 /// The `<iframe>` / `<frame>` elements of a document in tree order with

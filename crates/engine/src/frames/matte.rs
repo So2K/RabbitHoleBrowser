@@ -23,6 +23,15 @@ const MAX_OCCLUDERS: usize = 256;
 
 type Matrix = [f32; 6];
 
+fn wanted(f: &ChildFrame) -> bool { f.remote.is_some() && f.pending.is_none() && !f.stale && f.image.is_some() }
+
+/// What a `remote_frame_mattes` answer depends on: the display list (its
+/// rebuild counters), the raster geometry and the viewport.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct MatteKey { list: (u64, u64), scale: u32, scroll: (u32, u32), viewport: (u32, u32) }
+
+pub(super) struct MatteCache { key: MatteKey, mattes: Vec<RemoteMatte> }
+
 struct Cand {
     id: u64,
     node: NodeId,
@@ -50,6 +59,8 @@ struct Walk {
     found: Vec<bool>,
     altered: Vec<bool>,
     covered: Vec<bool>,
+    /// A picture that can change behind an unchanged list was seen.
+    animated: bool,
 }
 
 impl Walk {
@@ -114,6 +125,10 @@ impl Walk {
                     self.walk(cands, &group.items);
                     self.close(true);
                     self.unknown -= 1;
+                }
+                D::Image { image, .. } | D::ImageTiled { image, .. } if image.is_animated() || image.video_frame => {
+                    self.animated = true;
+                    self.draws(cands, rabbithole_layout::display_item_bounds(item));
                 }
                 D::Image { image, opacity, .. } if cands.iter().any(|c| Arc::ptr_eq(&c.image, image)) => {
                     let c = cands.iter().position(|c| Arc::ptr_eq(&c.image, image)).unwrap();
@@ -185,11 +200,26 @@ impl Page {
     }
 
     pub(super) fn compute_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
-        let wanted = |f: &ChildFrame| f.remote.is_some() && f.pending.is_none() && !f.stale && f.image.is_some();
         if viewport_dev.0 == 0 || viewport_dev.1 == 0 || !scale.is_finite() || scale <= 0.0
             || !self.frames.children.iter().any(|f| wanted(f) && self.doc.is_connected(f.node)) {
             return Vec::new();
         }
+        let key = MatteKey {
+            list: (self.incr.generation(), self.incr.stats.paint_only_patches),
+            scale: scale.to_bits(), scroll: (scroll.0.to_bits(), scroll.1.to_bits()), viewport: viewport_dev,
+        };
+        if let Some(cache) = self.frames.matte_cache.as_ref().filter(|c| c.key == key) {
+            return cache.mattes.clone();
+        }
+        self.frames.matte_cache = None;
+        let (mattes, cacheable) = self.build_frame_mattes(scale, scroll, viewport_dev);
+        if cacheable { self.frames.matte_cache = Some(MatteCache { key, mattes: mattes.clone() }); }
+        mattes
+    }
+
+    /// The mattes, and whether they stay valid while the display list does not change.
+    fn build_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> (Vec<RemoteMatte>, bool) {
+        let none = (Vec::new(), true);
         let view = Rect::new(0.0, 0.0, viewport_dev.0 as f32, viewport_dev.1 as f32);
         let layers = self.remote_frame_layers();
         let mut cands: Vec<Cand> = Vec::new();
@@ -205,7 +235,7 @@ impl Page {
             if visible.is_empty() { continue; }
             cands.push(Cand { id: frame.id, node: frame.node, image: frame.image.clone().unwrap(), clip: visible, origin: (x as i32, y as i32) });
         }
-        if cands.is_empty() { return Vec::new(); }
+        if cands.is_empty() { return none; }
 
         let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], ..Walk::default() };
         walk.walk(&cands, &self.display_list.items);
@@ -226,10 +256,10 @@ impl Page {
 
         let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| walk.found[k] && (walk.altered[k] || walk.covered[k] || !occluders[k].is_empty())).collect();
         needed.retain(|&k| !cands[k].clip.is_empty());
-        if needed.is_empty() { return Vec::new(); }
+        if needed.is_empty() { return none; }
 
         let background = self.background;
-        let mut canvas = Canvas::new(viewport_dev.0, viewport_dev.1);
+        let mut canvas = Canvas::new(1, 1);
         let mut out = Vec::new();
         for k in needed {
             let cand = &cands[k];
@@ -265,7 +295,7 @@ impl Page {
                 occluders: occ,
             });
         }
-        out
+        (out, !walk.animated)
     }
 
     fn is_flat_ancestor(&self, node: NodeId, of: NodeId) -> bool {
@@ -286,20 +316,22 @@ impl Page {
         image.rgba = Arc::new([rgb[0], rgb[1], rgb[2], 255].repeat((image.width * image.height) as usize));
         let stand_in = Arc::new(image);
         swap(&mut self.display_list.items, &cand.image, &stand_in);
-        canvas.push_clip(region);
-        canvas.fill_rect(region, rabbithole_gfx::Color::WHITE);
-        if background.a > 0 { canvas.fill_rect(region, background); }
-        canvas.pop_clip();
-        canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-        let css = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
-        rabbithole_layout::paint::paint_items_region(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, css, (0.0, 0.0));
+        // A canvas of the region alone, its pixel grid shifted by whole device
+        // pixels so that everything lands where the full raster puts it.
+        let (x0, y0, w, h) = (region.x as i32, region.y as i32, region.w as u32, region.h as u32);
+        if canvas.width != w || canvas.height != h { canvas.resize(w, h); }
+        canvas.clear(rabbithole_gfx::Color::WHITE);
+        if background.a > 0 { canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background); }
+        canvas.push_transform([scale, 0.0, 0.0, scale, -(x0 as f32), -(y0 as f32)]);
+        // paint_items culls with a view that is a superset of the area in user
+        // space (CSS px less scroll) and of the canvas in device px.
+        let user = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
+        let device = Rect::new(0.0, 0.0, w as f32, h as f32);
+        let view = user.union(&device);
+        rabbithole_layout::paint::paint_items(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, view, (0.0, 0.0));
         canvas.pop_transform();
         swap(&mut self.display_list.items, &stand_in, &cand.image);
-        let (x0, y0, w, h) = (region.x as usize, region.y as usize, region.w as usize, region.h as usize);
-        let stride = canvas.width as usize;
-        let mut out = Vec::with_capacity(w * h);
-        for row in y0..y0 + h { out.extend_from_slice(&canvas.data[row * stride + x0..row * stride + x0 + w]); }
-        out
+        canvas.data.clone()
     }
 }
 

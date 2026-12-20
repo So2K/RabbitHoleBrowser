@@ -1216,6 +1216,30 @@ fn mattes_line_up_with_the_normal_paint_at_scales_and_fractional_scrolls() {
 }
 
 #[test]
+fn mattes_at_the_viewport_edges_and_partly_scrolled_out_line_up_with_the_paint() {
+    let body = r#"<main style="height:4000px"></main>
+        <iframe style="position:absolute;left:260px;top:190px" src="https://child.test/a"></iframe>
+        <iframe style="position:absolute;left:30px;top:120px" src="https://child.test/b"></iframe>
+        <div style="position:absolute;left:0;top:0;width:420px;height:4000px;background:rgba(10,90,30,.35);pointer-events:none"></div>"#;
+    let (owner, mut page, _) = matte_page(VIEW, body);
+    wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
+    for (scale, scroll) in [(1., (0., 0.)), (2., (0., 0.)), (1., (0., 70.)), (2., (0., 123.7)), (1.5, (0., 150.5))] {
+        owner.set_page_scroll(&mut page, 0., scroll.1);
+        owner.flush_display_list(&mut page);
+        let (w, h) = ((420. * scale) as u32, (260. * scale) as u32);
+        let found = mattes(&mut page, scale, scroll, w, h);
+        assert!(!found.is_empty(), "scale {scale} scroll {scroll:?}");
+        for m in &found { assert_matte_matches_paint(&page, m, scale, scroll, w, h); }
+        // The viewport clips the matte: the frame at the right and bottom edge is cut.
+        let cut = found.iter().any(|m| {
+            let (ox, oy) = placement(&page, m.id, scale, scroll);
+            (m.width as i32) < (200. * scale) as i32 || (m.height as i32) < (100. * scale) as i32 || ox + m.offset.0 < 0 || oy + m.offset.1 < 0
+        });
+        if scroll.1 > 100. || scale == 1. && scroll.1 == 0. { assert!(cut, "scale {scale} scroll {scroll:?}"); }
+    }
+}
+
+#[test]
 fn matte_cost_with_and_without_an_overlay() {
     use std::time::Instant;
     let big = Viewport { width: 1280., height: 800. };
@@ -1232,7 +1256,12 @@ fn matte_cost_with_and_without_an_overlay() {
             let cold = t.elapsed();
             let t = Instant::now();
             for _ in 0..5 { page.remote_frame_mattes(scale, (0., 0.), dev); }
-            eprintln!("matte cost {name} scale {scale}: first {:?}, mean of 5 {:?}, {} mattes", cold, t.elapsed() / 5, first.len());
+            let mean = t.elapsed() / 5;
+            eprintln!("matte cost {name} scale {scale}: first {:?}, mean of 5 {:?}, {} mattes", cold, mean, first.len());
+            // A different scroll defeats the cache: the cost of an uncached call.
+            let t = Instant::now();
+            for k in 0..5 { page.remote_frame_mattes(scale, (0., 0.25 * (k + 1) as f32), dev); }
+            eprintln!("matte cost {name} scale {scale}: uncached mean of 5 {:?}", t.elapsed() / 5);
             assert_eq!(first.len(), if name == "overlay" { 6 } else { 0 });
         }
     }
