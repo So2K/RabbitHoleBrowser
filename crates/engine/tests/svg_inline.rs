@@ -309,3 +309,55 @@ fn svg_dash_percentages_follow_the_view_box_and_hit_the_painted_pixels() {
     e.present(&mut p);
     probe(&mut e, &mut p, 50, &[(6, false), (12, true), (62, true), (72, false), (112, false), (122, true)]);
 }
+
+fn assert_svg_clip(e: &mut Engine, p: &mut Page, cases: &[(u32, u32, bool)]) {
+    for &(x, y, hit) in cases {
+        assert_eq!(rgb(e, p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+        let js = format!("document.elementFromPoint({x}, {y}).id");
+        assert_eq!(eval(e, p, &js), if hit { "r" } else { "s" }, "{x},{y}");
+    }
+}
+
+#[test]
+fn svg_clip_unions_children_with_separate_winding_rules() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=150 height=100>\
+        <clipPath id=c clip-rule='evenodd'>\
+          <path d='M0 0H80V80H0Z M15 15H65V65H15Z'/>\
+          <path clip-rule='nonzero' fill-rule='evenodd' d='M40 0H120V80H40Z M55 15H105V65H55Z'/>\
+          <rect x=120 width=20 height=80 visibility='hidden'/>\
+        </clipPath><rect id=r width=150 height=100 clip-path='url(#c)' fill=red /></svg>"));
+    assert_svg_clip(&mut e, &mut p, &[(10, 30, true), (20, 30, false), (50, 30, true), (90, 30, true), (130, 30, false)]);
+}
+
+#[test]
+fn nested_svg_clips_intersect_the_union_and_each_child_in_its_own_space() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=150 height=100>\
+        <defs><rect id=a width=80 height=80 /></defs>\
+        <clipPath id=outer clip-path='url(#crop)'>\
+          <use href='#a' x=10 clip-path='url(#half)'/>\
+          <rect x=60 width=60 height=80 clip-path='inset(0 10px 0 10px)'/>\
+        </clipPath>\
+        <clipPath id=half clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath>\
+        <clipPath id=crop><rect x=20 width=80 height=60 /></clipPath>\
+        <rect id=r width=150 height=100 clip-path='url(#outer)' fill=red /></svg>"));
+    assert_svg_clip(&mut e, &mut p, &[(15, 30, false), (26, 30, true), (48, 30, true), (55, 30, false),
+        (65, 30, false), (75, 30, true), (105, 30, false), (75, 70, false)]);
+}
+
+#[test]
+fn svg_clip_invalid_children_and_cycles_are_bounded() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=100 height=100>\
+        <clipPath id=bad><g><rect width=100 height=100 /></g></clipPath>\
+        <clipPath id=loop><rect width=50 height=100 clip-path='url(#loop)' /></clipPath>\
+        <rect id=r width=100 height=100 clip-path='url(#bad)' fill=red /></svg>"));
+    assert_svg_clip(&mut e, &mut p, &[(15, 15, false)]);
+    eval(&mut e, &mut p, "document.getElementById('r').style.clipPath = 'url(#loop)'");
+    e.present(&mut p);
+    assert_svg_clip(&mut e, &mut p, &[(15, 15, true), (65, 15, false)]);
+    eval(&mut e, &mut p, "document.getElementById('r').style.clipPath = 'url(#missing)'");
+    e.present(&mut p);
+    assert_svg_clip(&mut e, &mut p, &[(15, 15, true), (65, 15, true)]);
+}

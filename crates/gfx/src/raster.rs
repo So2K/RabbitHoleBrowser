@@ -5,7 +5,8 @@
 //! horizontal extent of every span is accumulated with exact fractional
 //! coverage, so edges are smooth in both directions.
 
-use crate::canvas::{FillRule, Radii, Rect};
+use crate::canvas::{FillRule, Matrix, PathSeg, Radii, Rect};
+use std::borrow::Cow;
 use crate::path::{Contour, Polylines};
 
 /// 8-bit coverage of a rectangular pixel region.
@@ -49,6 +50,7 @@ struct Edge {
     y0: f64,
     y1: f64,
     dir: i32,
+    group: u32,
     /// dx/dy
     slope: f64,
 }
@@ -56,23 +58,122 @@ struct Edge {
 struct Crossing {
     x: f64,
     dir: i32,
+    group: u32,
 }
 
 /// Rasterize polylines (device coordinates) into a mask limited to the
 /// integer `limit` rectangle (clip ∩ canvas), as [x0, y0, x1, y1).
 pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) -> Mask {
+    let mut winding = 0;
+    rasterize_parts(std::iter::once((0, Cow::Borrowed(poly))), limit, |edge, first| {
+        if first { winding = 0; }
+        winding += edge.dir;
+        match rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        }
+    })
+}
+
+/// Clip silhouettes are unioned, while a clip on an element or on the
+/// clip path itself intersects the corresponding silhouette.
+pub enum ClipShape<'a> {
+    Path(Cow<'a, [PathSeg]>, Matrix, FillRule),
+    Union(Vec<Self>),
+    Intersect(Box<(Self, Self)>),
+}
+
+/// Evaluate the Boolean expression at scanline crossings, before coverage
+/// accumulation. Adjacent children then share an antialiased edge without
+/// a seam, and even nested clips only allocate one coverage mask.
+pub(crate) fn rasterize_clip(shape: &ClipShape, m: &Matrix, tolerance: f32, limit: (i32, i32, i32, i32)) -> Mask {
+    use crate::path::{flatten, multiply};
+    enum Op {
+        Path(FillRule),
+        Union,
+        Intersection,
+    }
+    struct Group {
+        parent: usize,
+        // A path counts winding, an internal group counts active children.
+        op: Op,
+        count: i32,
+        sample: usize,
+    }
+    impl Group {
+        fn active(&self) -> bool {
+            match self.op {
+                Op::Path(FillRule::NonZero) | Op::Union => self.count != 0,
+                Op::Path(FillRule::EvenOdd) => self.count % 2 != 0,
+                Op::Intersection => self.count == 2,
+            }
+        }
+    }
+    fn visit<'a>(shape: &'a ClipShape, parent: usize, groups: &mut Vec<Group>, paths: &mut Vec<(u32, &'a [PathSeg], Matrix)>) {
+        let id = groups.len();
+        let op = match shape {
+            ClipShape::Path(_, _, rule) => Op::Path(*rule),
+            ClipShape::Union(_) => Op::Union,
+            ClipShape::Intersect(_) => Op::Intersection,
+        };
+        groups.push(Group { parent, op, count: 0, sample: 0 });
+        match shape {
+            ClipShape::Path(path, transform, _) => paths.push((id as u32, path, *transform)),
+            ClipShape::Union(parts) => {
+                for part in parts { visit(part, id, groups, paths); }
+            }
+            ClipShape::Intersect(pair) => {
+                visit(&pair.0, id, groups, paths);
+                visit(&pair.1, id, groups, paths);
+            }
+        }
+    }
+    let mut groups = Vec::new();
+    let mut paths = Vec::new();
+    visit(shape, 0, &mut groups, &mut paths);
+    let shapes = paths.into_iter().map(|(group, path, local)| (group, Cow::Owned(flatten(path, &multiply(m, &local), tolerance))));
+    let mut sample = 0;
+    rasterize_parts(shapes, limit, |edge, first| {
+        // Lazily reset only the groups touched on this sample line.
+        if first { sample += 1; }
+        let mut id = edge.group as usize;
+        let mut delta = edge.dir;
+        loop {
+            let g = &mut groups[id];
+            if g.sample != sample {
+                g.sample = sample;
+                g.count = 0;
+            }
+            let was = g.active();
+            g.count += delta;
+            let now = g.active();
+            if was == now || id == 0 { break; }
+            id = g.parent;
+            delta = if now { 1 } else { -1 };
+        }
+        groups[0].sample == sample && groups[0].active()
+    })
+}
+
+fn rasterize_parts<'a>(
+    parts: impl Iterator<Item = (u32, Cow<'a, Polylines>)>,
+    limit: (i32, i32, i32, i32),
+    mut inside: impl FnMut(&Crossing, bool) -> bool,
+) -> Mask {
     let mut edges: Vec<Edge> = Vec::new();
     let mut miny = f32::MAX;
     let mut maxy = f32::MIN;
     let mut minx = f32::MAX;
     let mut maxx = f32::MIN;
-    for c in &poly.contours {
-        add_contour_edges(c, &mut edges);
-        for p in &c.points {
-            miny = miny.min(p.y);
-            maxy = maxy.max(p.y);
-            minx = minx.min(p.x);
-            maxx = maxx.max(p.x);
+    for (group, poly) in parts {
+        for c in &poly.contours {
+            add_contour_edges(c, group, &mut edges);
+            for p in &c.points {
+                miny = miny.min(p.y);
+                maxy = maxy.max(p.y);
+                minx = minx.min(p.x);
+                maxx = maxx.max(p.x);
+            }
         }
     }
     if edges.is_empty() || !miny.is_finite() || !maxy.is_finite() {
@@ -120,21 +221,15 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
                 let e = &edges[i];
                 if e.y0 <= sy && sy < e.y1 {
                     let x = e.x0 + (sy - e.y0) * e.slope;
-                    crossings.push(Crossing { x, dir: e.dir });
+                    crossings.push(Crossing { x, dir: e.dir, group: e.group });
                 }
             }
             if crossings.len() < 2 {
                 continue;
             }
             crossings.sort_by(|a, b| a.x.partial_cmp(&b.x).unwrap_or(std::cmp::Ordering::Equal));
-            let mut winding = 0;
             for i in 0..crossings.len() - 1 {
-                winding += crossings[i].dir;
-                let inside = match rule {
-                    FillRule::NonZero => winding != 0,
-                    FillRule::EvenOdd => winding % 2 != 0,
-                };
-                if !inside {
+                if !inside(&crossings[i], i == 0) {
                     continue;
                 }
                 let xa = crossings[i].x.max(x0 as f64);
@@ -194,7 +289,7 @@ fn add_span(acc: &mut [f64], xa: f64, xb: f64, weight: f64, width: usize) {
     }
 }
 
-fn add_contour_edges(c: &Contour, edges: &mut Vec<Edge>) {
+fn add_contour_edges(c: &Contour, group: u32, edges: &mut Vec<Edge>) {
     let n = c.points.len();
     if n < 2 {
         return;
@@ -207,7 +302,7 @@ fn add_contour_edges(c: &Contour, edges: &mut Vec<Edge>) {
             continue;
         }
         let (p, q, dir) = if a.y < b.y { (a, b, 1) } else { (b, a, -1) };
-        edges.push(Edge { x0: p.x as f64, y0: p.y as f64, y1: q.y as f64, dir, slope: (q.x as f64 - p.x as f64) / (q.y as f64 - p.y as f64) });
+        edges.push(Edge { x0: p.x as f64, y0: p.y as f64, y1: q.y as f64, dir, group, slope: (q.x as f64 - p.x as f64) / (q.y as f64 - p.y as f64) });
     }
 }
 
@@ -560,4 +655,14 @@ mod rounded_box_tests {
             }
         }
     }
+}
+
+#[test]
+fn compound_clips_combine_coverage_before_antialiasing() {
+    use crate::canvas::IDENTITY;
+    let rect = |x, w| ClipShape::Path(Cow::Owned(crate::path::rect_path(Rect::new(x, 0.0, w, 2.0))), IDENTITY, FillRule::NonZero);
+    let touching = ClipShape::Union(vec![rect(0.0, 1.5), rect(1.5, 1.5)]);
+    let cropped = ClipShape::Intersect(Box::new((touching, rect(0.5, 2.0))));
+    let mask = rasterize_clip(&cropped, &IDENTITY, 0.1, (0, 0, 3, 2));
+    assert_eq!(mask.data, [128, 255, 128, 128, 255, 128]);
 }

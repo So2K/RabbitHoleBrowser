@@ -6,6 +6,7 @@
 //! CSS (inline, internal `<style>`, page cascade), gradients, clip paths,
 //! opacity, transforms, `viewBox`/`preserveAspectRatio`.
 
+mod clip;
 mod color;
 pub mod filter;
 mod hit;

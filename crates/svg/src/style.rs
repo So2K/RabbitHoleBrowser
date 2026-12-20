@@ -52,6 +52,7 @@ pub struct Specified {
     pub fill: Option<PaintSpec>,
     pub fill_opacity: Option<f32>,
     pub fill_rule: Option<FillRule>,
+    pub clip_rule: Option<FillRule>,
     pub stroke: Option<PaintSpec>,
     pub stroke_width: Option<Length>,
     pub stroke_opacity: Option<f32>,
@@ -376,7 +377,8 @@ impl Specified {
             "fill" => self.fill = parse_paint(v),
             "fill-opacity" => self.fill_opacity = parse_opacity(v),
             "fill-rule" | "clip-rule" => {
-                self.fill_rule = match v.to_ascii_lowercase().as_str() {
+                let slot = if name == "fill-rule" { &mut self.fill_rule } else { &mut self.clip_rule };
+                *slot = match v.to_ascii_lowercase().as_str() {
                     "evenodd" => Some(FillRule::EvenOdd),
                     "nonzero" => Some(FillRule::NonZero),
                     _ => None,

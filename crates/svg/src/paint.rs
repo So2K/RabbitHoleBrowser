@@ -1,7 +1,7 @@
 //! Rendering of the tree onto a gfx `Canvas`.
 
 use crate::parse::{Built, Gradient, Kind, Node, Pattern, Spread};
-use crate::style::{ClipRef, DominantBaseline, PaintSpec, Props, TextAnchor};
+use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, PathSeg, Point, Rect};
 
@@ -127,10 +127,11 @@ impl<'a> Painter<'a> {
             let bounds = self.layer_bounds(node, &props);
             self.canvas.begin_layer(bounds);
         }
-        let clipped = match &node.spec.clip_path {
-            Some(ClipRef::Id(id)) => self.push_clip(id, node.bbox.unwrap_or(Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1))),
-            Some(ClipRef::Css(cp)) => self.push_css_clip(cp, node, &props),
-            None => false,
+        let clipped = if let Some(shape) = crate::clip::for_node(self.tree, node, &props, self.viewport) {
+            self.canvas.push_clip_shape(&shape);
+            true
+        } else {
+            false
         };
 
         let mask = node.spec.mask.as_ref().and_then(|id| self.tree.ids.get(id)).copied().filter(|&m| matches!(self.tree.nodes[m].kind, Kind::Mask { .. }));
@@ -684,41 +685,6 @@ impl<'a> Painter<'a> {
         }
     }
 
-    /// Push a CSS `clip-path` shape (CSS Masking 1 §3.1: for SVG elements
-    /// `content-box` / `padding-box` act as `fill-box`, `border-box` /
-    /// `margin-box` as `stroke-box`).
-    fn push_css_clip(&mut self, cp: &rabbithole_style::ClipPath, node: &Node, props: &Props) -> bool {
-        use rabbithole_style::{ClipPath, ShapeBox};
-        let viewport = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
-        let fill = node.bbox.unwrap_or(viewport);
-        let reference = |b: ShapeBox| match b {
-            ShapeBox::Content | ShapeBox::Padding | ShapeBox::Fill => fill,
-            ShapeBox::View => viewport,
-            ShapeBox::Border | ShapeBox::HalfBorder | ShapeBox::Margin | ShapeBox::Stroke => {
-                let e = if props.stroke != PaintSpec::None { props.stroke_width.max(0.0) / 2.0 } else { 0.0 };
-                Rect::new(fill.x - e, fill.y - e, fill.w + 2.0 * e, fill.h + 2.0 * e)
-            }
-        };
-        let (path, rule) = match cp {
-            ClipPath::Url(id) => return self.push_clip(id, fill),
-            ClipPath::Box(b) => (rabbithole_gfx::path::rect_path(reference(*b)), FillRule::NonZero),
-            ClipPath::Shape(shape, b) => rabbithole_style::shapes::basic_shape_path(shape, reference(*b)),
-        };
-        self.canvas.push_clip_path(&path, rule);
-        true
-    }
-
-    /// Push a clip from a `<clipPath>`; returns whether a clip was pushed.
-    fn push_clip(&mut self, id: &str, bbox: Rect) -> bool {
-        let Some((mut path, rule, units_bbox)) = clip_outline(self.tree, id, None) else { return false };
-        if units_bbox {
-            let m = [bbox.w, 0.0, 0.0, bbox.h, bbox.x, bbox.y];
-            path = transform_path(&path, &m);
-        }
-        self.canvas.push_clip_path(&path, rule);
-        true
-    }
-
     fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
         for run in layout_text(self.fonts, text, base, self.diag()) {
             let c = &text.chunks[run.chunk];
@@ -812,7 +778,7 @@ pub(crate) fn clip_outline(tree: &Built, id: &str, transform: Option<rabbithole_
     let Kind::ClipPath { units_bbox } = tree.nodes[idx].kind else { return None };
     let clip_transform = transform.unwrap_or(tree.nodes[idx].transform);
     let mut path: Vec<PathSeg> = Vec::new();
-    let mut rule = FillRule::NonZero;
+    let mut rule = tree.nodes[idx].spec.clip_rule.unwrap_or(FillRule::NonZero);
     for &c in &tree.nodes[idx].children {
         collect_clip_shapes(tree, c, &clip_transform, &mut path, &mut rule, 0);
     }
@@ -827,13 +793,13 @@ fn collect_clip_shapes(tree: &Built, idx: usize, m: &rabbithole_gfx::Matrix, out
         return;
     }
     let node = &tree.nodes[idx];
-    if node.spec.display_none {
+    if node.spec.display_none || node.spec.visibility == Some(false) {
         return;
     }
     let m = multiply(m, &node.transform);
     match &node.kind {
         Kind::Shape(p) => {
-            if let Some(r) = node.spec.fill_rule {
+            if let Some(r) = node.spec.clip_rule {
                 *rule = r;
             }
             out.extend(transform_path(p, &m));
@@ -842,11 +808,6 @@ fn collect_clip_shapes(tree: &Built, idx: usize, m: &rabbithole_gfx::Matrix, out
             if let Some(&t) = tree.ids.get(href) {
                 let m2 = multiply(&m, &translate(*x, *y));
                 collect_clip_shapes(tree, t, &m2, out, rule, depth + 1);
-            }
-        }
-        Kind::Group => {
-            for &c in &node.children {
-                collect_clip_shapes(tree, c, &m, out, rule, depth + 1);
             }
         }
         Kind::Text(t) => {
