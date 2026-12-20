@@ -976,8 +976,9 @@ pub(crate) struct StyledSoFar<'a> {
     pub(crate) styles: &'a [Option<Rc<ComputedStyle>>],
     pub(crate) vars: &'a [Option<Rc<Vars>>],
     /// Elements styled on the side (the unrendered chain of a
-    /// `getComputedStyle()` target), which the tree does not hold.
-    pub(crate) overlay: Option<&'a std::cell::RefCell<HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>)>>>,
+    /// `getComputedStyle()` target), which the tree does not hold; the flag
+    /// says an ancestor in the chain is `display: none` (no box at all).
+    pub(crate) overlay: Option<&'a std::cell::RefCell<HashMap<NodeId, (Rc<ComputedStyle>, Rc<Vars>, bool)>>>,
 }
 
 impl StyledSoFar<'_> {
@@ -1015,7 +1016,8 @@ impl rabbithole_css::container::StyleSource for StyledSoFar<'_> {
 
     fn size_container(&self, n: NodeId) -> Option<(bool, bool)> {
         let s = self.style_of(n)?;
-        let table_like = matches!(s.display, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
+        let boxless = self.overlay.is_some_and(|o| o.borrow().get(&n).is_some_and(|e| e.2));
+        let table_like = boxless || matches!(s.display, Display::Table | Display::InlineTable | Display::TableCell | Display::TableRow | Display::TableRowGroup | Display::TableHeaderGroup | Display::TableFooterGroup | Display::TableColumn | Display::TableColumnGroup);
         // (Tables and their parts are containers that cannot be queried.)
         Some((s.container_size || s.container_inline, table_like || matches!(s.display, Display::Inline | Display::None | Display::Contents)))
     }

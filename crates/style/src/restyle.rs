@@ -2459,6 +2459,8 @@ impl StyleEngine {
         let matcher = SelectorMatcher::new(doc, opts.state);
         // The styles of the chain, for the style queries of what follows.
         let overlay = std::cell::RefCell::new(HashMap::new());
+        // (The chain starts below a styled element: it may be display:none itself.)
+        let mut hidden = parent.display.is_none();
         let so_far = tree.map(|t| crate::cascade::StyledSoFar { styles: &t.styles, vars: &self.vars, overlay: Some(&overlay) });
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx {
@@ -2476,7 +2478,8 @@ impl StyleEngine {
             }
             let style = out.style;
             vars = out.vars;
-            overlay.borrow_mut().insert(node, (style.clone(), vars.clone()));
+            overlay.borrow_mut().insert(node, (style.clone(), vars.clone(), hidden));
+            hidden |= style.display.is_none();
             parent = style;
         }
         Some((parent, vars))

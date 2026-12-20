@@ -2938,3 +2938,19 @@ fn keyframes_inside_conditional_groups_apply_only_where_the_condition_holds() {
     );
     assert_eq!(eval(&e, &mut page, "getComputedStyle(document.getElementById('t')).backgroundColor + ' ' + getComputedStyle(document.getElementById('u')).opacity"), "rgb(0, 128, 0) 0.5");
 }
+
+#[test]
+fn a_container_below_a_display_none_ancestor_has_no_box_to_query() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        .container { container-type: size; width: 30px; height: 30px; }
+        .big { width: 50px; height: 50px; }
+        .none { display: none; }
+        @container (width: 30px) { .target { --x: 30; } }
+        @container (width: 50px) { .target { --x: 50; } }
+        </style>
+        <div class='container big'><div class=none><div><div class=container id=inner><div class=target id=t></div></div></div></div></div>",
+    );
+    let js = "getComputedStyle(document.getElementById('inner')).getPropertyValue('--x'); '[' + getComputedStyle(document.getElementById('t')).getPropertyValue('--x') + ']'";
+    assert_eq!(eval(&e, &mut page, js), "[]");
+}
