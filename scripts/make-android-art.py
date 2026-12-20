@@ -30,15 +30,14 @@ def layer(content,L,frac,mono=False):
     if mono:
         content=re.sub(r'stroke="#[0-9A-Fa-f]{6}"','stroke="#FFFFFF"',content); content=re.sub(r' opacity="[0-9.]+"',' opacity="1"',content)
     return render(wrap(content,(cx-h,cy-h,2*h),L),L)
-SAFE=26.5/108   # farthest stroke point from the layer centre: leaves the brand clear space inside the 66dp safe zone
+SAFE=33/108     # farthest stroke point from the layer centre: reaches the 66dp adaptive-icon safe zone circle (radius 33dp of 108dp); the Void background supplies the clear space
 full=inner(rd('symbol')); small=inner(rd('symbol-small'))
 for n,c in(('full',full),('small',small)): print(n,geom(c))
 dens={'mdpi':108,'hdpi':162,'xhdpi':216,'xxhdpi':324,'xxxhdpi':432}
 for d,L in dens.items():
     c=small if d in('mdpi','hdpi') else full
-    layer(c,L,SAFE*1.0*1) if False else None
     cx,cy,R,_=geom(c);
-    # fraction: R must be SAFE of layer size L -> half-size h = R/(2*SAFE)
+    # R must be SAFE of the layer size (2h) -> half-size h = R/(2*SAFE)
     h=R/(2*SAFE)
     for kind,mono in(('foreground',False),('monochrome',True)):
         cc=c
