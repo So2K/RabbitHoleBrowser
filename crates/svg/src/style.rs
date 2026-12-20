@@ -618,7 +618,7 @@ pub const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
-    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length", "marker-start", "marker-mid", "marker-end",
+    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length", "d", "marker-start", "marker-mid", "marker-end",
 ];
 
 /// Serialize CSS tokens back to text (so declaration values can reuse the

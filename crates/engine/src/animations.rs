@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use rabbithole_dom::NodeId;
-use rabbithole_gfx::Color;
+use rabbithole_gfx::{path::SvgPathCommand, Color};
 use rabbithole_script::{EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
@@ -215,6 +215,7 @@ const SVG_PROPS: &[(&str, SvgKind, &str)] = &[
     ("color-interpolation-filters", SvgKind::Keyword, "linearRGB"),
     ("color-interpolation", SvgKind::Keyword, "sRGB"),
     ("path-length", SvgKind::Length, "none"),
+    ("d", SvgKind::Path, "none"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -224,6 +225,7 @@ enum SvgKind {
     Number,
     Opacity,
     Paint,
+    Path,
     Keyword,
 }
 
@@ -236,6 +238,9 @@ enum SvgVal {
     Color(Color),
     /// A color outside the legacy sRGB syntax (interpolates in Oklab).
     Wide(rabbithole_style::color_model::Abs),
+    /// Command letters distinguish e.g. H and V even when their
+    /// resolved graphics segments are both LineTo. Samples share endpoints.
+    Path(Rc<Vec<SvgPathCommand>>),
     /// Values that only animate discretely.
     Tokens(Vec<rabbithole_css::Token>),
 }
@@ -248,8 +253,17 @@ fn svg_tokens(text: &str) -> Vec<rabbithole_css::Token> {
 fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
     use rabbithole_style::values;
     let (name, kind, initial) = SVG_PROPS[i];
-    let declared = s.svg_props.iter().find(|(n, _)| n == name).map(|(_, t)| t.clone());
-    let tokens = match declared {
+    let declared = s.svg_props.iter().find(|(n, _)| n == name).map(|(_, t)| t);
+    if kind == SvgKind::Path {
+        if let Some(data) = declared.and_then(|t| rabbithole_style::cascade::svg_path_string(t)) {
+            let mut path = Vec::new();
+            if rabbithole_gfx::path::visit_svg_path(data, |cmd| path.push(cmd)).is_some() {
+                return SvgVal::Path(Rc::new(path));
+            }
+        }
+        return SvgVal::Tokens(svg_tokens(initial));
+    }
+    let tokens = match declared.cloned() {
         Some(t) if !matches!(values::components(&t).as_slice(), [c] if values::ident(c).is_some_and(|k| matches!(k.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer"))) => t,
         _ => svg_tokens(initial),
     };
@@ -298,16 +312,21 @@ fn svg_set(s: &mut ComputedStyle, i: usize, v: &SvgVal) {
         SvgVal::Num(n) => num(if kind == SvgKind::Opacity { n.clamp(0.0, 1.0) } else if name == "stroke-miterlimit" { n.max(1.0) } else { *n }),
         SvgVal::Color(c) => format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, num(f32::from(c.a) / 255.0)),
         SvgVal::Wide(a) => a.to_css(),
-        SvgVal::Tokens(t) => {
-            let t = t.clone();
-            match s.svg_props.iter_mut().find(|(n, _)| n == name) {
-                Some(slot) => slot.1 = t,
-                None => s.svg_props.push((name.to_string(), t)),
+        SvgVal::Path(path) => {
+            use rabbithole_css::Token;
+            let mut d = String::new();
+            for cmd in path.iter() {
+                if !d.is_empty() { d.push(' '); }
+                cmd.append_absolute(&mut d);
             }
-            return;
+            return set_svg_tokens(s, name, vec![Token::Function("path".into()), Token::String(d), Token::CloseParen]);
         }
+        SvgVal::Tokens(t) => return set_svg_tokens(s, name, t.clone()),
     };
-    let t = svg_tokens(&text);
+    set_svg_tokens(s, name, svg_tokens(&text));
+}
+
+fn set_svg_tokens(s: &mut ComputedStyle, name: &str, t: Vec<rabbithole_css::Token>) {
     match s.svg_props.iter_mut().find(|(n, _)| n == name) {
         Some(slot) => slot.1 = t,
         None => s.svg_props.push((name.to_string(), t)),
@@ -347,8 +366,25 @@ fn lerp_positions(a: &[(Length, Length)], b: &[(Length, Length)], t: f32) -> Opt
     }).collect()
 }
 
+fn compatible_svg_paths(a: &[SvgPathCommand], b: &[SvgPathCommand]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(p, q)| p.letter == q.letter)
+}
+
 fn lerp_svg(a: &SvgVal, b: &SvgVal, t: f32) -> Option<SvgVal> {
     Some(match (a, b) {
+        (SvgVal::Path(x), SvgVal::Path(y)) if compatible_svg_paths(x, y) => {
+            if t == 0.0 { return Some(a.clone()); }
+            if t == 1.0 { return Some(b.clone()); }
+            let mut path = Vec::with_capacity(x.len());
+            for (p, q) in x.iter().zip(y.iter()) {
+                path.push(SvgPathCommand {
+                    letter: p.letter,
+                    segment: lerp_seg(&p.segment, &q.segment, t)?,
+                    rotation_degrees: lerp(p.rotation_degrees, q.rotation_degrees, t),
+                });
+            }
+            SvgVal::Path(Rc::new(path))
+        }
         (SvgVal::Len(x), SvgVal::Len(y)) => SvgVal::Len(lerp_lp(x, y, t)?),
         (SvgVal::List(x), SvgVal::List(y)) => SvgVal::List(lerp_dashes(x, y, t)?),
         (SvgVal::Num(x), SvgVal::Num(y)) => SvgVal::Num(lerp(*x, *y, t)),
@@ -604,7 +640,7 @@ const ALL: &[Prop] = &[
     Prop::Svg(0), Prop::Svg(1), Prop::Svg(2), Prop::Svg(3), Prop::Svg(4), Prop::Svg(5), Prop::Svg(6),
     Prop::Svg(7), Prop::Svg(8), Prop::Svg(9), Prop::Svg(10), Prop::Svg(11), Prop::Svg(12), Prop::Svg(13),
     Prop::Svg(14), Prop::Svg(15), Prop::Svg(16), Prop::Svg(17), Prop::Svg(18), Prop::Svg(19), Prop::Svg(20),
-    Prop::Svg(21), Prop::Svg(22),
+    Prop::Svg(21), Prop::Svg(22), Prop::Svg(23),
     Prop::MaskPosition,
     Prop::MaskImage,
     Prop::OutlineColor,
@@ -5386,6 +5422,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
+        (Val::Svg(SvgVal::Path(x)), Val::Svg(SvgVal::Path(y))) => compatible_svg_paths(x, y),
         (Val::Svg(x), Val::Svg(y)) => lerp_svg(x, y, 0.5).is_some(),
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),

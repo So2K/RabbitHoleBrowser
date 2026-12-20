@@ -439,18 +439,61 @@ pub fn polylines_bounds(p: &Polylines) -> Option<Rect> {
 /// SVG rendering uses each complete segment up to the first syntax error.
 pub fn parse_svg_path(d: &str) -> Vec<PathSeg> {
     let mut path = Vec::new();
-    let _ = read_svg_path(d, &mut path);
+    let _ = visit_svg_path(d, |cmd| path.push(cmd.segment));
     path
 }
 
 /// A CSS path() requires a nonempty, entirely valid SVG path.
 pub fn parse_css_path(d: &str) -> Option<Vec<PathSeg>> {
     let mut path = Vec::new();
-    read_svg_path(d, &mut path)?;
-    (!path.is_empty()).then_some(path)
+    visit_svg_path(d, |cmd| path.push(cmd.segment))?;
+    Some(path)
 }
 
-fn read_svg_path(d: &str, out: &mut Vec<PathSeg>) -> Option<()> {
+/// An absolute SVG command. Preserve the command letter even for H/V
+/// and S/T, and keep the authored arc rotation without a radians round trip.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgPathCommand {
+    pub letter: u8,
+    pub segment: PathSeg,
+    pub rotation_degrees: f32,
+}
+
+impl SvgPathCommand {
+    pub fn append_absolute(&self, out: &mut String) {
+        append_segment(out, self.letter, &self.segment, Some(self.rotation_degrees));
+    }
+}
+
+/// Write one segment of a resolved shape without shorthand commands.
+pub fn append_svg_segment(out: &mut String, segment: &PathSeg) {
+    append_segment(out, 0, segment, None);
+}
+
+/// Write directly into the result even for a path with many segments.
+/// Computed d retains H/V/S/T while resolving their coordinates.
+fn append_segment(out: &mut String, command: u8, s: &PathSeg, degrees: Option<f32>) {
+    use std::fmt::Write;
+    let _ = match (command.to_ascii_uppercase(), s) {
+        (b'H', PathSeg::LineTo(p)) => write!(out, "H {}", p.x),
+        (b'V', PathSeg::LineTo(p)) => write!(out, "V {}", p.y),
+        (b'S', PathSeg::CubicTo(_, b, c)) => write!(out, "S {} {} {} {}", b.x, b.y, c.x, c.y),
+        (b'T', PathSeg::QuadTo(_, p)) => write!(out, "T {} {}", p.x, p.y),
+        (_, PathSeg::MoveTo(p)) => write!(out, "M {} {}", p.x, p.y),
+        (_, PathSeg::LineTo(p)) => write!(out, "L {} {}", p.x, p.y),
+        (_, PathSeg::QuadTo(a, b)) => write!(out, "Q {} {} {} {}", a.x, a.y, b.x, b.y),
+        (_, PathSeg::CubicTo(a, b, c)) => write!(out, "C {} {} {} {} {} {}", a.x, a.y, b.x, b.y, c.x, c.y),
+        (_, PathSeg::ArcTo { rx, ry, rotation, large_arc, sweep, to }) =>
+            write!(out, "A {rx} {ry} {} {} {} {} {}", degrees.unwrap_or_else(|| rotation.to_degrees()), u8::from(*large_arc), u8::from(*sweep), to.x, to.y),
+        (_, PathSeg::Close) => out.write_char('Z'),
+    };
+}
+
+/// Visit complete commands with their absolute letters and resolved
+/// geometry. Empty or malformed input returns None after its valid prefix.
+/// CSS validation and serialization do not need a temporary segment list.
+pub fn visit_svg_path(d: &str, mut emit: impl FnMut(SvgPathCommand)) -> Option<()> {
+    let mut first = true;
     let mut p = SvgParser { s: d.as_bytes(), i: 0, after_argument: false };
     let mut previous = Point::default();
     let mut start = Point::default();
@@ -459,7 +502,7 @@ fn read_svg_path(d: &str, out: &mut Vec<PathSeg>) -> Option<()> {
     let mut repeat = None;
     loop {
         p.skip_ws();
-        let Some(&next) = p.s.get(p.i) else { return Some(()) };
+        let Some(&next) = p.s.get(p.i) else { return (!first).then_some(()) };
         let command = if next.is_ascii_alphabetic() {
             p.i += 1;
             p.after_argument = false;
@@ -468,12 +511,13 @@ fn read_svg_path(d: &str, out: &mut Vec<PathSeg>) -> Option<()> {
             repeat?
         };
         let kind = command.to_ascii_uppercase();
-        if out.is_empty() && kind != b'M' { return None; }
+        if first && kind != b'M' { return None; }
         let relative = command.is_ascii_lowercase();
         let point = |(x,y)| if relative { Point::new(previous.x+x, previous.y+y) } else { Point::new(x,y) };
         let reflect = |last: Option<Point>| last.map_or(previous, |p| Point::new(2.0*previous.x-p.x, 2.0*previous.y-p.y));
         let mut next_cubic = None;
         let mut next_quad = None;
+        let mut rotation_degrees = 0.0;
         let (seg, end) = match kind {
             b'M' | b'L' => {
                 let end = point(p.pair()?);
@@ -510,7 +554,8 @@ fn read_svg_path(d: &str, out: &mut Vec<PathSeg>) -> Option<()> {
             b'A' => {
                 let rx = p.number()?;
                 let ry = p.number()?;
-                let rotation = p.number()?.to_radians();
+                rotation_degrees = p.number()?;
+                let rotation = rotation_degrees.to_radians();
                 let large_arc = p.flag()?;
                 let sweep = p.flag()?;
                 let to = point(p.pair()?);
@@ -519,7 +564,8 @@ fn read_svg_path(d: &str, out: &mut Vec<PathSeg>) -> Option<()> {
             b'Z' => (PathSeg::Close, start),
             _ => return None,
         };
-        out.push(seg);
+        emit(SvgPathCommand { letter: kind, segment: seg, rotation_degrees });
+        first = false;
         previous = end;
         cubic_control = next_cubic;
         quad_control = next_quad;

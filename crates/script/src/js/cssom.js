@@ -140,7 +140,7 @@
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
     'hyphenate-limit-lines', 'hyphenate-limit-chars',
-    'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry',
+    'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry', 'd',
     'marker', 'marker-start', 'marker-mid', 'marker-end',
     'paint-order', 'path-length', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
