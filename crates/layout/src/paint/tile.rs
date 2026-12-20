@@ -458,8 +458,10 @@ mod tests {
 
     #[test]
     fn rotated_and_clipped_paths_tile_like_the_whole_paint() {
-        use rabbithole_gfx::path::ellipse_path;
-        use rabbithole_gfx::Point;
+        use crate::clip_path::PaintClip;
+        use rabbithole_gfx::path::{ellipse_path, rect_path};
+        use rabbithole_gfx::raster::ClipShape;
+        use rabbithole_gfx::{FillRule, Point};
         let fonts = FontContext::new();
         let rotate = |deg: f32, cx: f32, cy: f32| {
             let (s, c) = deg.to_radians().sin_cos();
@@ -472,13 +474,25 @@ mod tests {
                 text(60.2, 100.3, Vec::new()),
                 DisplayItem::PopTransform,
             ]),
+            ("compound clip", vec![
+                DisplayItem::PushClipPath {
+                    bounds: Rect::new(20.2, 20.3, 180.0, 150.0),
+                    clip: PaintClip::Svg(std::sync::Arc::new(ClipShape::Intersect(Box::new((
+                        ClipShape::Union([72.0, 152.0].map(|x| ClipShape::Path(
+                            ellipse_path(Point::new(x, 95.1), 50.2, 71.9).into(), rabbithole_gfx::IDENTITY, FillRule::NonZero,
+                        )).into()),
+                        ClipShape::Path(rect_path(Rect::new(0.0, 0.0, 150.0, 110.0)).into(), rotate(13.0, 0.0, 0.0), FillRule::EvenOdd),
+                    ))))),
+                    anchor: Point::new(20.2, 20.3),
+                },
+                DisplayItem::Rect { rect: Rect::new(10.0, 10.0, 200.0, 170.0), color: Color::rgb(200, 40, 40), radius: 0.0 },
+                DisplayItem::PopClip,
+            ]),
             ("circle clip", vec![
                 DisplayItem::PushClipPath {
                     bounds: Rect::new(20.0, 20.0, 180.0, 150.0),
-                    path: std::sync::Arc::new(ellipse_path(Point::new(110.3, 95.1), 83.7, 71.9)),
-                    evenodd: false,
+                    clip: PaintClip::path(ellipse_path(Point::new(110.3, 95.1), 83.7, 71.9), FillRule::NonZero, None),
                     anchor: Point::new(20.0, 20.0),
-                    rounded: None,
                 },
                 DisplayItem::Rect { rect: Rect::new(10.0, 10.0, 200.0, 170.0), color: Color::rgb(200, 40, 40), radius: 0.0 },
                 DisplayItem::PopClip,

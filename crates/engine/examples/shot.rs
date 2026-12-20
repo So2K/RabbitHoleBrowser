@@ -116,7 +116,14 @@ fn main() {
                 D::PushLayer(r) => eprintln!("{i}: PushLayer {r:?}"),
                 D::PushClip(r) => eprintln!("{i}: PushClip {r:?}"),
                 D::PushClipRounded(r, _) => eprintln!("{i}: PushClipRounded {r:?}"),
-                D::PushClipPath { bounds, rounded, .. } => eprintln!("{i}: PushClipPath {bounds:?} {rounded:?}"),
+                D::PushClipPath { bounds, clip, .. } => {
+                    use rabbithole_engine::layout::clip_path::PaintClip;
+                    let rounded = match clip {
+                        PaintClip::Path { rounded, .. } => *rounded,
+                        PaintClip::Svg(_) => None,
+                    };
+                    eprintln!("{i}: PushClipPath {bounds:?} {rounded:?}");
+                }
                 D::PopClip => eprintln!("{i}: PopClip"),
                 D::Rect { rect, .. } | D::RectRadii { rect, .. } => eprintln!("{i}: Fill {rect:?}"),
                 _ => {}

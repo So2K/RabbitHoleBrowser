@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::background::{self, box_radii, BoxGeometry};
 use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree, TablePaint};
 use crate::LayoutContext;
+use crate::clip_path::{HitClip, PaintClip};
 use rabbithole_css::PseudoElement;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Color, FillRule, FontId, Image, Matrix, Paint, PathSeg, Point, Radii, Rect};
@@ -94,13 +95,10 @@ pub enum DisplayItem {
     /// covers it. Closed by `PopClip`.
     PushClipPath {
         bounds: Rect,
-        path: Arc<Vec<PathSeg>>,
-        evenodd: bool,
+        clip: PaintClip,
         /// The clipped box's origin: the path moves with it when boxes are
         /// snapped to device pixels.
         anchor: Point,
-        /// The path as a rounded rectangle / ellipse, when it is one.
-        rounded: Option<(Rect, Radii)>,
     },
     PopClip,
     PushTransform(Matrix),
@@ -587,8 +585,9 @@ pub enum HitScope {
     Sticky { ancestor: Option<u32>, delta: (f32, f32), total: (f32, f32) },
     /// Contents are in viewport coordinates (`position: fixed`).
     Fixed,
-    /// Points outside the clip shape `HitList::shapes[i]` miss.
-    Shape(u32),
+    /// Reject points outside the shape's bounds before walking any
+    /// contours. Both fields fit in the space already needed for transforms.
+    Shape { index: u32, bounds: Rect },
 }
 
 impl HitScope {
@@ -597,7 +596,7 @@ impl HitScope {
             Self::Fixed => Some(view),
             Self::Transform(m) => m.map(|m| crate::tree::map_point(m, x, y)),
             Self::Sticky { delta, .. } => Some((x - delta.0, y - delta.1)),
-            Self::Clip(_) | Self::Shape(_) => Some((x, y)),
+            Self::Clip(_) | Self::Shape { .. } => Some((x, y)),
         }
     }
 }
@@ -622,7 +621,7 @@ pub struct HitList {
     pub scopes: Vec<HitScopeNode>,
     pub entries: Vec<HitEntry>,
     /// Flattened `clip-path` shapes of [`HitScope::Shape`] scopes.
-    pub shapes: Vec<(rabbithole_gfx::path::Polylines, FillRule)>,
+    pub shapes: Vec<HitClip>,
     /// Paint-order entries for anonymous summaries, which hit their details host.
     details_summaries: Vec<usize>,
     /// Entries of inline `<svg>` roots (ascending) with their content
@@ -735,9 +734,8 @@ impl HitList {
         };
         let r = base.and_then(|(x, y)| match node.scope {
             HitScope::Clip(r) => r.contains(x, y).then_some((x, y)),
-            HitScope::Shape(i) => {
-                let (poly, rule) = &self.shapes[i as usize];
-                crate::clip_path::contains(poly, *rule, x, y).then_some((x, y))
+            HitScope::Shape { index, bounds } => {
+                (bounds.contains(x, y) && self.shapes[index as usize].contains(x, y)).then_some((x, y))
             }
             scope => scope.local_point((x, y), view),
         });
@@ -1279,7 +1277,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             path.push(PathSeg::Close);
         }
         let bounds = bounds.unwrap_or_default();
-        self.list.push(DisplayItem::PushClipPath { bounds, path: Arc::new(path), evenodd: false, anchor: Point::new(bounds.x, bounds.y), rounded: None });
+        self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path, FillRule::NonZero, None), anchor: Point::new(bounds.x, bounds.y) });
         self.push_scope(HitScope::Clip(bounds))
     }
 
@@ -1727,18 +1725,24 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Push the `clip-path` of `b` (paint clip + hit scope); false when it
     /// clips nothing (an invalid `url()` reference).
     fn push_clip_path(&mut self, b: &LayoutBox, cp: &rabbithole_style::ClipPath) -> bool {
-        let geom = match cp {
-            rabbithole_style::ClipPath::Url(id) => crate::clip_path::url_geometry(b, id, self.ctx),
-            _ => crate::clip_path::geometry(b, cp),
+        let (clip, hit, bounds) = match cp {
+            rabbithole_style::ClipPath::Url(id) => {
+                let Some(shape) = crate::clip_path::url_geometry(b, id, self.ctx) else { return false };
+                let (hit, bounds) = HitClip::from_svg(&shape);
+                (PaintClip::Svg(Arc::new(shape)), hit, bounds)
+            }
+            _ => {
+                let Some(g) = crate::clip_path::geometry(b, cp) else { return false };
+                let poly = rabbithole_gfx::path::flatten(&g.path, &rabbithole_gfx::IDENTITY, 0.25);
+                let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
+                (PaintClip::path(g.path, g.rule, g.rounded), HitClip::Path(poly, g.rule), bounds)
+            }
         };
-        let Some(g) = geom else { return false };
-        let poly = rabbithole_gfx::path::flatten(&g.path, &rabbithole_gfx::IDENTITY, 0.25);
-        let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
         let anchor = Point::new(b.rect.x, b.rect.y);
-        self.list.push(DisplayItem::PushClipPath { bounds, path: Arc::new(g.path), evenodd: g.rule == FillRule::EvenOdd, anchor, rounded: g.rounded });
-        self.hits.shapes.push((poly, g.rule));
+        self.list.push(DisplayItem::PushClipPath { bounds, clip, anchor });
+        self.hits.shapes.push(hit);
         let i = (self.hits.shapes.len() - 1) as u32;
-        self.push_scope(HitScope::Shape(i));
+        self.push_scope(HitScope::Shape { index: i, bounds });
         true
     }
 
@@ -2609,7 +2613,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let border_first = shaped_border.as_ref().is_some_and(|sb| sb.2.a == 255) && widget.is_none() && !skip_bg;
         if let Some((_, inner, color)) = shaped_border.as_ref().filter(|_| border_first) {
             self.list.push(DisplayItem::Rect { rect, color: *color, radius: 0.0 });
-            self.list.push(DisplayItem::PushClipPath { bounds: rect, path: Arc::new(Self::polygon_path(inner)), evenodd: false, anchor: Point::new(rect.x, rect.y), rounded: None });
+            self.list.push(DisplayItem::PushClipPath { bounds: rect, clip: PaintClip::path(Self::polygon_path(inner), FillRule::NonZero, None), anchor: Point::new(rect.x, rect.y) });
         }
         if let Some(crate::widgets::Widget::Replace(items)) = widget {
             // Native checkbox / radio / slider / progress / meter.
@@ -2631,7 +2635,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let skip_bg = skip_bg || table_clip.as_ref().is_some_and(Vec::is_empty);
         let clipped_table_part = table_clip.is_some() && !skip_bg;
         if let Some(path) = table_clip.filter(|_| clipped_table_part) {
-            self.list.push(DisplayItem::PushClipPath { bounds: rect, path: Arc::new(path), evenodd: false, anchor: Point::new(rect.x, rect.y), rounded: None });
+            self.list.push(DisplayItem::PushClipPath { bounds: rect, clip: PaintClip::path(path, FillRule::NonZero, None), anchor: Point::new(rect.x, rect.y) });
         }
         if !skip_bg && style.background_layers.iter().any(|l| l.clip_text || l.clip_border_area) {
             // `background-clip: text` / `border-area`: those layers (and the
@@ -2881,7 +2885,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     fn paint_shaped_border(&mut self, b: &LayoutBox, (outer, inner, color): (Vec<PathSeg>, Vec<Point>, Color)) {
         let mut ring = outer;
         ring.extend(Self::polygon_path(&inner));
-        self.list.push(DisplayItem::PushClipPath { bounds: b.rect, path: Arc::new(ring), evenodd: true, anchor: Point::new(b.rect.x, b.rect.y), rounded: None });
+        self.list.push(DisplayItem::PushClipPath { bounds: b.rect, clip: PaintClip::path(ring, FillRule::EvenOdd, None), anchor: Point::new(b.rect.x, b.rect.y) });
         self.list.push(DisplayItem::Rect { rect: b.rect, color, radius: 0.0 });
         self.list.push(DisplayItem::PopClip);
     }
@@ -2913,7 +2917,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             _ => None,
         };
-        self.list.push(DisplayItem::PushClipPath { bounds, path: Arc::new(path.0), evenodd: path.1 == FillRule::EvenOdd, anchor, rounded });
+        self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path.0, path.1, rounded), anchor });
         true
     }
 

@@ -177,3 +177,45 @@ fn geometry_box_follows_corner_shape() {
     assert_eq!(rgb(&e, &p, 20, 20), WHITE);
     assert_eq!(rgb(&e, &p, 150, 50), WHITE);
 }
+
+#[test]
+fn svg_url_clip_on_html_composes_paths_and_nested_clips() {
+    let mut e = engine(true);
+    let mut p = load(&mut e, r#"<!doctype html><style>body{margin:0}#t{background:green;width:160px;height:100px;clip-path:url(#c)}</style>
+        <div id=t></div>
+        <svg width=0 height=0><defs>
+          <clipPath id=c clip-path='url(#outer)'>
+            <rect x=10 width=80 height=100 clip-path='url(#first)' />
+            <rect x=60 width=80 height=100 />
+          </clipPath>
+          <clipPath id=first clipPathUnits='objectBoundingBox'><rect width='.5' height='1'/></clipPath>
+          <clipPath id=outer><rect id=crop x=20 width=100 height=80 /></clipPath>
+        </defs></svg>"#);
+    let check = |e: &mut Engine, p: &mut Page, x, y, hit| {
+        assert_eq!(rgb(e,p,x,y), if hit { GREEN } else { WHITE }, "{x},{y}");
+        let js = format!("document.elementFromPoint({x},{y}).id === 't'");
+        assert_eq!(e.eval_in_page(p, &js), if hit { "true" } else { "false" });
+    };
+    for (x,y,hit) in [(12,20,false), (24,20,true), (55,20,false), (68,20,true), (118,20,true), (125,20,false), (24,88,false)] {
+        check(&mut e,&mut p,x,y,hit);
+    }
+    e.eval_in_page(&mut p, "document.getElementById('crop').setAttribute('width','30')");
+    e.present(&mut p);
+    check(&mut e,&mut p,68,20,false);
+}
+
+#[test]
+fn css_zoom_applies_once_to_svg_user_space_and_object_box_clips() {
+    let mut e = engine(true);
+    let mut p = load(&mut e, r#"<!doctype html><style>body{margin:0}#t{background:green;width:100px;height:80px;zoom:2;clip-path:url(#outer)}</style>
+        <div id=t></div>
+        <svg width=0 height=0><defs>
+          <clipPath id=outer clipPathUnits='objectBoundingBox' clip-path='url(#inner)'><rect width='.75' height='.75' /></clipPath>
+          <clipPath id=inner><rect width='50' height='80' /></clipPath>
+        </defs></svg>"#);
+    for (x, y, hit) in [(95, 114, true), (105, 114, false), (95, 125, false)] {
+        assert_eq!(rgb(&e, &p, x, y), if hit { GREEN } else { WHITE });
+        let js = format!("document.elementFromPoint({x},{y}).id === 't'");
+        assert_eq!(e.eval_in_page(&mut p, &js), if hit { "true" } else { "false" });
+    }
+}

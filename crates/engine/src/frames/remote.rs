@@ -676,7 +676,7 @@ impl Page {
                     rect = rect.translate(-x, -y);
                     clip = clip.translate(-x, -y);
                 }
-                HitScope::Transform(_) | HitScope::Shape(_) => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
+                HitScope::Transform(_) | HitScope::Shape { .. } => return Some((rect, Rect::default(), false, RemoteAnchor::Document)),
                 HitScope::Fixed => return Some((rect, clip, interactive, RemoteAnchor::Viewport)),
             }
             scope = item.parent;
