@@ -580,3 +580,53 @@ fn svg_paint_order_validates_and_serializes_the_omitted_suffix() {
     e.present(&mut p);
     assert_eq!(rgb(&e, &p, 22, 40), (255, 0, 0));
 }
+
+#[test]
+fn svg_paint_order_applies_to_the_stroked_outlines_of_text_runs() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=180 height=130>
+        <text id='t' x='12' y='100' font-family='sans-serif' font-size='100' fill='blue'
+         stroke='red' stroke-width='8'><tspan>O</tspan></text></svg>"));
+    let colors = |e: &Engine, p: &Page| {
+        let f = e.snapshot(p);
+        let mut red = 0;
+        let mut blue = 0;
+        for px in f.rgba.chunks_exact(4) {
+            if px[..3] == [255, 0, 0] { red += 1; }
+            if px[..3] == [0, 0, 255] { blue += 1; }
+        }
+        (red, blue)
+    };
+    let (front, covered) = colors(&e, &p);
+    assert!(front > 100, "a filled glyph must still paint its stroke");
+    eval(&mut e, &mut p, "var label = document.getElementById('t'); label.setAttribute('paint-order','stroke')");
+    e.present(&mut p);
+    let (behind, fill) = colors(&e, &p);
+    assert!(behind > 100 && behind < front && fill > covered);
+    eval(&mut e, &mut p, "label.setAttribute('stroke-width','0')");
+    e.present(&mut p);
+    let (zero, plain) = colors(&e, &p);
+    assert_eq!(zero, 0);
+    assert!(plain >= fill);
+    eval(&mut e, &mut p, "label.setAttribute('fill','none'); label.setAttribute('stroke-width','8')");
+    e.present(&mut p);
+    let (outline, blue) = colors(&e, &p);
+    assert_eq!(blue, 0);
+    assert!(outline > behind);
+    eval(&mut e, &mut p, "label.setAttribute('stroke-width','2')");
+    e.present(&mut p);
+    let (narrow, _) = colors(&e, &p);
+    assert!(narrow > 0 && narrow < outline);
+    // A stroke reaches into the viewport even when the glyph lies outside.
+    eval(&mut e, &mut p, "label.setAttribute('x','-1'); label.setAttribute('text-anchor','end'); label.setAttribute('stroke-width','28')");
+    e.present(&mut p);
+    let (edge, _) = colors(&e, &p);
+    assert!(edge > 10);
+    // Only the last glyphs are in view. Culling offscreen outlines must
+    // preserve their advances and the positions of the visible glyphs.
+    eval(&mut e, &mut p, "label.setAttribute('x','160'); label.setAttribute('text-anchor','end');
+        label.setAttribute('font-size','24'); label.setAttribute('stroke-width','2'); label.textContent='O'.repeat(800)");
+    e.present(&mut p);
+    let (tail, _) = colors(&e, &p);
+    assert!(tail > 100, "long runs must retain the final glyphs");
+}
