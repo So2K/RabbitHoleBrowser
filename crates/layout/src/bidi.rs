@@ -489,8 +489,53 @@ pub(crate) fn reset_line_end(chars: &[char], levels: &mut [u8], base: u8) {
     }
 }
 
+/// The text runs used by both inline content and generated markers.
+pub(crate) fn run_cuts(cs: &[(usize, char)], lv: &[u8]) -> Vec<usize> {
+    // Cut points: level changes, and the edges of each odd-level
+    // run's right-to-left letters.
+    let mut cuts: Vec<usize> = vec![0];
+    let mut i = 0;
+    while i < cs.len() {
+        let mut j = i;
+        while j < cs.len() && lv[j] == lv[i] {
+            j += 1;
+        }
+        if lv[i] % 2 == 1 {
+            let strong = |k: usize| matches!(class(cs[k].1), BidiClass::R | BidiClass::AL);
+            if let (Some(a), Some(b)) = ((i..j).find(|&k| strong(k)), (i..j).rev().find(|&k| strong(k))) {
+                cuts.push(a);
+                // Keep trailing combining marks with their base for
+                // shaping and visual positioning (UAX #9, L3).
+                let mut end = b + 1;
+                while end < j && class(cs[end].1) == BidiClass::NSM {
+                    end += 1;
+                }
+                cuts.push(end);
+            }
+        }
+        cuts.push(j);
+        i = j;
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    cuts
+}
+
+pub(crate) fn shaping_text(piece: &str, level: u8) -> String {
+    // The run's direction for the shaper: an RLO prefix shapes
+    // it right to left (visual order), an LRO prefix keeps
+    // right-to-left letters in logical order.
+    let has_rtl = piece.chars().any(|c| matches!(class(c), BidiClass::R | BidiClass::AL));
+    if level % 2 == 1 {
+        format!("{RLO_CH}{piece}")
+    } else if has_rtl {
+        format!("{LRO_CH}{piece}")
+    } else {
+        piece.to_string()
+    }
+}
+
 /// L2: the visual order (indices into `levels`) of a line.
-#[cfg(test)]
 pub(crate) fn visual_order(levels: &[u8]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..levels.len()).collect();
     let Some(&max) = levels.iter().max() else { return order };

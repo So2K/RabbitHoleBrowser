@@ -1087,6 +1087,206 @@ fn transparent_inline_padding_is_in_the_border_box_and_accepts_pointer_hits() {
     }
 }
 
+/// Compare ink separately from line geometry. A clipped first character
+/// can deliberately push the marker outside the block.
+fn overflow_ink(fx: &Fixture, tree: &LayoutTree, right: Option<f32>) -> String {
+    let list = build_display_list(tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+    let mut out = String::new();
+    for item in &list.items {
+        if let DisplayItem::Text { x, font, size, text, .. } = item {
+            if let Some(edge) = right {
+                let end = x + fx.fonts.measure(*font, *size, text);
+                assert!(end <= edge + 0.6, "{text:?} at {x} ends at {end}, beyond {edge}");
+            }
+            out.push_str(text);
+        }
+    }
+    out
+}
+
+#[test]
+fn text_overflow_follows_scroll_without_relayout_and_preserves_hits() {
+    for (dir, sign, first, middle) in [("ltr", 1., "abc", "abcde"), ("rtl", -1., "fgh", "defgh")] {
+        let fx = Fixture::new("<div id=p><span id=q>abcdefgh</span></div>",
+            &format!("body{{margin:0}} div{{direction:{dir};font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:49px}}"));
+        let mut tree = fx.layout();
+        let scroll = fx.doc.element_by_id("p").unwrap();
+        let text = fx.doc.element_by_id("q").unwrap();
+        let width = tree.box_of(&fx.doc, scroll).unwrap().scroll_width;
+        assert!((width - 96.33).abs() < 0.2, "{dir}: {width}");
+        for (offset, expected, marker) in [(0., first, true), (24., middle, true), (100., "abcdefgh", false), (0., first, true)] {
+            assert!(tree.set_scroll_offset(&fx.doc, scroll, (sign * offset, 0.)));
+            let b = tree.box_of(&fx.doc, scroll).unwrap();
+            assert_eq!(b.scroll_width, width);
+            assert!(text_of(b).ends_with("abcdefgh"));
+            let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+            let mut shown = String::new();
+            let mut marker_x = None;
+            for item in &list.items {
+                if let DisplayItem::Text { x, text, .. } = item {
+                    if text == "X" {
+                        marker_x = Some(*x);
+                    } else {
+                        shown.push_str(text.trim_start_matches(['\u{202D}', '\u{202E}']));
+                    }
+                }
+            }
+            assert_eq!(shown, expected, "{dir} scrolled {offset}");
+            assert_eq!(marker_x.is_some(), marker, "{dir} scrolled {offset}");
+            if let Some(x) = marker_x {
+                assert!((x - if dir == "ltr" { 36. } else { 1. }).abs() < 0.3, "{dir} scrolled {offset}: x={x}");
+                assert_eq!(list.hits.hit_test(x + 5., 10., (0., 0.)), Some(text));
+            }
+        }
+    }
+}
+
+#[test]
+fn text_overflow_clips_whole_clusters_and_keeps_the_first_atomic_inline() {
+    // At 30px the marker and one monospace cell fit, the next cell does not.
+    for (dir, text, expected) in [("ltr", "e\u{301}xyz", "e\u{301}X"), ("rtl", "xyze\u{301}", "e\u{301}X")] {
+        let fx = Fixture::new(&format!("<div>{text}</div>"), &format!("div{{font:20px monospace;width:30px;white-space:nowrap;overflow:hidden;direction:{dir};text-overflow:'X'}}"));
+        let ink = overflow_ink(&fx, &fx.layout(), None);
+        assert_eq!(ink.trim_start_matches(['\u{202D}', '\u{202E}']), expected, "{dir}");
+    }
+    let fx = Fixture::new("<div><span>first</span><span>second</span></div>", "div{width:24px;overflow:hidden;white-space:nowrap;text-overflow:'X'}span{display:inline-block;width:60px}");
+    let tree = fx.layout();
+    let ink = overflow_ink(&fx, &tree, None);
+    assert!(ink.starts_with("first") && !ink.contains("second"), "{ink}");
+    assert_eq!(fx.find(&tree, "div")[0].scroll_width, 120.);
+}
+
+#[test]
+fn text_overflow_hides_the_visual_end_of_an_opposite_direction_run() {
+    // With room for six cells, keep two letters, two digits and a
+    // separating space. Both cases trim the logical start of a run.
+    for (dir, body, expected) in [
+        ("ltr", "12 <bdo dir=rtl>abcdef</bdo>", "ef"),
+        ("rtl", "<bdo dir=rtl>ab</bdo> 123456", "56"),
+    ] {
+        let fx = Fixture::new(&format!("<div>{body}</div>"),
+            &format!("div{{direction:{dir};font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:73px}}"));
+        let tree = fx.layout();
+        let ink = overflow_ink(&fx, &tree, None);
+        let visible = ink.replace(['\u{202D}', '\u{202E}'], "");
+        assert!(visible.contains(expected) && visible.ends_with("X") && visible.len() == 6, "{dir}: {visible:?}");
+    }
+}
+
+#[test]
+fn text_overflow_requires_clipping_in_the_inline_axis() {
+    for (mode, clip_x) in [("horizontal-tb", true), ("vertical-lr", false), ("vertical-rl", false)] {
+        for (overflow, elide) in [("visible clip", !clip_x), ("clip visible", clip_x), ("visible hidden", true), ("hidden visible", true), ("visible", false)] {
+            let fx = Fixture::new("<div>abcdefgh</div>",
+                &format!("div{{writing-mode:{mode};font:20px/24px monospace;white-space:pre;overflow:{overflow};text-overflow:'X';width:49px;height:49px}}"));
+            let tree = fx.layout();
+            let ink = overflow_ink(&fx, &tree, None);
+            assert_eq!(ink.ends_with("X"), elide, "{mode}/{overflow}: {ink:?}");
+        }
+    }
+}
+
+
+#[test]
+fn text_overflow_hides_nested_paint_without_losing_atomic_hits() {
+    for (item, child) in [
+        ("position:relative;z-index:1", ""),
+        ("", ""),
+        ("opacity:.5", ""),
+        ("", "position:relative;z-index:1"),
+        ("position:relative", "position:relative;z-index:-1"),
+    ] {
+        let fx = Fixture::new("<div id=p>a<span id=q><b id=r>hidden</b></span></div>",
+            &format!("body{{margin:0}} div{{font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:49px}}
+                span{{display:inline-block;width:72px;{item}}} b{{display:block;font:inherit;{child}}}"));
+        let mut t = fx.layout();
+        let scroll = fx.doc.element_by_id("p").unwrap();
+        let item_id = fx.doc.element_by_id("q").unwrap();
+        let child_id = fx.doc.element_by_id("r").unwrap();
+        assert_eq!(overflow_ink(&fx, &t, None), "aX", "{item}/{child}");
+        let list = build_display_list(&t, &fx.ctx(&HashMap::new(), &HashMap::new()));
+        let target = list.hits.hit_test(16., 12., (0., 0.));
+        assert!(target == Some(item_id) || target == Some(child_id), "{item}/{child}: {target:?}");
+        assert!(t.set_scroll_offset(&fx.doc, scroll, (100., 0.)));
+        let shown = overflow_ink(&fx, &t, None);
+        assert!(shown.contains("hidden") && !shown.contains('X'), "{item}/{child}: {shown}");
+    }
+}
+
+
+#[test]
+fn the_line_end_for_a_marker_respects_an_intruding_float() {
+    let fx = Fixture::new("<div><span></span>ABCD EFGH</div>",
+        "div{font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:114px}span{float:right;width:48px;height:24px}");
+    let tree = fx.layout();
+    let b = fx.find(&tree, "div")[0];
+    assert_eq!(b.lines[0].rect.w, 66.);
+    assert_eq!(overflow_ink(&fx, &tree, None), "ABCDX");
+}
+
+#[test]
+fn generated_marker_takes_the_first_line_colour_but_keeps_block_metrics() {
+    let fx = Fixture::new("<div>abcdefgh<br>abcdefgh</div>",
+        "div{font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:49px;color:blue}div::first-line{color:red}");
+    let tree = fx.layout();
+    let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+    let mut markers = Vec::new();
+    for item in &list.items {
+        if let DisplayItem::Text { text, color, size, .. } = item {
+            if text == "X" { markers.push((color.r, color.b, *size)); }
+        }
+    }
+    assert_eq!(markers, [(255, 0, 20.), (0, 255, 20.)]);
+}
+
+#[test]
+fn generated_bidi_markers_use_the_paragraph_direction_of_each_line() {
+    for (attr, rtl) in [("", true), ("unicode-bidi:plaintext", false)] {
+        let fx = Fixture::new("<div dir=rtl>abcdefghijklmnop</div>",
+            &format!("div{{font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'A אב';width:100px;{attr}}}"));
+        let tree = fx.layout();
+        let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+        let mut latin = None;
+        let mut hebrew = None;
+        let mut body = None;
+        for item in &list.items {
+            if let DisplayItem::Text { text, x, .. } = item {
+                if text.contains('A') { latin = Some(*x); }
+                if text.contains('א') { hebrew = Some(*x); }
+                if text.chars().any(|c| c.is_ascii_lowercase()) { body = Some(*x); }
+            }
+        }
+        let (Some(a), Some(h), Some(b)) = (latin, hebrew, body) else { panic!("{attr}: {latin:?}, {hebrew:?}, {body:?}") };
+        assert!(if rtl { h < a && a < b } else { b < a && a < h }, "{attr}: {a}, {h}, {b}");
+    }
+}
+
+#[test]
+fn overflow_marker_shadows_follow_color_independently_of_text_fill() {
+    use rabbithole_gfx::Color;
+    let (red, blue) = (Color::rgb(255, 0, 0), Color::rgb(0, 0, 255));
+    for (fill, line, ink, shadow) in [
+        ("", "", red, red),
+        ("-webkit-text-fill-color:blue", "", blue, red),
+        ("", "div::first-line{color:blue}", blue, blue),
+    ] {
+        let fx = Fixture::new("<div>abcdefgh</div>",
+            &format!("div{{color:red;text-shadow:1px 2px currentcolor;font:20px/24px monospace;white-space:pre;overflow:hidden;text-overflow:'X';width:49px;{fill}}}{line}"));
+        let tree = fx.layout();
+        let list = build_display_list(&tree, &fx.ctx(&HashMap::new(), &HashMap::new()));
+        let mut painted = String::new();
+        for item in &list.items {
+            if let DisplayItem::Text { text, color, shadows, .. } = item {
+                painted.push_str(text);
+                assert_eq!(*color, ink, "{fill} {line} {text}");
+                assert_eq!(shadows.len(), 1);
+                assert_eq!(shadows[0].color, shadow, "{fill} {line} {text}");
+            }
+        }
+        assert_eq!(painted, "abcX");
+    }
+}
+
 #[test]
 fn text_overflow_ellipsis() {
     let html = "<div style='width:120px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis'>This is a fairly long sentence that cannot fit</div>";
@@ -1094,11 +1294,10 @@ fn text_overflow_ellipsis() {
     let t = fx.layout();
     let d = &fx.find(&t, "div")[0];
     assert_eq!(d.lines.len(), 1);
-    let texts = frag_texts(d);
-    assert!(texts.last().unwrap().ends_with('\u{2026}'), "{texts:?}");
-    for f in &d.lines[0].fragments {
-        assert!(f.rect.right() <= d.content_rect.right() + 0.6, "{:?}", f.rect);
-    }
+    assert_eq!(text_of(d), "This is a fairly long sentence that cannot fit");
+    assert!(d.scroll_width > d.content_rect.w);
+    let text = overflow_ink(&fx, &t, Some(d.content_rect.right()));
+    assert!(text.ends_with('\u{2026}'), "{text}");
 }
 
 #[test]
@@ -1884,12 +2083,11 @@ fn text_overflow_custom_string_and_empty_marker() {
         let fx = Fixture::new(&html, "");
         let tree = fx.layout();
         let div = &fx.find(&tree, "div")[0];
-        let text = text_of(div);
+        assert_eq!(text_of(div), "This is a fairly long sentence that cannot fit");
+        let text = overflow_ink(&fx, &tree, Some(div.content_rect.right()));
         assert!(text.ends_with(marker), "{marker}: {text}");
         assert!(!text.contains('…'), "{text}");
-        for frag in &div.lines[0].fragments {
-            assert!(frag.rect.right() <= div.content_rect.right() + 0.6, "{:?}", frag.rect);
-        }
+        assert!(!text.is_empty() && !text.contains("cannot fit"));
     }
 }
 
@@ -1898,7 +2096,8 @@ fn text_overflow_string_keeps_first_character_when_marker_is_too_wide() {
     let fx = Fixture::new("<div style='font:20px monospace;width:30px;white-space:nowrap;overflow:hidden;text-overflow:\"123456789\"'>abcdef</div>", "");
     let tree = fx.layout();
     let div = &fx.find(&tree, "div")[0];
-    assert_eq!(text_of(div), "a123456789");
+    assert_eq!(text_of(div), "abcdef");
+    assert_eq!(overflow_ink(&fx, &tree, None), "a123456789");
 }
 
 #[test]
@@ -1906,7 +2105,9 @@ fn text_overflow_string_collapses_forced_breaks() {
     let fx = Fixture::new("<div style='width:150px;white-space:nowrap;overflow:hidden;text-overflow:\"Hi\\a\\2028\\2029Hi\"'>This is a fairly long sentence that cannot fit</div>", "");
     let tree = fx.layout();
     let div = &fx.find(&tree, "div")[0];
-    assert!(text_of(div).ends_with("Hi Hi"), "{}", text_of(div));
+    assert_eq!(text_of(div), "This is a fairly long sentence that cannot fit");
+    let text = overflow_ink(&fx, &tree, Some(div.content_rect.right()));
+    assert!(text.ends_with("Hi Hi"), "{text}");
 }
 
 #[test]
@@ -1914,7 +2115,9 @@ fn text_overflow_string_preserves_spaces_with_white_space_pre() {
     let fx = Fixture::new("<div style='width:150px;white-space:pre;overflow:hidden;text-overflow:\"a  b\"'>This is a fairly long sentence that cannot fit</div>", "");
     let tree = fx.layout();
     let div = &fx.find(&tree, "div")[0];
-    assert!(text_of(div).ends_with("a  b"), "{}", text_of(div));
+    assert_eq!(text_of(div), "This is a fairly long sentence that cannot fit");
+    let text = overflow_ink(&fx, &tree, Some(div.content_rect.right()));
+    assert!(text.ends_with("a  b"), "{text}");
 }
 
 #[test]

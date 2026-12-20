@@ -520,6 +520,55 @@ fn justify_between(p: char, c: char, mode: u8) -> bool {
 }
 
 impl<'a> Layouter<'a> {
+    /// Prepare the decorations of either a natural run or its overflow
+    /// marker, including the decorating font and baseline.
+    pub(crate) fn fragment_decorations(&mut self, style: &ComputedStyle, tm: TextMetrics, baseline_shift: f32, (central, line_over_bottom): (bool, bool), skip_spaces: (f32, f32)) -> Box<DecorationInfo> {
+        Box::new(DecorationInfo {
+            list: style
+                .applied_decorations
+                .iter()
+                .map(|d| {
+                    let same = d.font_size == style.font_size
+                        && d.font_family == style.font_family
+                        && d.font_weight == style.font_weight
+                        && d.font_style == style.font_style
+                        && d.font_family_list == style.font_family_list;
+                    let (a, de) = if same {
+                        (tm.asc, tm.desc)
+                    } else {
+                        let mut s = ComputedStyle::initial();
+                        s.font_size = d.font_size;
+                        s.font_family = d.font_family;
+                        s.font_family_list = d.font_family_list.clone();
+                        s.font_weight = d.font_weight;
+                        s.font_style = d.font_style;
+                        let m = self.text_metrics(&s);
+                        (m.asc, m.desc)
+                    };
+                    // (Relative to the decorating box's alphabetic
+                    // baseline, below the central one in vertical lines.)
+                    let shift = baseline_shift
+                        + line_raise(d.baseline_shift, line_over_bottom)
+                        + if central { (a - de) / 2.0 } else { 0.0 };
+                    crate::tree::FragmentDecoration {
+                        lines: d.lines,
+                        color: d.color,
+                        style: d.style,
+                        thickness: d.thickness,
+                        from_font: d.from_font,
+                        underline_offset: d.underline_offset,
+                        underline_position: d.underline_position,
+                        metrics: (shift, a, de),
+                        extent: None,
+                    }
+                })
+                .collect(),
+            variations: style.font_variation_settings.as_slice().into(),
+            skip_ink: style.text_decoration_skip_ink,
+            skip_spaces,
+        })
+    }
+
     /// The used line height of `style`: `normal` from its first available
     /// font's metrics.
     pub(crate) fn used_line_height(&mut self, style: &ComputedStyle) -> f32 {
@@ -913,7 +962,7 @@ impl<'a> Layouter<'a> {
     pub(crate) fn layout_inline(&mut self, b: &mut LayoutBox, cb: &Cb, bfc: &mut Bfc) -> f32 {
         self.ensure_pieces(b);
         let pieces = b.pieces.as_deref().unwrap_or_default();
-        b.inline_end_overflow = 0.0;
+        b.inline_overflow = None;
         let items = std::mem::take(&mut b.items);
         let clear_break = items.iter().any(|i| matches!(i, InlineItem::ClearBreak(_)));
         let cstyle = b.style.clone();
@@ -955,7 +1004,10 @@ impl<'a> Layouter<'a> {
             }
         }
         let indent = cstyle.text_indent.resolve_or_zero(cb.width);
-        let clips = cstyle.overflow_x.clips() || cstyle.overflow_y.clips();
+        // A clip in the block axis alone leaves the inline axis
+        // visible. The other non-visible values make it scrollable.
+        let clips = cstyle.overflow_x.clips() || matches!(cstyle.overflow_y,
+            rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
         let ellipsis = cstyle.text_overflow != TextOverflow::Clip && clips;
         // Lines left by the `line-clamp` in progress (this box's own
         // clamp is set up by the caller).
@@ -995,6 +1047,8 @@ impl<'a> Layouter<'a> {
         let mut lines = Vec::new();
         let group_stats;
         let clamped;
+        let end_overflow;
+        let reversed;
         let height = {
             let mut il = InlineLayout {
                 lay: self,
@@ -1017,8 +1071,8 @@ impl<'a> Layouter<'a> {
                 after_forced: false,
                 join_next: false,
                 indent,
-                ellipsis,
                 end_overflow: 0.0,
+                reversed: None,
                 max_lines,
                 ellipsize_final,
                 final_flush: false,
@@ -1041,7 +1095,8 @@ impl<'a> Layouter<'a> {
             il.resolve_insets();
             group_stats = std::mem::take(&mut il.group_stats);
             clamped = il.done;
-            b.inline_end_overflow = il.end_overflow;
+            end_overflow = il.end_overflow;
+            reversed = il.reversed;
             h
         };
         if passes > 0 {
@@ -1100,7 +1155,31 @@ impl<'a> Layouter<'a> {
             mirror_reflected_lines(&mut lines, &mut b.children);
         }
         let height = self.trim_text_box(b, &mut lines, height, clear_break);
+        // Keep the natural line for scrolling, ranges and hit testing.
+        // Only a marker's metrics are shared by all overflowing lines.
+        let skip_last = clamped && cstyle.block_ellipsis.is_some();
+        let marker = if ellipsis && lines.iter().take(lines.len().saturating_sub(usize::from(skip_last))).enumerate().any(|(index, line)| {
+            let rtl = crate::ellipsis::line_rtl(&cstyle, index, reversed.as_deref().map(Vec::as_slice));
+            line.fragments.iter().any(|f| {
+                !matches!(f.kind, FragmentKind::InlineBox { .. }) && if rtl {
+                    f.rect.x < line.rect.x - 0.5
+                } else {
+                    f.rect.right() > line.rect.right() + 0.5
+                }
+            })
+        }) {
+            Some(self.overflow_marker(&cstyle, skip_last, reversed))
+        } else {
+            None
+        };
         b.lines = lines;
+        let mut marker = marker;
+        if let Some(marker) = &mut marker {
+            marker.prepare(b, &mut self.measurer);
+        }
+        if marker.is_some() || (clips && end_overflow > 0.0) {
+            b.inline_overflow = Some(Box::new(crate::ellipsis::InlineOverflow { end: end_overflow, marker }));
+        }
         return height;
         }
     }
@@ -1313,9 +1392,9 @@ struct InlineLayout<'l, 'a> {
     /// The previous line ended inside a word of a joining script.
     join_next: bool,
     indent: f32,
-    /// `text-overflow: ellipsis` applies (overflow clipped).
-    ellipsis: bool,
     end_overflow: f32,
+    /// Plaintext lines that use the opposite paragraph direction.
+    reversed: Option<Box<Vec<usize>>>,
     /// `line-clamp`: lines that may be shown.
     max_lines: Option<usize>,
     /// Ellipsize the clamp line even when it ends the paragraph.
@@ -2335,37 +2414,13 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         b.kind == crate::tree::BoxKind::Image || self.lay.control_kind(b) != crate::block::CONTROL_NONE
     }
 
-    /// Truncate the current line to make room for its overflow marker
-    /// (`text-overflow` / line clamping).
-    fn ellipsize(&mut self, clamp: bool) {
+    /// A block ellipsis displaces the remainder at the clamp point.
+    /// Inline overflow is independent and only affects painting.
+    fn ellipsize_block(&mut self) {
         let cstyle = self.cstyle.clone();
         let font = self.lay.font_for(&cstyle);
         let size = cstyle.font_size;
-        // A block ellipsis is independent of the inline overflow marker.
-        let marker = if !clamp {
-            match &cstyle.text_overflow {
-                // Forced line breaks in the anonymous inline marker are
-                // transformed to spaces; it never creates another line.
-                TextOverflow::String(s) => {
-                    let mut out = String::new();
-                    let mut space = false;
-                    for c in s.chars() {
-                        if matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-                            if !space || !cstyle.white_space.collapses() { out.push(' '); }
-                            space = true;
-                        } else {
-                            out.push(c);
-                            space = false;
-                        }
-                    }
-                    out
-                }
-                _ => "\u{2026}".to_string(),
-            }
-        } else {
-            cstyle.block_ellipsis.as_deref().unwrap_or("\u{2026}").to_string()
-        };
-        let ell = marker.as_str();
+        let ell = cstyle.block_ellipsis.as_deref().unwrap_or("\u{2026}");
         let ell_w = self.lay.measurer.width(font, size, ell) + cstyle.letter_spacing * rabbithole_gfx::font::letter_spaced_chars(ell) as f32;
         let limit = self.cur.right - ell_w;
         // Drop / trim fragments from the end until the text fits.
@@ -2375,105 +2430,80 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
             let (x, item, text) = match &last.kind {
                 PFKind::Text { text, item } => (last.x, *item, text.clone()),
-                // The first atomic inline of a line is clipped, never
-                // replaced by the marker (CSS Overflow 3 §text-overflow).
                 // Form controls and replaced boxes at the clamp point stay
                 // visible; the marker follows them. An empty-line inline
                 // block is displaced by the block ellipsis.
-                PFKind::Box(c) if self.cur.frags.len() == 1 && (!clamp || self.keeps_at_clamp(*c)) => break,
+                PFKind::Box(c) if self.cur.frags.len() == 1 && self.keeps_at_clamp(*c) => break,
                 PFKind::Box(_) => {
                     self.cur.frags.pop();
                     continue;
                 }
             };
             let avail = limit - x;
-            if clamp {
-                // The block ellipsis goes after the last soft wrap
-                // opportunity that leaves room for it (CSS Overflow 4 §4.3).
-                let mut fitted: Option<(String, f32)> = None;
-                let t = text.trim_end();
-                // Prefix widths grow with the prefix: binary search the
-                // last break (space) whose head fits.
-                // Text that does not wrap (`nowrap`, `pre`) has no soft
-                // wrap opportunities to place the ellipsis at.
-                let wraps = item_style(self.items, self.cstyle, item).white_space.wraps();
-                // Every soft wrap opportunity counts (UAX #14: spaces,
-                // hyphens, between ideographs, ZWSP ...).
-                let breaks: Vec<usize> = if wraps {
-                    let st = self.style(item).clone();
-                    let rules = line_rules(&st);
-                    let (mut pts, mut inner) = (Vec::new(), Vec::new());
-                    let mut start = 0;
-                    for (i, ch) in t.char_indices().chain(std::iter::once((t.len(), ' '))) {
-                        if ch != ' ' {
-                            continue;
-                        }
-                        // Opportunities inside the word before this space.
-                        lb::split_points(&rules, &t[start..i], &mut inner);
-                        pts.extend(inner.iter().map(|p| start + p));
-                        if i < t.len() {
-                            pts.push(i);
-                        }
-                        start = i + 1;
-                    }
-                    pts.retain(|&p| p > 0 && p < t.len() && t.is_char_boundary(p) && !t[..p].trim_end().is_empty());
-                    pts.sort_unstable();
-                    pts.dedup();
-                    pts
-                } else {
-                    Vec::new()
-                };
-                let (mut lo, mut hi) = (0usize, breaks.len());
-                while lo < hi {
-                    let mid = (lo + hi) / 2;
-                    let head = t[..breaks[mid]].trim_end();
-                    let w = self.text_width(head, item);
-                    if w <= avail + 0.01 {
-                        fitted = Some((head.to_string(), w));
-                        lo = mid + 1;
-                    } else {
-                        hi = mid;
-                    }
-                }
-                match fitted {
-                    Some((head, w)) => {
-                        if let Some(f) = self.cur.frags.last_mut() {
-                            f.w = w;
-                            if let PFKind::Text { text, .. } = &mut f.kind {
-                                *text = head;
-                            }
-                        }
-                        break;
-                    }
-                    // No opportunity leaves room: the content is displaced
-                    // entirely, leaving just the ellipsis.
-                    None => {
-                        self.cur.frags.pop();
+            // The block ellipsis goes after the last soft wrap
+            // opportunity that leaves room for it (CSS Overflow 4 §4.3).
+            let mut fitted: Option<(String, f32)> = None;
+            let t = text.trim_end();
+            // Prefix widths grow with the prefix: binary search the
+            // last break (space) whose head fits.
+            // Text that does not wrap (`nowrap`, `pre`) has no soft
+            // wrap opportunities to place the ellipsis at.
+            let wraps = item_style(self.items, self.cstyle, item).white_space.wraps();
+            // Every soft wrap opportunity counts (UAX #14: spaces,
+            // hyphens, between ideographs, ZWSP ...).
+            let breaks: Vec<usize> = if wraps {
+                let st = self.style(item).clone();
+                let rules = line_rules(&st);
+                let (mut pts, mut inner) = (Vec::new(), Vec::new());
+                let mut start = 0;
+                for (i, ch) in t.char_indices().chain(std::iter::once((t.len(), ' '))) {
+                    if ch != ' ' {
                         continue;
                     }
+                    // Opportunities inside the word before this space.
+                    lb::split_points(&rules, &t[start..i], &mut inner);
+                    pts.extend(inner.iter().map(|p| start + p));
+                    if i < t.len() {
+                        pts.push(i);
+                    }
+                    start = i + 1;
+                }
+                pts.retain(|&p| p > 0 && p < t.len() && t.is_char_boundary(p) && !t[..p].trim_end().is_empty());
+                pts.sort_unstable();
+                pts.dedup();
+                pts
+            } else {
+                Vec::new()
+            };
+            let (mut lo, mut hi) = (0usize, breaks.len());
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let head = t[..breaks[mid]].trim_end();
+                let w = self.text_width(head, item);
+                if w <= avail + 0.01 {
+                    fitted = Some((head.to_string(), w));
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
                 }
             }
-            // CSS Overflow keeps the first character on the line, clipping
-            // the marker itself if there is not enough room for both.
-            let keep_first = !clamp && self.cur.frags.len() == 1;
-            let (mut head, mut head_w, _tail) = self.split_to_fit(text.trim_end(), item, avail, keep_first, false);
-            // No space before the ellipsis.
-            if head.ends_with(' ') && !head.trim().is_empty() {
-                let trimmed = head.trim_end().to_string();
-                head_w = self.text_width(&trimmed, item);
-                head = trimmed;
+            match fitted {
+                Some((head, w)) => {
+                    if let Some(f) = self.cur.frags.last_mut() {
+                        f.w = w;
+                        if let PFKind::Text { text, .. } = &mut f.kind {
+                            *text = head;
+                        }
+                    }
+                    break;
+                }
+                // No opportunity leaves room: the content is displaced
+                // entirely, leaving just the ellipsis.
+                None => {
+                    self.cur.frags.pop();
+                    continue;
+                }
             }
-            if head.trim().is_empty() {
-                self.cur.frags.pop();
-                continue;
-            }
-            if let Some(PFKind::Text { text, .. }) = self.cur.frags.last_mut().map(|f| &mut f.kind) {
-                *text = head;
-            }
-            if let Some(f) = self.cur.frags.last_mut() {
-                f.w = head_w;
-            }
-            break;
         }
         let x = self.cur.frags.last().map(|f| f.x + f.w).unwrap_or(self.cur.left);
         self.cur.frags.push(PF {
@@ -2630,6 +2660,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             }
         }
         let base_rtl = if container_bidi == UnicodeBidi::Plaintext { first_strong(&chars).unwrap_or(base_rtl) } else { base_rtl };
+        if base_rtl != (self.cstyle.direction == Direction::Rtl) && self.cstyle.text_overflow != TextOverflow::Clip {
+            self.reversed.get_or_insert_with(Default::default).push(self.lines.len());
+        }
         let base = base_rtl as u8;
         let mut levels = resolve_levels(&chars, base);
         reset_line_end(&chars, &mut levels, base);
@@ -2691,33 +2724,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
             };
             let cs: Vec<(usize, char)> = text.char_indices().collect();
-            // Cut points: level changes, and the edges of each odd-level
-            // run's right-to-left letters.
-            let mut cuts: Vec<usize> = vec![0];
-            let mut i = 0;
-            while i < cs.len() {
-                let mut j = i;
-                while j < cs.len() && lv[j] == lv[i] {
-                    j += 1;
-                }
-                if lv[i] % 2 == 1 {
-                    let strong = |k: usize| matches!(class(cs[k].1), BidiClass::R | BidiClass::AL);
-                    if let (Some(a), Some(b)) = ((i..j).find(|&k| strong(k)), (i..j).rev().find(|&k| strong(k))) {
-                        cuts.push(a);
-                        // Keep trailing combining marks with their base for
-                        // shaping and visual positioning (UAX #9, L3).
-                        let mut end = b + 1;
-                        while end < j && class(cs[end].1) == BidiClass::NSM {
-                            end += 1;
-                        }
-                        cuts.push(end);
-                    }
-                }
-                cuts.push(j);
-                i = j;
-            }
-            cuts.sort_unstable();
-            cuts.dedup();
+            let cuts = run_cuts(&cs, lv);
             let style = self.style(item).clone();
             let font = self.lay.font_for(&style);
             let ls = style.letter_spacing;
@@ -2738,17 +2745,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     self.lay.measurer.width(font, style.font_size, piece) + ls * rabbithole_gfx::font::letter_spaced_chars(piece) as f32
                 };
                 let level = lv[a];
-                // The run's direction for the shaper: an RLO prefix shapes
-                // it right to left (visual order), an LRO prefix keeps
-                // right-to-left letters in logical order.
-                let has_rtl = piece.chars().any(|c| matches!(class(c), BidiClass::R | BidiClass::AL));
-                let shown: String = if level % 2 == 1 {
-                    format!("{RLO_CH}{piece}")
-                } else if has_rtl {
-                    format!("{LRO_CH}{piece}")
-                } else {
-                    piece.to_string()
-                };
+                let shown = shaping_text(piece, level);
                 units.push((PF { x, w: width, kind: PFKind::Text { text: shown, item } }, level));
                 x += width;
             }
@@ -3301,9 +3298,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         let block_ellipsis = clamp_hit && self.cstyle.block_ellipsis.is_some();
         if block_ellipsis {
-            self.ellipsize(true);
-        } else if self.ellipsis && overflows {
-            self.ellipsize(false);
+            self.ellipsize_block();
         }
         if clamp_hit {
             self.done = true;
@@ -3715,50 +3710,11 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                             letter_spacing: style.letter_spacing,
                             word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0),
                             hidden: style.visibility == Visibility::Hidden,
-                            decoration_info: decorated.then(|| Box::new(DecorationInfo {
-                                list: style
-                                    .applied_decorations
-                                    .iter()
-                                    .map(|d| {
-                                        let same = d.font_size == style.font_size
-                                            && d.font_family == style.font_family
-                                            && d.font_weight == style.font_weight
-                                            && d.font_style == style.font_style
-                                            && d.font_family_list == style.font_family_list;
-                                        let (a, de) = if same {
-                                            (tm.asc, tm.desc)
-                                        } else {
-                                            let mut s = ComputedStyle::initial();
-                                            s.font_size = d.font_size;
-                                            s.font_family = d.font_family;
-                                            s.font_family_list = d.font_family_list.clone();
-                                            s.font_weight = d.font_weight;
-                                            s.font_style = d.font_style;
-                                            let m = self.lay.text_metrics(&s);
-                                            (m.asc, m.desc)
-                                        };
-                                        // (Relative to the decorating box's alphabetic
-                                        // baseline, below the central one in vertical lines.)
-                                        let shift = fm.shift - self.in_inline.raise(item, line_over_bottom)
-                                            + line_raise(d.baseline_shift, line_over_bottom)
-                                            + if central { (a - de) / 2.0 } else { 0.0 };
-                                        crate::tree::FragmentDecoration {
-                                            lines: d.lines,
-                                            color: d.color,
-                                            style: d.style,
-                                            thickness: d.thickness,
-                                            from_font: d.from_font,
-                                            underline_offset: d.underline_offset,
-                                            underline_position: d.underline_position,
-                                            metrics: (shift, a, de),
-                                            extent: None,
-                                        }
-                                    })
-                                    .collect(),
-                                variations: style.font_variation_settings.as_slice().into(),
-                                skip_ink: style.text_decoration_skip_ink,
-                                skip_spaces: skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0)),
-                            })),
+                            decoration_info: decorated.then(|| {
+                                let spaces = skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0));
+                                let baseline_shift = fm.shift - self.in_inline.raise(item, line_over_bottom);
+                                self.lay.fragment_decorations(&style, tm, baseline_shift, (central, line_over_bottom), spaces)
+                            }),
                             shadows: style.text_shadow.as_slice().into(),
                             stroke: crate::tree::GlyphStroke::for_style(&style).map(Box::new),
                             // Real small capitals when the face has them (the
