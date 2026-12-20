@@ -670,6 +670,32 @@ impl FontContext {
         m
     }
 
+    /// HTML text-entry controls reserve an average advance per character
+    /// and one maximum advance. Read both from the same primary font.
+    /// Letter spacing and the actual value play no part in this measure.
+    pub fn text_entry_width(&self, font: FontId, size: f32, columns: u32) -> f32 {
+        use rustybuzz::ttf_parser::{Face, Tag};
+        let font = self.first_available_face(font);
+        let metrics = self.face_bytes(font.0).and_then(|b| {
+            let face = Face::parse(&b, b.index).ok()?;
+            let word = |tag, offset| {
+                let table = face.raw_face().table(Tag::from_bytes(tag))?;
+                let bytes = table.get(offset..offset + 2)?;
+                Some(u16::from_be_bytes([bytes[0], bytes[1]]))
+            };
+            let em = face.units_per_em() as f32;
+            let average = word(b"OS/2", 2)
+                .map(|w| w as i16)
+                .filter(|&w| w > 0)
+                .map(|w| w as f32)
+                .or_else(|| face.glyph_hor_advance(face.glyph_index('0')?).filter(|&w| w > 0).map(|w| w as f32))?;
+            let max = word(b"hhea", 10).map_or(average, |w| average.max(w as f32));
+            Some((average / em, max / em))
+        });
+        let (average, max) = metrics.unwrap_or((0.5, 1.0));
+        (columns.saturating_sub(1) as f32 * average + max) * size
+    }
+
     /// `ch` (advance of "0") and `ex` (x-height) of the font chosen for a
     /// family list, in em (CSS Values 4 §6.1.1; 0.5em when unknown).
     /// Also `ic` (advance of U+6C34), 1em when the font lacks it.

@@ -3683,3 +3683,49 @@ fn excluding_unreachable_transforms_applies_to_scroll_containers_only() {
         }
     }
 }
+
+#[test]
+fn text_entry_sizes_use_the_primary_font_without_letter_spacing() {
+    // DejaVu Sans Mono has equal average and maximum advances, 1233/2048 em.
+    let fx = Fixture::new(
+        "<input><input size=10><input type=search size=10><input size=0><input size=1><input type=email size=+10suffix><input size=3 style='letter-spacing:8px'><input size=3 style='width:32px'><input size=8 style='width:auto'>",
+        "input{font:16px 'DejaVu Sans Mono';padding:0;border:0}",
+    );
+    let tree = fx.layout();
+    let controls = fx.find(&tree, "input");
+    let unit = 16.0 * 1233.0 / 2048.0;
+    for (i, n) in [20, 10, 10, 20, 1, 10, 3, 0, 8].into_iter().enumerate() {
+        let w = controls[i].rect.w;
+        let expected = if n == 0 { 32.0 } else { n as f32 * unit };
+        assert!((w - expected).abs() < 0.02, "input {i} width {w}, expected {expected}");
+    }
+}
+
+#[test]
+fn text_entry_sizes_reserve_one_maximum_advance_and_respect_inline_size() {
+    // DejaVu Sans reports 1038/2048 em average and 3838/2048 em maximum.
+    let fx = Fixture::new(
+        "<input size=1><input size=3><input size=3 class=v><input size=3 class=v style='inline-size:83px'><input size=3 class=v style='width:33px'>",
+        "input{font:16px/18px 'DejaVu Sans';padding:0;border:0}.v{writing-mode:vertical-rl}",
+    );
+    let tree = fx.layout();
+    let b: Vec<_> = fx.find(&tree, "input").iter().map(|b| tree.box_in_document(&fx.doc, b.node.unwrap()).unwrap().1).collect();
+    let unit = 16.0 / 2048.0;
+    let three = (3838.0 + 2.0 * 1038.0) * unit;
+    for (i, (size, want)) in [(b[0].w, 3838.0 * unit), (b[1].w, three), (b[2].h, three), (b[3].h, 83.0), (b[4].h, three), (b[4].w, 33.0)].into_iter().enumerate() {
+        assert!((size - want).abs() < 0.02, "dimension {i} was {size}, expected {want}");
+    }
+}
+
+#[test]
+fn text_entry_sizes_yield_to_stretch_but_not_to_a_single_inset() {
+    let fx = Fixture::new(
+        "<div><input size=10><input type=password size=10 style='right:auto'><input type=search size=10 style='width:82px'></div>",
+        "div{position:relative;width:350px;height:80px}input{position:absolute;inset:3px;width:auto;box-sizing:border-box;font:16px 'DejaVu Sans Mono';padding:0;border:0}",
+    );
+    let tree = fx.layout();
+    let b = fx.find(&tree, "input");
+    assert_eq!(b[0].rect.w, 344.0);
+    assert!((b[1].rect.w - 10.0 * 16.0 * 1233.0 / 2048.0).abs() < 0.02);
+    assert_eq!(b[2].rect.w, 82.0);
+}

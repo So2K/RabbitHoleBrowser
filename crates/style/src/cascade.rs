@@ -1863,7 +1863,7 @@ fn apply_declarations(
         // The last declaration of the size decides who sets it.
         let ua_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| matches!(m.rank, Rank::UaNormal) && m.decl.name != "all");
         style.ua_default_size = ua_sets(&["width", "inline-size"]) as u8 | (ua_sets(&["height", "block-size"]) as u8) << 1;
-        // (Bits 4 and 8: sized by a presentational hint, `size` / `cols` / `rows`.)
+        // (Bits 4 and 8: sized by a presentational hint, `cols` / `rows`.)
         let hint_sets = |names: &[&str]| local.iter().rev().find(|m| names.contains(&m.decl.name.as_str()) || m.decl.name == "all").is_some_and(|m| m.rank == Rank::AuthorNormal && m.order == 0 && m.decl.name != "all");
         style.ua_default_size |= (hint_sets(&["width", "inline-size"]) as u8) << 2 | (hint_sets(&["height", "block-size"]) as u8) << 3;
     }
@@ -3239,16 +3239,7 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
             }
         }
     }
-    if tag == "input" {
-        let ty = el.attr("type").map(|t| t.to_ascii_lowercase()).unwrap_or_default();
-        if matches!(ty.as_str(), "" | "text" | "search" | "password" | "email" | "url" | "tel" | "number") {
-            if let Some(sz) = el.attr("size").and_then(|v| v.trim().parse::<f32>().ok()) {
-                if sz > 0.0 {
-                    css.push_str(&format!("width:{}em;", sz * 0.55));
-                }
-            }
-        }
-    }
+    // An input's size is an intrinsic character count, not a CSS width hint.
     if tag == "textarea" {
         if let Some(c) = el.attr("cols").and_then(|v| v.trim().parse::<f32>().ok()) {
             if c > 0.0 {
