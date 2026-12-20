@@ -214,6 +214,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
         "gap" => Some(["row-gap","column-gap"]),
         "contain-intrinsic-size" => Some(["contain-intrinsic-width","contain-intrinsic-height"]),
         "position-try" => Some(["position-try-order","position-try-fallbacks"]),
+        "-webkit-text-stroke" => Some(["-webkit-text-stroke-width","-webkit-text-stroke-color"]),
         "overflow" => Some(["overflow-x","overflow-y"]),
         _ => None,
     }
@@ -225,6 +226,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
     Some(match name {
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
+        "-webkit-text-stroke" => &[("-webkit-text-stroke-width", Some("0px")), ("-webkit-text-stroke-color", Some("currentcolor"))],
         "outline" => &[("outline-width", Some("medium")), ("outline-style", Some("none")), ("outline-color", Some("currentcolor"))],
         "list-style" => &[("list-style-position", Some("outside")), ("list-style-image", Some("none")), ("list-style-type", Some("disc"))],
         _ => return None,
@@ -232,7 +234,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "-webkit-text-stroke"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -403,6 +405,10 @@ fn expand_place(name: &str, value: &str) -> Option<[(&'static str,String);2]> {
     if css_wide(value) { return Some([(align,value.into()),(justify,value.into())]); }
     let tokens = rabbithole_css::Tokenizer::tokenize(value);
     let parts = rabbithole_style::values::components(&tokens);
+    if name == "-webkit-text-stroke" {
+        let (width, color) = ui::text_stroke(&tokens)?;
+        return Some([(align, width.unwrap_or_else(|| "0px".into())), (justify, color.unwrap_or_else(|| "currentcolor".into()))]);
+    }
     if name == "contain-intrinsic-size" {
         let (width, rest) = intrinsic_size_value(&parts)?;
         let height = match rest { [] => width.clone(), _ => match intrinsic_size_value(rest)? { (h, []) => h, _ => return None } };
@@ -756,7 +762,10 @@ impl DeclList {
                 if initial.is_some_and(|i| i.eq_ignore_ascii_case(v)) { continue; }
                 parts.push(v);
             }
-            if parts.is_empty() { parts.push(values[1 - usize::from(prop == "list-style")].0); }
+            if parts.is_empty() {
+                let initial = if matches!(prop, "list-style" | "-webkit-text-stroke") { 0 } else { 1 };
+                parts.push(values[initial].0);
+            }
             parts.join(" ")
         };
         Some((text, important))
@@ -1018,7 +1027,7 @@ fn prop_name(s: &str) -> String {
 fn single_color_property(name: &str) -> bool {
     matches!(name, "color" | "background-color" | "border-top-color" | "border-right-color" |
         "border-bottom-color" | "border-left-color" | "outline-color" | "text-decoration-color" |
-        "caret-color" | "accent-color" | "column-rule-color")
+        "caret-color" | "accent-color" | "column-rule-color" | "-webkit-text-stroke-color" | "-webkit-text-fill-color")
 }
 
 fn specified_color(name: &str, tokens: &[Token]) -> Option<String> {
@@ -1130,7 +1139,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
-        || matches!(name, "object-position" | "paint-order" | "d")
+        || matches!(name, "object-position" | "paint-order" | "d" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
         || rabbithole_style::cascade::svg_marker_property(name)
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
@@ -2499,6 +2508,17 @@ fn color_css(c: rabbithole_gfx::Color) -> String {
     }
 }
 
+/// Pixel lengths that retain six significant digits.
+fn precise_px(v: f32) -> String {
+    if v == 0.0 {
+        return "0px".into();
+    }
+    let decimals = (5 - v.abs().log10().floor() as i32).clamp(0, 12) as usize;
+    let text = format!("{v:.decimals$}");
+    let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { &text };
+    format!("{text}px")
+}
+
 fn px(v: f32) -> String {
     // (`+ 0.0` turns a negative zero into zero.)
     format!("{}px", (v * 1000.0).round() / 1000.0 + 0.0)
@@ -2750,6 +2770,13 @@ pub(crate) fn computed_value(n: NodeRef, prop: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq)]
 enum ValueStage { Computed, Resolved }
 
+// These properties are already expressed in CSS pixels. In particular,
+// an inherited text outline keeps the parent's computed width, then
+// follows the zoom of the element where the glyphs are drawn.
+fn stored_unzoomed(prop: &str) -> bool {
+    matches!(prop, "zoom" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
+}
+
 fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     if ZOOM_NESTED.with(|z| z.replace(true)) {
         return computed_value_inner(n, prop, stage);
@@ -2757,7 +2784,7 @@ fn style_value(n: NodeRef, prop: &str, stage: ValueStage) -> Option<String> {
     let value = computed_value_inner(n, prop, stage);
     ZOOM_NESTED.with(|z| z.set(false));
     let value = value?;
-    if prop == "zoom" {
+    if stored_unzoomed(prop) {
         return Some(value);
     }
     let style = match frame_id_of(n.doc) {
@@ -3019,7 +3046,7 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
         "height" => computed_length_css(&s.height),
         _ => computed_from_style(s, prop, Default::default(), Default::default()),
     };
-    if prop == "zoom" { value } else { unzoom_css(&value, s.effective_zoom) }
+    if stored_unzoomed(prop) { value } else { unzoom_css(&value, s.effective_zoom) }
 }
 
 fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
@@ -3585,6 +3612,13 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             }
             _ => px(s.word_spacing),
         },
+        "-webkit-text-fill-color" => color_css(s.text_fill_color.unwrap_or(s.color)),
+        "-webkit-text-stroke-width" => precise_px(s.text_stroke().width),
+        "-webkit-text-stroke-color" => color_css(s.text_stroke().color.unwrap_or(s.color)),
+        "-webkit-text-stroke" => {
+            let stroke = s.text_stroke();
+            format!("{} {}", precise_px(stroke.width), color_css(stroke.color.unwrap_or(s.color)))
+        }
         "outline-width" => px(s.outline_width),
         "outline-color" => color_css(s.outline_color.unwrap_or(s.color)),
         "tab-size" => if s.tab_size_length { px(s.tab_size) } else { effects::num(s.tab_size) },
@@ -4429,6 +4463,9 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "text-box-edge",
     "text-box-trim",
     "text-combine-upright",
+    "-webkit-text-fill-color",
+    "-webkit-text-stroke-color",
+    "-webkit-text-stroke-width",
     "text-decoration-color",
     "text-decoration-inset",
     "text-decoration-line",

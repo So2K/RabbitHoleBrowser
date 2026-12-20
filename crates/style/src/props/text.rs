@@ -144,6 +144,43 @@ pub(crate) fn combine_digits(c: &[Token]) -> Option<u8> {
     (n <= 4.0 || matches!(c, [Token::Function(_), ..])).then(|| n.min(4.0) as u8)
 }
 
+/// The shorthand accepts one of each component in either order. Retain
+/// the component tokens for CSSOM, which must keep relative units.
+#[derive(Default)]
+pub struct TextStrokeParts<'a> {
+    pub width: Option<(&'a [Token], f32)>,
+    pub color: Option<(&'a [Token], ColorValue)>,
+}
+
+pub fn text_stroke_parts<'a>(name: &str, parts: &[&'a [Token]], ctx: &values::LengthContext) -> Option<TextStrokeParts<'a>> {
+    if parts.is_empty() || parts.len() > 2 { return None; }
+    let mut out = TextStrokeParts::default();
+    for &c in parts {
+        if let Some(color) = values::parse_color_component(c) {
+            if name == "-webkit-text-stroke-width" || out.color.is_some() { return None; }
+            out.color = Some((c, color));
+        } else {
+            if name == "-webkit-text-stroke-color" || out.width.is_some() { return None; }
+            // Keyword widths scale with font size, unlike border widths.
+            let px = match values::ident(c).as_deref() {
+                Some("thin") => ctx.font_size / 48.0,
+                Some("medium") => ctx.font_size / 16.0,
+                Some("thick") => ctx.font_size * 5.0 / 48.0,
+                Some(_) => return None,
+                None => {
+                    if values::negative_literal(c) || c.iter().any(|t| matches!(t, Token::Percentage(_))) {
+                        return None;
+                    }
+                    let Length::Px(px) = values::parse_length(c)?.resolve(ctx) else { return None };
+                    px.max(0.0)
+                }
+            };
+            out.width = Some((c, px / ctx.zoom));
+        }
+    }
+    Some(out)
+}
+
 pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut ComputedStyle, parent: &ComputedStyle, ctx: &ApplyCtx) -> bool {
     let name = match name {
         "word-wrap" => "overflow-wrap",
@@ -519,6 +556,21 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         }
         // none | [ex-height | cap-height | ch-width | ic-width | ic-height]?
         // [from-font | <number [0,∞]>]
+        "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color" => {
+            if let Some(parts) = text_stroke_parts(name, comps, ctx) {
+                let mut stroke = style.text_stroke();
+                if name != "-webkit-text-stroke-color" {
+                    stroke.width = parts.width.map_or(0.0, |(_, px)| px);
+                }
+                if name != "-webkit-text-stroke-width" {
+                    stroke.color = match parts.color {
+                        Some((_, ColorValue::Color(c))) => Some(c),
+                        _ => None,
+                    };
+                }
+                style.set_text_stroke(stroke);
+            }
+        }
         "-webkit-text-fill-color" => {
             match values::parse_color_component(c0) {
                 Some(ColorValue::Color(col)) => style.text_fill_color = Some(col),
@@ -844,7 +896,6 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         "font-stretch"
         | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
         | "text-spacing"
-        | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}
         _ => return false,
     }

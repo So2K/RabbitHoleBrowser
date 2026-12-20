@@ -1585,9 +1585,20 @@ pub struct RareProps {
     pub more: Option<Box<RareMore>>,
 }
 
+/// The outline of HTML glyphs, independent of their fill color.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TextStroke {
+    /// Computed CSS pixels, before zoom. A zero width disables the outline.
+    pub width: f32,
+    /// `None` resolves currentColor on the element that paints the text.
+    pub color: Option<Color>,
+}
+
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// `-webkit-text-stroke`.
+    pub text_stroke: TextStroke,
     /// `list-style-type`: the counter style name or the marker string when
     /// the type is `Named` / `Str`.
     pub list_style_name: Option<std::rc::Rc<str>>,
@@ -1613,7 +1624,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
+        RareMore { text_stroke: TextStroke::default(), list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1805,6 +1816,16 @@ impl RareProps {
 }
 
 impl ComputedStyle {
+    pub fn text_stroke(&self) -> TextStroke {
+        self.rare.as_ref().and_then(|r| r.more.as_ref()).map_or(TextStroke::default(), |m| m.text_stroke)
+    }
+
+    pub fn set_text_stroke(&mut self, stroke: TextStroke) {
+        if stroke != self.text_stroke() {
+            self.rare_mut().set_more(|m| m.text_stroke = stroke);
+        }
+    }
+
     /// The rare properties, all initial when unset.
     pub fn rare(&self) -> std::borrow::Cow<'_, RareProps> {
         match &self.rare {

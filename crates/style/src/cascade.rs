@@ -3509,6 +3509,7 @@ fn is_inherited(name: &str) -> bool {
             | "text-shadow" | "quotes" | "pointer-events" | "user-select" | "font-variant" | "font-variant-caps" | "font-kerning"
             | "caption-side" | "empty-cells" | "list-style-image" | "text-align-last" | "hyphens" | "font-family-x"
             | "accent-color" | "color-scheme" | "font-variation-settings" | "text-emphasis" | "text-emphasis-style"
+            | "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color" | "-webkit-text-fill-color"
             | "text-emphasis-color" | "text-emphasis-position" | "ruby-position" | "line-break" | "text-wrap-style" | "text-autospace"
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
@@ -4123,6 +4124,9 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.block_ellipsis = from.block_ellipsis.clone();
         }
         "font-size-adjust" => to.font_size_adjust = from.font_size_adjust,
+        "-webkit-text-stroke" => to.set_text_stroke(from.text_stroke()),
+        "-webkit-text-stroke-width" => to.set_text_stroke(TextStroke { width: from.text_stroke().width, ..to.text_stroke() }),
+        "-webkit-text-stroke-color" => to.set_text_stroke(TextStroke { color: from.text_stroke().color, ..to.text_stroke() }),
         "-webkit-text-fill-color" => to.text_fill_color = from.text_fill_color,
         "font-variant" => {
             to.font_variant_small_caps = from.font_variant_small_caps;
@@ -6422,6 +6426,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color") {
+        return Some(props::text::text_stroke_parts(name, &values::components(value), &values::calc_context()).is_some());
     }
     if svg_paint_for_color(name).is_some() {
         return Some(crate::specified_math::pending_substitution(value) || svg_valid_color(value));
