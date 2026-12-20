@@ -140,6 +140,7 @@
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set',
     'hyphenate-limit-lines', 'hyphenate-limit-chars',
     'x', 'y', 'cx', 'cy', 'r', 'rx', 'ry',
+    'marker', 'marker-start', 'marker-mid', 'marker-end',
     'paint-order', 'path-length', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',
     'accent-color', 'column-rule-color', 'align-self', 'align-items', 'align-content', 'justify-self', 'justify-items',
@@ -149,6 +150,7 @@
     'animation-trigger', 'trigger-scope',
     'animation-timeline', 'animation-range', 'animation-range-start', 'animation-range-end', 'scroll-timeline', 'scroll-timeline-name', 'scroll-timeline-axis',
     'view-timeline', 'view-timeline-name', 'view-timeline-axis', 'view-timeline-inset', 'timeline-scope']);
+  const markerLonghands = ['marker-start', 'marker-mid', 'marker-end'];
   const pairedLonghands = new Map([
     ['place-items',['align-items','justify-items']], ['place-self',['align-self','justify-self']],
     ['position-try',['position-try-order','position-try-fallbacks']],
@@ -159,13 +161,17 @@
   const canonicalPropertyName = (name) => name === '-webkit-filter' ? 'filter' : name === 'font-width' ? 'font-stretch' : name;
   function appendDeclaration(list, name, value, important) {
     name = canonicalPropertyName(name);
+    if (name === 'marker') {
+      for (const k of markerLonghands) list.push([k,value,important]);
+      return;
+    }
     const pair = pairedLonghands.has(name) && N.cssomExpandPlace(name,value);
     if (pair) list.push([pair[0],pair[1],important],[pair[2],pair[3],important]);
     else list.push([name,value,important]);
   }
   function dropDeclaration(list,name) {
     name = canonicalPropertyName(name);
-    const pair = pairedLonghands.get(name);
+    const pair = name === 'marker' ? markerLonghands : pairedLonghands.get(name);
     return list.filter(([k]) => k !== name && !pair?.includes(k));
   }
   function declarationValue(list,name) {
@@ -180,6 +186,11 @@
     }
     const found = direct(name);
     if (found) return found;
+    if (name === 'marker') {
+      const [a,b,c] = markerLonghands.map(direct);
+      if (a && b && c && a[1] === b[1] && a[1] === c[1] && a[2] === b[2] && a[2] === c[2])
+        return [name,a[1],a[2]];
+    }
     const pair = pairedLonghands.get(name);
     if (pair) {
       const a=direct(pair[0]), b=direct(pair[1]);
@@ -196,7 +207,11 @@
     for (let i=0; i<list.length; i++) {
       let [name,value,priority] = list[i];
       const other = list[i+1];
-      if (other && name === 'position-try-order' && other[0] === 'position-try-fallbacks' && other[2] === priority &&
+      if (name === 'marker-start' && markerLonghands.every((k, j) => list[i+j]?.[0] === k &&
+          list[i+j][1] === value && list[i+j][2] === priority)) {
+        name = 'marker';
+        i += 2;
+      } else if (other && name === 'position-try-order' && other[0] === 'position-try-fallbacks' && other[2] === priority &&
           (value === other[1] || (!cssWide.has(value) && !cssWide.has(other[1])))) {
         name = 'position-try';
         if (value === 'normal') value = other[1];

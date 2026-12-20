@@ -400,6 +400,9 @@ impl Specified {
     /// Apply one property (lower-cased name) with a string value.
     pub fn apply(&mut self, name: &str, value: &str) {
         let v = value.trim();
+        if rabbithole_style::cascade::svg_marker_property(name) {
+            return crate::marker::set(&mut self.markers, name, v);
+        }
         if v.is_empty() || v.eq_ignore_ascii_case("inherit") {
             return;
         }
@@ -532,7 +535,6 @@ impl Specified {
                     self.pointer_events = Some(pe);
                 }
             }
-            "marker" | "marker-start" | "marker-mid" | "marker-end" => crate::marker::set(&mut self.markers, name, v),
             "paint-order" => {
                 if v.eq_ignore_ascii_case("initial") {
                     self.paint_order_stroke_first = Some(false);

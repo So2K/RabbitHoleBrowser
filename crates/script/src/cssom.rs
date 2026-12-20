@@ -224,6 +224,7 @@ fn paired_longhands(name: &str) -> Option<[&'static str;2]> {
 fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'static str>)]> {
     Some(match name {
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
+        "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
         "outline" => &[("outline-width", Some("medium")), ("outline-style", Some("none")), ("outline-color", Some("currentcolor"))],
         "list-style" => &[("list-style-position", Some("outside")), ("list-style-image", Some("none")), ("list-style-type", Some("disc"))],
         _ => return None,
@@ -231,7 +232,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -582,6 +583,12 @@ fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
 
 impl DeclList {
     fn push(&mut self, name: String, value: String, important: bool) {
+        if name == "marker" {
+            for longhand in rabbithole_style::cascade::MARKER_LONGHANDS {
+                self.items.push((longhand.into(), value.clone(), important));
+            }
+            return;
+        }
         if name == "offset" {
             if let Some(longhands) = expand_offset(&value) {
                 for (k, v) in longhands {
@@ -733,6 +740,10 @@ impl DeclList {
         let values: Vec<(&str,bool)> = longhands.iter().map(|(l,_)| self.direct(l)).collect::<Option<_>>()?;
         let important = values[0].1;
         if values.iter().any(|(_,imp)| *imp != important) { return None; }
+        if prop == "marker" {
+            let first = values[0].0;
+            return values.iter().all(|(v, _)| *v == first).then(|| (first.into(), important));
+        }
         if values.iter().any(|(v,_)| css_wide(v) || v.contains("var(")) {
             let first = values[0].0;
             return (css_wide(first) && values.iter().all(|(v,_)| *v == first)).then(|| (first.to_string(), important));
@@ -1120,6 +1131,7 @@ fn scroll_edge_property(name: &str) -> bool {
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || matches!(name, "object-position" | "paint-order")
+        || rabbithole_style::cascade::svg_marker_property(name)
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
@@ -1308,6 +1320,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if rabbithole_style::cascade::svg_marker_property(name) && !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
+            return svg::marker(tokens);
+        }
         if name == "paint-order" && !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
             return rabbithole_style::cascade::svg_paint_order(tokens).map(|(css, _)| css.to_string());
         }
@@ -2803,6 +2818,15 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         p => p,
     };
     // SVG painting properties: declared tokens, inherited here.
+    if prop == "marker" {
+        let [start, mid, end] = rabbithole_style::cascade::MARKER_LONGHANDS;
+        let first = computed_value_inner(n, start, stage)?;
+        return Some(if computed_value_inner(n, mid, stage)? == first && computed_value_inner(n, end, stage)? == first {
+            first
+        } else {
+            String::new()
+        });
+    }
     if n.doc == 0 && svg::handles(prop) {
         let mut chain = Vec::new();
         let mut cur = Some(n.node);

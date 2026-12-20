@@ -842,3 +842,63 @@ fn svg_markers_follow_page_rules_and_live_changes_without_creating_hit_targets()
     eval(&mut e, &mut p, "document.getElementById('line').style.setProperty('marker-start', 'none')");
     assert_eq!(rgb(&e, &p, 20, 20), (255, 255, 255));
 }
+
+#[test]
+fn svg_marker_shorthand_validates_serializes_and_tracks_longhands() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=120 height=60>
+        <marker id='Cap' markerUnits='userSpaceOnUse' markerWidth='10' markerHeight='10'>
+          <rect width='10' height='10' fill='blue'/>
+        </marker>
+        <path id='p' d='M10 10H40H70' fill='none'/>
+        </svg>"));
+    eval(&mut e, &mut p, "var path = document.getElementById('p'), s = path.style, cs = getComputedStyle(path)");
+    let css = |e: &mut Engine, p: &mut Page| eval(e, p, "[s.marker,s.markerStart,s.markerMid,s.markerEnd,cs.marker].join('/')");
+    assert_eq!(css(&mut e, &mut p), "////none");
+    assert_eq!(eval(&mut e, &mut p, "['auto','none url(#Cap)','url(#a) url(#b)','url(\"#a\" 2)','bogus(\"#a\")'].some(v => CSS.supports('marker', v) || CSS.supports('marker-mid', v))"), "false");
+    assert_eq!(eval(&mut e, &mut p, "CSS.supports('marker','url(#Cap)') && CSS.supports('marker-mid','NoNe')"), "true");
+    eval(&mut e, &mut p, "s.marker = 'url(#Cap)'; s.markerMid = 'none none'; s.marker = 'auto'");
+    assert_eq!(css(&mut e, &mut p), [r##"url("#Cap")"##; 5].join("/"));
+    e.present(&mut p);
+    for x in [15, 45, 75] { assert_eq!(rgb(&e, &p, x, 15), (0, 0, 255)); }
+    eval(&mut e, &mut p, "s.markerMid = 'NoNe'");
+    assert_eq!(css(&mut e, &mut p), r##"/url("#Cap")/none/url("#Cap")/"##);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 15, 15), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 45, 15), (255, 255, 255));
+    assert_eq!(eval(&mut e, &mut p, "s.setProperty('marker','none','important'); [s.cssText,s.getPropertyPriority('marker-mid')].join('/')"), "marker: none !important;/important");
+    eval(&mut e, &mut p, "s.removeProperty('marker')");
+    assert_eq!(css(&mut e, &mut p), "////none");
+    let urls = eval(&mut e, &mut p, r#"s.marker = 'url(pins.svg#Cap)';
+        const absolute = 'url("' + new URL('pins.svg#Cap', document.URL).href + '")';
+        s.marker === 'url("pins.svg#Cap")' && cs.marker === absolute && cs.markerStart === absolute"#);
+    assert_eq!(urls, "true");
+    let rule = eval(&mut e, &mut p, "var rule = document.styleSheets[0].cssRules[0].style;
+        rule.marker='url(#Cap)'; rule.markerEnd='auto'; var initial=rule.markerEnd;
+        rule.markerMid='none'; [initial,rule.marker,rule.markerMid,rule.markerStart].join('/')");
+    assert_eq!(rule, r##"url("#Cap")//none/url("#Cap")"##);
+}
+
+#[test]
+fn svg_markers_inherit_and_resolve_variables_after_the_cascade() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=120 height=60>
+        <marker id='Cap' markerUnits='userSpaceOnUse' markerWidth='10' markerHeight='10'>
+          <rect id='capRect' width='10' height='10' fill='context-stroke'/>
+        </marker>
+        <g marker-start='url(#Cap)' stroke='blue'>
+          <path id='p' d='M10 10H40H70' marker-start='none' style='marker-start:inherit'/>
+        </g></svg>"));
+    let init = eval(&mut e, &mut p, "var path = document.getElementById('p'), s = path.style, cs = getComputedStyle(path);
+        [cs.markerStart,cs.markerMid,getComputedStyle(document.getElementById('capRect')).fill].join('/')");
+    assert_eq!(init, r##"url("#Cap")/none/context-stroke"##);
+    assert_eq!(rgb(&e, &p, 15, 15), (0, 0, 255));
+    eval(&mut e, &mut p, "s.setProperty('--m','url(#Cap)'); s.marker = 'var(--m)'");
+    assert_eq!(eval(&mut e, &mut p, "[s.marker,cs.marker].join('/')"), r##"var(--m)/url("#Cap")"##);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 75, 15), (0, 0, 255));
+    eval(&mut e, &mut p, "s.setProperty('--m','none')");
+    assert_eq!(eval(&mut e, &mut p, "cs.marker"), "none");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 75, 15), (255, 255, 255));
+}

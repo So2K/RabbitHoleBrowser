@@ -5221,6 +5221,21 @@ pub fn svg_paint_url(value: &[Token]) -> Option<&str> {
     }
 }
 
+pub const MARKER_LONGHANDS: [&str; 3] = ["marker-start", "marker-mid", "marker-end"];
+
+pub fn svg_marker_property(name: &str) -> bool {
+    name == "marker" || MARKER_LONGHANDS.contains(&name)
+}
+
+/// A valid marker value is `none` (no reference) or one URL.
+pub fn svg_marker_value(value: &[Token]) -> Option<Option<&str>> {
+    if values::is_ident(rabbithole_css::function::trim(value), "none") {
+        Some(None)
+    } else {
+        svg_paint_url(value).map(Some)
+    }
+}
+
 /// Canonical CSS and relative fill/stroke order for an SVG paint-order.
 /// Missing operations follow in their default order: fill, stroke, markers.
 pub fn svg_paint_order(value: &[Token]) -> Option<(&'static str, bool)> {
@@ -5346,7 +5361,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         value
     };
     if name == "marker" {
-        for longhand in ["marker-start", "marker-mid", "marker-end"] {
+        for longhand in MARKER_LONGHANDS {
             apply_property(longhand, value, style, parent, ctx);
         }
         return;
@@ -5354,7 +5369,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
     if SVG_PROPS.contains(&name) || name == "clip-path" || name == "filter" {
         // `inherit` takes the parent's declared value (with none, the
         // property inherits through the ancestors' declarations anyway).
-        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset")) && SVG_INHERITED.contains(&name) {
+        // For markers the inherited value may also be a presentation
+        // attribute. Keep the keyword so the renderer and CSSOM follow
+        // the actual ancestor chain, overriding the child's own attribute.
+        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
+            && SVG_INHERITED.contains(&name) && !svg_marker_property(name)
+        {
             match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
                 Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {
                     Some(slot) => slot.1 = v,
@@ -5372,6 +5392,20 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         let v = if name == "path-length" && values::is_ident(value, "inherit") {
             parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
                 .unwrap_or_else(|| vec![Token::Ident("none".into())])
+        } else if svg_marker_property(name) && wide_keyword(value).is_none() {
+            let Some(url) = svg_marker_value(value) else { return };
+            let mut tokens = value.to_vec();
+            // Fragment-only references stay local, including when a page
+            // has a base URL. Resolve other URLs against their stylesheet.
+            if let Some(raw) = url.filter(|s| !s.is_empty() && !s.starts_with('#')) {
+                for token in &mut tokens {
+                    if let Token::Url(u) | Token::String(u) = token {
+                        *u = ctx.url(raw);
+                        break;
+                    }
+                }
+            }
+            tokens
         } else if svg_stroke_metric(name) && wide_keyword(value).is_none() {
             let Some(v) = svg_stroke_value(name, value, ctx) else { return };
             v
@@ -6365,6 +6399,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if svg_marker_property(name) {
+        return Some(crate::specified_math::pending_substitution(value) || svg_marker_value(value).is_some());
     }
     if name == "paint-order" {
         return Some(crate::specified_math::pending_substitution(value) || svg_paint_order(value).is_some());
