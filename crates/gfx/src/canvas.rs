@@ -1126,11 +1126,13 @@ pub struct StrokeStyle {
     /// Dash lengths (on, off, ...); empty = solid.
     pub dashes: Vec<f32>,
     pub dash_offset: f32,
+    /// Authored length used to calibrate distances along this path.
+    pub path_length: Option<f32>,
 }
 
 impl Default for StrokeStyle {
     fn default() -> Self {
-        StrokeStyle { width: 1.0, cap: LineCap::Butt, join: LineJoin::Miter, miter_limit: 4.0, dashes: Vec::new(), dash_offset: 0.0 }
+        StrokeStyle { width: 1.0, cap: LineCap::Butt, join: LineJoin::Miter, miter_limit: 4.0, dashes: Vec::new(), dash_offset: 0.0, path_length: None }
     }
 }
 

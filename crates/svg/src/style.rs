@@ -61,6 +61,7 @@ pub struct Specified {
     pub stroke_miterlimit: Option<f32>,
     pub stroke_dasharray: Option<Vec<StrokeLength>>,
     pub stroke_dashoffset: Option<StrokeLength>,
+    pub path_length: Option<f32>,
     pub color: Option<Color>,
     pub opacity: Option<f32>,
     pub font_size: Option<Length>,
@@ -103,6 +104,7 @@ pub struct Props {
     pub stroke_miterlimit: f32,
     pub stroke_dasharray: Vec<StrokeLength>,
     pub stroke_dashoffset: StrokeLength,
+    pub path_length: Option<f32>,
     pub color: Color,
     pub font_size: f32,
     pub font_family: FontFamily,
@@ -130,6 +132,7 @@ impl Default for Props {
             stroke_miterlimit: 4.0,
             stroke_dasharray: Vec::new(),
             stroke_dashoffset: StrokeLength::ZERO,
+            path_length: None,
             color: Color::BLACK,
             font_size: 16.0,
             font_family: FontFamily::default(),
@@ -183,6 +186,8 @@ impl Props {
         if let Some(v) = spec.stroke_dashoffset {
             p.stroke_dashoffset = v;
         }
+        // The dash pattern is inherited, the path's calibration is not.
+        p.path_length = spec.path_length;
         if let Some(v) = spec.color {
             p.color = v;
         }
@@ -233,6 +238,7 @@ impl Props {
             miter_limit: self.stroke_miterlimit,
             dashes: self.stroke_dasharray.iter().map(|l| l.resolve_or_zero(diag).max(0.0)).collect(),
             dash_offset: self.stroke_dashoffset.resolve_or_zero(diag),
+            path_length: self.path_length,
         }
     }
 

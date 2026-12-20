@@ -405,3 +405,26 @@ fn svg_text_clips_follow_glyphs_and_keep_their_counters_open() {
     assert!(b - a > 20);
     assert_svg_clip(&mut e, &mut p, &[(a + 1, 50, true), ((a + b) / 2, 50, false), (b - 1, 50, true), (b + 3, 50, false)]);
 }
+
+#[test]
+fn path_length_calibrates_dash_lengths_and_offsets_for_paint_and_hits() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=120 height=80>\
+        <path id=p d='M10 15H110' pathLength=10 stroke=red stroke-width=8 stroke-dasharray='2 3' stroke-dashoffset='1'/>\
+        <rect id=r x=10 y=40 width=100 height=20 fill=none pathLength=12 stroke=red stroke-width=8 stroke-dasharray='1 1'/></svg>"));
+    let probe = |e: &mut Engine, p: &mut Page, id, y, cases: &[(u32, bool)]| {
+        for &(x, hit) in cases {
+            assert_eq!(rgb(e, p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+            let js = format!("document.elementFromPoint({x}, {y}).id");
+            assert_eq!(eval(e, p, &js), if hit { id } else { "s" }, "{x},{y}");
+        }
+    };
+    probe(&mut e, &mut p, "p", 15, &[(17, true), (23, false), (47, false), (55, true), (72, false)]);
+    probe(&mut e, &mut p, "r", 40, &[(17, true), (33, false), (47, false), (55, true), (72, false)]);
+    eval(&mut e, &mut p, "document.getElementById('p').setAttribute('pathLength', '0')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, "p", 15, &[(23, true), (47, true)]);
+    eval(&mut e, &mut p, "document.getElementById('p').setAttribute('pathLength', '-1')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, "p", 15, &[(17, false), (19, true), (20, true), (22, false)]);
+}

@@ -4,6 +4,7 @@
 
 use crate::canvas::{LineCap, LineJoin, Point, StrokeStyle};
 use crate::path::{Contour, Polylines};
+use std::borrow::Cow;
 
 /// Produce the outline polygons of stroking `poly` with `style`.
 pub fn stroke_polylines(poly: &Polylines, style: &StrokeStyle) -> Polylines {
@@ -13,14 +14,42 @@ pub fn stroke_polylines(poly: &Polylines, style: &StrokeStyle) -> Polylines {
     // Bound the extra pieces per stroke and fall back to a solid contour
     // when the pattern cannot be represented within the budget.
     let mut steps = 65_536;
-    let dashed = style.dashes.iter().any(|d| *d > 0.0);
+    let (pattern, offset) = dash_pattern(poly, style);
+    let dashed = pattern.iter().any(|d| *d > 0.0);
     for c in &poly.contours {
-        let pieces = if dashed && steps > 0 { apply_dashes(c, &style.dashes, style.dash_offset, &mut steps) } else { vec![dedupe(c)] };
+        let pieces = if dashed && steps > 0 { apply_dashes(c, &pattern, offset, &mut steps) } else { vec![dedupe(c)] };
         for piece in pieces {
             stroke_contour(&piece, hw, style, &mut out);
         }
     }
     out
+}
+
+/// SVG pathLength calibrates both the pattern and its offset against the
+/// entire path. Measure the same flattened segments the stroker will use,
+/// including closing edges but excluding moves between subpaths.
+fn dash_pattern<'a>(poly: &Polylines, style: &'a StrokeStyle) -> (Cow<'a, [f32]>, f32) {
+    if style.dashes.is_empty() || style.path_length == Some(0.0) {
+        return (Cow::Borrowed(&[]), 0.0);
+    }
+    let scale = if let Some(authored) = style.path_length.filter(|n| *n > 0.0 && n.is_finite()) {
+        let distance = |a: Point, b: Point| (f64::from(a.x) - f64::from(b.x)).hypot(f64::from(a.y) - f64::from(b.y));
+        let mut length = 0.0;
+        for c in &poly.contours {
+            for pair in c.points.windows(2) { length += distance(pair[0], pair[1]); }
+            if c.closed && c.points.len() > 1 {
+                length += distance(c.points[c.points.len() - 1], c.points[0]);
+            }
+        }
+        length / f64::from(authored)
+    } else {
+        1.0
+    };
+    if scale == 1.0 && style.dashes.iter().all(|d| *d >= 0.0) {
+        return (Cow::Borrowed(&style.dashes), style.dash_offset);
+    }
+    let pattern = style.dashes.iter().map(|d| (f64::from(d.max(0.0)) * scale) as f32).collect();
+    (Cow::Owned(pattern), (f64::from(style.dash_offset) * scale) as f32)
 }
 
 /// Remove consecutive duplicate points.
@@ -43,13 +72,12 @@ fn dedupe(c: &Contour) -> Contour {
     Contour { points, closed: c.closed }
 }
 
-fn apply_dashes(c: &Contour, dashes: &[f32], offset: f32, steps: &mut usize) -> Vec<Contour> {
+fn apply_dashes(c: &Contour, pattern: &[f32], offset: f32, steps: &mut usize) -> Vec<Contour> {
     let c = dedupe(c);
     let mut pts = c.points.clone();
     if c.closed && !pts.is_empty() {
         pts.push(pts[0]);
     }
-    let pattern: Vec<f32> = dashes.iter().map(|d| d.max(0.0)).collect();
     let total: f32 = pattern.iter().sum();
     if total <= 0.0 || !total.is_finite() || !offset.is_finite() || pts.len() < 2 {
         return vec![c];
@@ -300,4 +328,20 @@ fn odd_dash_offsets_repeat_after_both_phases() {
             assert_eq!(spans(odd, offset), spans(&odd.repeat(2), offset), "{odd:?} {offset}");
         }
     }
+}
+
+#[test]
+fn calibrated_dashes_use_the_whole_path_and_skip_pen_up_moves() {
+    let poly = Polylines { contours: vec![
+        Contour { points: vec![Point::new(0.0, 0.0), Point::new(0.0, 3.0), Point::new(4.0, 3.0)], closed: true },
+        Contour { points: vec![Point::new(100.0, 0.0), Point::new(108.0, 0.0)], closed: false },
+    ] };
+    let mut style = StrokeStyle { path_length: Some(5.0), dashes: vec![1.0, 2.0], dash_offset: -0.5, ..Default::default() };
+    let (pattern, offset) = dash_pattern(&poly, &style);
+    assert_eq!(&*pattern, &[4.0, 8.0]);
+    assert_eq!(offset, -2.0);
+    style.path_length = Some(0.0);
+    assert!(dash_pattern(&poly, &style).0.is_empty());
+    style.path_length = None;
+    assert!(matches!(dash_pattern(&poly, &style).0, Cow::Borrowed(_)));
 }

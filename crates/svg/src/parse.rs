@@ -303,7 +303,9 @@ impl<'a> Builder<'a> {
         // 1. presentation attributes
         if let Some(el) = self.doc.element(n) {
             for (k, v) in &el.attrs {
-                if PRESENTATION_ATTRS.contains(&k.as_str()) {
+                if k.eq_ignore_ascii_case("pathLength") {
+                    spec.path_length = parse_number(v).filter(|n| *n >= 0.0);
+                } else if PRESENTATION_ATTRS.contains(&k.as_str()) {
                     spec.apply(k, v);
                 }
             }

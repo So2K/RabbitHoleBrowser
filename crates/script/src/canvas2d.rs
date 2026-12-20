@@ -884,7 +884,7 @@ fn read_stroke(realm: &mut Realm, v: &Value) -> JsResult<StrokeStyle> {
     let dashes = dict_value(realm, v, "dashes")?;
     let dashes: Vec<f32> = if dashes.is_object() { floats(realm, &dashes)?.into_iter().map(|d| d as f32).collect() } else { Vec::new() };
     let dash_offset = dnum(realm, v, "dashOffset")? as f32;
-    Ok(StrokeStyle { width, cap, join, miter_limit, dashes, dash_offset })
+    Ok(StrokeStyle { width, cap, join, miter_limit, dashes, dash_offset, path_length: None })
 }
 
 /// `canvasStroke(id, path, stroke, paint, matrix, params)`: the path is in
