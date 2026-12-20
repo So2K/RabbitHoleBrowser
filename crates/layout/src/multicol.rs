@@ -1580,6 +1580,9 @@ struct Mover<'p> {
     lock: Option<usize>,
     /// Inside a nested formatting context (no spanners there).
     nested: u32,
+    /// A descendant was split or grew in this flow. Its column
+    /// geometry must not be reused as an unbroken strip on relayout.
+    changed: bool,
     /// Nested multi-column containers broken into rows whose first row
     /// did not get the space assumed: (element, space left there).
     misplaced: Vec<(rabbithole_dom::NodeId, f32)>,
@@ -1656,11 +1659,12 @@ impl Mover<'_> {
             && (c.col_pieces.is_some() || self.g.column_at(start, minimum) < self.g.end_column(c.rect.bottom() + off))
         {
             let sets = [Set { first: 0, end: 0, g: self.g, flow_end: f32::INFINITY }];
-            let mut sub = Mover { evs: &[], minimum, struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &[], lock: None, nested: 1, misplaced: Vec::new() };
+            let mut sub = Mover { evs: &[], minimum, struts: &[], sets: &[], spans: &[], i: 0, off, g: self.g, positioned: Some(Positioned::new(c, off, None, minimum)), first: None, locked: &[], lock: None, nested: 1, changed: false, misplaced: Vec::new() };
             let _ = sub.contents(c);
             let end = (c.rect.bottom() + off).max(start);
             sub.sets = &sets;
             sub.fragment(c, start, end, false, &[]);
+            self.changed |= sub.changed;
         } else {
             let k = owner.lock.unwrap_or_else(|| self.g.column_at(start, minimum));
             c.translate(self.g.dx(k), off + self.g.dy(k));
@@ -1724,6 +1728,7 @@ impl Mover<'_> {
     }
 
     fn contents(&mut self, b: &mut LayoutBox) -> Vec<(f32, f32)> {
+        let outer_changed = std::mem::take(&mut self.changed);
         let overflows = match b.formatting {
             Formatting::Inline => {
                 self.inline(b);
@@ -1737,6 +1742,14 @@ impl Mover<'_> {
                 m.baseline += dy;
             }
         }
+        // An overflowing float can be split without its line box or
+        // parent being split. Translating the parent's cached contents
+        // on the next pass would lay out the union of the old pieces.
+        if self.changed {
+            b.layout_cache = None;
+            b.contents_fp.set(None);
+        }
+        self.changed |= outer_changed;
         overflows
     }
 
@@ -2071,8 +2084,10 @@ impl Mover<'_> {
                     *rule = rule.translate(dx, dy);
                 }
             }
-            if growth.abs() > EPS {
+            if growth.abs() > EPS || border.h > end - start + EPS {
+                self.changed = true;
                 c.layout_cache = None;
+                c.contents_fp.set(None);
             }
             c.col_pieces = None;
             return;
@@ -2098,6 +2113,7 @@ impl Mover<'_> {
         c.col_pieces = Some(Box::new(ColPieces { border, padding, content, pieces }));
         // Its contents are no longer where a translation of the box would
         // put them.
+        self.changed = true;
         c.layout_cache = None;
         c.contents_fp.set(None);
     }
@@ -2632,12 +2648,12 @@ fn fragment_flow(root: &mut LayoutBox, deltas: std::collections::VecDeque<f32>, 
     if sets.is_empty() {
         // (Spanners only.)
         let g = Geometry { first: None, y0: p.y0, colh: 1.0, lift: 0.0, step: p.step, per_row: usize::MAX, row_gap: 0.0 };
-        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+        let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &[], spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
         let _ = mover.contents(root);
         return (rows, phys, mover.misplaced, violated_first);
     }
     let g = sets[0].g;
-    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, misplaced: Vec::new() };
+    let mut mover = Mover { evs: &evs, minimum: None, struts: &struts, sets: &sets, spans: &spans, i: 0, off: 0.0, g, positioned: None, first: None, locked: &locked, lock: None, nested: 0, changed: false, misplaced: Vec::new() };
     let _ = mover.contents(root);
     (rows, phys, mover.misplaced, violated_first)
 }
