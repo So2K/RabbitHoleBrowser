@@ -1786,3 +1786,21 @@ fn css_attribute_cycle_uses_the_outer_fallback_only_and_rejects_reentrant_proper
     })()"#);
     assert_eq!(out, "15px|15px|||17px|7|4px");
 }
+
+#[test]
+fn css_attribute_cycle_in_if_conditions_poison_the_property_not_unselected_branches() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        d.style.setProperty('--other','var(--choice)');
+        const check = condition => {
+            d.style.setProperty('--choice','if('+condition+': yes; else: no)');
+            return c.getPropertyValue('--choice').trim();
+        };
+        let values = ['style(--choice)','style(--other)','style(--choice: 3)','style(not (--other: 3))',
+            'style(--missing)'].map(check);
+        d.style.setProperty('--choice','if(style(--missing):var(--choice); else: final)');
+        return values.concat(c.getPropertyValue('--choice').trim()).join('|');
+    })()"#);
+    assert_eq!(out, "||||no|final");
+}

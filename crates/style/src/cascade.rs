@@ -1459,7 +1459,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
                 continue;
             }
             let evaluate = |decl: &Matched, value: &[Token]| {
-                substitute_value(value, &vars, 0, Some(site.evaluation(decl.tree, local, pseudo).for_property(&decl.decl.name)))
+                site.evaluation(decl.tree, local, pseudo).for_property(&decl.decl.name).property_value(value, &vars)
             };
             let mut value = vars.get(name).and_then(|v| evaluate(&m, v));
             if let Some(kind) = value.as_deref().and_then(rabbithole_css::value_rollback_keyword) {
