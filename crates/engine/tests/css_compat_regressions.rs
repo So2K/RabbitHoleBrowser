@@ -810,3 +810,29 @@ fn list_marker_animation_switches_images_and_clamps_computed_radii() {
             r#"radial-gradient(0px at -5px 15px, rgb(255, 0, 0), rgb(0, 0, 255))|"#,
             r#"url("https://example.test/first.png")|url("https://example.test/second.png")|url("https://example.test/first.png")"#));
 }
+
+#[test]
+fn used_display_for_buttons_and_replaced_boxes_preserves_the_computed_keyword() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      button {display:inline;width:100px;height:40px;padding:0;border:0}
+      button span {display:inherit}
+      input {display:table-row}
+      #box {display:flex}
+      </style><button id=b><span id=s>a</span></button><input id=x type=reset>
+      <img id=i style="display:table"><div id=box><button id=f>b</button></div>
+      <canvas id=c style="display:contents"></canvas><div id=d style="display:contents">x</div>"#);
+    let js = r#"
+        const display = t => getComputedStyle(t).display;
+        const values = [display(b), b.offsetWidth, b.offsetHeight, display(s), display(x), display(i), display(f), display(c), display(d)];
+        b.style.display = 'ruby-base';
+        values.push(display(b));
+        b.style.display = 'inline-block';
+        values.push(display(b), display(s));
+        x.style.display = 'table-cell';
+        values.push(display(x));
+        x.style.display = 'inline';
+        values.push(display(x));
+        values.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "inline|100|40|inline|table-row|table|block|none|contents|ruby-base|inline-block|inline-block|table-cell|inline");
+}
