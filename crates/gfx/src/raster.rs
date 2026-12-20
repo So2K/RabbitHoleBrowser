@@ -502,6 +502,28 @@ impl RoundedBox {
         }
     }
 
+    /// Full device pixels between the left and right corner bands.
+    /// On a rounded edge a tighter bound is available for equal radii.
+    pub(crate) fn solid_span(&self, y: i32) -> Option<(i32, i32)> {
+        let g = self.geo();
+        let fy = y as f64;
+        if fy < g.y || fy + 1. > g.bottom {
+            return None;
+        }
+        let r = g.radii;
+        let mut left = g.x;
+        let mut right = g.right;
+        if fy < g.y + r[0].1.max(r[1].1) || fy + 1. > g.bottom - r[2].1.max(r[3].1) {
+            if let Some(span) = self.arc_span(y, true) {
+                return Some(span);
+            }
+            left += r[0].0.max(r[3].0);
+            right -= r[1].0.max(r[2].0);
+        }
+        let span = (left.ceil() as i32, right.floor() as i32);
+        (span.0 < span.1).then_some(span)
+    }
+
     /// Render the coverage into a mask limited to `limit` [x0,y0,x1,y1).
     pub fn mask(&self, limit: (i32, i32, i32, i32)) -> Mask {
         let r = self.r;
@@ -550,14 +572,19 @@ impl RoundedBox {
                 }
                 continue;
             }
-            // Between the corner columns the row is a straight run too.
-            let ma = (left_cols.ceil() as i32).max(g.x.ceil() as i32).clamp(x0, x1);
-            let mb = (right_cols.floor() as i32).min(g.right.floor() as i32).clamp(x0, x1);
+            // On a large ellipse the corner columns alone can cover
+            // the entire box. Sample only the uncertain pixels at its edges.
+            let (lo, hi) = self.arc_span(y, false).unwrap_or((x0, x1));
+            let (lo, hi) = (lo.max(x0), hi.min(x1));
+            if hi <= lo { continue; }
+            let (a, b) = self.arc_span(y, true)
+                .unwrap_or((left_cols.ceil() as i32, right_cols.floor() as i32));
+            let (ma, mb) = (a.clamp(lo, hi), b.clamp(lo, hi));
             if mb > ma {
                 data[row + (ma - x0) as usize..row + (mb - x0) as usize].fill(byte(cy));
             }
-            let (ma, mb) = if mb > ma { (ma, mb) } else { (x1, x1) };
-            for x in (x0..ma).chain(mb..x1) {
+            let (ma, mb) = if mb > ma { (ma, mb) } else { (hi, hi) };
+            for x in (lo..ma).chain(mb..hi) {
                 let fx = x as f64;
                 let in_cols = fx < left_cols || fx + 1.0 > right_cols;
                 let c = if in_cols && Self::in_corner_cell(&g, fx, fy) {
