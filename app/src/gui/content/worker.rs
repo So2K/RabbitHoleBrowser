@@ -3045,12 +3045,18 @@ impl Worker {
                     if kind != LayerKind::Scroll { return None; }
                     let old = self.layer_cache.get(cache.len())?;
                     if old.kind != kind || old.key.0 != w || old.key.2 != s || old.key.3 != fonts { return None; }
-                    let (dy, mut rows) = if let Some((dy, regions)) = layer_update.filter(|_| old.key.1 == h) {
+                    // Base tiles can be newly exposed or evicted even where
+                    // this document layer still has all its pixels. Prefer the
+                    // damage of this independent run over the base tile grid.
+                    let own = if reusable && independent_before && !nested_sticky && old_origin == Some(old.key.4) {
+                        scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)
+                    } else { None };
+                    let (dy, mut rows) = if let Some(shift) = own {
+                        shift
+                    } else {
+                        let (dy, regions) = layer_update.filter(|_| old.key.1 == h)?;
                         let rows = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
                         (*dy, rows)
-                    } else {
-                        if !reusable || !independent_before || nested_sticky || old_origin != Some(old.key.4) { return None; }
-                        scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)?
                     };
                     merge_layer_rows(&mut rows);
                     Some(Arc::new(old.layer.shifted(w, h, dy, &rows, |canvas, a, b| {
