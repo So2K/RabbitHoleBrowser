@@ -127,7 +127,11 @@
       i++;
     }
     if (depth > 0 && prelude !== null) out.push({ prelude: prelude.trim(), block: src.slice(blockStart) });
-    else if (declarations) {
+    else if (!declarations) {
+      // Text after the last rule that is no rule (insertRule rejects it).
+      const tail = src.slice(start).trim();
+      if (tail) out.tail = tail;
+    } else if (declarations) {
       const tail = src.slice(start).trim();
       if (tail) out.push({ prelude: tail, block: null });
     }
@@ -459,6 +463,9 @@
   // Some blocks cannot be returned as raw text. In particular a page
   // descriptor is invalid in an ordinary rule, even before the first
   // property read forces parsing. Share this check with lazyStyle.
+  // The style engine is fed the declarations as written; script reading a
+  // rule's `cssText` gets them serialized (`width:0` -> `width: 0px`).
+  let rawText = false;
   const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?|corner[-a-z]*|border-(?:[a-z-]+-)?radius|(?:fill-|stroke-|flood-|stop-)?opacity)\s*:/i.test(text);
   function replaceDeclaration(st, p, v, imp, keyword = false) {
     // Setting a declaration to the value it already has changes nothing
@@ -514,7 +521,7 @@
     };
     const cssText = () => {
       if (allowed || st.parsed || kind) return declarationText(st.decls, allowed === functionDescriptors);
-      if (requiresParsedText(st.raw)) return declarationText(st.decls, false);
+      if (!rawText || requiresParsedText(st.raw)) return declarationText(st.decls, false);
       const t = st.raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -724,11 +731,12 @@
   tag(CSSConditionRule, 'CSSConditionRule');
   class CSSMediaRule extends CSSConditionRule {
     get media() { return this[S].media || (this[S].media = makeMediaList(this[S].condition, () => { this[S].condition = this[S].media.mediaText; touch(this); })); }
-    get matches() { try { return g.matchMedia(this[S].condition).matches; } catch (e) { return false; } }
+    set media(v) { this.media.mediaText = v; }
+    get matches() { const c = this[S].condition; try { return g.matchMedia(c).matches; } catch (e) { return false; } }
   }
   tag(CSSMediaRule, 'CSSMediaRule');
   class CSSSupportsRule extends CSSConditionRule {
-    get matches() { try { return g.CSS.supports(this[S].condition); } catch (e) { return false; } }
+    get matches() { const c = this[S].condition; try { return g.CSS.supports(c); } catch (e) { return false; } }
   }
   tag(CSSSupportsRule, 'CSSSupportsRule');
   class CSSContainerRule extends CSSConditionRule {
@@ -1211,7 +1219,7 @@
     let made = null;
     Object.defineProperty(st, 'style', { get() { return made || (made = makeDecl(r, raw)); }, set(v) { made = v; }, configurable: true, enumerable: true });
     st.declText = () => {
-      if (made || requiresParsedText(raw)) return (made || (made = makeDecl(r, raw))).cssText;
+      if (made || !rawText || requiresParsedText(raw)) return (made || (made = makeDecl(r, raw))).cssText;
       const t = raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -1321,6 +1329,16 @@
       return `@page ${st.selector ? st.selector + ' ' : ''}${braced(body)}`;
     };
   }
+  // `at-rule( @a\31 b )` -> `at-rule(@a1b)`: the at-keyword is serialized as
+  // an identifier, the rest of the condition is kept.
+  function serializeSupports(text) {
+    if (!/at-rule\(/i.test(text)) return text;
+    return text.replace(/at-rule\(\s*@((?:[^\s)\\]|\\[0-9a-fA-F]{1,6}\s?|\\[\s\S])+)\s*\)/gi, (m, name) => {
+      const raw = name.replace(/\\([0-9a-fA-F]{1,6})\s?|\\([\s\S])/g, (x, hex, ch) => hex ? String.fromCodePoint(Math.min(parseInt(hex, 16) || 0xfffd, 0x10ffff)) : ch);
+      return `at-rule(@${CSS.escape(raw)})`;
+    });
+  }
+
   function parseChunk(chunk, sheet, parent, inKeyframes) {
     const { prelude, block } = chunk;
     const inFunction = inFunctionBody(parent);
@@ -1349,7 +1367,7 @@
       if (insideStyle && (block === null || !nestedGroups.has(name))) return null;
       if (inFunction && (block === null || !functionGroups.has(name))) return null;
       const group = (C, type, kw) => {
-        const rr = newRule(C, type, { ...context, condition: kw === 'media' ? N.mediaSerialize(rest) : rest });
+        const rr = newRule(C, type, { ...context, condition: kw === 'media' ? N.mediaSerialize(rest) : kw === 'supports' ? serializeSupports(rest) : rest });
         rr[S].children = insideStyle || inFunction || inScopedBlock(rr) ? parseNestedBody(block, rr, false).children : parseList(block || '', sheet, rr);
         rr[S].text = () => serializeGroup(`@${kw}${rr[S].condition ? ' ' + rr[S].condition : ''}`, rr);
         return rr;
@@ -1616,6 +1634,10 @@
     } else if (chunks.length === 1) {
       const name = /^@([-\w]+)/.exec(chunks[0].prelude)?.[1].toLowerCase();
       if (insideStyle && nonNestedRules.has(name)) throw domError('Rule is not permitted inside a style rule.', 'HierarchyRequestError');
+      // CSSOM "insert a CSS rule": @import and @namespace only go in a style sheet.
+      if (parent && (name === 'import' || name === 'namespace')) throw domError("Failed to execute 'insertRule' on 'CSSRule': Failed to insert the rule.", 'HierarchyRequestError');
+      // Anything after the one rule is a syntax error.
+      if (chunks.tail) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
       rule = parseChunk(chunks[0], sheet, parent, false);
     }
     if (!rule) throw domError(`Failed to execute 'insertRule': Failed to parse the rule '${text}'.`, 'SyntaxError');
@@ -1731,11 +1753,15 @@
     const st = sheet[S];
     if (!st.loaded) return st.source || '';
     const epoch = st.nsEpoch || 0;
-    return st.rules.map((r) => {
-      const rs = r[S];
-      if (rs.ctext === undefined || rs.cepoch !== epoch) { count(4); rs.ctext = rs.text(); rs.cepoch = epoch; }
-      return rs.ctext;
-    }).join('\n');
+    const outer = rawText;
+    rawText = true;
+    try {
+      return st.rules.map((r) => {
+        const rs = r[S];
+        if (rs.ctext === undefined || rs.cepoch !== epoch) { count(4); rs.ctext = rs.text(); rs.cepoch = epoch; }
+        return rs.ctext;
+      }).join('\n');
+    } finally { rawText = outer; }
   };
 
   // A linked sheet from another origin (loaded without CORS) hides its
@@ -2075,6 +2101,13 @@
   define('CSSFunctionRule', CSSFunctionRule);
   define('CSSFunctionDeclarations', CSSFunctionDeclarations);
   define('CSSFunctionDescriptors', CSSFunctionDescriptors);
+  // The operations of the CSS namespace are enumerable (WebIDL).
+  if (g.CSS) {
+    for (const k of Object.getOwnPropertyNames(g.CSS)) {
+      const d = Object.getOwnPropertyDescriptor(g.CSS, k);
+      if (d && typeof d.value === 'function' && !d.enumerable && d.configurable) Object.defineProperty(g.CSS, k, { ...d, enumerable: true });
+    }
+  }
   // Shared with other JS-implemented APIs.
   hidden(g, '__rhCssom', { parseDecls, makeDecl, kebab });
 })();

@@ -2750,3 +2750,35 @@ fn client_size_of_a_plain_inline_box_is_zero() {
     assert_eq!(eval(&e, &mut page, js), "0x0 300x20 30x20");
 }
 
+#[test]
+fn grouping_rules_reject_imports_and_trailing_text_and_serialize_declarations() {
+    let (e, mut page) = load("<!doctype html><style id=s>@media unsupported {} @supports (padding: 0) { dfn { width:1px; } @supports (width: 0) { br { visibility:hidden; } } }</style>");
+    let js = r#"(() => {
+        const rules = document.getElementById('s').sheet.cssRules, media = rules[0], sup = rules[1];
+        const name = (f) => { try { f(); return 'none'; } catch (e) { return e.name; } };
+        const out = [
+            name(() => media.insertRule('@import url(foo.css);', 0)),
+            name(() => media.insertRule('p { color: green }', 1)),
+            name(() => media.insertRule('@media print {} foo', 0)),
+            name(() => media.insertRule('p { color: green } foo', 0)),
+            media.cssRules.length,
+            sup.cssRules[0].cssText,
+            sup.cssRules[1].cssRules[0].cssText,
+            ['escape', 'supports'].every((k) => Object.keys(CSS).includes(k)),
+            name(() => Object.getOwnPropertyDescriptor(CSSMediaRule.prototype, 'matches').get.call(CSSMediaRule.prototype)),
+        ];
+        return out.join('|');
+    })()"#;
+    assert_eq!(eval(&e, &mut page, js), "HierarchyRequestError|IndexSizeError|SyntaxError|SyntaxError|0|dfn { width: 1px; }|br { visibility: hidden; }|true|TypeError");
+}
+
+#[test]
+fn supports_at_rule_condition_serializes_the_at_keyword() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = r#"(() => {
+        const text = (c) => { const s = new CSSStyleSheet(); s.replaceSync(`@supports ${c} {}`); return s.cssRules[0].conditionText; };
+        return [text('at-rule( @supports)'), text('at-rule(@supports )'), text('at-rule(@--\\31 23)'), text('at-rule(@\\31 23)'), text('at-rule(@a\\ b) and (color: red)')].join('|');
+    })()"#;
+    assert_eq!(eval(&e, &mut page, js), "at-rule(@supports)|at-rule(@supports)|at-rule(@--123)|at-rule(@\\31 23)|at-rule(@a\\ b) and (color: red)");
+}
+
