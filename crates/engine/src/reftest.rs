@@ -203,7 +203,8 @@ pub fn compare_passes(test: &Frame, reference: &Frame, mismatch: bool, fuzzy: Op
 /// Does the root element still have the `reftest-wait` class?
 fn waiting(page: &crate::Page) -> bool {
     page.doc
-        .html_element()
+        .child_elements(rabbithole_dom::Document::ROOT)
+        .next()
         .and_then(|e| page.doc.attr(e, "class"))
         .is_some_and(|c| c.split_ascii_whitespace().any(|c| c == "reftest-wait"))
 }
@@ -649,6 +650,38 @@ mod tests {
         assert!(frame.rgba.chunks_exact(4).all(|pixel| pixel == [0, 255, 0, 255]));
         let errors: Vec<_> = page.take_console().into_iter().filter(|(level, _)| level == "error").collect();
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    #[test]
+    fn reftest_wait_uses_the_document_element_in_xml() {
+        let mut engine = Engine::new_bundled_fonts_only();
+        engine.loader.load_images = false;
+        let vp = Viewport { width: WIDTH, height: HEIGHT };
+        for (attr, expected) in [("class='ready reftest-wait'", true), ("class='reftest-waiting'", false)] {
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' {attr}><g class='reftest-wait'/></svg>");
+            let response = rabbithole_net::Response {
+                url: rabbithole_net::Url::parse("https://example.test/fixture.svg").unwrap(),
+                status: 200,
+                content_type: "image/svg+xml".into(),
+                charset: Some("utf-8".into()),
+                body: svg.into_bytes(),
+                headers: Vec::new(),
+                status_text: None,
+            };
+            let loaded = engine.loader.load_response(response, vp);
+            let mut page = engine.build_page(loaded, vp);
+            assert_eq!(waiting(&page), expected);
+            if expected {
+                let error = finish_render(&engine, &mut page, Duration::ZERO).unwrap_err();
+                assert!(error.contains("reftest-wait"), "{error}");
+            }
+        }
+        let html = engine.load_html(
+            "<!doctype html><svg class='reftest-wait'></svg>",
+            rabbithole_net::Url::parse("https://example.test/").unwrap(),
+            vp,
+        );
+        assert!(!waiting(&html));
     }
 
     #[test]
