@@ -1268,6 +1268,10 @@ pub struct StyleEngine {
     /// and rules got before. Cleared when an input the key does not hold
     /// changes (see [`StyleEngine::reuse_share`]).
     share: ShareCache,
+    /// Style sharing between the elements sampled in one animation frame
+    /// (see [`StyleEngine::begin_sample_frame`]).
+    sample_share: ShareCache,
+    sample_frame: bool,
     /// Elements restyled by the next update whatever changed (see
     /// [`StyleEngine::restyle_elements`]).
     forced: Vec<NodeId>,
@@ -1385,6 +1389,8 @@ impl StyleEngine {
             state_chains: Default::default(),
             ready: false,
             share: ShareCache::default(),
+            sample_share: ShareCache::default(),
+            sample_frame: false,
             share_inputs: None,
             forced: Vec::new(),
             keyframes_changed: Vec::new(),
@@ -2097,6 +2103,20 @@ impl StyleEngine {
         global
     }
 
+    /// Start a pass that samples many animation targets: elements that
+    /// receive the same values under the same parent share their styles
+    /// until [`StyleEngine::end_sample_frame`]. Retaining the entries
+    /// longer would pin the style trees of old frames.
+    pub fn begin_sample_frame(&mut self) {
+        self.sample_share.clear();
+        self.sample_frame = true;
+    }
+
+    pub fn end_sample_frame(&mut self) {
+        self.sample_share.clear();
+        self.sample_frame = false;
+    }
+
     /// Replay the cascade at an animation target and follow inherited
     /// changes down its flat subtree. Use the ordinary custom property
     /// maps, so var(), pseudo-elements and script reads see the same value.
@@ -2146,7 +2166,8 @@ impl StyleEngine {
         };
         // Sharing between siblings is still useful, but retaining a new
         // cache key for every sampled frame would pin old style trees.
-        let mut share = if sampling { ShareCache::default() } else { std::mem::take(&mut self.share) };
+        let shared_frame = sampling && self.sample_frame;
+        let mut share = if shared_frame { std::mem::take(&mut self.sample_share) } else if sampling { ShareCache::default() } else { std::mem::take(&mut self.share) };
         let parent = doc.flat_parent(start);
         let root_parent = parent.and_then(|p| tree.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let pvars = parent.and_then(|p| self.vars.get(p)?.clone()).unwrap_or_else(Vars::empty);
@@ -2318,7 +2339,9 @@ impl StyleEngine {
             }
         }
         self.decls = decls;
-        if !sampling {
+        if shared_frame {
+            self.sample_share = share;
+        } else if !sampling {
             self.share = share;
             self.need.fill(0);
         }

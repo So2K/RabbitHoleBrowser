@@ -4332,7 +4332,7 @@ impl Engine {
         let mut recascaded = false;
         if !samples.is_empty() || restore {
             if !restore { page.anim.sampled.insert(node); }
-            let _units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let base_url = page.base_url.to_string();
             let opts = rabbithole_style::StyleOptions {
                 state: &page.state,
@@ -5022,6 +5022,8 @@ impl Engine {
         nodes.sort_unstable();
         nodes.dedup();
         let before = page.incr.generation();
+        let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+        if let Some(engine) = page.incr.style_engine_mut() { engine.begin_sample_frame(); }
         for n in &nodes {
             let previous = page.styles.get(*n).cloned();
             if !page.anim.has_effects(*n) {
@@ -5057,6 +5059,7 @@ impl Engine {
                 });
             }
         }
+        if let Some(engine) = page.incr.style_engine_mut() { engine.end_sample_frame(); }
         page.anim.next_due = Some(now + 16.0);
         page.incr.generation() != before || tl_changed
     }
@@ -5147,6 +5150,7 @@ impl Engine {
         touched.sort_unstable();
         touched.dedup();
         let mut patched = false;
+        let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         for n in touched {
             if page.anim.base.contains_key(&n) {
                 patched |= self.apply_overlay(page, n, now);

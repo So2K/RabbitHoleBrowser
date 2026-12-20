@@ -204,7 +204,23 @@ pub struct FontUnitScope {
     skip: Vec<String>,
 }
 
+rabbithole_tls::thread_local! {
+    /// Number of font-unit scopes currently open on this thread.
+    static UNIT_SCOPES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Like `scope_unit_fonts`, but `None` when an open scope already serves
+/// the same fonts and skip list: keeps that scope's warm caches for a pass
+/// made of many small style computations.
+pub fn scope_unit_fonts_shared(fonts: &std::rc::Rc<rabbithole_gfx::FontContext>, skip: Vec<String>) -> Option<FontUnitScope> {
+    let open = UNIT_SCOPES.with(|n| n.get()) > 0
+        && UNIT_FONTS.with(|f| f.borrow().as_ref().is_some_and(|f| std::rc::Rc::ptr_eq(f, fonts)))
+        && UNIT_SKIP.with(|s| *s.borrow() == skip);
+    if open { None } else { Some(scope_unit_fonts(Some(fonts.clone()), skip)) }
+}
+
 pub fn scope_unit_fonts(fonts: Option<std::rc::Rc<rabbithole_gfx::FontContext>>, skip: Vec<String>) -> FontUnitScope {
+    UNIT_SCOPES.with(|n| n.set(n.get() + 1));
     clear_recent_units();
     FontUnitScope {
         fonts: UNIT_FONTS.with(|f| std::mem::replace(&mut *f.borrow_mut(), fonts)),
@@ -221,6 +237,7 @@ pub(crate) fn scope_unit_skip(skip: Vec<String>) -> FontUnitScope {
 
 impl Drop for FontUnitScope {
     fn drop(&mut self) {
+        UNIT_SCOPES.with(|n| n.set(n.get().saturating_sub(1)));
         UNIT_FONTS.with(|f| *f.borrow_mut() = self.fonts.take());
         UNIT_CACHE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.cache));
         LINE_CACHE.with(|c| *c.borrow_mut() = std::mem::take(&mut self.lines));

@@ -950,6 +950,9 @@ struct ShareKey {
     cq: (u32, u32),
     /// Matched rules: (index identity, rule) pairs.
     rules: Vec<(usize, u32)>,
+    /// Sampled animation values merged into `style_attr` (which then
+    /// stands for the declarations as parsed, without them).
+    samples: String,
 }
 
 /// Everything rule matching needs besides the element.
@@ -1165,7 +1168,15 @@ pub(crate) fn compute_element<'a>(
         None => decls.none(),
     };
     let _sampled = attr_origin::SampledScope::enter(&decls.samples_attr);
+    let mut sample_key = String::new();
+    let mut sample_attr = false;
+    let mut parsed_attr = None;
     if !decls.samples.is_empty() {
+        // (The sample text keys style sharing between elements that
+        // receive the same values.)
+        sample_key = format!("{:?}", decls.samples);
+        sample_attr = !decls.samples_attr.is_empty();
+        parsed_attr = Some(style_attr.clone());
         Rc::make_mut(&mut style_attr).append(&mut decls.samples);
         decls.samples_attr.clear();
     }
@@ -1180,7 +1191,7 @@ pub(crate) fn compute_element<'a>(
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
-    let share = if need_attrs || scoped_rules || functions.is_some() { None } else { share };
+    let share = if need_attrs || scoped_rules || functions.is_some() || sample_attr { None } else { share };
     let (cq_w, cq_h) = if opts.state.containers.is_empty() { (env.width, env.height) } else { rabbithole_css::container::unit_basis(doc, node, opts.state, env) };
     let key = share.as_ref().map(|_| ShareKey {
         cq: (cq_w.to_bits(), cq_h.to_bits()),
@@ -1191,8 +1202,9 @@ pub(crate) fn compute_element<'a>(
         in_top_layer: doc.top_layer.contains(&node),
         slot,
         presentational: Rc::as_ptr(&presentational) as usize,
-        style_attr: Rc::as_ptr(&style_attr) as usize,
+        style_attr: Rc::as_ptr(parsed_attr.as_ref().unwrap_or(&style_attr)) as usize,
         rules,
+        samples: sample_key,
     });
     if let (Some(cache), Some(k)) = (share.as_ref(), key.as_ref()) {
         if let Some((out, ..)) = cache.map.get(k) {
@@ -1212,7 +1224,7 @@ pub(crate) fn compute_element<'a>(
         // Distinct shadow roots can share a rule index but their keyframe
         // names still refer to different definitions.
         if !out.style.animations.iter().any(|a| a.name_scope.is_some()) {
-            cache.map.insert(k, (out.clone(), parent.clone(), parent_vars.clone(), presentational, style_attr));
+            cache.map.insert(k, (out.clone(), parent.clone(), parent_vars.clone(), presentational, parsed_attr.unwrap_or(style_attr)));
         }
     }
     out
