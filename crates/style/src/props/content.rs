@@ -181,9 +181,34 @@ fn parse_list(comps: &[&[Token]], alt: bool, current: rabbithole_gfx::Color, ctx
     Some(items)
 }
 
+impl Content {
+    /// An image without a single URL has no separately loaded bitmap.
+    /// Layout supplies the size of its content box at paint time.
+    pub fn generated_image(&self) -> Option<&BackgroundImage> {
+        let Self::Items(items) = self else { return None };
+        match items.as_slice() {
+            [ContentItem::Image(image)] => Some(image),
+            _ => None,
+        }
+    }
+
+    /// Visit image candidates in the visual list, never the alternative.
+    pub fn for_each_url(&self, visit: &mut dyn FnMut(&String)) {
+        if let Self::Items(items) = self {
+            for item in items {
+                match item {
+                    ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) => visit(u),
+                    ContentItem::Image(image) => image.for_each_url(visit),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Is the content list one image?
 pub fn is_single_image(c: &Content) -> bool {
-    matches!(c, Content::Items(items) if matches!(items.as_slice(), [ContentItem::Url(_) | ContentItem::ScaledUrl(..)]))
+    matches!(c, Content::Items(items) if matches!(items.as_slice(), [ContentItem::Url(_) | ContentItem::ScaledUrl(..) | ContentItem::Image(_)]))
 }
 
 /// A valid counter name: any identifier except `none` and the CSS-wide

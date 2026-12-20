@@ -2954,6 +2954,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if b.style.visibility == Visibility::Hidden || !self.visible(&b.content_rect) || b.content_rect.is_empty() {
             return;
         }
+        if let Some(image) = b.style.content.generated_image() {
+            background::paint_replacement(self.list, b, image, self.ctx.background_images);
+            return;
+        }
         if b.style.pointer_events == PointerEvents::None && b.image.as_ref().is_some_and(|i| i.frame_raster) {
             if let Some(node) = b.node {
                 self.hits.passive_frames.push(HitEntry { rect: b.content_rect, node, scope: self.scope });

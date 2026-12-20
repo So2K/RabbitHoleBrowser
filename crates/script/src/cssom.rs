@@ -1666,14 +1666,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return rabbithole_style::values::ident(c).filter(|k| css_wide(k) || rabbithole_style::props::misc::appearance_keyword(k)).or_else(|| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("var")).then(|| tokens_to_css(c)));
     }
     if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient"))))
-        || (matches!(name, "background-image" | "border-image-source" | "content" | "mask-image" | "list-style-image") && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() >= 9 && f.as_bytes()[f.len() - 9..].eq_ignore_ascii_case(b"image-set")))))
+        || (matches!(name, "background-image" | "border-image-source" | "mask-image" | "list-style-image") && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() >= 9 && f.as_bytes()[f.len() - 9..].eq_ignore_ascii_case(b"image-set")))))
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
-        // (Math functions first take their canonical form.)
-        return match rabbithole_style::specified_math::specified(name, tokens, &tokens_to_css) {
-            Some(Some(text)) => images::specified_images(&rabbithole_css::Tokenizer::tokenize(&text)),
-            Some(None) => None,
-            None => images::specified_images(tokens),
-        };
+        return images::specified_value(name, tokens);
     }
     if rabbithole_css::value_uses_custom_function(tokens) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));

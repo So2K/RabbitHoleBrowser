@@ -1490,15 +1490,11 @@ fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<
 
 #[inline]
 fn style_uses_urls(s: &rabbithole_style::ComputedStyle, urls: &HashSet<&str>) -> bool {
-    use rabbithole_style::{Content, ContentItem};
-    if let Content::Items(items) = &s.content {
-        if items.iter().any(|i| matches!(i, ContentItem::Url(u) | ContentItem::ScaledUrl(u, _) if urls.contains(u.as_str()))) {
-            return true;
-        }
-    }
-    let Some(image) = s.list_style_image.as_deref() else { return false };
     let mut used = false;
-    image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    s.content.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    if let Some(image) = s.list_style_image.as_deref() {
+        image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    }
     used
 }
 

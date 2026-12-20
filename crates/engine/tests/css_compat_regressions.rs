@@ -617,3 +617,31 @@ fn generated_content_updates_attributes_and_switches_at_the_midpoint() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "true true true true");
 }
+
+#[test]
+fn conic_gradient_positions_retain_angles_percentages_and_color_hints() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = r#"
+        const d = document.getElementById('d');
+        d.style.backgroundImage = 'conic-gradient(from 1rad, red 0deg, 25%, blue .25turn)';
+        d.style.content = 'conic-gradient(red 10%, green calc(30deg + 15deg), blue calc(35% + 15deg))';
+        const s = getComputedStyle(d);
+        [s.backgroundImage, s.content].join('|')
+    "#;
+    assert_eq!(
+        eval(&e, &mut page, js),
+        "conic-gradient(from 57.2958deg, rgb(255, 0, 0) 0deg, 25%, rgb(0, 0, 255) 90deg)|\
+         conic-gradient(rgb(255, 0, 0) 10%, rgb(0, 128, 0) 45deg, rgb(0, 0, 255) 141deg)"
+    );
+}
+
+#[test]
+fn generated_image_candidates_preserve_the_specified_list_and_normalize_resolution() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = r#"
+        const s = document.getElementById('d').style;
+        s.content = 'image-set(url("a") calc(1 * 96dpi), url("b") 2x) / "alt"';
+        s.content === 'image-set(url("a") calc(1dppx), url("b") 2x) / "alt"'
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "true");
+}

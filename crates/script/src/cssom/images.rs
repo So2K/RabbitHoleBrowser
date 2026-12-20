@@ -1,5 +1,5 @@
 //! Computed CSS Images values from the same layers used for painting.
-use super::{color_css, position_css, tokens_to_css};
+use super::{color_css, effects::degrees, position_css, tokens_to_css};
 use rabbithole_css::Token;
 use rabbithole_style::{BackgroundImage, BackgroundLayer, ColorInterp, GradientDirection, GradientStop, HueMethod, InterpSpace, Length, RadialShape, RadialSize};
 
@@ -8,10 +8,6 @@ pub(super) fn layers(layers: &[BackgroundLayer]) -> String {
         return "none".into();
     }
     layers.iter().map(|layer| image(&layer.image)).collect::<Vec<_>>().join(", ")
-}
-
-fn degrees(radians: f32) -> String {
-    format!("{}deg", (radians.to_degrees() * 100_000.0).round() / 100_000.0)
 }
 
 fn position(parts: &mut Vec<String>, (x, y): &(Length, Length)) {
@@ -105,8 +101,23 @@ fn stop(stop: &GradientStop) -> String {
     if !stop.hint {
         parts.push(stop.components.as_ref().map_or_else(|| color_css(stop.color), |c| c.to_css()));
     }
-    if let Some(p) = &stop.position { parts.push(position_css(p)); }
+    if let Some(p) = &stop.position {
+        parts.push(match p {
+            Length::Percent(v) if stop.angular => degrees(*v / 100.0 * std::f32::consts::TAU),
+            _ => position_css(p),
+        });
+    }
     parts.join(" ")
+}
+
+/// Canonicalize nested math before serializing gradients and image-set
+/// options, including individual images inside a content list.
+pub(super) fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    match rabbithole_style::specified_math::specified(name, tokens, &tokens_to_css) {
+        Some(Some(text)) => specified_images(&rabbithole_css::Tokenizer::tokenize(&text)),
+        Some(None) => None,
+        None => specified_images(tokens),
+    }
 }
 
 /// The specified value of an image list (`background-image`) with its

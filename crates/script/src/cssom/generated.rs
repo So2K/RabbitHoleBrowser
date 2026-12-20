@@ -58,7 +58,7 @@ fn serialize(main: &Content, alt: &[ContentItem], specified: Option<&[&[Token]]>
             let c = *parts.get(i)?;
             if matches!(v, ContentItem::Image(_) | ContentItem::ScaledUrl(..))
                 || matches!(v, ContentItem::Url(_)) && matches!(c.first(), Some(Token::Function(f)) if !f.eq_ignore_ascii_case("url")) {
-                out.push(images::specified_images(c)?);
+                out.push(images::specified_value("content", c)?);
                 continue;
             }
         }
