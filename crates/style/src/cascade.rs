@@ -4133,7 +4133,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
         "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
-        "content" => to.content = from.content.clone(),
+        "content" => to.copy_content(from),
         "counter-reset" => to.counter_reset = from.counter_reset.clone(),
         "counter-set" => to.counter_set = from.counter_set.clone(),
         "counter-increment" => to.counter_increment = from.counter_increment.clone(),
@@ -5383,6 +5383,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             // (The size was settled in pass 1, in cascade order.)
             let size = (name == "font").then(|| (style.font_size, style.font_size_keyword));
             copy_property(name, from, style);
+            if name == "content" && ctx.pseudo && use_parent {
+                style.content = from.generated_content().0.clone();
+            }
             if let Some((px, keyword)) = size {
                 style.font_size = px;
                 style.font_size_keyword = keyword;
@@ -6308,6 +6311,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if wide_keyword(value).is_some() {
         return Some(recognizes_property(name));
+    }
+    if name == "content" {
+        return Some(props::content::pending(value).unwrap_or_else(|| props::content::specified(&values::components(value)).is_some()));
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));

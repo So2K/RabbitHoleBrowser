@@ -316,6 +316,9 @@ impl<'a> Builder<'a> {
                 ContentItem::CloseQuote => text.push_str(&self.quotes.borrow_mut().close(&style.quotes)),
                 ContentItem::NoOpenQuote => self.quotes.borrow_mut().no_open(),
                 ContentItem::NoCloseQuote => self.quotes.borrow_mut().no_close(),
+                // Images without an intrinsic size in an inline list have
+                // no width unless the containing box supplies one.
+                ContentItem::Image(_) => {}
                 ContentItem::Url(url) | ContentItem::ScaledUrl(url, _) => {
                     flush_text(&mut text, &mut children);
                     let res = if let ContentItem::ScaledUrl(_, r) = item { *r } else { 1.0 };

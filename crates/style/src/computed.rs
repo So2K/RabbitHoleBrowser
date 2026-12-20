@@ -1587,6 +1587,9 @@ impl Default for RareMore {
 /// The rare properties that are not inherited.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RareOwn {
+    /// The full computed value when it differs from the visible items
+    /// (non-replacing content on an element, or alternative text).
+    pub generated: Option<std::rc::Rc<crate::props::content::ContentValue>>,
     /// `will-change` as written (`None` = `auto`).
     pub will_change: Option<std::rc::Rc<str>>,
     /// Gap decorations (CSS Gaps 1; `None` = all initial).
@@ -2284,6 +2287,8 @@ pub enum ContentItem {
     CloseQuote,
     NoOpenQuote,
     NoCloseQuote,
+    /// An image without a single source URL, e.g. a gradient.
+    Image(Box<BackgroundImage>),
     /// `url(...)` image
     Url(String),
     /// An `image-set()` image chosen at a resolution other than 1x (its

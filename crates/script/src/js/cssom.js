@@ -137,7 +137,7 @@
   // Parse "a: b; c: d !important" into [[name, value, important]].
   const checkedProperties = new Set(['display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
-    'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set',
+    'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content',
     'hyphenate-limit-lines', 'hyphenate-limit-chars',
     'paint-order', 'path-length', 'stroke-width', 'stroke-dasharray', 'stroke-dashoffset', 'stroke-miterlimit',
     'border-bottom-color', 'border-left-color', 'outline-color', 'text-decoration-color', 'caret-color',

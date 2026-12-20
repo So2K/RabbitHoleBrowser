@@ -550,3 +550,70 @@ fn shorthand_radii_reject_a_negative_component_even_on_the_second_axis() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "8px 10px|9px 11px|var(--r)|0px|4px 7px");
 }
+
+#[test]
+fn generated_content_rejects_bad_lists_before_mutating_a_declaration() {
+    let (e, mut page) = load("<!doctype html><div id=d></div>");
+    let js = r#"
+        const s = document.getElementById('d').style;
+        s.content = '"kept"';
+        const invalid = ['attr()', 'counter(foo, none)', 'counters(item)', 'counter(n, symbols(numeric "a"))',
+                         'none / "alt"', '/ "alt"', '"x" /', '"x" / "alt" / "more"',
+                         'counter(n) / open-quote', '"x" / url("image.png")'];
+        invalid.every(v => {
+            s.content = v;
+            return !CSS.supports('content', v) && s.content === '"kept"';
+        })
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "true");
+}
+
+#[test]
+fn generated_content_keeps_alt_counters_and_escapes_in_cssom() {
+    let (e, mut page) = load("<!doctype html><span id=d>body</span>");
+    let js = r#"
+        const d = document.getElementById('d'), w = d.offsetWidth;
+        d.style.content = 'counter(\\}, DeCiMaL) "x" / "name " counters(i, ".", symbols(symbolic "a"))';
+        const expected = 'counter(\\}) "x" / "name " counters(i, ".", symbols("a"))';
+        [d.style.content === expected, getComputedStyle(d).content === expected, d.offsetWidth === w].join(' ')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "true true true");
+}
+
+#[test]
+fn generated_content_does_not_paint_the_alternative() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+        #x::before { content: "X" / "much longer" counter(label); }
+        #y::before { content: "X"; }
+        #x::before { content: "bad replacement" / close-quote; }
+    </style><span id=x></span><span id=y></span>"#);
+    let js = r#"
+        const x = document.getElementById('x'), y = document.getElementById('y');
+        [x.offsetWidth > 0, x.offsetWidth === y.offsetWidth,
+         getComputedStyle(x, '::before').content === '"X" / "much longer" counter(label)'].join(' ')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "true true true");
+}
+
+#[test]
+fn generated_content_updates_attributes_and_switches_at_the_midpoint() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+        #x::before { content: attr(title) / attr(data-info, "fallback") }
+    </style><span id=x title="first"></span>"#);
+    let js = r#"
+        const x = document.getElementById('x');
+        const read = () => getComputedStyle(x, '::before').content;
+        const old = read();
+        x.title = 'next';
+        x.setAttribute('data-info', 'second');
+        const changed = read();
+        const anim = x.animate([{content:'initial'}, {content:'"end"'}], 1000);
+        anim.pause();
+        anim.currentTime = 490;
+        const first = getComputedStyle(x).content;
+        anim.currentTime = 500;
+        const second = getComputedStyle(x).content;
+        [old === '"first" / "fallback"', changed === '"next" / "second"', first === 'normal', second === '"end"'].join(' ')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "true true true true");
+}
