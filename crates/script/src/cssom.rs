@@ -105,7 +105,13 @@ fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
                 out.push_str(u);
                 out.push(')');
             }
-            Token::Ident(s) => out.push_str(s),
+            Token::Ident(s) => {
+                if s.bytes().any(|b| b.is_ascii() && !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))) {
+                    out.push_str(&rabbithole_css::media::escape_ident(s));
+                } else {
+                    out.push_str(s);
+                }
+            }
             Token::Function(f) => {
                 out.push_str(f);
                 out.push('(');
@@ -1411,6 +1417,10 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
+        if !rabbithole_css::function::valid_calls(tokens) { return None; }
+        return Some(tokens_to_css(&rabbithole_style::cascade::specified_random(name, tokens)?));
+    }
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
@@ -2484,7 +2494,7 @@ fn might_use_math(value: &str) -> bool {
 }
 
 fn might_use_custom_function(value: &str) -> bool {
-    if value.contains('(') && value.as_bytes().windows(12).any(|s| s.eq_ignore_ascii_case(b"random-item(")) {
+    if value.contains('(') && value.as_bytes().windows(7).any(|s| s.eq_ignore_ascii_case(b"random(") || s.eq_ignore_ascii_case(b"random-")) {
         return true;
     }
     value.split("--").skip(1).any(|suffix| {
@@ -2993,6 +3003,11 @@ fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
             _ => {}
         }
     }
+    // Typed OM reads the computed dimension directly. The resolved box
+    // value is separately rounded to the precision of CSS pixel geometry.
+    if let Length::Px(v) = length {
+        return Some(format!("{}px", v + 0.0));
+    }
     Some(position_css(length))
 }
 
@@ -3479,7 +3494,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "border-bottom-color" => color_css(s.border_color.bottom),
         "border-left-color" => color_css(s.border_color.left),
         "font-size" => px(s.font_size),
-        "font-weight" => format!("{}", s.font_weight),
+        "font-weight" => s.computed_font_weight().to_string(),
         "font-style" => fonts::style_css(s),
         "font-family" => {
             if let Some(all) = s.rare.as_ref().and_then(|r| r.font_generics()) {

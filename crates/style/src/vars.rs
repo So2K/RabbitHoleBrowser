@@ -20,6 +20,8 @@ pub(crate) struct Vars {
     parent: Option<Rc<Vars>>,
     /// Number of layers below this one.
     depth: u16,
+    /// An inherited untyped value can still contain unevaluated math.
+    pub(crate) has_random: bool,
 }
 
 impl Vars {
@@ -38,9 +40,9 @@ impl Vars {
             return Self::default();
         }
         if parent.depth >= MAX_DEPTH {
-            return Vars { own: parent.flatten(), parent: None, depth: 0 };
+            return Vars { own: parent.flatten(), parent: None, depth: 0, has_random: parent.has_random };
         }
-        Vars { own: HashMap::new(), parent: Some(parent.clone()), depth: parent.depth + 1 }
+        Vars { own: HashMap::new(), parent: Some(parent.clone()), depth: parent.depth + 1, has_random: parent.has_random }
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&[Token]> {
@@ -56,6 +58,7 @@ impl Vars {
     }
 
     pub(crate) fn insert(&mut self, name: &str, value: Rc<[Token]>) {
+        self.has_random |= value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random")));
         self.own.insert(Rc::from(name), Some(value));
     }
 

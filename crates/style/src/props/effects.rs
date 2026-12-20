@@ -237,7 +237,7 @@ fn num_or_pct(c: &[Token]) -> Option<f32> {
         [Token::Percentage(p)] => Some(p / 100.0),
         [Token::Function(_), ..] => values::number(c).or_else(|| number_or_percentage(c)),
         _ => values::number(c),
-    }
+    }.map(|v| v.clamp(f32::MIN, f32::MAX))
 }
 
 fn parse_transform(comps: &[&[Token]], ctx: &LengthContext, webkit: bool) -> Option<Vec<TransformOp>> {

@@ -70,9 +70,9 @@ pub enum Calc {
     Func(String, Vec<Calc>),
 }
 
-const MATH_FUNCTIONS: [&str; 24] = [
+const MATH_FUNCTIONS: [&str; 25] = [
     "calc", "min", "max", "clamp", "round", "mod", "rem", "abs", "sign", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
-    "sqrt", "hypot", "log", "exp", "-webkit-calc", "progress", "calc-mix",
+    "sqrt", "hypot", "log", "exp", "-webkit-calc", "progress", "calc-mix", "random",
 ];
 
 pub fn is_math_function(name: &str) -> bool {
@@ -266,6 +266,16 @@ fn parse_value(c: &[Token], keywords: &[&str], top: bool) -> Option<Calc> {
             let all = || -> Option<Vec<Calc>> { args.iter().map(|a| parse_sum(a, keywords)).collect() };
             let node = match name.as_str() {
                 "calc" | "-webkit-calc" if args.len() == 1 => arg(0)?,
+                // Only a fixed sample can enter the math tree. A named or
+                // automatic key first needs its declaration and element.
+                "random" if (3..=4).contains(&args.len()) => {
+                    let parts = components(args[0]);
+                    let [fixed, value] = parts.as_slice() else { return None };
+                    if !crate::values::is_ident(fixed, "fixed") { return None; }
+                    let mut v = vec![parse_sum(value, keywords)?];
+                    for i in 1..args.len() { v.push(arg(i)?); }
+                    Calc::Func(name, v)
+                }
                 "min" | "max" | "hypot" if !args.is_empty() => Calc::Func(name, all()?),
                 "clamp" if args.len() == 3 => {
                     let mut v = Vec::new();
@@ -497,6 +507,10 @@ impl Calc {
                     t
                 };
                 match name.as_str() {
+                    "random" => {
+                        let ty = args.get(1)?.ty_with(pct)?;
+                        (args[0].ty()? == Ty::NUMBER && args[2..].iter().all(|c| c.ty_with(pct) == Some(ty))).then_some(ty)
+                    }
                     "min" | "max" | "clamp" | "hypot" | "mod" | "rem" | "abs" => same(),
                     // (The step of `round()` may only be omitted for numbers.)
                     n if n.starts_with("round") => same().filter(|t| args.len() == 2 || *t == Ty::NUMBER),
@@ -593,6 +607,7 @@ impl Calc {
                         }
                     }
                     "hypot" => args.iter().try_fold(0.0, |s, c| Some(s + c.eval(key, length)?.powi(2)))?.sqrt(),
+                    "random" => draw(a(0)?, a(1)?, a(2)?, if args.len() > 3 { Some(a(3)?) } else { None }),
                     "abs" => a(0)?.abs(),
                     "sign" => {
                         let v = a(0)?;
@@ -916,6 +931,7 @@ impl Calc {
                 let Some(v) = value else { return node };
                 let unit = units.first().cloned().flatten().unwrap_or_default();
                 match name.as_str() {
+                    "random" => unit_of(units[1].as_deref().unwrap_or_default()).with_value(v),
                     "asin" | "acos" | "atan" | "atan2" => Calc::Dim(v, "deg".into()),
                     _ if keeps_unit => unit_of(&unit).with_value(v),
                     _ => Calc::Num(v),
@@ -1048,6 +1064,7 @@ impl Calc {
             Calc::Func(name, args) => {
                 let args: Vec<String> = args.iter().map(|a| a.node_css(true)).collect();
                 match name.as_str() {
+                    "random" => format!("random(fixed {})", args.join(", ")),
                     "round-up" => format!("round(up, {})", args.join(", ")),
                     "round-down" => format!("round(down, {})", args.join(", ")),
                     "round-to-zero" => format!("round(to-zero, {})", args.join(", ")),
@@ -1061,6 +1078,28 @@ impl Calc {
             }
         }
     }
+}
+
+/// CSS Values 5 section 9.3. A step introduces a discrete uniform
+/// distribution including the last multiple, even when it is the maximum.
+pub(crate) fn draw(r: f64, min: f64, max: f64, step: Option<f64>) -> f64 {
+    if min.is_nan() || max.is_nan() || step.is_some_and(f64::is_nan) { return f64::NAN; }
+    if max <= min || !min.is_finite() { return min; }
+    let span = max - min;
+    if !span.is_finite() { return f64::NAN; }
+    if let Some(step) = step.filter(|s| *s > 0.0 && (span / *s).is_finite()) {
+        if step.is_infinite() { return min; }
+        let epsilon = (step / 1000.0).max(f64::from_bits(1));
+        let mut last = (span / step).floor();
+        if (min + (last + 1.0) * step - max).abs() <= epsilon {
+            last += 1.0;
+        }
+        let i = (r * (last + 1.0)).floor().min(last);
+        let value = min + i * step;
+        if i == last && (value - max).abs() <= epsilon { return max; }
+        return value;
+    }
+    min + r * span
 }
 
 /// `mod()` (`floor`) and `rem()` with the special cases of CSS Values 4

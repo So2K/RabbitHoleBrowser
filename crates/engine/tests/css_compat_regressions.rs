@@ -1269,3 +1269,349 @@ fn css_random_item_named_draws_match_across_elements_and_style_recalculation() {
     })()"#);
     assert_eq!(result, "true true true true");
 }
+
+#[test]
+fn css_random_numbers_validate_dimensions_and_interpolate_in_canonical_units() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = d.style, cs = getComputedStyle(d);
+        s.width = 'random(fixed 0.5, 0px, 100px, 3px)';
+        const first = [s.width, cs.width];
+        s.width = 'random(10deg, 20deg)';
+        s.height = 'random(fixed calc(2 / 4), 10px, 0.5in)';
+        s.opacity = 'calc(random(fixed 1, 0, 100, 25) / 200)';
+        s.paddingTop = 'random(fixed 0.99999, 0px, 100px, 33.333px)';
+        return [...first,cs.width,cs.height,cs.opacity,cs.paddingTop,
+            CSS.supports('width','random(1px, 2px)'), CSS.supports('width','random(1deg, 2px)')].join('|');
+    })()"#);
+    assert_eq!(out, "calc(51px)|51px|51px|29px|0.5|100px|true|false");
+}
+
+#[test]
+fn css_random_numbers_and_items_use_the_same_resolved_key_for_different_ranges() {
+    let (e, mut page) = load(r#"<style>div {width: random(--shared, 10px, 40px, 10px);
+        height: random-item(--shared, 10px, 20px, 30px, 40px)}
+        p {padding: random(property-scoped, 10px, 40px, 10px) random(ua-padding, 10px, 40px, 10px)}</style>
+        <div></div><p></p><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const [a,b] = document.querySelectorAll('div'), p = document.querySelector('p');
+        const s = getComputedStyle(a), w = s.width, ps = getComputedStyle(p);
+        a.style.backgroundColor = 'red';
+        return [['10px','20px','30px','40px'].includes(w),s.width === w,
+          s.height === w,getComputedStyle(b).height === w,ps.paddingTop === ps.paddingRight,
+          parseInt(ps.paddingTop) >= 10].join(' ');
+    })()"#);
+    assert_eq!(out, "true true true true true true");
+}
+
+#[test]
+fn css_random_index_and_explicit_names_survive_cssom_round_trips() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const s = document.querySelector('div').style;
+        s.width = 'random(2 * 4px, 20px)';
+        s.height = 'random(element-scoped --h property-index-scoped, 5px, 12%)';
+        const first = s.width+'|'+s.height;
+        s.cssText = s.cssText;
+        const second = s.width+'|'+s.height;
+        s.width = 'random(fixed -1, 1px, 2px)';
+        s.height = 'random(auto, 2px)';
+        return first + '|' + (first === second) + '|' + (s.width+'|'+s.height === second);
+    })()"#);
+    assert_eq!(out, "random(element-scoped ua-width-1, 8px, 20px)|random(--h element-scoped ua-height-1, 5px, 12%)|true|true");
+}
+
+#[test]
+fn css_random_untyped_properties_keep_the_draw_until_the_using_declaration() {
+    let (e, mut page) = load(r#"<style>body{--gap:random(property-index-scoped, 1px, 30px, 1px)}
+        div{padding:var(--gap) var(--gap)}
+        p{margin:random(ua-padding-1, 1px, 30px, 1px) random(ua-padding-2, 1px, 30px, 1px)}
+        </style><div></div><p></p>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const a=getComputedStyle(document.querySelector('div')), b=getComputedStyle(document.querySelector('p'));
+        return [a.getPropertyValue('--gap').trim().startsWith('random('),
+          parseFloat(a.paddingTop)>=1,a.paddingTop===b.marginTop,a.paddingRight===b.marginRight,
+          a.paddingBottom===a.paddingTop,a.paddingLeft===a.paddingRight].join(' ');
+    })()"#);
+    assert_eq!(out, "true true true true true true");
+}
+
+#[test]
+fn css_random_typed_functions_bind_the_cache_key_to_the_result_or_argument() {
+    let (e, mut page) = load(r#"<style>
+        @function --f() returns <length> { result:random(property-index-scoped, 1px, 900px, 1px); }
+        @function --g(--x <length>) { result:var(--x); }
+        @function --h() { result:random(property-index-scoped, 1px, 900px, 1px); }
+        div{width:--f();height:--g(random(property-index-scoped, 1px, 900px, 1px));margin:--h() --h()}
+        p{width:random(ua---f-result-1, 1px, 900px, 1px);height:random(ua---g---x-1, 1px, 900px, 1px);
+          padding:random(ua-margin-1, 1px, 900px, 1px) random(ua-margin-2, 1px, 900px, 1px)}
+        </style><div></div><p></p>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const a=getComputedStyle(document.querySelector('div')), b=getComputedStyle(document.querySelector('p'));
+        return [a.width===b.width,a.height===b.height,a.marginTop===b.paddingTop,
+          a.marginRight===b.paddingRight,parseFloat(a.marginRight)>0].join(' ');
+    })()"#);
+    assert_eq!(out, "true true true true true");
+}
+
+#[test]
+fn css_random_non_finite_samples_propagate_to_the_enclosing_calculation() {
+    let (e, mut page) = load(r#"<style>
+        div{scale:calc(10 + random(5, infinity)); width:random(fixed random(1, 2), 10px, 100px)}
+        p{scale:calc(10 + random(NaN, 20)); width:random(fixed random(-2, -1), 10px, 100px)}
+        </style><div></div><p></p>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const a=getComputedStyle(document.querySelector('div')), b=getComputedStyle(document.querySelector('p'));
+        return [a.scale,b.scale,a.width,b.width].join(' ');
+    })()"#);
+    assert_eq!(out, "0 0 100px 10px");
+}
+
+#[test]
+fn css_random_percentage_ranges_resolve_at_layout_with_the_original_sample() {
+    let (e, mut page) = load(r#"<style>section{width:200px}div{
+        width:random(fixed 0.5, 10px, 55%);text-indent:random(fixed 0.5, 10%, 30%);
+        flex-basis:random(fixed 0.25, 30%, 80%);translate:random(fixed 0.5, 10%, 90%)}
+        </style><section><div></div></section>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=getComputedStyle(d);
+        const first=[s.textIndent,s.flexBasis,s.translate,d.getBoundingClientRect().width];
+        d.parentElement.style.width='400px';
+        return first.concat(d.getBoundingClientRect().width).join('|');
+    })()"#);
+    assert_eq!(out, "random(fixed 0.5, 10%, 30%)|random(fixed 0.25, 30%, 80%)|random(fixed 0.5, 10%, 90%)|60|115");
+}
+
+#[test]
+fn css_random_uses_the_receiving_channel_and_relative_length_context() {
+    let (e, mut page) = load(r#"<style>div{color:rgb(from blue random(51, 10) random(g + 51, g) random(b, b));
+        width:random(fixed 0.5, 1em, 36px);font-size:20px}</style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=getComputedStyle(d);
+        const first=[s.color,s.width];
+        d.style.fontSize='12px';
+        return first.concat(s.width).join('|');
+    })()"#);
+    assert_eq!(out, "color(srgb 0.2 0.2 1)|28px|24px");
+}
+
+#[test]
+fn css_random_defaults_and_typed_attributes_use_their_lexical_property() {
+    let (e, mut page) = load(r#"<style>
+        @function --gap(--x <length>: random(property-index-scoped, 10px, 100px, 1px)) { result:var(--x); }
+        div { width:--gap();height:random(ua---gap---x-1, 10px, 100px, 1px);
+          margin-top:attr(data-a type(<length>));margin-bottom:random(ua-margin-top, 10px, 100px, 1px) }
+        </style><div data-a="attr(data-b type(<length>))" data-b="random(property-scoped, 10px, 100px, 1px)"></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=getComputedStyle(d);
+        d.style.webkitAnimationDelay='random(10s, 30s)';
+        const delay=s.animationDelay;
+        d.style.animationDelay='random(10s, 30s)';
+        return [s.width===s.height,parseFloat(s.width)>=10,s.marginTop===s.marginBottom,
+          parseFloat(s.marginTop)>=10,parseFloat(delay)>=10,s.animationDelay===delay].join(' ');
+    })()"#);
+    assert_eq!(out, "true true true true true true");
+}
+
+#[test]
+fn css_random_escaped_identifiers_and_separate_conditions_preserve_their_keys() {
+    let (e, mut page) = load("<div></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=d.style, cs=getComputedStyle(d);
+        s.width='random(--\\{ element-scoped, 0px, 100px, 3px)';
+        s.scale='calc(10 + random(infinity, 30))';
+        s.setProperty('--example','if(style(random(property-index-scoped, 1, 200) = random(ua---example-1, 1, 200)): yes; else: no) if(style(random(property-index-scoped, 1, 200) = random(ua---example-3, 1, 200)): yes; else: no)');
+        return [s.width,isFinite(+cs.scale),+cs.scale>1e6,cs.getPropertyValue('--example')].join('|');
+    })()"#);
+    assert_eq!(out, r"random(--\{ element-scoped, 0px, 100px, 3px)|true|true|yes yes");
+}
+
+#[test]
+fn css_registered_font_cycles_unset_only_participants_and_keep_fallbacks() {
+    let (e, mut page) = load(r#"<style>
+        @property --len {syntax:"<length>";inherits:false;initial-value:3px}
+        section{font-size:20px}div{--len:3em;--mid:var(--len);font-size:var(--mid);--x:var(--len,5px);--y:var(--mid,5px)}
+        p{--len:1lh;line-height:var(--len)}
+        i{--len:2em;font-size:attr(data-a type(*))}
+        b{--len:2em;font-size:var(--len);font-size:12px}
+        </style><section><div></div><p></p><i data-a="var(--len)"></i><b></b></section>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const s=n=>getComputedStyle(document.querySelector(n)), v=(n,k='--len')=>s(n).getPropertyValue(k).trim();
+        return [s('div').fontSize,v('div'),v('div','--x'),v('div','--y'),s('p').lineHeight,v('p'),
+            s('i').fontSize,v('i'),s('b').fontSize,v('b')].join('|');
+    })()"#);
+    assert_eq!(out, "20px|3px|3px|5px|normal|3px|20px|3px|12px|24px");
+}
+
+#[test]
+fn css_registered_inherited_absolute_and_universal_values_do_not_form_local_cycles() {
+    let (e, mut page) = load(r#"<style>
+        @property --sz {syntax:"<length>";inherits:true;initial-value:5px}
+        @property --all {syntax:"*";inherits:false;initial-value:2px}
+        :root{font-size:18px}section{font-size:20px;--sz:3em}
+        div{font-size:var(--sz)} p{--sz:2rem;font-size:var(--sz)}
+        i{--all:2em;font-size:var(--all)} b{--sz:2em;font-size:var(--sz)}
+        </style><section><div></div><p></p><i></i><b></b></section>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const s=n=>getComputedStyle(document.querySelector(n));
+        return [s('div').fontSize,s('p').fontSize,s('i').fontSize,s('b').fontSize,s('b').getPropertyValue('--sz')].join('|');
+    })()"#);
+    assert_eq!(out, "60px|36px|40px|20px|60px");
+}
+
+#[test]
+fn css_random_keeps_continuous_samples_below_the_exclusive_end() {
+    let (e, mut page) = load(r#"<style>
+        @property --move{syntax:"<transform-function>";inherits:false;initial-value:translate(1px)}
+        div{width:random(fixed random(1,2),10px,100px);height:random(fixed random(1,2),10px,100px,10px);
+            --move:translate(random(30%, 10%))}
+        </style><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=d.computedStyleMap(), w=s.get('width').value;
+        return [w>99.99 && w<100,s.get('height').value,
+            getComputedStyle(d).getPropertyValue('--move').startsWith('translate(random(fixed ')].join(' ');
+    })()"#);
+    assert_eq!(out, "true 100 true");
+}
+
+#[test]
+fn css_random_malformed_attribute_types_do_not_split_at_nested_commas() {
+    let (e, mut page) = load(r#"<style>
+        div{margin-top:attr(data-a type(<length>, <number>), 13px);
+            margin-left:attr(data-a type(<length>) 2, 10px);
+            margin-right:attr(data-a type(<length>), 20px)}
+        </style><div data-a="12px"></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let s=getComputedStyle(document.querySelector('div'));
+        return [s.marginTop,s.marginLeft,s.marginRight].join(' ');
+    })()"#);
+    assert_eq!(out, "0px 0px 12px");
+}
+
+#[test]
+fn css_registered_font_cycles_only_consider_the_selected_attribute_fallback() {
+    let (e, mut page) = load(r#"<style>
+        @property --len {syntax:"<length>";inherits:false;initial-value:3px}
+        section{font-size:20px}div{--len:3em;font-size:attr(data-a type(<length>),var(--len))}
+        </style><section><div data-a="5px"></div></section>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=getComputedStyle(d);
+        const read = () => s.fontSize + '/' + s.getPropertyValue('--len');
+        const ok = read();
+        d.setAttribute('data-a', 'wrong');
+        const bad = read();
+        d.removeAttribute('data-a');
+        return [ok,bad,read()].join(' ');
+    })()"#);
+    assert_eq!(out, "5px/15px 20px/3px 20px/3px");
+}
+
+#[test]
+fn css_random_script_keyframes_resolve_functions_in_the_target_scope() {
+    let (e, mut page) = load(r#"<style>
+        @function --distance() returns <length> { result: 54px }
+        </style><div></div><main></main>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let read = el => {
+            const a = el.animate([{fontWeight:'100', width:'10px'},
+                {fontWeight:'random(300,100)', width:'--distance()'}], {duration:1000,fill:'both'});
+            a.pause();
+            let s=getComputedStyle(el), result=[];
+            for(const t of [0,500,1000,500]) {
+                a.currentTime=t;
+                result.push(s.fontWeight + '/' + s.width);
+            }
+            return result.join(' ');
+        };
+        const root = document.querySelector('main').attachShadow({mode:'open'});
+        root.innerHTML='<style>@function --distance() returns <length> { result: 84px }</style><div></div>';
+        return read(document.querySelector('div')) + '|' + read(root.querySelector('div'));
+    })()"#);
+    assert_eq!(out, "100/10px 200/32px 300/54px 200/32px|100/10px 200/47px 300/84px 200/47px");
+}
+
+#[test]
+fn css_attribute_wide_keywords_reenter_the_cascade_in_origin_and_layer_order() {
+    let (e, mut page) = load(r#"<style>
+        @layer base, later;
+        @layer base{em{margin-left:7px}}
+        @layer later{em{margin-left:14px}em{margin-left:attr(data-a type(*))}}
+        em{font-style:normal;padding-left:9px}
+        em{font-style:attr(data-b type(*));padding-left:attr(data-c type(*))}
+        </style><em data-a="revert-layer" data-b="revert" data-c="revert-rule">test</em>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('em'), s=getComputedStyle(d);
+        const first = [s.fontStyle,s.marginLeft,s.paddingLeft];
+        d.style.fontStyle='attr(missing, revert)';
+        d.style.marginLeft='100px';
+        return first.concat([s.fontStyle,s.marginLeft]).join(' ');
+    })()"#);
+    assert_eq!(out, "italic 7px 9px italic 100px");
+}
+
+#[test]
+fn css_attribute_wide_keywords_obey_custom_property_registration() {
+    let (e, mut page) = load(r#"<style>
+        @property --x{syntax:"<length>";inherits:false;initial-value:5px}
+        @property --y{syntax:"<length>";inherits:true;initial-value:5px}
+        main{--x:12px;--y:18px;--plain:20px}
+        span{--x:attr(data-a type(*));--y:attr(data-b type(*));--plain:attr(missing, initial)}
+        </style><main><span data-a="attr(missing, inherit)" data-b="attr(missing, initial)"></span></main>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('span'), s=getComputedStyle(d);
+        const read = () => ['--x','--y','--plain'].map(n=>s.getPropertyValue(n).trim()).join('/');
+        const start=read();
+        d.style.setProperty('--plain','attr(missing, inherit)');
+        return start+' '+read();
+    })()"#);
+    assert_eq!(out, "12px/5px/ 12px/5px/20px");
+}
+
+#[test]
+fn css_random_font_weight_preserves_fractional_endpoints_and_half_steps() {
+    let (e, mut page) = load(r#"<style>
+        section {font-weight:349.75}
+        b {font-weight:bolder}
+        i {font: 533.25 14px serif}
+        </style><section><span></span><i></i><b></b></section><div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let w = tag => getComputedStyle(document.querySelector(tag)).fontWeight;
+        let d = document.querySelector('div');
+        const a = d.animate({fontWeight:['random(135, 120)', '300']},{duration:1000,fill:'both'});
+        a.pause();
+        a.currentTime=500;
+        const half = w('div');
+        a.currentTime=1000;
+        const whole = w('div');
+        a.cancel();
+        d.style.fontWeight='233.125';
+        const plain=w('div');
+        d.style.fontWeight='normal';
+        return [w('span'), w('i'), w('b'), half, whole, plain, w('div')].join('|');
+    })()"#);
+    assert_eq!(out, "349.75|533.25|400|217.5|300|233.125|400");
+}
+
+#[test]
+fn css_attribute_cycle_uses_the_outer_fallback_only_and_rejects_reentrant_properties() {
+    let (e, mut page) = load(r#"<div></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        let d=document.querySelector('div'), s=getComputedStyle(d);
+        d.setAttribute('data-b','attr(data-c type(*), 4px)');
+        d.setAttribute('data-c','attr(data-a type(*), 3px)');
+        d.setAttribute('data-n','7');
+        const read = (v, value) => {
+            d.setAttribute('data-a', v);
+            d.style.setProperty('--x', value);
+            return s.getPropertyValue('--x').trim();
+        };
+        const typed = 'attr(data-a type(<length>), 15px)';
+        return [read('attr(data-a type(<length>), 12px)', typed),
+                read('attr(data-b type(*), 8px)', typed),
+                read('attr(data-a type(<length>), 19px)', 'attr(data-a type(<length>))'),
+                read('var(--x, 7px)', typed), read('17px', typed),
+                read('attr(data-n number)', 'attr(data-a type(*))'),
+                read('4px', 'attr(data-a type(*), var(--x))')].join('|');
+    })()"#);
+    assert_eq!(out, "15px|15px|||17px|7|4px");
+}

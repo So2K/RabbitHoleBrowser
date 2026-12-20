@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 
 #[path = "random_values.rs"]
-mod random_values;
+pub(super) mod random_values;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeclarationTree {
@@ -154,6 +154,7 @@ impl<'a> FunctionSite<'a> {
             locals: None,
             defaults: None,
             property: "",
+            draw_base: 0,
             path: 0,
             resolving: None,
             pseudo,
@@ -188,6 +189,7 @@ impl<'a> FunctionSite<'a> {
 
 struct Call<'a> {
     rule: &'a FunctionRule,
+    path: u64,
     scope: Option<NodeId>,
     values: BTreeMap<&'a str, &'a [Token]>,
     arguments: Vec<Option<Vec<Token>>>,
@@ -197,12 +199,15 @@ struct Call<'a> {
 #[derive(Clone, Copy)]
 enum Context<'a> {
     Function(&'a FunctionRule),
+    Attribute(&'a str),
+    Custom(&'a str),
     Local { frame: &'a Call<'a>, name: &'a str, default: bool },
 }
 
 impl Context<'_> {
     fn same(self, other: Self) -> bool {
         match (self, other) {
+            (Self::Attribute(a), Self::Attribute(b)) | (Self::Custom(a), Self::Custom(b)) => a == b,
             (Self::Function(a), Self::Function(b)) => std::ptr::eq(a, b),
             (Self::Local { frame: a, name: an, default: ad }, Self::Local { frame: b, name: bn, default: bd }) => {
                 std::ptr::eq(a, b) && an == bn && ad == bd
@@ -221,6 +226,7 @@ struct Resolution<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct FunctionEvaluation<'a> {
     property: &'a str,
+    pub(super) draw_base: usize,
     path: u64,
     site: &'a FunctionSite<'a>,
     scope: Option<NodeId>,
@@ -235,7 +241,7 @@ pub(super) struct FunctionEvaluation<'a> {
 
 impl<'a> FunctionEvaluation<'a> {
     pub(super) fn for_property(self, property: &'a str) -> Self {
-        Self { property, path: 0, ..self }
+        Self { property, draw_base: 0, path: 0, ..self }
     }
 
     fn child(self, index: usize) -> Self {
@@ -253,7 +259,7 @@ impl<'a> FunctionEvaluation<'a> {
     /// one token, so account for the bytes as well as the input token count
     /// when a chain of calls concatenates earlier results.
     pub(super) fn ident(self, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Token> {
-        let tokens = substitute_value(unbrace(trim(args)), vars, depth + 1, Some(self))?;
+        let tokens = self.numbers(substitute_value(unbrace(trim(args)), vars, depth + 1, Some(self))?)?;
         let mut name = String::new();
         for piece in crate::values::components(&tokens) {
             let digits;
@@ -291,6 +297,26 @@ impl<'a> FunctionEvaluation<'a> {
         Some(Resolution { context, cyclic: Cell::new(false), parent: self.resolving })
     }
 
+    /// The attribute's own substitution is a separate dependency from
+    /// the property that reads it. Only a fallback outside a cycle survives.
+    pub(super) fn attribute(self, name: &str, tokens: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
+        let resolving = self.begin(Context::Attribute(name))?;
+        let scoped = FunctionEvaluation { resolving: Some(&resolving), ..self };
+        let value = substitute_value(tokens, vars, depth + 1, Some(scoped))?;
+        (!resolving.cyclic.get()).then_some(value)
+    }
+
+    pub(super) fn reads_attribute(self, name: &str) -> bool {
+        self.begin(Context::Attribute(name)).is_some()
+    }
+
+    pub(super) fn property_attrs(self, tokens: &[Token], vars: &'a Vars) -> Option<Vec<Token>> {
+        let resolving = self.begin(Context::Custom(self.property))?;
+        let scoped = FunctionEvaluation { resolving: Some(&resolving), ..self };
+        let value = super::substitute_attrs_only(tokens, vars, Some(scoped))?;
+        (!resolving.cyclic.get()).then_some(value)
+    }
+
     pub(super) fn variable(self, name: &str, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let mut current = self.locals;
         while let Some(frame) = current {
@@ -299,7 +325,7 @@ impl<'a> FunctionEvaluation<'a> {
             if self.defaults.is_none_or(|defaults| !std::ptr::eq(defaults, frame)) {
                 if let Some((key, value)) = frame.values.get_key_value(name) {
                     let resolving = self.begin(Context::Local { frame, name: key, default: false })?;
-                    let scoped = FunctionEvaluation { scope: frame.scope, locals: Some(frame), resolving: Some(&resolving), ..self };
+                    let scoped = FunctionEvaluation { scope: frame.scope, path: frame.path, locals: Some(frame), resolving: Some(&resolving), ..self };
                     let value = substitute_value(value, vars, depth + 1, Some(scoped))?;
                     if resolving.cyclic.get() { return None; }
                     match wide_keyword(&value) {
@@ -307,7 +333,7 @@ impl<'a> FunctionEvaluation<'a> {
                         Some("initial") => return scoped.parameter(frame, parameter?, vars, depth),
                         Some(_) => return None,
                         None => return match parameter {
-                            Some(index) => compute_value(&frame.rule.signature.parameters[index].syntax, value),
+                            Some(index) => scoped.typed(&frame.rule.signature.name, key, &frame.rule.signature.parameters[index].syntax, value),
                             None => Some(value),
                         },
                     }
@@ -317,13 +343,16 @@ impl<'a> FunctionEvaluation<'a> {
                 return self.parameter(frame, index, vars, depth);
             }
         }
+        let resolving = self.begin(Context::Custom(name))?;
         let value = vars.get(name)?;
         let scope = self.declarations
             .iter()
             .rev()
             .find(|m| m.decl.name == name)
             .map_or(self.scope, |m| self.site.scope(m.tree));
-        substitute_value(value, vars, depth + 1, Some(Self { scope, locals: None, ..self }))
+        let scoped = FunctionEvaluation { scope, locals: None, resolving: Some(&resolving), ..self };
+        let value = substitute_value(value, vars, depth + 1, Some(scoped))?;
+        (!resolving.cyclic.get()).then_some(value)
     }
 
     fn parameter(self, frame: &'a Call<'a>, index: usize, vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
@@ -334,7 +363,7 @@ impl<'a> FunctionEvaluation<'a> {
         let param = &frame.rule.signature.parameters[index];
         let default = param.default.as_deref()?;
         let resolving = self.begin(Context::Local { frame, name: &param.name, default: true })?;
-        let defaults = FunctionEvaluation { scope: frame.scope, locals: Some(frame), defaults: Some(frame), resolving: Some(&resolving), ..self };
+        let defaults = FunctionEvaluation { scope: frame.scope, path: frame.path, locals: Some(frame), defaults: Some(frame), resolving: Some(&resolving), ..self };
         let value = substitute_value(unbrace(trim(default)), vars, depth + 1, Some(defaults))?;
         if resolving.cyclic.get() {
             return None;
@@ -345,7 +374,7 @@ impl<'a> FunctionEvaluation<'a> {
                 compute_value(&param.syntax, outside.variable(&param.name, vars, depth)?)
             }
             Some(_) => None,
-            None => compute_value(&param.syntax, value),
+            None => defaults.typed(&frame.rule.signature.name, &param.name, &param.syntax, value),
         }
     }
 
@@ -545,7 +574,8 @@ impl<'a> FunctionEvaluation<'a> {
         if operands.len() < 2 || operands.len() > 3 || operands.iter().any(|o| o.is_empty()) {
             return None;
         }
-        let values: Vec<(f64, crate::color_calc::Ty)> = operands.iter().map(|o| self.range_value(o, vars, depth)).collect::<Option<_>>()?;
+        let mut index = self.draw_base;
+        let values: Vec<(f64, crate::color_calc::Ty)> = operands.iter().map(|o| self.range_value(o, vars, depth, &mut index)).collect::<Option<_>>()?;
         let zero_number = |v: &(f64, crate::color_calc::Ty)| v.1 == crate::color_calc::Ty::NUMBER && v.0 == 0.0;
         let mut result = true;
         for (k, op) in ops.iter().enumerate() {
@@ -566,11 +596,12 @@ impl<'a> FunctionEvaluation<'a> {
         Some(result)
     }
 
-    fn range_value(self, operand: &[Token], vars: &'a Vars, depth: u32) -> Option<(f64, crate::color_calc::Ty)> {
+    fn range_value(self, operand: &[Token], vars: &'a Vars, depth: u32, index: &mut usize) -> Option<(f64, crate::color_calc::Ty)> {
         let tokens = match operand {
             [Token::Ident(name)] if name.starts_with("--") => self.variable(name, vars, depth + 1)?,
             _ => substitute_value(operand, vars, depth + 1, Some(self))?,
         };
+        let tokens = self.numbers_from(tokens, index, 0)?;
         let tokens = trim(&tokens);
         let mut wrapped = vec![Token::Function("calc".into())];
         wrapped.extend_from_slice(tokens);
@@ -583,7 +614,7 @@ impl<'a> FunctionEvaluation<'a> {
         Some((node.eval(&|_| None, &crate::values::calc_relative_px)?, ty))
     }
 
-    pub(super) fn call(self, name: &str, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
+    pub(super) fn call(self, name: &str, position: usize, args: &[Token], vars: &'a Vars, depth: u32) -> Option<Vec<Token>> {
         let (scope, rule) = self.site.find(self.scope, name)?;
         let args = arguments(args);
         let parameters = &rule.signature.parameters;
@@ -592,16 +623,19 @@ impl<'a> FunctionEvaluation<'a> {
         }
         // Arguments are evaluated in the calling frame. A failure is an
         // invalid argument binding, which the callee can default or fall back from.
+        // A typed argument or result belongs to this invocation's
+        // hypothetical element, independently of other calls on the node.
+        let invocation = Self { path: self.site.doc.style_sample((self.path, self.property, name, position)).to_bits(), ..self };
         let arguments = parameters.iter().enumerate().map(|(index, param)| {
             let value = substitute_value(unbrace(args.get(index)?), vars, depth + 1, Some(self))?;
-            compute_value(&param.syntax, value)
+            invocation.typed(name, &param.name, &param.syntax, value)
         }).collect();
         let resolution = self.begin(Context::Function(rule))?;
         let mut values = BTreeMap::new();
         self.site.collect(&rule.body, &mut values, self.pseudo);
         let result = *values.get("result")?;
-        let frame = Call { rule, scope, values, arguments, parent: self.locals };
-        let next = FunctionEvaluation { scope, locals: Some(&frame), resolving: Some(&resolution), ..self };
+        let frame = Call { rule, scope, path: invocation.path, values, arguments, parent: self.locals };
+        let next = FunctionEvaluation { scope, locals: Some(&frame), resolving: Some(&resolution), ..invocation };
         // Defaults and winning locals are computed even when result does not
         // read them. A local cycle alone leaves the function's result usable.
         for (index, supplied) in frame.arguments.iter().enumerate() {
@@ -615,7 +649,7 @@ impl<'a> FunctionEvaluation<'a> {
         if resolution.cyclic.get() { return None; }
         let result = substitute_value(result, vars, depth + 1, Some(next))?;
         if resolution.cyclic.get() { return None; }
-        compute_value(&rule.signature.returns, result)
+        next.typed(name, "result", &rule.signature.returns, result)
     }
 }
 

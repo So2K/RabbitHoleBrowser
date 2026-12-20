@@ -30,6 +30,20 @@ pub fn legacy_alias(name: &str) -> Option<&'static str> {
         return None;
     }
     Some(match name {
+        "-webkit-animation" => "animation",
+        "-webkit-animation-name" => "animation-name",
+        "-webkit-animation-duration" => "animation-duration",
+        "-webkit-animation-timing-function" => "animation-timing-function",
+        "-webkit-animation-iteration-count" => "animation-iteration-count",
+        "-webkit-animation-delay" => "animation-delay",
+        "-webkit-animation-direction" => "animation-direction",
+        "-webkit-animation-fill-mode" => "animation-fill-mode",
+        "-webkit-animation-play-state" => "animation-play-state",
+        "-webkit-transition" => "transition",
+        "-webkit-transition-property" => "transition-property",
+        "-webkit-transition-duration" => "transition-duration",
+        "-webkit-transition-timing-function" => "transition-timing-function",
+        "-webkit-transition-delay" => "transition-delay",
         "-webkit-flex-direction" => "flex-direction",
         "-webkit-column-gap" => "column-gap",
         "-webkit-margin-before" => "margin-block-start",
@@ -106,7 +120,7 @@ pub fn value_uses_custom_function(value: &[Token]) -> bool {
     let (mut conditional, mut unsafe_inputs, mut ident) = (false, false, false);
     for t in value {
         match t {
-            Token::Function(name) if name.starts_with("--") || name.eq_ignore_ascii_case("random-item") => return true,
+            Token::Function(name) if name.starts_with("--") || name.eq_ignore_ascii_case("random-item") || name.eq_ignore_ascii_case("random") => return true,
             Token::Function(name) => {
                 ident |= name.eq_ignore_ascii_case("ident");
                 unsafe_inputs |= ["attr", "url", "src", "image", "image-set", "-webkit-image-set", "cross-fade"].iter().any(|n| name.eq_ignore_ascii_case(n));

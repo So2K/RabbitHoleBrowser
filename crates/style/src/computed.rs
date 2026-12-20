@@ -1595,6 +1595,9 @@ pub struct RareProps {
 /// More rare inherited properties.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RareMore {
+    /// The CSS weight when it falls between the integer grades used by
+    /// font selection. Zero leaves the common integer representation alone.
+    pub fractional_weight: f32,
     /// `list-style-type`: the counter style name or the marker string when
     /// the type is `Named` / `Str`.
     pub list_style_name: Option<std::rc::Rc<str>>,
@@ -1620,7 +1623,7 @@ pub struct RareMore {
 
 impl Default for RareMore {
     fn default() -> Self {
-        RareMore { list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
+        RareMore { fractional_weight: 0.0, list_style_name: None, font_palette: None, hyphenate_limit_chars: [HYPHENATE_AUTO; 3], hyphenate_limit_lines: None, font_oblique: None, font_generics: None, keywords: Vec::new() }
     }
 }
 
@@ -1815,6 +1818,23 @@ impl RareProps {
 }
 
 impl ComputedStyle {
+    /// CSS Fonts accepts any number in [1,1000], including fractions.
+    pub fn computed_font_weight(&self) -> f32 {
+        self.rare.as_ref().and_then(|r| r.more.as_ref()).map(|r| r.fractional_weight)
+            .filter(|&v| v != 0.0).unwrap_or(f32::from(self.font_weight))
+    }
+
+    pub fn set_font_weight(&mut self, value: f32) {
+        let w = if value.is_nan() { 1.0 } else { value.clamp(1.0, 1000.0) };
+        let nearest = w.round();
+        self.font_weight = nearest as u16;
+        if w != nearest {
+            self.rare_mut().set_more(|m| m.fractional_weight = w);
+        } else if self.rare.as_ref().and_then(|r| r.more.as_ref()).is_some_and(|m| m.fractional_weight != 0.0) {
+            self.rare_mut().set_more(|m| m.fractional_weight = 0.0);
+        }
+    }
+
     /// The rare properties, all initial when unset.
     pub fn rare(&self) -> std::borrow::Cow<'_, RareProps> {
         match &self.rare {

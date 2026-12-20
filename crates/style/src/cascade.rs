@@ -18,6 +18,8 @@ use std::sync::OnceLock;
 pub(crate) mod editing_origin;
 #[path = "custom_functions.rs"]
 mod custom_functions;
+#[path = "font_cycles.rs"]
+mod font_cycles;
 
 use custom_functions::{DeclarationTree, FunctionEvaluation, FunctionSite};
 
@@ -1158,11 +1160,11 @@ pub(crate) fn compute_element<'a>(
     let is_root = doc.element(node).map(|e| e.tag == "html").unwrap_or(false);
     let slot = control_pseudo_slot(doc, node);
     let function_budget = std::cell::Cell::new(65_536);
-    let functions = (need_functions || style_attr.iter().any(|d| has_call(&d.value)))
+    need_attrs |= style_attr.iter().any(uses_attr);
+    let functions = (need_functions || need_attrs || parent_vars.has_random || style_attr.iter().any(|d| has_call(&d.value)))
         .then(|| FunctionSite::new(doc, node, cx, &function_budget));
     // Function bodies can read target attributes or ancestor containers.
     need_attrs |= functions.is_some() && scopes.has_functions;
-    need_attrs |= style_attr.iter().any(uses_attr);
     rollback |= style_attr.iter().any(|d| rollback_keyword(d).is_some());
     // `attr()` reads this element's attributes: no style sharing.
     let _attrs = need_attrs.then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
@@ -1294,7 +1296,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
     for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
         // (Cheap check first: the declaration itself is a keyword.)
         let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
-        if (wide_keyword(rabbithole_css::function::trim(&m.decl.value)).is_none() && !uses_var) || registry.contains_key(&m.decl.name) {
+        if (wide_keyword(rabbithole_css::function::trim(&m.decl.value)).is_none() && !uses_var && !uses_attr(m.decl)) || registry.contains_key(&m.decl.name) {
             continue;
         }
         let name = m.decl.name.as_str();
@@ -1339,7 +1341,11 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
                 Some(Wide::Inherit) => fallback(true),
                 Some(Wide::Initial) => fallback(false),
                 Some(Wide::Unset) => fallback(reg.inherits),
-                None => match substitute_vars(raw, &vars, 0) {
+                None => match substitute_vars(raw, &vars, 0).and_then(|v| {
+                    if reg.syntax.is_universal() || !custom_functions::random_values::has_numeric(&v) { return Some(v); }
+                    let decl = local.iter().rev().find(|m| m.decl.name == *name)?;
+                    functions?.evaluation(decl.tree, local, pseudo).for_property(name).numbers(v)
+                }) {
                     Some(v) if crate::registered::matches(&reg.syntax, &v) => {
                         pending.push(name.clone());
                         Some(Rc::from(rabbithole_css::function::trim(&v)))
@@ -1415,7 +1421,12 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
         let current: &Vars = layer.as_ref().unwrap_or(parent_vars);
         // `attr()` refers to the declaring element: substitute it here.
         let value = if attrs && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("attr"))) {
-            match substitute_attrs_only(&m.decl.value, current) {
+            let evaluation = functions.map(|site| site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name));
+            let resolved = match evaluation {
+                Some(eval) => eval.property_attrs(&m.decl.value, current),
+                None => substitute_attrs_only(&m.decl.value, current, None),
+            };
+            match resolved {
                 Some(v) => std::borrow::Cow::Owned(v),
                 None => {
                     if current.get(&m.decl.name).is_some() {
@@ -1509,7 +1520,7 @@ fn first_line_property(name: &str) -> bool {
 
 /// Substitute the `attr()` functions of a custom property value, keeping
 /// its `var()` references for the elements that use it.
-fn substitute_attrs_only(value: &[Token], vars: &Vars) -> Option<Vec<Token>> {
+fn substitute_attrs_only<'a>(value: &[Token], vars: &'a Vars, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
     let mut out = Vec::with_capacity(value.len());
     let mut i = 0;
     while i < value.len() {
@@ -1529,7 +1540,7 @@ fn substitute_attrs_only(value: &[Token], vars: &Vars) -> Option<Vec<Token>> {
                 }
                 i += 1;
             }
-            out.extend(substitute_attr(&value[start + 1..i.min(value.len())], vars, 0, None)?);
+            out.extend(substitute_attr(&value[start + 1..i.min(value.len())], vars, 0, evaluation)?);
             i += 1;
         } else {
             out.push(value[i].clone());
@@ -1591,7 +1602,9 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let (vars, pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
+    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
+    let mut replacements = Vec::new();
+    let vars = font_cycles::resolve(doc, node, is_root, &mut local, &mut pending, vars, parent_vars, &mut replacements);
 
     let style = Rc::new(apply_declarations(doc, node, &local, &vars, parent, root_font_size, env, opts, is_root, false, functions));
     let vars = if pending.is_empty() {
@@ -1765,7 +1778,7 @@ fn rollback_removes(winner: &Matched, other: &Matched, kind: Rollback) -> bool {
 /// Resolve winning rollback declarations in a sorted declaration list.
 /// `revert-rule` drops the declarations of the winning rule, including
 /// one ordered run of declarations in a nested style block.
-fn roll_back(local: &mut Vec<Matched>) {
+fn rollback_mask(local: &[Matched], keyword: impl Fn(usize) -> Option<Rollback>) -> Vec<bool> {
     let mut removed = vec![false; local.len()];
     // `all: revert[-layer]` rolls back every property it wins for: the
     // declarations before it from the same origin (and later layers).
@@ -1773,7 +1786,7 @@ fn roll_back(local: &mut Vec<Matched>) {
         if removed[i] || local[i].decl.name != "all" {
             continue;
         }
-        let Some(kind) = rollback_keyword(local[i].decl) else { continue };
+        let Some(kind) = keyword(i) else { continue };
         removed[i] = true;
         for j in 0..i {
             let n = local[j].decl.name.as_str();
@@ -1788,13 +1801,13 @@ fn roll_back(local: &mut Vec<Matched>) {
     let mut done: Vec<&str> = Vec::new();
     for i in (0..local.len()).rev() {
         let name = local[i].decl.name.as_str();
-        if removed[i] || rollback_keyword(local[i].decl).is_none() || done.contains(&name) {
+        if removed[i] || keyword(i).is_none() || done.contains(&name) {
             continue;
         }
         // The winning declaration of `name` (the last one not removed).
         loop {
             let Some(w) = (0..local.len()).rev().find(|&j| !removed[j] && local[j].decl.name == name) else { break };
-            let Some(kind) = rollback_keyword(local[w].decl) else { break };
+            let Some(kind) = keyword(w) else { break };
             for j in 0..local.len() {
                 if local[j].decl.name != name {
                     continue;
@@ -1806,11 +1819,13 @@ fn roll_back(local: &mut Vec<Matched>) {
         }
         done.push(name);
     }
-    let mut k = 0;
-    local.retain(|_| {
-        k += 1;
-        !removed[k - 1]
-    });
+    removed
+}
+
+fn roll_back(local: &mut Vec<Matched>) {
+    let removed = rollback_mask(local, |i| rollback_keyword(local[i].decl));
+    let mut decisions = removed.into_iter();
+    local.retain(|_| !decisions.next().unwrap());
 }
 
 /// Apply sorted declarations on top of a style inherited from `parent`.
@@ -1831,13 +1846,17 @@ fn apply_declarations(
     // Substitute var() references up front (shared by both passes).
     let attrs = attrs_active();
     let mut resolved: Vec<(&Matched, std::borrow::Cow<[Token]>)> = Vec::with_capacity(local.len());
+    let mut substituted_rollback = false;
     for m in local {
         if m.decl.name.starts_with("--") {
             continue;
         }
-        if let Some(site) = functions.filter(|_| has_call(&m.decl.value)) {
+        if let Some(site) = functions.filter(|_| has_call(&m.decl.value)
+            || (attrs && uses_attr(m.decl) && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type"))))
+            || (vars.has_random && m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))))) {
             let evaluation = site.evaluation(m.tree, local, pseudo).for_property(&m.decl.name);
             let value = substitute_value(&m.decl.value, vars, 0, Some(evaluation))
+                .and_then(|v| evaluation.numbers(v))
                 .filter(|value| {
                     // An identifier assembled at computed-value time may
                     // still be invalid for the receiving property.
@@ -1845,6 +1864,7 @@ fn apply_declarations(
                         || supports_declaration(&m.decl.name, rabbithole_css::function::trim(value)) != Some(false)
                 })
                 .unwrap_or_else(|| vec![Token::Ident("unset".into())]);
+            substituted_rollback |= rabbithole_css::value_rollback_keyword(&value).is_some();
             resolved.push((m, std::borrow::Cow::Owned(value)));
         } else if needs_substitution(&m.decl.value, attrs) && (m.decl.name != "content" || uses_attr(m.decl) || m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))) {
             // A declaration whose substitution fails, or whose substituted
@@ -1859,10 +1879,19 @@ fn apply_declarations(
                 None if uses_var => unset(),
                 None => continue,
             };
+            substituted_rollback |= rabbithole_css::value_rollback_keyword(&value).is_some();
             resolved.push((m, std::borrow::Cow::Owned(value)));
         } else {
             resolved.push((m, std::borrow::Cow::Borrowed(&m.decl.value)));
         }
+    }
+
+    // A computed substitution may yield a rollback keyword. Apply the
+    // same origin, layer and rule boundaries as for literal keywords.
+    if substituted_rollback {
+        let matches: Vec<_> = resolved.iter().map(|(m, _)| **m).collect();
+        let mut removed = rollback_mask(&matches, |i| rabbithole_css::value_rollback_keyword(&resolved[i].1)).into_iter();
+        resolved.retain(|_| !removed.next().unwrap());
     }
 
     // `zoom`: an element that changes the effective zoom inherits the
@@ -2333,7 +2362,11 @@ pub(crate) fn resolve_keyframe_functions(
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
         if has_call(&decl.value) {
-            decl.value = substitute_value(&decl.value, vars, 0, Some(evaluation.for_property(&decl.name)))?;
+            let property = evaluation.for_property(&decl.name);
+            let tokens = substitute_value(&decl.value, vars, 0, Some(property))?;
+            decl.value = if !decl.name.starts_with("--") || crate::registered::lookup(&decl.name).is_some_and(|r| !r.syntax.is_universal()) {
+                property.numbers(tokens)?
+            } else { tokens };
         }
         Some(decl)
     }).collect()
@@ -2720,12 +2753,18 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
     !value.is_empty() && alternatives.iter().any(|a| one(a))
 }
 
-/// The substitution of `attr(<name> <type>?, <fallback>?)` (CSS Values 5
-/// §7.7); `None` when it is invalid at computed-value time.
-fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
-    let comma = inner.iter().position(|t| *t == Token::Comma);
-    let head: Vec<&Token> = inner[..comma.unwrap_or(inner.len())].iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
-    let fallback = comma.map(|p| &inner[p + 1..]);
+enum AttrKind {
+    String,
+    Syntax(Vec<Token>),
+    Unit(String),
+}
+
+/// The first comma at the top level separates the fallback. A comma in
+/// the type descriptor must not truncate it.
+fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]>)> {
+    let (descriptor, fallback) = rabbithole_css::function::split_at_first(inner, &Token::Comma)
+        .map_or((inner, None), |(head, rest)| (head, Some(rest)));
+    let head: Vec<&Token> = descriptor.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
     // `[<ns-prefix>? '|']? <ident>`: only the null namespace (`*|` is
     // invalid in attr()).
     let (name, rest) = match head.as_slice() {
@@ -2733,40 +2772,46 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         [Token::Delim('|'), Token::Ident(n), rest @ ..] => (n.to_ascii_lowercase(), rest),
         _ => return None,
     };
-    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
-    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
-    enum Kind {
-        String,
-        Syntax(Vec<Token>),
-        Unit(String),
-    }
     let kind = match rest {
-        [] => Kind::String,
-        [Token::Ident(k)] if k.eq_ignore_ascii_case("raw-string") => Kind::String,
-        [Token::Ident(u)] => Kind::Unit(u.to_ascii_lowercase()),
-        [Token::Delim('%')] => Kind::Unit("%".into()),
+        [] => AttrKind::String,
+        [Token::Ident(k)] if k.eq_ignore_ascii_case("raw-string") => AttrKind::String,
+        [Token::Ident(u)] => AttrKind::Unit(u.to_ascii_lowercase()),
+        [Token::Delim('%')] => AttrKind::Unit("%".into()),
         [Token::Function(f), ..] if f.eq_ignore_ascii_case("type") => {
-            let start = inner.iter().position(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type")))?;
-            let end = inner[start..].iter().position(|t| *t == Token::CloseParen)? + start;
-            Kind::Syntax(inner[start + 1..end].to_vec())
+            let start = descriptor.iter().position(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("type")))?;
+            let (syntax, trailing) = rabbithole_css::function::function_contents(&descriptor[start + 1..])?;
+            if !rabbithole_css::function::trim(trailing).is_empty() || syntax.contains(&Token::Comma) {
+                return None;
+            }
+            AttrKind::Syntax(syntax.to_vec())
         }
         _ => return None,
     };
+    Some((name, kind, fallback))
+}
+
+/// The substitution of `attr(<name> <type>?, <fallback>?)` (CSS Values 5
+/// §7.7); `None` when it is invalid at computed-value time.
+fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    let (name, kind, fallback) = attr_descriptor(inner)?;
+    if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
+    let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
+    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
     let Some(raw) = raw else {
         return match (kind, fallback) {
             (_, Some(fb)) => use_fallback(Some(fb)),
-            (Kind::String, None) => Some(vec![Token::String(String::new())]),
+            (AttrKind::String, None) => Some(vec![Token::String(String::new())]),
             _ => None,
         };
     };
     match kind {
-        Kind::String => Some(vec![Token::String(raw)]),
-        Kind::Syntax(syntax) => {
+        AttrKind::String => Some(vec![Token::String(raw)]),
+        AttrKind::Syntax(syntax) => {
             let toks = rabbithole_css::Tokenizer::tokenize(raw.trim());
             let needs_local_context = toks.iter().any(|t| matches!(t, Token::Function(f)
                 if f.starts_with("--") || ["var", "attr", "if", "inherit"].iter().any(|name| f.eq_ignore_ascii_case(name))));
             let candidate = if needs_local_context {
-                evaluation.and_then(|scope| substitute_value(&toks, vars, depth + 1, Some(scope))).filter(|value| {
+                evaluation.and_then(|scope| scope.attribute(&name, &toks, vars, depth)).filter(|value| {
                     // Attribute substitution must not introduce network URLs.
                     value.iter().all(|t| match t {
                         Token::Url(_) | Token::BadUrl | Token::String(_) | Token::BadString => false,
@@ -2776,9 +2821,16 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
                     })
                 })
             } else { Some(toks) };
-            candidate.filter(|tokens| attr_type_matches(&syntax, tokens)).or_else(|| use_fallback(fallback))
+            candidate.and_then(|tokens| {
+                if custom_functions::random_values::has_numeric(&tokens) {
+                    evaluation?.numbers(tokens)
+                } else {
+                    Some(tokens)
+                }
+            }).filter(|tokens| attr_type_matches(&syntax, tokens)).or_else(|| use_fallback(fallback))
         }
-        Kind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
+        AttrKind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
+            [number @ Token::Number(..)] if unit == "number" => Some(vec![number.clone()]),
             [Token::Number(n, _)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
@@ -2984,7 +3036,14 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                 };
                 match variable {
                     _ if poisoned => {}
-                    Some(value) => out.extend(value),
+                    Some(value) => {
+                        // A draw in a substituted untyped variable occupies
+                        // its position before a later random-item().
+                        if evaluation.is_some() {
+                            draw_index += value.iter().filter(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))).count();
+                        }
+                        out.extend(value);
+                    }
                     None => match fallback {
                         Some(fb) => {
                             let sub = substitute_value(&fb, vars, depth + 1, evaluation)?;
@@ -2993,6 +3052,13 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
                         None => return None,
                     },
                 }
+            }
+            Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("random") => {
+                // Numeric draws are math. Preserve the function itself as
+                // its arguments undergo ordinary substitution.
+                out.push(value[i].clone());
+                draw_index += 1;
+                i += 1;
             }
             Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("random-item") => {
                 let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
@@ -3007,12 +3073,16 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
             }
             Token::Function(name) if evaluation.is_some() && name.starts_with("--") => {
                 let (args, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
-                out.extend(evaluation?.call(name, args, vars, depth)?);
+                out.extend(evaluation?.call(name, i, args, vars, depth)?);
                 i = value.len() - rest.len();
             }
             Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("if") => {
                 let (body, rest) = rabbithole_css::function::function_contents(&value[i + 1..])?;
-                out.extend(evaluation?.conditional(body, vars, depth)?);
+                let mut scope = evaluation?;
+                scope.draw_base += draw_index;
+                out.extend(scope.conditional(body, vars, depth)?);
+                draw_index += body.iter().filter(|t| matches!(t, Token::Function(f)
+                    if f.eq_ignore_ascii_case("random") || f.eq_ignore_ascii_case("random-item"))).count();
                 i = value.len() - rest.len();
             }
             Token::Function(name) if evaluation.is_some() && name.eq_ignore_ascii_case("inherit") => {
@@ -3729,7 +3799,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_size = from.font_size;
             to.font_size_keyword = from.font_size_keyword;
             set_font_kerning(to, from.font_features.as_ref().and_then(|f| f.kerning));
-            to.font_weight = from.font_weight;
+            to.set_font_weight(from.computed_font_weight());
             to.font_stretch = from.font_stretch;
             to.font_style = from.font_style;
             to.line_height = from.line_height;
@@ -3746,7 +3816,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             to.font_size = from.font_size;
             to.font_size_keyword = from.font_size_keyword;
         }
-        "font-weight" => to.font_weight = from.font_weight,
+        "font-weight" => to.set_font_weight(from.computed_font_weight()),
         "font-stretch" | "font-width" => to.font_stretch = from.font_stretch,
         "font-style" => {
             to.font_style = from.font_style;
@@ -4862,7 +4932,7 @@ pub(crate) fn family_of(comps: &[&[Token]]) -> Option<Family> {
     Some(Family::Sans)
 }
 
-fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
+fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<f32> {
     // A plain number outside 1..=1000 is invalid (only calc() clamps).
     if let [Token::Number(n, _)] = c {
         if !(1.0..=1000.0).contains(n) {
@@ -4870,33 +4940,18 @@ fn weight_of(c: &[Token], parent: &ComputedStyle) -> Option<u16> {
         }
     }
     if let Some(n) = values::number(c) {
-        return Some((n.round() as i32).clamp(1, 1000) as u16);
+        return Some(n.clamp(1.0, 1000.0));
     }
+    let base = parent.computed_font_weight();
     Some(match values::ident(c)?.as_str() {
-        "normal" => 400,
-        "bold" => 700,
-        "bolder" => {
-            if parent.font_weight < 350 {
-                400
-            } else if parent.font_weight < 550 {
-                700
-            } else if parent.font_weight < 900 {
-                900
-            } else {
-                parent.font_weight
-            }
-        }
-        "lighter" => {
-            if parent.font_weight < 100 {
-                parent.font_weight
-            } else if parent.font_weight < 550 {
-                100
-            } else if parent.font_weight < 750 {
-                400
-            } else {
-                700
-            }
-        }
+        "normal" => 400.0,
+        "bold" => 700.0,
+        "bolder" if base < 350.0 => 400.0,
+        "bolder" if base < 550.0 => 700.0,
+        "bolder" => base.max(900.0),
+        "lighter" if base < 550.0 => base.min(100.0),
+        "lighter" if base < 750.0 => 400.0,
+        "lighter" => 700.0,
         _ => return None,
     })
 }
@@ -4984,7 +5039,7 @@ pub fn resolve_font_shorthand(value: &[Token], parent: &ComputedStyle, context: 
         return None;
     }
     let weight = match parsed.weight.as_deref() {
-        Some(weight) => weight_of(weight, parent)?,
+        Some(weight) => weight_of(weight, parent)?.round() as u16,
         None => 400,
     };
     Some(ResolvedFontShorthand {
@@ -5999,7 +6054,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         }
         "font-weight" => {
             if let Some(w) = weight_of(c0, parent) {
-                style.font_weight = w;
+                style.set_font_weight(w);
             }
         }
         "font-stretch" | "font-width" => {
@@ -6028,10 +6083,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     clear_font_oblique(style);
                 }
                 style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
-                style.font_weight = match &f.weight {
-                    Some(w) => weight_of(w, parent).unwrap_or(400),
-                    None => 400,
-                };
+                style.set_font_weight(f.weight.as_deref().and_then(|w| weight_of(w, parent)).unwrap_or(400.0));
                 style.line_height = match &f.line_height {
                     Some(lh) => line_height_of(lh, style.font_size, ctx).unwrap_or(None),
                     None => None,
@@ -6436,6 +6488,9 @@ pub fn integer_validator(name: &str) -> Option<fn(&[&[Token]]) -> bool> {
     })
 }
 
+/// Validate and serialize numeric random functions in a declaration.
+pub use custom_functions::random_values::specified as specified_random;
+
 /// The `@supports` validator: `Some(false)` for an unknown property or a
 /// value a checked property rejects; `None` when it cannot tell.
 pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
@@ -6444,7 +6499,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     let name = rabbithole_css::legacy_alias(name).unwrap_or(name);
     if has_call(value) {
-        return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value));
+        let random = value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random")));
+        return Some(recognizes_property(name) && rabbithole_css::function::valid_calls(value)
+            && (!random || specified_random(name, value).is_some()));
     }
     if name.starts_with("--") {
         return Some(true);

@@ -200,7 +200,7 @@ impl Signature {
                 if value.iter().any(|t| matches!(t, Token::Delim('!') | Token::Semicolon)) {
                     return None;
                 }
-                let dynamic = value.iter().any(|t| matches!(t, Token::Function(n) if n.starts_with("--") || matches!(n.to_ascii_lowercase().as_str(), "var" | "attr" | "env" | "if")));
+                let dynamic = value.iter().any(|t| matches!(t, Token::Function(n) if n.starts_with("--") || matches!(n.to_ascii_lowercase().as_str(), "var" | "attr" | "env" | "if" | "random" | "random-item")));
                 if !dynamic && wide_keyword(value).is_none() && !syntax.matches(unbrace(value)) {
                     return None;
                 }
