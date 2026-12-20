@@ -8,14 +8,16 @@
   // Internal state keys shared by the realms of the agent (see agentSymbol).
   // (Loaded lazily, after __rhNative left the global: the bindings carry it.)
   const agentSymbol = (name) => (bindings.N && bindings.N.agentSymbol) ? bindings.N.agentSymbol(name) : Symbol(name);
-  const { g, N, EventTarget, Symbol, Map, setTimeout, defineProperty, cloneCodec, stringify, parse } = bindings;
+  const { g, N, EventTarget, Symbol, Map, defineProperty, cloneCodec, stringify, parse } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => defineProperty(o, k, { value: v, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });
   const S = agentSymbol('idb.idb');
   const ILLEGAL = () => { throw new TypeError('Illegal constructor'); };
   const err = (name, msg) => new g.DOMException(msg, name);
-  const task = (f) => setTimeout(f, 0);
+  // IndexedDB requests enqueue database tasks, not nested HTML timers.
+  // Keep each request asynchronous, without a timer ID or a nesting delay.
+  const task = (f, delay = 0) => N.deferTask(f, delay);
   const make = (C, st) => { const o = Object.create(C.prototype); st.kind = C.name; hidden(o, S, st); return o; };
   // Brand checks go through the kind recorded in the internal state, so that
   // objects and methods of other realms of the agent stay interchangeable.
@@ -391,7 +393,7 @@
       return;
     }
     if (started === null) {
-      setTimeout(() => startTransaction(tx), 4);
+      task(() => startTransaction(tx), 4);
       return;
     }
     st.started = true;
@@ -634,14 +636,14 @@
     const key = stringify(name);
     const reply = N.idb('pollOpen', key, ticket);
     if (reply === null) {
-      setTimeout(() => pollConnectionRequest(req, name, version, ticket), 4);
+      task(() => pollConnectionRequest(req, name, version, ticket), 4);
       return;
     }
     switch (reply[0]) {
       case 'blocked': {
         const [, oldVersion, newVersion] = reply;
         req.dispatchEvent(new g.IDBVersionChangeEvent('blocked', { oldVersion, newVersion }));
-        setTimeout(() => pollConnectionRequest(req, name, version, ticket), 4);
+        task(() => pollConnectionRequest(req, name, version, ticket), 4);
         return;
       }
       case 'version':
