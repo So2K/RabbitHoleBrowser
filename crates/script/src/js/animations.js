@@ -683,17 +683,26 @@
     const scroller = root ? doc.scrollingElement : el;
     if (!scroller) return null;
     const cs = g.getComputedStyle(root ? doc.documentElement : el);
+    let display;
     if (!root) {
       if (!rendered(el)) return null;
-      const d = cs.display;
-      if (d === 'inline' || d === 'contents' || d === 'none') return null;
+      display = cs.display;
+      if (display === 'inline' || display === 'contents' || display === 'none') return null;
     }
     const m = writingMode(cs);
     const horiz = axis === 'x' || (axis === 'inline' && !m.vertical) || (axis === 'block' && m.vertical);
     const ov = horiz ? cs.overflowX : cs.overflowY;
     if (root ? ov === 'clip' : !scrollish(ov)) return null;
     const f = flips(m);
-    const flipped = horiz ? f.h : f.v;
+    let flipped = horiz ? f.h : f.v;
+    // A reverse flex flow flips the main axis. Wrap-reverse flips the
+    // cross axis. Each combines with the container's writing direction.
+    if (display === 'flex' || display === 'inline-flex') {
+      const flow = cs.flexDirection;
+      const mainX = (flow === 'row' || flow === 'row-reverse') !== m.vertical;
+      const reversed = horiz === mainX ? flow === 'row-reverse' || flow === 'column-reverse' : cs.flexWrap === 'wrap-reverse';
+      if (reversed) flipped = !flipped;
+    }
     const size = horiz ? scroller.clientWidth : scroller.clientHeight;
     const max = (horiz ? scroller.scrollWidth : scroller.scrollHeight) - size;
     let pos = horiz ? scroller.scrollLeft : scroller.scrollTop;

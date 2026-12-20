@@ -646,3 +646,33 @@ fn a_scroll_timeline_script_animation_lets_the_page_idle_and_follows_scrolling()
     settle_ticks(&mut e, &mut p, 5);
     assert_eq!(p.next_script_due(), None);
 }
+
+#[test]
+fn reversed_flex_scroll_and_view_timelines_progress_from_the_scroll_origin() {
+    for (style, axis, sign) in [
+        ("flex-direction:row", "x", 1),
+        ("flex-direction:row-reverse", "x", -1),
+        ("flex-direction:row-reverse;direction:rtl", "x", 1),
+        ("flex-direction:column-reverse", "y", -1),
+        ("flex-direction:column-reverse;writing-mode:vertical-lr", "x", -1),
+        ("flex-wrap:wrap-reverse", "y", -1),
+    ] {
+        let mut e = engine();
+        let mut p = load(&mut e, &format!(r#"<!doctype html>
+            <style>
+              #s {{ display:flex;width:80px;height:80px;overflow:auto;{style} }}
+              i {{ flex:none;width:{}px;height:40px }}
+            </style>
+            <div id=s><i></i><i></i><i id=t></i><i></i><i></i></div>"#,
+            if style.starts_with("flex-wrap:") { 80 } else { 40 }));
+        let got = e.eval_in_page(&mut p, &format!(r#"(() => {{
+            const s=document.getElementById('s'), t=document.getElementById('t'), axis='{axis}';
+            const tl=new ScrollTimeline({{source:s,axis}}), view=new ViewTimeline({{subject:t,axis}});
+            return [0,60,120].map(v=>{{
+                s[axis==='x'?'scrollLeft':'scrollTop']=v*{sign};
+                return [tl.currentTime,view.currentTime].map(x=>x===null?'null':Math.round(x.value)).join();
+            }}).join('|');
+        }})()"#));
+        assert_eq!(got.trim_matches(|c| c == '\'' || c == '"'), "0,0|50,50|100,100", "{style}");
+    }
+}
