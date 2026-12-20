@@ -382,6 +382,15 @@ impl Image {
         (px, anim)
     }
 
+    /// Oriented dimensions from a raster header, without materializing
+    /// its pixel buffer. Not every supported decoder offers a header probe.
+    pub fn encoded_size(bytes: &[u8]) -> Option<(u32, u32)> {
+        let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+        let (w, h) = reader.into_dimensions().ok()?;
+        if w == 0 || h == 0 { return None; }
+        Some(if matches!(exif_orientation(bytes, sniff(bytes)), Some(5..=8)) { (h, w) } else { (w, h) })
+    }
+
     /// Decode PNG/APNG/JPEG/GIF/WebP/BMP/ICO/AVIF with default limits.
     /// Returns None on failure or for unsupported formats (e.g. SVG).
     pub fn decode(bytes: &[u8]) -> Option<Image> {
@@ -934,6 +943,22 @@ mod tests {
         let mut animated = Image::decode(&bytes).unwrap().with_source(&bytes);
         animated.anim = Some(Arc::new(Animation::new(vec![AnimFrame { rgba: animated.rgba.as_ref().clone(), delay_ms: 10 }], 0)));
         assert_eq!(animated.variant_plan(0.1), None);
+    }
+
+    #[test]
+    fn raster_size_probe_agrees_with_oriented_decode() {
+        assert_eq!(Image::encoded_size(&checker_png(7, 4)), Some((7, 4)));
+        assert_eq!(Image::encoded_size(b"not an image"), None);
+        let mut jpeg = Vec::new();
+        image::RgbImage::new(4, 2).write_to(&mut std::io::Cursor::new(&mut jpeg), image::ImageFormat::Jpeg).unwrap();
+        assert_eq!(Image::encoded_size(&jpeg), Some((4, 2)));
+        // A little-endian EXIF IFD with a single orientation tag (6).
+        let app1 = [0xff, 0xe1, 0, 34, b'E', b'x', b'i', b'f', 0, 0,
+            b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0,
+            1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0];
+        jpeg.splice(2..2, app1);
+        assert_eq!(Image::encoded_size(&jpeg), Some((2, 4)));
+        assert_eq!(Image::decode(&jpeg).unwrap().natural_size(), (2.0, 4.0));
     }
 
     #[test]

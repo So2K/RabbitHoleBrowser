@@ -1688,3 +1688,93 @@ fn svg_spacing_changes_positions_and_extents_without_stretching_the_glyphs() {
     assert_eq!(eval(&mut e, &mut p, "t.setAttribute('lengthAdjust','spacingAndGlyphs'); Math.round(t.getComputedTextLength())"), "180");
     assert_eq!(eval(&mut e, &mut p, "t.removeAttribute('lengthAdjust'); t.setAttribute('textLength','35'); Math.round(t.getEndPositionOfChar(3).y)"), "65");
 }
+
+#[test]
+fn svg_image_auto_geometry_matches_the_painted_size_and_updates_before_paint() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="root" width="240" height="90">
+          <image id="art" x="10" y="10" width="120" height="30" style="width:auto"
+               href="data:image/svg+xml,%3Csvg width='80' height='40'%3E%3Crect width='80' height='40' fill='lime'/%3E%3C/svg%3E"/>
+        </svg>"#));
+    let before = eval(&mut e, &mut p, r#"var art = document.getElementById('art');
+        function size() {
+            const b = art.getBBox();
+            return [b.x, b.y, b.width, b.height].join(',');
+        }
+        size()"#);
+    assert_eq!(before, "10,10,60,30");
+    assert_eq!(rgb(&e, &p, 14, 24), (0, 255, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(75,24).id"), "root");
+    assert_eq!(eval(&mut e, &mut p, "art.setAttribute('href', art.getAttribute('href').replaceAll('80','40')); size()"), "10,10,30,30");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 14, 24), (0, 255, 0));
+    assert_ne!(rgb(&e, &p, 53, 24), (0, 255, 0));
+    assert_eq!(eval(&mut e, &mut p, "art.style.cssText='height:auto;width:25%'; size()"), "10,10,60,60");
+    assert_eq!(eval(&mut e, &mut p, "art.style.width='auto'; size()"), "10,10,40,40");
+}
+
+#[test]
+fn svg_image_dimensions_are_queryable_in_a_zero_height_viewport() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg height="0"><image id="art" width="70" height="80" style="width:auto;height:auto"
+            xlink:href="data:image/svg+xml,%3Csvg width='200' viewBox='0 0 400 100'/%3E"/></svg>"#));
+    let before = eval(&mut e, &mut p, r#"var art = document.getElementById('art');
+        function size() {
+            const b = art.getBBox();
+            return [b.width, b.height].join(',');
+        }
+        size()"#);
+    assert_eq!(before, "200,50");
+    assert_eq!(eval(&mut e, &mut p, "art.style.height='30px'; size()"), "120,30");
+    assert_eq!(eval(&mut e, &mut p, "art.setAttribute('href','data:image/svg+xml,%3Csvg/%3E'); size()"), "300,30");
+}
+
+#[test]
+fn svg_image_auto_size_reads_raster_dimensions_even_without_a_viewport_raster() {
+    let png = rabbithole_engine::gfx::Image::new(4, 2, vec![255; 32]).to_png();
+    let data: String = png.iter().map(|b| format!("%{b:02X}")).collect();
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="200" height="60">
+          <image height="20" href="data:image/png,{data}"/>
+        </svg><svg height="0">
+          <image height="20" href="data:image/png,{data}"/>
+          <image width="10" height="20" style="width:auto;height:auto" href="data:image/png,{data}"/>
+        </svg>"#));
+    assert_eq!(eval(&mut e, &mut p, r#"Array.from(document.querySelectorAll('image'), im => {
+        const box = im.getBBox();
+        return [box.width, box.height].join('x');
+    }).join(',')"#), "40x20,40x20,4x2");
+}
+
+#[test]
+fn svg_image_without_an_intrinsic_ratio_fills_its_concrete_rectangle() {
+    let mut e = engine();
+    let p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="120" height="160">
+          <image width="50" href="data:image/svg+xml,%3Csvg%3E%3Crect width='100%25' height='100%25' fill='lime'/%3E%3C/svg%3E"/>
+        </svg>"#));
+    for (x, y) in [(25, 10), (25, 75), (25, 140)] {
+        assert_eq!(rgb(&e, &p, x, y), (0, 255, 0));
+    }
+    assert_ne!(rgb(&e, &p, 60, 75), (0, 255, 0));
+}
+
+#[test]
+fn svg_image_without_a_ratio_keeps_absolute_units_in_the_requested_viewport() {
+    let mut e = engine();
+    let p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="200" height="130">
+          <image width="50" height="100"
+            href="data:image/svg+xml,%3Csvg%3E%3Crect width='40' height='20' fill='lime'/%3E%3C/svg%3E"/>
+          <image x="70" width="100" height="50"
+            href="data:image/svg+xml,%3Csvg width='100'%3E%3Crect width='40' height='20' fill='lime'/%3E%3C/svg%3E"/>
+        </svg>"#));
+    for left in [0, 70] {
+        assert_eq!(rgb(&e, &p, left + 37, 17), (0, 255, 0));
+        assert_ne!(rgb(&e, &p, left + 42, 17), (0, 255, 0));
+        assert_ne!(rgb(&e, &p, left + 3, 25), (0, 255, 0));
+    }
+}

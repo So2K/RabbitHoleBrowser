@@ -4309,7 +4309,10 @@ pub(crate) fn svg_style_path(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 pub(crate) fn svg_style_geometry(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Undefined) };
     let Some(s) = with_env(|env| env.computed_style(n.node)) else { return Ok(Value::Undefined) };
-    if s.svg_geometry.is_none() && s.width.is_auto() && s.height.is_auto() {
+    let auto_size = if (s.width.is_auto() || s.height.is_auto()) && with_doc(0, |doc| doc.is_element(n.node, "image")) {
+        with_env(|env| env.svg_image_size(n.node))
+    } else { None };
+    if auto_size.is_none() && s.svg_geometry.is_none() && s.width.is_auto() && s.height.is_auto() {
         return Ok(Value::Undefined);
     }
     let names = with_doc(0, |doc| -> &'static [&'static str] {
@@ -4325,6 +4328,10 @@ pub(crate) fn svg_style_geometry(realm: &mut Realm, _: Value, args: &[Value]) ->
         with_env(|env| env.svg_viewport(n.node))
     } else { None };
     let values = names.iter().copied().map(|name| {
+        if let Some((w, h)) = auto_size {
+            if name == "width" { return Value::Number(w.max(0.0) as f64); }
+            if name == "height" { return Value::Number(h.max(0.0) as f64); }
+        }
         let Some(length) = s.svg_length(name) else { return Value::Undefined };
         // An explicit auto radius takes the other radius, not the attribute.
         if length.is_auto() { return if matches!(name, "rx" | "ry") { Value::Null } else { Value::Number(0.0) }; }

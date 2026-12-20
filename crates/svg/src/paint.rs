@@ -225,7 +225,7 @@ impl<'a> Painter<'a> {
                     // The decoded raster need not have the same aspect
                     // ratio as the source, e.g. after capping one axis.
                     let (iw, ih) = image.natural_size();
-                    let dest = fit_image(iw, ih, *rect, *par);
+                    let dest = if image.no_ratio { *rect } else { fit_image(iw, ih, *rect, *par) };
                     let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
                     if par.slice {
                         self.canvas.push_clip(*rect);

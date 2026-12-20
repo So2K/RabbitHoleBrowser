@@ -885,6 +885,26 @@ impl HostEnv for EngineEnv<'_> {
         // A box broken across columns has its unfragmented size here.
         r.map(|r| self.page.layout.unfragmented_rect(&self.page.doc, node).unwrap_or(r))
     }
+    fn svg_image_size(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        let page = &self.page;
+        let doc = &page.doc;
+        if let Some(root) = doc.ancestor_or_self(node, |id| page.incr.svg_trees.contains_key(&id)) {
+            let svg = page.incr.svg_trees.get(&root)?;
+            if let (Some(tree), Some(layout)) = (&svg.tree, page.layout.box_of(doc, root)) {
+                let zoom = page.styles.get(root).map_or(1.0, |s| s.effective_zoom);
+                if svg.kind.resized(layout.content_rect, zoom).is_none() {
+                    return tree.image_size(node);
+                }
+            }
+        }
+        let viewport = rabbithole_svg::element_viewport(doc, node, |root| {
+            let content = page.layout.box_of(doc, root)?.content_rect;
+            let zoom = page.styles.get(root)?.effective_zoom;
+            Some((content.w / zoom, content.h / zoom))
+        });
+        rabbithole_svg::data_image_size(doc, node, page.styles.get(node)?, viewport)
+    }
     fn svg_text_metrics(&mut self, node: NodeId, range: std::ops::Range<usize>, point: Option<rabbithole_gfx::Point>)
         -> Option<rabbithole_gfx::font::SvgTextMetrics>
     {

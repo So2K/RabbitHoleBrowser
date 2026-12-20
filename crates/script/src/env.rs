@@ -108,10 +108,12 @@ pub trait HostEnv {
     }
     /// Border box of a node in document coordinates (after `ensure_layout`).
     fn node_rect(&mut self, node: NodeId) -> Option<Rect>;
-    /// Nearest rendered SVG viewport in user units, for geometry lengths.
+    /// The used dimensions of an image inside an SVG viewport.
+    fn svg_image_size(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// Query addressable SVG characters in the text layout used for paint.
     fn svg_text_metrics(&mut self, _node: NodeId, _range: std::ops::Range<usize>, _point: Option<rabbithole_gfx::Point>)
         -> Option<rabbithole_gfx::font::SvgTextMetrics> { None }
+    /// Nearest rendered SVG viewport in user units, for geometry lengths.
     fn svg_viewport(&mut self, _node: NodeId) -> Option<(f32, f32)> { None }
     /// Border box of the generated box of `::before` (else `::after`) of a
     /// node, in document coordinates.
