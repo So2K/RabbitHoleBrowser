@@ -6,7 +6,7 @@ use rabbithole_css::PseudoElement;
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{Color, FontId, Image, Matrix, Rect};
 use rabbithole_style::{
-    transform_matrix, AppliedDecoration, ComputedStyle, Edges, PointerEvents, Position, Shadow,
+    transform_matrix, ComputedStyle, Edges, PointerEvents, Position, Shadow,
 };
 use std::rc::Rc;
 
@@ -101,33 +101,38 @@ pub struct Emphasis {
     pub over: bool,
 }
 
+/// The painting data for an applied decoration. At this point the font
+/// family list and the inset lengths have already been used by layout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FragmentDecoration {
+    pub lines: rabbithole_style::TextDecoration,
+    pub color: Color,
+    pub style: rabbithole_style::TextDecorationStyle,
+    pub thickness: Option<f32>,
+    pub from_font: bool,
+    pub underline_offset: Option<f32>,
+    pub underline_position: rabbithole_style::UnderlinePosition,
+    /// The decorating box's baseline relative to the fragment's and the
+    /// ascent and descent of its font.
+    pub metrics: (f32, f32, f32),
+    /// The line's horizontal extent relative to the fragment's left edge
+    /// when the decorating box's insets shorten or extend it.
+    pub extent: Option<(f32, f32)>,
+}
+
 /// The text decorations drawn over a text fragment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct DecorationInfo {
     /// The decorations in effect (outermost decorating box first).
-    pub list: Vec<AppliedDecoration>,
-    /// Per decoration, the horizontal extent `(x0, x1)` of its line
-    /// relative to the fragment's left edge, when it differs from the
-    /// fragment's (insets at the decorating box's ends).
-    pub extents: Vec<Option<(f32, f32)>>,
-    /// Per decoration, the decorating box's baseline relative to the
-    /// fragment's (a shifted descendant keeps its ancestor's line) and
-    /// the ascent and descent of its font.
-    pub metrics: Vec<(f32, f32, f32)>,
+    pub list: Box<[FragmentDecoration]>,
     /// `font-variation-settings` of the text (variable fonts vary their
     /// decoration metrics).
-    pub variations: Vec<([u8; 4], f32)>,
+    pub variations: Box<[([u8; 4], f32)]>,
     /// `text-decoration-skip-ink` of the text: 0 auto, 1 none, 2 all.
     pub skip_ink: u8,
     /// Widths of the spaces starting and ending the line in this fragment
     /// (`text-decoration-skip-spaces`): not decorated.
     pub skip_spaces: (f32, f32),
-}
-
-impl DecorationInfo {
-    pub fn any(&self) -> bool {
-        !self.list.is_empty()
-    }
 }
 
 /// Word-separator characters (CSS Text 3 §4.1.1): expanded by
@@ -158,8 +163,9 @@ pub enum FragmentKind {
         word_spacing: f32,
         /// Hide text but keep its space (`visibility: hidden`).
         hidden: bool,
-        /// Text decorations.
-        decoration_info: DecorationInfo,
+        /// Keep decoration metrics and their fixed-size lists out of
+        /// undecorated text and every other kind of line fragment.
+        decoration_info: Option<Box<DecorationInfo>>,
         /// `text-shadow` list.
         shadows: Vec<Shadow>,
         /// `font-variant: small-caps` (synthesized).
