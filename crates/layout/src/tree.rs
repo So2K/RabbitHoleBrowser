@@ -245,6 +245,40 @@ pub struct Marker {
     pub height: f32,
 }
 
+/// The axis permutation and signs of the writing-mode wrappers between
+/// an element's layout space and physical document space. Author transforms
+/// do not change the direction of CSSOM scroll coordinates.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ScrollAxes {
+    turned: bool,
+    flip_x: bool,
+    flip_y: bool,
+}
+
+impl ScrollAxes {
+    fn new(coordinates: Option<Matrix>) -> Self {
+        let Some(m) = coordinates else { return Self::default() };
+        Self { turned: m[1].abs() > m[0].abs(), flip_x: m[0] + m[2] < 0.0, flip_y: m[1] + m[3] < 0.0 }
+    }
+
+    /// Swap sizes or axis selectors without applying a direction.
+    pub fn pair<T>(self, (x, y): (T, T)) -> (T, T) {
+        if self.turned { (y, x) } else { (x, y) }
+    }
+
+    fn orient(self, (x, y): (f32, f32)) -> (f32, f32) {
+        (if self.flip_x { -x } else { x }, if self.flip_y { -y } else { y })
+    }
+
+    pub fn to_physical(self, vector: (f32, f32)) -> (f32, f32) {
+        self.orient(self.pair(vector))
+    }
+
+    pub fn to_layout(self, vector: (f32, f32)) -> (f32, f32) {
+        self.pair(self.orient(vector))
+    }
+}
+
 /// A user-scrollable box found by [`LayoutTree::scroll_container_at`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollInfo {
@@ -1582,6 +1616,12 @@ impl LayoutTree {
             b = &b.children[i];
         }
         Some(b)
+    }
+
+    /// Padding box in document coordinates and mapping of scroll vectors.
+    pub fn scrollport(&self, doc: &rabbithole_dom::Document, node: NodeId) -> Option<(&LayoutBox, Rect, ScrollAxes)> {
+        let (b, coordinates) = self.box_and_coordinates(doc, node)?;
+        Some((b, physical_rect(coordinates, b.padding_rect()), ScrollAxes::new(coordinates)))
     }
 
     /// The physical top-layer box, including its writing-mode wrapper.
