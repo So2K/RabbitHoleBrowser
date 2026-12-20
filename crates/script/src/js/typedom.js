@@ -151,31 +151,12 @@
       super(INTERNAL);
     }
     type() { return typeDict(this[S].type); }
-    add(...values) {
-      values = values.map(rectify);
-      const all = [this, ...values];
-      if (all.every((v) => v instanceof CSSUnitValue) && all.every((v) => v.unit === this.unit)) {
-        return new CSSUnitValue(all.reduce((s, v) => s + v.value, 0), this.unit);
-      }
-      const items = this instanceof CSSMathSum ? [...this.values] : [this];
-      return new CSSMathSum(...items, ...values);
-    }
-    sub(...values) { return this.add(...values.map((v) => negate(rectify(v)))); }
-    mul(...values) {
-      values = values.map(rectify);
-      const all = [this, ...values];
-      if (all.every((v) => v instanceof CSSUnitValue)) {
-        const units = all.filter((v) => v.unit !== 'number');
-        if (units.length <= 1) {
-          return new CSSUnitValue(all.reduce((p, v) => p * v.value, 1), units.length ? units[0].unit : 'number');
-        }
-      }
-      const items = this instanceof CSSMathProduct ? [...this.values] : [this];
-      return new CSSMathProduct(...items, ...values);
-    }
-    div(...values) { return this.mul(...values.map((v) => invert(rectify(v)))); }
-    min(...values) { return minmax(this, values.map(rectify), false); }
-    max(...values) { return minmax(this, values.map(rectify), true); }
+    add(...values) { return combineSum(this, values, false); }
+    sub(...values) { return combineSum(this, values, true); }
+    mul(...values) { return combineProduct(this, values, false); }
+    div(...values) { return combineProduct(this, values, true); }
+    min(...values) { return minmax(this, values, false); }
+    max(...values) { return minmax(this, values, true); }
     equals(...values) { return values.map(rectify).every((v) => equalValues(this, v)); }
     to(unit) {
       brand(this, CSSNumericValue);
@@ -292,15 +273,39 @@
     if (v instanceof CSSMathInvert) return v.value;
     return new CSSMathInvert(v);
   }
-  function minmax(self, values, max) {
-    const all = [self, ...values];
-    if (all.every((v) => v instanceof CSSUnitValue && v.unit === self.unit)) {
-      const vals = all.map((v) => v.value);
-      return new CSSUnitValue(max ? Math.max(...vals) : Math.min(...vals), self.unit);
+  // The receiver contributes its operands only when its operation
+  // matches. Arguments remain nested, even for the same operation.
+  function operands(self, C, values, transform) {
+    const all = self instanceof C ? [...self.values] : [self];
+    for (const v of values) {
+      const arg = rectify(v);
+      all.push(transform ? transform(arg) : arg);
     }
+    return all;
+  }
+  const sameUnit = (all) => all.every((v) => v instanceof CSSUnitValue && v.unit === all[0].unit);
+  function combineSum(self, values, subtract) {
+    const all = operands(self, CSSMathSum, values, subtract ? negate : null);
+    if (!sameUnit(all)) return new CSSMathSum(...all);
+    return new CSSUnitValue(all.reduce((s, v) => s + v.value, 0), all[0].unit);
+  }
+  function combineProduct(self, values, divide) {
+    const all = operands(self, CSSMathProduct, values, divide ? invert : null);
+    let unit = 'number', product = 1;
+    for (const v of all) {
+      if (!(v instanceof CSSUnitValue) || (unit !== 'number' && v.unit !== 'number'))
+        return new CSSMathProduct(...all);
+      if (v.unit !== 'number') unit = v.unit;
+      product *= v.value;
+    }
+    return new CSSUnitValue(product, unit);
+  }
+  function minmax(self, values, max) {
     const C = max ? CSSMathMax : CSSMathMin;
-    const items = self instanceof C ? [...self.values] : [self];
-    return new C(...items, ...values);
+    const all = operands(self, C, values);
+    if (!sameUnit(all)) return new C(...all);
+    const select = max ? Math.max : Math.min;
+    return new CSSUnitValue(all.reduce((a, v) => select(a, v.value), all[0].value), all[0].unit);
   }
   function equalValues(a, b) {
     if (a.constructor !== b.constructor) return false;

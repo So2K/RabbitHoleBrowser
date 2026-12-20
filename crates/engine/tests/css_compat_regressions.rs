@@ -419,6 +419,52 @@ fn sheet_selector_replacement_and_insertion_use_the_same_namespace_and_forgiving
 }
 
 #[test]
+fn typed_arithmetic_reduces_like_terms_of_the_receiver() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        const sum = new CSSMathSum(CSS.px(8), CSS.px(2));
+        const product = new CSSMathProduct(CSS.px(4), 3);
+        const low = new CSSMathMin(CSS.px(8), CSS.px(2));
+        const high = new CSSMathMax(CSS.px(8), CSS.px(2));
+        for (const [result, expected] of [
+            [sum.add(), 10], [sum.add(CSS.px(5), CSS.px(-2)), 13], [sum.sub(CSS.px(7)), 3],
+            [product.mul(2), 24], [product.div(3, 2), 2],
+            [low.min(CSS.px(1)), 1], [high.max(CSS.px(1)), 8],
+            [new CSSMathProduct(2, 4).mul(CSS.px(3)), 24]
+        ]) {
+            if (!(result instanceof CSSUnitValue) || result.unit !== 'px' || result.value !== expected)
+                return result.constructor.name + ' ' + result + ' expected ' + expected + 'px';
+        }
+        const updated = new CSSMathSum(8, 2);
+        updated.values[0].value = 10;
+        if (updated.sub(2, 3).value !== 7 || updated.values.length !== 2) return 'mutation';
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
+fn typed_arithmetic_keeps_nested_arguments_and_compound_dimensions() {
+    let (e, mut page) = load("<!doctype html>");
+    let got = eval(&e, &mut page, r#"(() => {
+        for (const [C, op] of [[CSSMathSum,'add'], [CSSMathProduct,'mul'], [CSSMathMin,'min'], [CSSMathMax,'max']]) {
+            const left = new C(2, 3), right = new C(4, 5);
+            const value = left[op](right);
+            if (!(value instanceof C) || value.values.length !== 3 || value.values[2] !== right ||
+                left.values.length !== 2 || right.values.length !== 2) return op;
+        }
+        const product = new CSSMathProduct(CSS.px(2), CSS.px(3)).mul(4);
+        if (!(product instanceof CSSMathProduct) || product.type().length !== 2) return 'dimensions';
+        const mixed = new CSSMathSum(CSS.px(10), CSS.percent(1)).add(CSS.px(2));
+        if (!(mixed instanceof CSSMathSum) || mixed.values.length !== 3) return 'mixed';
+        try { new CSSMathProduct(1, 2).div(0); return 'zero'; } catch (e) { if (!(e instanceof RangeError)) return e.name; }
+        try { mixed.add(CSS.deg(2)); return 'angle'; } catch (e) { if (!(e instanceof TypeError)) return e.name; }
+        return 'ok';
+    })()"#);
+    assert_eq!(got, "ok");
+}
+
+#[test]
 fn typed_properties_require_a_compatible_value_and_preserve_the_old_declaration() {
     let (e, mut page) = load("<!doctype html><div id=t></div>");
     let js = "const t = document.getElementById('t'), m = t.attributeStyleMap;
