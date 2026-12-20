@@ -3,7 +3,7 @@
 use crate::parse::{Built, Gradient, Kind, Node, Pattern, Spread};
 use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
-use rabbithole_gfx::{Canvas, Color, ColorStop, FillRule, FontContext, Paint, PathSeg, Point, Rect};
+use rabbithole_gfx::{Canvas, Color, ColorStop, FontContext, Paint, PathSeg, Point, Rect};
 
 const MAX_USE_DEPTH: usize = 16;
 
@@ -127,7 +127,7 @@ impl<'a> Painter<'a> {
             let bounds = self.layer_bounds(node, &props);
             self.canvas.begin_layer(bounds);
         }
-        let clipped = if let Some(shape) = crate::clip::for_node(self.tree, node, &props, self.viewport) {
+        let clipped = if let Some(shape) = crate::clip::for_node(self.tree, self.fonts, node, &props, self.viewport) {
             self.canvas.push_clip_shape(&shape);
             true
         } else {
@@ -733,24 +733,6 @@ fn reflect_stops(stops: &[ColorStop]) -> Vec<ColorStop> {
     out
 }
 
-/// Apply a matrix to every point of a path.
-pub fn transform_path(path: &[PathSeg], m: &rabbithole_gfx::Matrix) -> Vec<PathSeg> {
-    let t = |p: &Point| transform_point(m, *p);
-    path.iter()
-        .map(|s| match s {
-            PathSeg::MoveTo(p) => PathSeg::MoveTo(t(p)),
-            PathSeg::LineTo(p) => PathSeg::LineTo(t(p)),
-            PathSeg::QuadTo(c, p) => PathSeg::QuadTo(t(c), t(p)),
-            PathSeg::CubicTo(a, b, p) => PathSeg::CubicTo(t(a), t(b), t(p)),
-            PathSeg::ArcTo { rx, ry, rotation, large_arc, sweep, to } => {
-                let s = scale_factor(m);
-                PathSeg::ArcTo { rx: rx * s, ry: ry * s, rotation: *rotation, large_arc: *large_arc, sweep: *sweep, to: t(to) }
-            }
-            PathSeg::Close => PathSeg::Close,
-        })
-        .collect()
-}
-
 /// Destination rect for an image of (iw, ih) inside `rect` per preserveAspectRatio.
 pub fn fit_image(iw: f32, ih: f32, rect: Rect, par: crate::units::AspectRatio) -> Rect {
     if iw <= 0.0 || ih <= 0.0 {
@@ -766,57 +748,6 @@ pub fn fit_image(iw: f32, ih: f32, rect: Rect, par: crate::units::AspectRatio) -
             let h = ih * s;
             Rect::new(rect.x + (rect.w - w) * ax, rect.y + (rect.h - h) * ay, w, h)
         }
-    }
-}
-
-/// The outline of the `<clipPath>` `id`: its shapes (in its user space,
-/// its own `transform` applied), the clip rule and whether the units are
-/// `objectBoundingBox`. An empty clip path clips everything. `transform`
-/// replaces the clip path's own `transform` attribute (CSS `transform`).
-pub(crate) fn clip_outline(tree: &Built, id: &str, transform: Option<rabbithole_gfx::Matrix>) -> Option<(Vec<PathSeg>, FillRule, bool)> {
-    let &idx = tree.ids.get(id)?;
-    let Kind::ClipPath { units_bbox } = tree.nodes[idx].kind else { return None };
-    let clip_transform = transform.unwrap_or(tree.nodes[idx].transform);
-    let mut path: Vec<PathSeg> = Vec::new();
-    let mut rule = tree.nodes[idx].spec.clip_rule.unwrap_or(FillRule::NonZero);
-    for &c in &tree.nodes[idx].children {
-        collect_clip_shapes(tree, c, &clip_transform, &mut path, &mut rule, 0);
-    }
-    if path.is_empty() {
-        path = vec![PathSeg::MoveTo(Point { x: 0.0, y: 0.0 }), PathSeg::Close];
-    }
-    Some((path, rule, units_bbox))
-}
-
-fn collect_clip_shapes(tree: &Built, idx: usize, m: &rabbithole_gfx::Matrix, out: &mut Vec<PathSeg>, rule: &mut FillRule, depth: usize) {
-    if depth > 8 {
-        return;
-    }
-    let node = &tree.nodes[idx];
-    if node.spec.display_none || node.spec.visibility == Some(false) {
-        return;
-    }
-    let m = multiply(m, &node.transform);
-    match &node.kind {
-        Kind::Shape(p) => {
-            if let Some(r) = node.spec.clip_rule {
-                *rule = r;
-            }
-            out.extend(transform_path(p, &m));
-        }
-        Kind::Use { href, x, y, .. } => {
-            if let Some(&t) = tree.ids.get(href) {
-                let m2 = multiply(&m, &translate(*x, *y));
-                collect_clip_shapes(tree, t, &m2, out, rule, depth + 1);
-            }
-        }
-        Kind::Text(t) => {
-            // Approximate text clips by their bounding box.
-            if let Some(b) = t.approx_bbox() {
-                out.extend(transform_path(&crate::parse::rect_path(b, 0.0, 0.0), &m));
-            }
-        }
-        _ => {}
     }
 }
 

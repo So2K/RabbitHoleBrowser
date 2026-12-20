@@ -4,7 +4,7 @@ use crate::parse::{Built, Kind, Node};
 use crate::style::{ClipRef, PaintSpec, Props};
 use crate::units::{multiply, translate};
 use rabbithole_gfx::raster::ClipShape;
-use rabbithole_gfx::{FillRule, Matrix, Rect, IDENTITY};
+use rabbithole_gfx::{FillRule, FontContext, Matrix, Point, Rect, IDENTITY};
 use rabbithole_style::{ClipPath, ShapeBox};
 
 /// Bound both nesting and the total work when a graph of clip paths
@@ -13,7 +13,8 @@ const MAX_DEPTH: usize = 16;
 const MAX_PARTS: usize = 8192;
 const MAX_SEGMENTS: usize = 1 << 18;
 
-struct Resolver<'a> {
+struct Resolver<'a, 'f> {
+    fonts: &'f FontContext,
     tree: &'a Built,
     viewport: Rect,
     stack: Vec<usize>,
@@ -25,18 +26,41 @@ fn empty() -> ClipShape<'static> {
     ClipShape::Union(Vec::new())
 }
 
-pub fn for_node<'a>(tree: &'a Built, node: &Node, props: &Props, viewport: (f32, f32)) -> Option<ClipShape<'a>> {
+pub fn for_node<'a>(tree: &'a Built, fonts: &FontContext, node: &Node, props: &Props, viewport: (f32, f32)) -> Option<ClipShape<'a>> {
     let clip = node.spec.clip_path.as_ref()?;
-    let viewport = Rect::new(0.0, 0.0, viewport.0, viewport.1);
-    let mut resolver = Resolver { tree, viewport, stack: Vec::new(), parts: MAX_PARTS, segments: MAX_SEGMENTS };
-    let shape = resolver.resolve(clip, node.bbox.unwrap_or(viewport), IDENTITY, props)?;
+    let mut resolver = Resolver::new(tree, fonts, viewport);
+    let shape = resolver.resolve(clip, node.bbox.unwrap_or(resolver.viewport), IDENTITY, props)?;
     Some(if resolver.parts == 0 { empty() } else { shape })
 }
 
-impl<'a> Resolver<'a> {
+pub fn for_box(
+    tree: &Built,
+    fonts: &FontContext,
+    id: &str,
+    bbox: Rect,
+    zoom: f32,
+    viewport: (f32, f32),
+    transform: Option<Matrix>,
+) -> Option<ClipShape<'static>> {
+    let mut resolver = Resolver::new(tree, fonts, viewport);
+    // Resolve userSpaceOnUse in unzoomed CSS pixels, and apply the box's
+    // zoom exactly once even when objectBoundingBox clips are nested.
+    if !zoom.is_finite() || zoom <= 0.0 { return Some(empty()); }
+    let local = Rect::new(0.0, 0.0, bbox.w / zoom, bbox.h / zoom);
+    let matrix = [zoom, 0.0, 0.0, zoom, bbox.x, bbox.y];
+    let shape = resolver.reference(id, local, matrix, transform)?;
+    Some(if resolver.parts == 0 { empty() } else { shape.into_owned() })
+}
+
+impl<'a, 'f> Resolver<'a, 'f> {
+    fn new(tree: &'a Built, fonts: &'f FontContext, viewport: (f32, f32)) -> Self {
+        let viewport = Rect::new(0.0, 0.0, viewport.0, viewport.1);
+        Self { tree, fonts, viewport, stack: Vec::new(), parts: MAX_PARTS, segments: MAX_SEGMENTS }
+    }
+
     fn resolve(&mut self, clip: &ClipRef, fill: Rect, m: Matrix, props: &Props) -> Option<ClipShape<'a>> {
         let cp = match clip {
-            ClipRef::Id(id) => return self.reference(id, fill, m),
+            ClipRef::Id(id) => return self.reference(id, fill, m, None),
             ClipRef::Css(cp) => cp.as_ref(),
         };
         // CSS Masking 1 §3.1 maps CSS reference boxes to SVG geometry.
@@ -49,14 +73,26 @@ impl<'a> Resolver<'a> {
             }
         };
         let (path, rule) = match cp {
-            ClipPath::Url(id) => return self.reference(id, fill, m),
+            ClipPath::Url(id) => return self.reference(id, fill, m, None),
             ClipPath::Box(b) => (rabbithole_gfx::path::rect_path(reference(*b)), FillRule::NonZero),
             ClipPath::Shape(shape, b) => rabbithole_style::shapes::basic_shape_path(shape, reference(*b)),
         };
+        self.charge_path(path.len())?;
         Some(ClipShape::Path(path.into(), m, rule))
     }
 
-    fn reference(&mut self, id: &str, bbox: Rect, m: Matrix) -> Option<ClipShape<'a>> {
+    // Count each use of a path in the expanded clip, including CSS shapes
+    // generated for individual children and nested references.
+    fn charge_path(&mut self, len: usize) -> Option<()> {
+        if len > self.segments {
+            self.parts = 0;
+            return None;
+        }
+        self.segments -= len;
+        Some(())
+    }
+
+    fn reference(&mut self, id: &str, bbox: Rect, m: Matrix, transform: Option<Matrix>) -> Option<ClipShape<'a>> {
         // A missing reference disables the clip. A real, empty clipPath
         // instead hides the clipped element.
         let &idx = self.tree.ids.get(id)?;
@@ -74,7 +110,7 @@ impl<'a> Resolver<'a> {
         } else {
             m
         };
-        let local = multiply(&space, &clip.transform);
+        let local = multiply(&space, &transform.unwrap_or(clip.transform));
         let rule = clip.spec.clip_rule.unwrap_or(FillRule::NonZero);
         let visible = clip.spec.visibility.unwrap_or(true);
         let mut children = Vec::new();
@@ -102,16 +138,26 @@ impl<'a> Resolver<'a> {
         let m = multiply(&m, &node.transform);
         let shape = match &node.kind {
             Kind::Shape(path) if visible => {
-                if path.len() > self.segments {
-                    self.parts = 0;
-                    return None;
-                }
-                self.segments -= path.len();
+                self.charge_path(path.len())?;
                 ClipShape::Path(path.as_slice().into(), m, rule)
             }
             Kind::Text(t) if visible => {
-                // Approximate text clips by their bounding box.
-                let path = crate::parse::rect_path(t.approx_bbox()?, 0.0, 0.0);
+                let diag = self.viewport.w.hypot(self.viewport.h) / std::f32::consts::SQRT_2;
+                let props = Props::default().inherit(&node.spec, diag);
+                let mut path = Vec::new();
+                for run in crate::paint::layout_text(self.fonts, t, &props, diag) {
+                    if !run.props.visible { continue; }
+                    let size = run.props.font_size;
+                    let origin = Point::new(run.x, run.y);
+                    let text = &t.chunks[run.chunk].text;
+                    for glyph in self.fonts.shape(run.font, size, text, 0.0) {
+                        if !self.fonts.append_glyph_path(&mut path, &glyph, size, origin, self.segments) {
+                            self.parts = 0;
+                            return None;
+                        }
+                    }
+                }
+                self.charge_path(path.len())?;
                 ClipShape::Path(path.into(), m, rule)
             }
             Kind::Use { href, x, y, .. } => {
@@ -136,4 +182,17 @@ impl<'a> Resolver<'a> {
             None => shape,
         }
     }
+}
+
+#[test]
+fn css_shapes_share_the_expanded_clip_path_budget() {
+    let tree = crate::SvgTree::parse("<svg/>").unwrap();
+    let fonts = FontContext::new();
+    let mut resolver = Resolver::new(&tree.built, &fonts, (100.0, 100.0));
+    let clip = ClipRef::Css(std::sync::Arc::new(ClipPath::Box(ShapeBox::Fill)));
+    let fill = Rect::new(0.0, 0.0, 20.0, 20.0);
+    resolver.segments = rabbithole_gfx::path::rect_path(fill).len();
+    assert!(resolver.resolve(&clip, fill, IDENTITY, &Props::default()).is_some());
+    assert!(resolver.resolve(&clip, fill, IDENTITY, &Props::default()).is_none());
+    assert_eq!(resolver.parts, 0);
 }

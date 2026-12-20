@@ -77,10 +77,25 @@ pub fn rasterize(poly: &Polylines, rule: FillRule, limit: (i32, i32, i32, i32)) 
 
 /// Clip silhouettes are unioned, while a clip on an element or on the
 /// clip path itself intersects the corresponding silhouette.
+#[derive(Debug, Clone, PartialEq)]
 pub enum ClipShape<'a> {
     Path(Cow<'a, [PathSeg]>, Matrix, FillRule),
     Union(Vec<Self>),
     Intersect(Box<(Self, Self)>),
+}
+
+impl ClipShape<'_> {
+    /// Retain the resolved paths in a display list after the SVG tree is dropped.
+    pub fn into_owned(self) -> ClipShape<'static> {
+        match self {
+            Self::Path(path, m, rule) => ClipShape::Path(Cow::Owned(path.into_owned()), m, rule),
+            Self::Union(parts) => ClipShape::Union(parts.into_iter().map(Self::into_owned).collect()),
+            Self::Intersect(pair) => {
+                let (a, b) = *pair;
+                ClipShape::Intersect(Box::new((a.into_owned(), b.into_owned())))
+            }
+        }
+    }
 }
 
 /// Evaluate the Boolean expression at scanline crossings, before coverage

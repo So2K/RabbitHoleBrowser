@@ -135,7 +135,7 @@ impl Hitter<'_> {
         let props = parent.inherit(&node.spec, diag(viewport));
         let m = multiply(&m, &node.transform);
         // Points outside the clip path miss the element and its content.
-        if let Some(clip) = crate::clip::for_node(tree, node, &props, viewport) {
+        if let Some(clip) = crate::clip::for_node(tree, self.fonts, node, &props, viewport) {
             if !self.local(&m).is_some_and(|p| in_clip(&clip, p)) { return; }
         }
         // (A use's shadow tree hits as the use.)

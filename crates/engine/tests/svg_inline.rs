@@ -361,3 +361,20 @@ fn svg_clip_invalid_children_and_cycles_are_bounded() {
     e.present(&mut p);
     assert_svg_clip(&mut e, &mut p, &[(15, 15, true), (65, 15, true)]);
 }
+
+#[test]
+fn svg_text_clips_follow_glyphs_and_keep_their_counters_open() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=160 height=100>\
+        <clipPath id=c><text x=20 y=75 font-family=sans-serif font-size=72>\
+          <tspan stroke=red stroke-width=30 fill=none>O</tspan></text></clipPath>\
+        <rect id=r width=160 height=100 clip-path='url(#c)' fill=red /></svg>"));
+    let pixels = e.snapshot(&p);
+    let spans: Vec<_> = (0..160).filter(|x| {
+        let i = (50 * pixels.width + x) as usize * 4;
+        pixels.rgba[i + 1] < 16
+    }).collect();
+    let (a, b) = (*spans.first().unwrap(), *spans.last().unwrap());
+    assert!(b - a > 20);
+    assert_svg_clip(&mut e, &mut p, &[(a + 1, 50, true), ((a + b) / 2, 50, false), (b - 1, 50, true), (b + 3, 50, false)]);
+}

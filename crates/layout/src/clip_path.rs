@@ -3,9 +3,11 @@
 
 use crate::background::{box_radii, inner_radii};
 use crate::tree::LayoutBox;
-use rabbithole_gfx::path::rounded_rect_path;
+use rabbithole_gfx::path::{flatten, polylines_bounds, rounded_rect_path, Polylines};
+use rabbithole_gfx::raster::ClipShape;
 use rabbithole_gfx::{FillRule, PathSeg, Radii, Rect};
 use rabbithole_style::{ClipPath, ShapeBox};
+use std::sync::Arc;
 
 /// A resolved clip: the path (document coordinates) and its fill rule.
 #[derive(Debug, Clone, PartialEq)]
@@ -15,6 +17,78 @@ pub struct ClipGeometry {
     /// The same clip as a rounded rectangle (or ellipse), when it is one:
     /// painted with the exact rounded-box coverage of borders.
     pub rounded: Option<(Rect, Radii)>,
+}
+
+/// A plain path and its fill rule fit in the same display item as an
+/// SVG clip, whose independent child rules must survive until painting.
+#[derive(Debug, Clone)]
+pub enum PaintClip {
+    Path {
+        path: Arc<Vec<PathSeg>>,
+        rule: FillRule,
+        /// Exact rounded rectangle / ellipse coverage, when applicable.
+        rounded: Option<(Rect, Radii)>,
+    },
+    Svg(Arc<ClipShape<'static>>),
+}
+
+impl PaintClip {
+    pub fn path(path: Vec<PathSeg>, rule: FillRule, rounded: Option<(Rect, Radii)>) -> Self {
+        Self::Path { path: Arc::new(path), rule, rounded }
+    }
+
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Path { path: a, rule: ra, rounded: qa }, Self::Path { path: b, rule: rb, rounded: qb }) => {
+                ra == rb && qa == qb && (Arc::ptr_eq(a, b) || a == b)
+            }
+            (Self::Svg(a), Self::Svg(b)) => Arc::ptr_eq(a, b) || a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Flatten each clip once when building the hit list.
+#[derive(Debug, Clone)]
+pub enum HitClip {
+    Path(Polylines, FillRule),
+    Union(Vec<Self>),
+    Intersect(Box<(Self, Self)>),
+}
+
+impl HitClip {
+    pub fn from_svg(shape: &ClipShape) -> (Self, Rect) {
+        match shape {
+            ClipShape::Path(path, m, rule) => {
+                let poly = flatten(path, m, 0.25);
+                let bounds = polylines_bounds(&poly).unwrap_or_default();
+                (Self::Path(poly, *rule), bounds)
+            }
+            ClipShape::Union(parts) => {
+                let mut bounds = Rect::default();
+                let mut children = Vec::with_capacity(parts.len());
+                for child in parts {
+                    let (part, rect) = Self::from_svg(child);
+                    bounds = if bounds.is_empty() { rect } else { bounds.union(&rect) };
+                    children.push(part);
+                }
+                (Self::Union(children), bounds)
+            }
+            ClipShape::Intersect(pair) => {
+                let (a, left) = Self::from_svg(&pair.0);
+                let (b, right) = Self::from_svg(&pair.1);
+                (Self::Intersect(Box::new((a, b))), left.intersect(&right))
+            }
+        }
+    }
+
+    pub fn contains(&self, x: f32, y: f32) -> bool {
+        match self {
+            Self::Path(poly, rule) => contains(poly, *rule, x, y),
+            Self::Union(parts) => parts.iter().any(|part| part.contains(x, y)),
+            Self::Intersect(pair) => pair.0.contains(x, y) && pair.1.contains(x, y),
+        }
+    }
 }
 
 /// The reference box of `b` and its corner radii.
@@ -127,7 +201,7 @@ pub fn path_bounds(path: &[PathSeg]) -> Rect {
 /// `clip-path: url(#id)`: the outline of an SVG `<clipPath>` of the
 /// document, in the user space of the border box (CSS Masking 1 §3.2).
 /// `None` when the reference is invalid (nothing is clipped).
-pub(crate) fn url_geometry(b: &LayoutBox, id: &str, ctx: &crate::LayoutContext) -> Option<ClipGeometry> {
+pub(crate) fn url_geometry(b: &LayoutBox, id: &str, ctx: &crate::LayoutContext) -> Option<ClipShape<'static>> {
     let doc = ctx.doc;
     if id.is_empty() {
         return None;
@@ -142,16 +216,19 @@ pub(crate) fn url_geometry(b: &LayoutBox, id: &str, ctx: &crate::LayoutContext) 
         let s = styles.get(n)?;
         match prop {
             "display" if s.display.is_none() => Some("none".into()),
+            "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
+            "font-size" if s.computed_font_size() != 16.0 => Some(format!("{}px", s.computed_font_size())),
+            "font-family" if !s.font_family_list.is_empty() => Some(s.font_family_list.join(", ")),
             _ => s.svg_props.iter().find(|(p, _)| p == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
         }
     };
-    let tree = rabbithole_svg::SvgTree::from_dom(doc, svg, &style_of)?;
+    let viewport = (ctx.viewport_width, ctx.viewport_height);
+    let tree = rabbithole_svg::SvgTree::from_dom_in(doc, svg, &style_of, viewport)?;
     let transform = styles
         .get(node)
         .filter(|s| s.has_transform())
         .map(|s| rabbithole_style::transform_matrix(&s.transform_ops(), 0.0, 0.0, s.font_size));
-    let (path, rule) = tree.clip_outline(id, b.rect, transform)?;
-    Some(ClipGeometry { path, rule, rounded: None })
+    tree.clip_for_box(ctx.fonts, id, b.rect, b.style.effective_zoom, viewport, transform)
 }
 
 #[cfg(test)]

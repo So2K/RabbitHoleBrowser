@@ -2389,9 +2389,9 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             }
             st.clips.push(true);
         }
-        DisplayItem::PushClipPath { bounds, path, evenodd, anchor, rounded } => {
+        DisplayItem::PushClipPath { bounds, clip, anchor } => {
             if st.ext {
-                let rule = if *evenodd { rabbithole_gfx::FillRule::EvenOdd } else { rabbithole_gfx::FillRule::NonZero };
+                use crate::clip_path::PaintClip;
                 // Follow the box when `snap` moves it to device pixels.
                 let (mut dx, mut dy) = (dx, dy);
                 if is_unit_shift(&canvas.transform()) {
@@ -2399,12 +2399,22 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                     dx += round_half_up(ax) - ax;
                     dy += round_half_up(ay) - ay;
                 }
-                if let Some((r, radii)) = rounded.filter(|(_, q)| q.iter().any(|(h, v)| *h > 0.0 && *v > 0.0)) {
-                    canvas.push_clip_rounded(r.translate(dx, dy), radii);
-                } else if dx == 0.0 && dy == 0.0 {
-                    canvas.push_clip_path(path, rule);
-                } else {
-                    canvas.push_clip_path(&rabbithole_style::shapes::translate_path(path, dx, dy), rule);
+                let shifted = dx != 0.0 || dy != 0.0;
+                match clip {
+                    PaintClip::Path { path, rule, rounded } => {
+                        if let Some((r, radii)) = rounded.filter(|(_, q)| q.iter().any(|(h, v)| *h > 0.0 && *v > 0.0)) {
+                            canvas.push_clip_rounded(r.translate(dx, dy), radii);
+                        } else if shifted {
+                            canvas.push_clip_path(&rabbithole_style::shapes::translate_path(path, dx, dy), *rule);
+                        } else {
+                            canvas.push_clip_path(path, *rule);
+                        }
+                    }
+                    PaintClip::Svg(shape) => {
+                        if shifted { canvas.push_transform([1.0, 0.0, 0.0, 1.0, dx, dy]); }
+                        canvas.push_clip_shape(shape);
+                        if shifted { canvas.pop_transform(); }
+                    }
                 }
             } else {
                 canvas.push_clip(bounds.translate(dx, dy));
