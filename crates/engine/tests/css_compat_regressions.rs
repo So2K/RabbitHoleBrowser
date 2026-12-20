@@ -645,3 +645,64 @@ fn generated_image_candidates_preserve_the_specified_list_and_normalize_resoluti
     "#;
     assert_eq!(eval(&e, &mut page, js), "true");
 }
+
+#[test]
+fn typed_box_lengths_follow_anchor_queries_and_selected_position_fallbacks() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      @position-try --side { left:anchor(right); top:41px; width:anchor-size(width); height:18px }
+      #cb { position:relative; width:160px; height:100px }
+      #source { position:absolute; anchor-name:--a; left:13px; top:15px; width:20px; height:14px }
+      #box { position:absolute; position-anchor:--a; left:anchor(right); top:calc(anchor(bottom) + 2px);
+             width:anchor-size(--absent width, 25px); height:calc(anchor-size(height) * 2);
+             position-try-fallbacks:--side }
+    </style><div id=cb><div id=source></div><div id=box></div></div>"#);
+    let js = r#"
+      const box = document.getElementById('box'), source = document.getElementById('source');
+      const map = box.computedStyleMap(), read = () => ['left', 'top', 'inline-size', 'height'].map(p => {
+        const v = map.get(p);
+        return v instanceof CSSUnitValue ? String(v) : v.constructor.name;
+      }).join('/');
+      const out = [read()];
+      source.style.width = '27px';
+      out.push(read());
+      box.style.left = '999px';
+      out.push(read());
+      box.style.left = '10%';
+      out.push(read(), getComputedStyle(box).left);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "33px/31px/25px/28px|40px/31px/25px/28px|40px/41px/27px/18px|10%/31px/25px/28px|16px");
+}
+
+#[test]
+fn explicit_inherit_scales_nested_lengths_but_not_percentages_or_angles() {
+    let (e, mut page) = load("<!doctype html><div id=outer><div id=inner></div></div>");
+    let js = r#"
+      const outer = document.getElementById('outer'), inner = document.getElementById('inner');
+      const a = getComputedStyle(outer), b = getComputedStyle(inner), errors = [];
+      for (const [prop, value] of [
+        ['background-image', 'linear-gradient(10deg, red 4px, green 25%, blue 12px)'],
+        ['mask-image', 'radial-gradient(ellipse 20px 10px at 5px 25%, red 3px, black)'],
+        ['clip-path', 'inset(5px 25% 7px 10px round 2px)'],
+        ['clip-path', 'polygon(1px 5%, 10% 12px, 30px 4px)'],
+        ['shape-outside', 'circle(12px at 10% 20px)'],
+        ['offset-path', 'inset(10px)'],
+        ['offset-distance', 'calc(25% + 15px)'],
+        ['offset-anchor', '8px 50%'],
+        ['offset-position', '10px 24px'],
+        ['text-decoration-inset', '10px'],
+        ['animation-range-start', 'entry 7px'],
+        ['animation-range-end', '12px'],
+        ['view-timeline-inset', '12px 25%']
+      ]) {
+        outer.style.cssText = 'zoom:2';
+        inner.style.cssText = 'zoom:1.5';
+        outer.style.setProperty(prop, value);
+        inner.style.setProperty(prop, 'inherit');
+        const parentValue = a.getPropertyValue(prop), childValue = b.getPropertyValue(prop);
+        if (!parentValue.includes('px') || parentValue !== childValue) errors.push(prop + ':' + parentValue + '/' + childValue);
+      }
+      errors.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "");
+}

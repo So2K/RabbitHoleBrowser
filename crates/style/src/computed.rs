@@ -3751,13 +3751,14 @@ impl ComputedStyle {
     /// `ratio` times this one's: every length that crosses the zoom boundary
     /// (inherited values and explicit `inherit`) keeps its unzoomed value.
     pub fn zoomed(&self, ratio: f32) -> ComputedStyle {
+        self.zoomed_for_cascade(ratio, true)
+    }
+
+    pub(crate) fn zoomed_for_cascade(&self, ratio: f32, explicit_inherit: bool) -> ComputedStyle {
         let mut s = self.clone();
         s.effective_zoom *= ratio;
-        let l = |v: &mut Length| match v {
-            Length::Px(x) => *x *= ratio,
-            Length::Calc(x, _) => *x *= ratio,
-            _ => {}
-        };
+        if explicit_inherit { zoom_explicit_lengths(&mut s, ratio); }
+        let l = |v: &mut Length| zoom_length(v, ratio);
         let f = |v: &mut f32| *v *= ratio;
         s.font_size *= ratio;
         if let Some(v) = s.font_size_unadjusted.as_mut() {
@@ -3924,6 +3925,128 @@ fn zoom_length(v: &mut Length, ratio: f32) {
         Length::Px(x) => *x *= ratio,
         Length::Calc(x, _) => *x *= ratio,
         _ => {}
+    }
+}
+
+/// Only lengths in pixels scale. Percentages, angles, path data and
+/// dimensionless factors keep their own coordinate systems.
+fn zoom_pair(pair: &mut (Length, Length), ratio: f32) {
+    zoom_length(&mut pair.0, ratio);
+    zoom_length(&mut pair.1, ratio);
+}
+
+fn zoom_image(image: &mut BackgroundImage, ratio: f32) {
+    use BackgroundImage::*;
+    let stops = |list: &mut [GradientStop]| {
+        for stop in list {
+            if let Some(pos) = &mut stop.position { zoom_length(pos, ratio); }
+        }
+    };
+    match image {
+        LinearGradient { stops: list, .. } => stops(list),
+        RadialGradient { size, position, stops: list, .. } => {
+            if let RadialSize::Explicit(x, y) = size {
+                zoom_length(x, ratio);
+                zoom_length(y, ratio);
+            }
+            zoom_pair(position, ratio);
+            stops(list);
+        }
+        ConicGradient { position, .. } => zoom_pair(position, ratio),
+        Fallback(list) => list.iter_mut().for_each(|img| zoom_image(img, ratio)),
+        CrossFade(list) => list.iter_mut().for_each(|(img, _)| zoom_image(img, ratio)),
+        None | Url(_) | ScaledUrl(..) | Solid(..) => {}
+    }
+}
+
+fn zoom_shape(clip: &mut Option<std::sync::Arc<ClipPath>>, ratio: f32) {
+    let Some(clip) = clip else { return };
+    // A reference or an SVG path contains no computed CSS lengths.
+    if matches!(**clip, ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(BasicShape::Path { .. }, _)) { return; }
+    let ClipPath::Shape(shape, _) = std::sync::Arc::make_mut(clip) else { return };
+    let length = |v: &mut Length| zoom_length(v, ratio);
+    let pair = |p: &mut (Length, Length)| zoom_pair(p, ratio);
+    let radius = |r: &mut ShapeRadius| if let ShapeRadius::Len(v) = r { length(v); };
+    match shape {
+        BasicShape::Inset { insets: edges, radii } | BasicShape::Rect { edges, radii } => {
+            edges.iter_mut().for_each(length);
+            radii.iter_mut().for_each(pair);
+        }
+        BasicShape::Xywh { x, y, w, h, radii } => {
+            [x, y, w, h].into_iter().for_each(length);
+            radii.iter_mut().for_each(pair);
+        }
+        BasicShape::Circle { r, at } => { radius(r); pair(at); }
+        BasicShape::Ellipse { rx, ry, at } => { radius(rx); radius(ry); pair(at); }
+        BasicShape::Polygon { points, round, .. } => {
+            points.iter_mut().for_each(pair);
+            *round *= ratio;
+        }
+        BasicShape::Shape { from, cmds, .. } => {
+            pair(from);
+            let control = |c: &mut ControlPoint| { length(&mut c.x); length(&mut c.y); };
+            for command in cmds {
+                use ShapeCommand::*;
+                match command {
+                    Move { x, y, .. } | Line { x, y, .. } => { length(x); length(y); }
+                    HLine { x, .. } | VLine { y: x, .. } => length(x),
+                    Curve { x, y, c1, c2, .. } => {
+                        length(x); length(y); control(c1);
+                        if let Some(c) = c2 { control(c); }
+                    }
+                    Smooth { x, y, c, .. } => {
+                        length(x); length(y);
+                        if let Some(c) = c { control(c); }
+                    }
+                    Arc { x, y, rx, ry, .. } => {
+                        length(x); length(y); length(rx);
+                        if let Some(r) = ry { length(r); }
+                    }
+                    Close => {}
+                }
+            }
+        }
+        BasicShape::Path { .. } => {}
+    }
+}
+
+/// Non-inherited values can cross a zoom boundary only with explicit
+/// inheritance. Delay these walks so zoom alone never copies shared
+/// shapes or timeline lists just to discard them in inherit_from.
+fn zoom_explicit_lengths(s: &mut ComputedStyle, ratio: f32) {
+    use crate::props::motion::OffsetPosition;
+    use crate::props::timeline::{RangeEdge, TimelineSpec, ViewInset};
+    zoom_pair(&mut s.text_decoration_inset, ratio);
+    for layer in s.background_layers.iter_mut().chain(s.mask_layers.iter_mut()) {
+        zoom_image(&mut layer.image, ratio);
+    }
+    for shape in [&mut s.clip_path, &mut s.shape_outside, &mut s.border_shape] {
+        zoom_shape(shape, ratio);
+    }
+    if let Some(m) = s.motion.as_mut() {
+        zoom_shape(&mut m.path, ratio);
+        if let Some(at) = m.ray.as_mut().and_then(|r| r.at.as_mut()) { zoom_pair(at, ratio); }
+        zoom_length(&mut m.distance, ratio);
+        for pos in [&mut m.position, &mut m.anchor] {
+            if let OffsetPosition::Coordinates(x, y) = pos {
+                zoom_length(x, ratio);
+                zoom_length(y, ratio);
+            }
+        }
+    }
+    if let Some(t) = s.timelines.as_mut() {
+        let t = std::rc::Rc::make_mut(t);
+        let inset = |v: &mut ViewInset| {
+            zoom_length(&mut v.start, ratio);
+            zoom_length(&mut v.end, ratio);
+        };
+        for edge in t.animation_range_start.iter_mut().chain(&mut t.animation_range_end) {
+            if let RangeEdge::At { offset, .. } = edge { zoom_length(offset, ratio); }
+        }
+        t.view_timeline_inset.iter_mut().for_each(inset);
+        for spec in &mut t.animation_timeline {
+            if let TimelineSpec::View { inset: v, .. } = spec { inset(v); }
+        }
     }
 }
 

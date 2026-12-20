@@ -2537,3 +2537,33 @@ fn object_position_axis_offsets_survive_until_the_free_space_is_known() {
     let physical = one("direction:rtl; object-position:left top; object-position:bottom right 5px");
     assert_eq!(physical.object_position, (Length::Percent(0.0), Length::Percent(0.0)));
 }
+
+#[test]
+fn explicit_zoom_matches_computing_compound_lengths_at_the_target_scale() {
+    // Includes percentages that must not scale and unitless path data.
+    for shape in [
+        "inset(5px 25% 7px 10px round 2px)",
+        "rect(1px auto 80% 6px round 5px)",
+        "xywh(2px 3px 4px 5px round 10% 1px)",
+        "circle(12px at 10% 5px)",
+        "ellipse(25% 10px at 12px 50%)",
+        "polygon(1px 5%, 10% 12px, 30px 4px)",
+        "shape(from 4px 5px, curve to 10px 20% with 5px 6px / 7px 8px, arc by 10px 12px of 8px 4px cw, close)",
+        "path('M0 0 L10 20 L20 0 Z')",
+    ] {
+        let normal = one(&format!("clip-path: {shape}"));
+        let scaled = one(&format!("zoom: 3; clip-path: {shape}"));
+        assert!(normal.clip_path.is_some(), "{shape}");
+        assert_eq!(normal.zoomed(3.0).clip_path, scaled.clip_path, "{shape}");
+    }
+    for value in [
+        "linear-gradient(red 4px, 25%, blue 12px)",
+        "radial-gradient(ellipse 20px 10px at 5px 25%, red 3px, black)",
+        "conic-gradient(from 90deg at 12px 25%, red 30deg, black)",
+    ] {
+        let normal = one(&format!("background-image: {value}"));
+        let scaled = one(&format!("zoom: 3; background-image: {value}"));
+        assert_eq!(normal.background_layers.len(), 1, "{value}");
+        assert_eq!(normal.zoomed(3.0).background_layers[0].image, scaled.background_layers[0].image, "{value}");
+    }
+}

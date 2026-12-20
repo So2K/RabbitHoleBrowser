@@ -1849,7 +1849,8 @@ fn apply_declarations(
     let own_zoom = declared_zoom(resolved.iter().map(|(m, v)| (m.decl.name.as_str(), &**v)), parent);
     let zoomed_parent;
     let parent = if own_zoom != 1.0 {
-        zoomed_parent = parent.zoomed(own_zoom);
+        let explicit = resolved.iter().any(|(_, value)| values::is_ident(value, "inherit"));
+        zoomed_parent = parent.zoomed_for_cascade(own_zoom, explicit);
         &zoomed_parent
     } else {
         parent
