@@ -4857,3 +4857,28 @@ fn an_empty_part_of_a_cloned_inline_between_blocks_adds_no_line() {
     assert_eq!(c.h, 20. + 50. + 50. + 20., "the empty part adds no line");
     assert_eq!(b2.y, b1.bottom(), "the blocks are adjacent");
 }
+
+#[test]
+fn absolute_stretch_limits_fill_the_inset_modified_containing_block() {
+    // CSS Sizing 4 §stretch-fit: an absolutely positioned box's `min-*: stretch` fills the padding
+    // box from the box's start (the static position when the insets are auto) minus the end inset
+    // and the margins. The containing block is 50x50 with 5px padding, the box has a 5px margin.
+    let css = "body{margin:0} #cb{position:relative;display:block;width:50px;height:50px;padding:5px} \
+        #t{position:absolute;margin:2px 3px 3px 2px;border:3px solid;padding:2px;height:0;width:0}";
+    for (inset, h, w) in [
+        ("", 50.0, 45.0),
+        ("top:10px;left:10px;", 45.0, 45.0),
+        ("bottom:10px;right:10px;", 45.0, 45.0),
+        ("bottom:55px;right:55px;", 10.0, 10.0),
+        ("top:0;bottom:0;left:0;right:0;", 55.0, 55.0),
+    ] {
+        for min_max in ["min-height:stretch;min-width:stretch", "max-height:stretch;max-width:stretch;min-height:stretch;min-width:stretch"] {
+            let fx = Fixture::new("<div id=cb><div id=t></div></div>", &format!("{css} #t{{{inset}{min_max}}}"));
+            let t = fx.layout();
+            let divs = fx.find(&t, "div");
+            let b = *divs.iter().find(|b| b.node == fx.doc.element_by_id("t")).unwrap();
+            assert!((b.rect.h - h).abs() < 0.01, "{inset} {min_max}: height {}", b.rect.h);
+            assert!((b.rect.w - w).abs() < 0.01, "{inset} {min_max}: width {}", b.rect.w);
+        }
+    }
+}

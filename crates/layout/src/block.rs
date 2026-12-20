@@ -3043,6 +3043,8 @@ impl<'a> Layouter<'a> {
         let mut ratio_stretched_height = None;
         // A table's auto width is shrink-to-fit, even between two insets.
         let table = matches!(c.formatting, Formatting::Table | Formatting::TableWrapper);
+        let limit_stretch_w = rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width);
+        let any_stretch_w = limit_stretch_w || rabbithole_style::is_stretch(style.width);
         let (mut mode, mut avail) = match (l, r, style.width.is_auto()) {
             (Some(l), Some(r), true) if table || (anchored.is_some() && style.justify_self != ItemAlign::Stretch) => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
             // An auto width between two insets is fit-content when
@@ -3051,18 +3053,19 @@ impl<'a> Layouter<'a> {
                 && !matches!(style.justify_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
                 && abs_align_fraction_bl(style.justify_self, rabbithole_style::AlignMods::of_item(style.justify_self, style.justify_self_flags), false, false, true).is_some()
                 => (WidthMode::ShrinkToFit, (cb.w - l - r).max(0.0)),
-            (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), cb.w),
+            // (A `stretch` minimum or maximum fills the space between the insets.)
+            (Some(l), Some(r), true) => (WidthMode::Fixed((cb.w - l - r - ml - mr - pb_h).max(0.0)), if limit_stretch_w { (cb.w - l - r).max(0.0) } else { cb.w }),
             _ => {
                 // With both insets auto the box starts at its static
                 // position (CSS 2.1 §10.3.7); one left of the containing
                 // block (a grid area) widens the space up to its right edge.
                 let before = if l.is_none() && r.is_none() && c.static_align.is_none() && !static_right {
-                    // (A `stretch` width fills the space after the static position.)
-                    if rabbithole_style::is_stretch(style.width) { (c.static_pos.0 - cb.x).max(0.0) } else { (c.static_pos.0 + ml - cb.x).min(0.0) }
+                    // (A `stretch` width, minimum or maximum fills the space after the static position.)
+                    if any_stretch_w { (c.static_pos.0 - cb.x).max(0.0) } else { (c.static_pos.0 + ml - cb.x).min(0.0) }
                 } else {
                     0.0
                 };
-                let used = if rabbithole_style::is_stretch(style.width) { l.unwrap_or(before) + r.unwrap_or(0.0) } else { l.or(r).unwrap_or(before) };
+                let used = if any_stretch_w { l.unwrap_or(before) + r.unwrap_or(0.0) } else { l.or(r).unwrap_or(before) };
                 // A specified width resolves against the whole containing
                 // block; only shrink-to-fit uses the space past an inset.
                 // (`stretch` and other math sizes keep the inset-modified space.)
@@ -3128,7 +3131,10 @@ impl<'a> Layouter<'a> {
             && !matches!(style.align_self, ItemAlign::Auto | ItemAlign::Normal | ItemAlign::Stretch)
             && abs_align_fraction_bl(style.align_self, rabbithole_style::AlignMods::of_item(style.align_self, style.align_self_flags), false, false, false).is_some();
         // A replaced box's `stretch` height fills the inset-modified block.
-        let inner_h = if c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height) && anchored.is_none() {
+        // So does a `stretch` minimum or maximum height of any other box.
+        let limit_stretch_h = c.kind != BoxKind::Image && !(style.height.has_percent() && !rabbithole_style::is_stretch(style.height))
+            && (rabbithole_style::is_stretch(style.min_height) || rabbithole_style::is_stretch(style.max_height));
+        let inner_h = if anchored.is_none() && (limit_stretch_h || c.kind == BoxKind::Image && rabbithole_style::is_stretch(style.height)) {
             let start = t.unwrap_or(if btm.is_none() { (c.static_pos.1 - cb.y).max(0.0) } else { 0.0 });
             cb.h - start - btm.unwrap_or(0.0)
         } else {
