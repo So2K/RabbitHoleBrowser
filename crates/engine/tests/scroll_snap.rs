@@ -649,3 +649,137 @@ fn smaller_areas_interrupt_free_scrolling_within_a_covering_area() {
     })()"#);
     assert_eq!(at, "400,1000,1400,1650,2700");
 }
+
+const SCROLLED_RULES: &str = r#"
+    <style>
+      .port { container-type:scroll-state; overflow:auto; width:80px; height:100px }
+      .item { width:240px; height:300px; --t:0; --r:0; --b:0; --l:0 }
+      @container scroll-state(scrolled:top) { .item { --t:1 } }
+      @container scroll-state(scrolled:right) { .item { --r:1 } }
+      @container scroll-state(scrolled:bottom) { .item { --b:1 } }
+      @container scroll-state(scrolled:left) { .item { --l:1 } }
+    </style>
+"#;
+
+#[test]
+fn scrolled_tracks_each_physical_axis_only_after_relative_movement() {
+    for (mode, dir, x, y, expected) in [
+        ("horizontal-tb", "ltr", 1, 1, "0000|0100|0110|1100|1100|1100|0110|0011|0011"),
+        ("horizontal-tb", "rtl", -1, 1, "0000|0001|0011|1001|1001|1001|0011|0110|0110"),
+        ("vertical-rl", "rtl", -1, -1, "0000|0001|1001|0011|0011|0011|1001|1100|1100"),
+        ("sideways-lr", "ltr", 1, -1, "0000|0100|1100|0110|0110|0110|1100|1001|1001"),
+    ] {
+        let (engine, mut page) = load(&format!(r#"
+            {SCROLLED_RULES}
+            <div class=port id=p style="writing-mode:{mode};direction:{dir}"><div class=item id=a></div></div>
+            <div class=port><div class=item id=other></div></div>"#));
+        let got = eval(&engine, &mut page, &format!(r#"(() => {{
+            const p=document.getElementById('p');
+            const bits=id=>{{
+                const s=getComputedStyle(document.getElementById(id));
+                return ['--t','--r','--b','--l'].map(k=>s.getPropertyValue(k).trim()).join('');
+            }};
+            const moves=[['scrollTo',50,50],['scrollBy',25,0],['scrollBy',0,25],
+                         ['scrollBy',0,-15],['scrollTo',0,0],['scrollBy',-30,-30],
+                         ['scrollBy',160,200],['scrollBy',-160,0],['scrollTo',0,100]];
+            return moves.map(([kind,dx,dy])=>{{
+                p[kind](dx*{x},dy*{y});
+                return bits('other')==='0000' ? bits('a') : 'other';
+            }}).join('|');
+        }})()"#));
+        assert_eq!(got, expected, "{mode}/{dir}");
+    }
+}
+
+#[test]
+fn scrolled_ignores_resize_and_snap_corrections_after_absolute_scrolls() {
+    // Keep the snap target smaller than the port so each new layout
+    // has exactly one valid y position. It moves independently of the
+    // most recent scrollBy, or after an absolute scroll with no history.
+    for relative in [false, true] {
+        let (engine, mut page) = load(&format!(r#"
+            {SCROLLED_RULES}
+            <div class=port id=p>
+              <div id=m style="height:200px"></div>
+              <div class=item id=a style="height:80px"></div>
+              <div style="height:220px"></div>
+            </div>"#));
+        let got = eval(&engine, &mut page, &format!(r#"(() => {{
+            const p=document.getElementById('p'), a=document.getElementById('a');
+            const take=()=>{{
+                const top=p.scrollTop;
+                const s=getComputedStyle(a);
+                return [top,...['--t','--r','--b','--l'].map(k=>s.getPropertyValue(k).trim())].join('');
+            }};
+            p.scrollTo(0,270);
+            if ({relative}) p.scrollBy(0,-20);
+            const first=take();
+            p.style.height='330px';
+            const resized=take();
+            p.style.height='100px';
+            a.style.scrollSnapAlign='start';
+            p.style.scrollSnapType='both mandatory';
+            p.scrollTo(60,125);
+            const snapped=take();
+            document.getElementById('m').style.height='160px';
+            return [first,resized,snapped,take()].join('|');
+        }})()"#));
+        assert_eq!(got, if relative { "2501000|1701000|2001000|1601000" } else { "2700000|1700000|2000000|1600000" });
+    }
+}
+
+#[test]
+fn scrolled_does_not_assign_a_direction_to_viewport_anchoring() {
+    let (engine, mut page) = load(r#"
+        <style>
+          html {container-type:scroll-state}
+          body {height:4000px}
+          div {height:100px;--direction:unknown}
+          @container scroll-state(scrolled:none) { div {--direction:none} }
+          @container scroll-state(scrolled:y) { div {--direction:y} }
+        </style>
+        <div id=a>first</div><div>second</div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const a=document.getElementById('a');
+        document.scrollingElement.scrollTop=150;
+        a.style.height='200px';
+        return [document.scrollingElement.scrollTop,getComputedStyle(a).getPropertyValue('--direction').trim()].join();
+    })()"#);
+    assert_eq!(at,"250,none");
+}
+
+#[test]
+fn scrolled_tracks_relative_viewport_scrolls_from_window_and_document() {
+    let (engine, mut page) = load(r#"
+        <style>
+          html {container-type:scroll-state}
+          body {height:4000px;width:2000px}
+          div {--x:none;--y:none}
+          @container scroll-state(scrolled:top) { div {--y:top} }
+          @container scroll-state(scrolled:bottom) { div {--y:bottom} }
+          @container scroll-state(scrolled:right) { div {--x:right} }
+          @container scroll-state(scrolled:left) { div {--x:left} }
+        </style>
+        <div id=a>marker</div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const a=document.getElementById('a'), root=document.scrollingElement;
+        function read(){
+            const s=getComputedStyle(a);
+            return ['--x','--y'].map(k=>s.getPropertyValue(k).trim()).join(',');
+        }
+        scrollTo(20,50);
+        const first=read();
+        scrollBy(30,0);
+        const second=read();
+        root.scrollBy(0,40);
+        const third=read();
+        root.scrollTop=0;
+        scrollTo(0,0);
+        scrollBy(-20,-20);
+        const fourth=read();
+        scrollTo(100,100);
+        scrollBy(0,-20);
+        return [first,second,third,fourth,read()].join('|');
+    })()"#);
+    assert_eq!(at,"none,none|right,none|right,bottom|right,bottom|right,top");
+}

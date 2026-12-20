@@ -2100,6 +2100,34 @@ fn shadow_including_ancestor(doc: &rabbithole_dom::Document, n: NodeId, of: Node
     false
 }
 
+/// HTML focusing steps also accept an element's scrollable region. This
+/// is independent of its tab index and of focusable children. A script-
+/// only scroll range (overflow: hidden) does not take keyboard input.
+fn focusable_scroll_region(node: NodeId) -> bool {
+    use rabbithole_style::{Display, Overflow, Visibility};
+    with_env(|env| {
+        let doc = env.doc();
+        let Some(el) = doc.element(node) else { return false };
+        if el.ns != rabbithole_dom::Namespace::Html || delegating_root(doc, node).is_some()
+            || matches!(el.tag.as_str(), "html" | "fieldset" | "button" | "input" | "select" | "textarea" | "optgroup" | "option") {
+            return false;
+        }
+        // Preserve the cheap path for ordinary non-focusable elements:
+        // only ask for layout when style allows user scrolling.
+        let style = match env.style_chain_without_flush(node) {
+            Some(mut chain) => chain.pop().filter(|(n, _)| *n == node).map(|(_, style)| style),
+            None => env.computed_style(node),
+        };
+        let Some(s) = style else { return false };
+        if matches!(s.display, Display::None | Display::Contents | Display::Inline) || s.visibility != Visibility::Visible {
+            return false;
+        }
+        let allows = |axis, other| matches!(axis, Overflow::Auto | Overflow::Scroll)
+            || axis == Overflow::Visible && other == Overflow::Hidden;
+        (allows(s.overflow_x, s.overflow_y) || allows(s.overflow_y, s.overflow_x)) && env.has_scrollable_region(node)
+    })
+}
+
 fn focus_target_is_rendered(node: NodeId) -> bool {
     use rabbithole_style::{Display, Visibility};
     with_env(|env| {
@@ -2182,6 +2210,7 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
             }
             focusable_element(doc, n.node).then_some(n.node)
         }).or_else(|| state().borrow().implicitly_focusable.contains(&n).then_some(n.node))
+            .or_else(|| focusable_scroll_region(n.node).then_some(n.node))
     };
     let target = if label {
         target.filter(|&node| focus_target_is_rendered(node)).or_else(|| {

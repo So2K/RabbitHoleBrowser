@@ -268,3 +268,128 @@ fn a_visible_axis_paired_with_scrolling_or_hidden_computes_to_auto_for_input() {
         }
     }
 }
+
+#[test]
+fn scrolled_distinguishes_relative_keys_and_wheel_from_home_and_end() {
+    let (e, mut page) = load(false, r#"<!doctype html>
+        <style>
+          body {margin:0}
+          #p {width:160px;height:120px;overflow:auto;container-type:scroll-state}
+          #a {height:700px;--last:unknown}
+          @container scroll-state(scrolled:none) { #a {--last:none} }
+          @container scroll-state(scrolled:top) { #a {--last:top} }
+          @container scroll-state(scrolled:bottom) { #a {--last:bottom} }
+        </style>
+        <div id=p><div id=a></div></div>"#);
+    let check = |page: &mut Page, expected: &str| {
+        let value=e.eval_in_page(page, "getComputedStyle(document.getElementById('a')).getPropertyValue('--last').trim()");
+        assert_eq!(value.trim_matches(|c| c=='\'' || c=='"'), expected);
+    };
+    e.pointer_down(&mut page, 20., 20., 0, Modifiers::default());
+    press(&e, &mut page, "End", 1);
+    check(&mut page, "none");
+    assert_eq!(offset(&e, &page, "p"), (0., 580.));
+    press(&e, &mut page, "ArrowUp", 1);
+    check(&mut page, "top");
+    press(&e, &mut page, "End", 1);
+    check(&mut page, "top");
+    press(&e, &mut page, "Home", 1);
+    check(&mut page, "top");
+    press(&e, &mut page, "PageDown", 1);
+    check(&mut page, "bottom");
+    assert!(e.scroll_at(&mut page, 20., 20., 0., -40.));
+    check(&mut page, "top");
+    assert!(e.scroll_at(&mut page, 20., 20., 0., 40.));
+    check(&mut page, "bottom");
+}
+
+#[test]
+fn scrolled_tracks_viewport_keys_without_assigning_motion_to_the_embedder() {
+    let (e, mut page) = load(false, r#"<!doctype html>
+        <style>
+          html {container-type:scroll-state}
+          body {margin:0;height:3000px}
+          div {--last:none}
+          @container scroll-state(scrolled:top) { div {--last:top} }
+          @container scroll-state(scrolled:bottom) { div {--last:bottom} }
+        </style>
+        <div id=a></div>"#);
+    let check = |page: &mut Page, expected: &str| {
+        let value=e.eval_in_page(page, "getComputedStyle(document.getElementById('a')).getPropertyValue('--last').trim()");
+        assert_eq!(value.trim_matches(|c| c=='\'' || c=='"'), expected);
+    };
+    e.set_page_scroll(&mut page, 0., 40.);
+    check(&mut page, "none");
+    press(&e, &mut page, " ", 1);
+    check(&mut page, "bottom");
+    press(&e, &mut page, "Home", 1);
+    check(&mut page, "bottom");
+    press(&e, &mut page, "ArrowUp", 1);
+    check(&mut page, "bottom");
+    e.set_page_scroll(&mut page, 0., 100.);
+    press(&e, &mut page, "ArrowUp", 1);
+    check(&mut page, "top");
+    press(&e, &mut page, "End", 1);
+    check(&mut page, "top");
+}
+
+#[test]
+fn a_scrollable_region_can_receive_focus_and_page_up_without_tabindex() {
+    let (e, mut page) = load(true, r#"<!doctype html>
+        <style>
+          #p {width:160px;height:120px;overflow-y:scroll;container-type:scroll-state}
+          #a {height:600px;--top:no}
+          @container scroll-state(scrolled:top) { #a {--top:yes} }
+        </style>
+        <div id=p><div id=a></div></div>"#);
+    let status = |page: &mut Page| {
+        let value=e.eval_in_page(page, "[document.activeElement.id,document.getElementById('p').scrollTop,getComputedStyle(document.getElementById('a')).getPropertyValue('--top').trim()].join()");
+        value.trim_matches(|c| c=='\'' || c=='"').to_string()
+    };
+    e.eval_in_page(&mut page, "const p=document.getElementById('p');p.scrollTop=100;p.focus()");
+    assert_eq!(status(&mut page), "p,100,no");
+    press(&e, &mut page, "PageUp", 2);
+    assert_eq!(status(&mut page), "p,0,yes");
+}
+
+#[test]
+fn implicit_scroll_focus_requires_real_overflow_on_an_input_axis() {
+    let (e, mut page) = load(true, r#"<!doctype html>
+        <style>
+          #p {width:120px;height:120px}
+          #a {width:30px;height:330px}
+        </style>
+        <button id=base>base</button><div id=p><div id=a><a href='#x'>link</a></div></div>"#);
+    let result=e.eval_in_page(&mut page, r#"(() => {
+        const p=document.getElementById('p'), a=document.getElementById('a'), base=document.getElementById('base');
+        const take=()=>{
+            base.focus();
+            p.focus({preventScroll:true});
+            return +(document.activeElement===p);
+        };
+        const results=[];
+        for (const axis of ['visible','clip','hidden','auto','scroll']) {
+            p.style.overflow=axis;
+            results.push(take());
+        }
+        p.style.overflow='clip auto';
+        results.push(take());
+        a.style.height='30px';
+        results.push(take());
+        a.style.width='330px';
+        results.push(take());
+        p.style.overflow='auto hidden';
+        results.push(take());
+        p.style.visibility='hidden';
+        results.push(take());
+        p.style.visibility='visible';
+        p.inert=true;
+        results.push(take());
+        p.inert=false;
+        p.style.overflow='hidden';
+        p.tabIndex=-1;
+        results.push(take());
+        return results.join('');
+    })()"#);
+    assert_eq!(result.trim_matches(|c| c=='\'' || c=='"'), "000111001001");
+}

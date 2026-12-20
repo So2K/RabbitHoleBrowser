@@ -980,7 +980,11 @@ impl Engine {
     /// most, as container queries cannot change their containers' sizes in
     /// ways that loop for long).
     pub fn flush_layout(&self, page: &mut Page) {
-        self.flush_layout_containers(page);
+        self.flush_layout_after_scroll(page, None);
+    }
+
+    pub(super) fn flush_layout_after_scroll(&self, page: &mut Page, motion: Option<(NodeId, (f32, f32))>) {
+        self.flush_layout_containers(page, motion);
         // Scroll-driven animations follow the geometry just laid out (a
         // patched style needs one more layout; a few rounds at most).
         for _ in 0..3 {
@@ -1001,19 +1005,20 @@ impl Engine {
             if !self.sample_timelines_now(page) {
                 break;
             }
-            self.flush_layout_containers(page);
+            self.flush_layout_containers(page, None);
         }
     }
 
-    fn flush_layout_containers(&self, page: &mut Page) {
+    fn flush_layout_containers(&self, page: &mut Page, motion: Option<(NodeId, (f32, f32))>) {
         for _ in 0..4 {
             self.flush_layout_once(page);
             if !page.incr.has_containers {
                 return;
             }
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-            let root_style = page.doc.html_element().and_then(|h| page.styles.get(h).cloned());
-            let found = collect_containers(&page.layout.root, root_style.as_deref());
+            let html = page.doc.html_element();
+            let root_style = html.and_then(|h| page.styles.get(h).cloned());
+            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion);
             if *page.state.containers == found {
                 return;
             }
@@ -1505,7 +1510,10 @@ fn se_state_differs(se: &StyleEngine, state: &rabbithole_css::MatchState) -> boo
 /// The query containers of a layout tree with their content-box sizes.
 fn collect_containers(
     root: &rabbithole_layout::LayoutBox,
+    html: Option<NodeId>,
     root_style: Option<&rabbithole_style::ComputedStyle>,
+    previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
+    motion: Option<(NodeId, (f32, f32))>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
     use rabbithole_css::container::{ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
@@ -1568,7 +1576,25 @@ fn collect_containers(
                         } else { [0, 1, 2, 3] };
                         for (i, edge) in sides.into_iter().enumerate() {
                             info.scrollable[edge] = available[i];
-                            info.scrolled[edge] = available[i] && (if i % 2 == 0 { oy } else { ox }).abs() > 0.5;
+                        }
+                    }
+                    if b.scroll_container || Some(n) == html {
+                        // CSS Conditional 5: scrolled tracks the last
+                        // relative motion independently on each axis.
+                        // A resize, anchoring or an absolute scroll can
+                        // change the offset without changing this state.
+                        if let Some(old) = previous.get(&n).and_then(|c| c.scroll_state.as_ref()) {
+                            info.scrolled = old.scrolled;
+                        }
+                        if let Some((_, (dx, dy))) = motion.filter(|(node, _)| *node == n) {
+                            if dx != 0.0 {
+                                info.scrolled[1] = dx > 0.0;
+                                info.scrolled[3] = dx < 0.0;
+                            }
+                            if dy != 0.0 {
+                                info.scrolled[0] = dy < 0.0;
+                                info.scrolled[2] = dy > 0.0;
+                            }
                         }
                     }
                     info
