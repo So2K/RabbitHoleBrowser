@@ -383,6 +383,9 @@ impl Page {
 
         let background = self.background;
         let mut canvas = Canvas::new(1, 1);
+        // Band rasters walk only the items that reach them: an index of the list, kept while the list is.
+        let list_key = (self.incr.generation(), self.incr.stats.paint_only_patches);
+        let mut index = if analytic { self.frames.matte_index.take().filter(|(k, _)| *k == list_key).map(|(_, i)| i) } else { None };
         let mut out = Vec::new();
         for k in needed {
             let cand = &cands[k];
@@ -398,11 +401,15 @@ impl Page {
                 let (p, t, tinted) = matte_pixel(black, white);
                 (MattePixels::from_runs(vec![(n as u32, p)]).unwrap(), tinted.then(|| MattePixels::from_runs(vec![(n as u32, t)]).unwrap()))
             } else if let Some(banded) = (analytic && !walk.altered[k] && walk.plain[k]).then(|| uniform_interior(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev)).flatten()
-                .and_then(|(inner, pair)| self.banded_matte(&mut canvas, cand, (x0, y0, x1, y1), inner, pair, scale, scroll, background)) {
+                .and_then(|(inner, pair)| {
+                    let ix = index.get_or_insert_with(|| rabbithole_layout::ItemIndex::build(&self.display_list));
+                    let ix: &rabbithole_layout::ItemIndex = ix;
+                    self.banded_matte(&mut canvas, cand, (x0, y0, x1, y1), inner, pair, scale, scroll, background, ix)
+                }) {
                 (banded, None)
             } else {
-                let black = self.raster_regions(&mut canvas, cand, [0, 0, 0], &[region], scale, scroll, background).remove(0);
-                let white = self.raster_regions(&mut canvas, cand, [255, 255, 255], &[region], scale, scroll, background).remove(0);
+                let black = self.raster_regions(&mut canvas, cand, [0, 0, 0], &[region], scale, scroll, background, None).remove(0);
+                let white = self.raster_regions(&mut canvas, cand, [255, 255, 255], &[region], scale, scroll, background, None).remove(0);
                 let mut pixels = MatteBuilder::default();
                 let mut tint = MatteBuilder::default();
                 let mut tinted = false;
@@ -428,6 +435,7 @@ impl Page {
                 occluders: occ,
             });
         }
+        if let Some(ix) = index { self.frames.matte_index = Some((list_key, ix)); }
         (out, !walk.animated)
     }
 
@@ -446,7 +454,7 @@ impl Page {
     /// painted scroll. Returns each region's pixels, row-major. The
     /// placeholder is restored before return.
     #[allow(clippy::too_many_arguments)]
-    fn raster_regions(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], regions: &[Rect], scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Vec<Vec<u32>> {
+    fn raster_regions(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], regions: &[Rect], scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color, index: Option<&rabbithole_layout::ItemIndex>) -> Vec<Vec<u32>> {
         let mut image = (*cand.image).clone();
         image.rgba = Arc::new([rgb[0], rgb[1], rgb[2], 255].repeat((image.width * image.height) as usize));
         let stand_in = Arc::new(image);
@@ -464,8 +472,15 @@ impl Page {
             // space (CSS px less scroll) and of the canvas in device px.
             let user = Rect::new(region.x / scale, region.y / scale, region.w / scale, region.h / scale);
             let device = Rect::new(0.0, 0.0, w as f32, h as f32);
-            let view = user.union(&device);
-            rabbithole_layout::paint::paint_items(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, view, (0.0, 0.0));
+            match index {
+                // Only the items that can reach the region, culled as tiles are.
+                Some(ix) => {
+                    let m = rabbithole_layout::paint::CULL_MARGIN;
+                    let cull = Rect::new(user.x - m, user.y - m, user.w + 2.0 * m, user.h + 2.0 * m);
+                    rabbithole_layout::paint::paint_items_indexed(ix, &self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, cull, (0.0, 0.0));
+                }
+                None => rabbithole_layout::paint::paint_items(&self.display_list.items, canvas, &self.fonts, scroll.0, scroll.1, user.union(&device), (0.0, 0.0)),
+            }
             canvas.pop_transform();
             out.push(canvas.data.clone());
         }
@@ -477,14 +492,14 @@ impl Page {
     /// `(black, white)` pair and whose surrounding band (a few pixels wide,
     /// along the fractional edges) is rastered. None when the band is tinted.
     #[allow(clippy::too_many_arguments)]
-    fn banded_matte(&mut self, canvas: &mut Canvas, cand: &Cand, (x0, y0, x1, y1): (i32, i32, i32, i32), (ix0, iy0, ix1, iy1): (i32, i32, i32, i32), (black, white): (u32, u32), scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Option<MattePixels> {
+    fn banded_matte(&mut self, canvas: &mut Canvas, cand: &Cand, (x0, y0, x1, y1): (i32, i32, i32, i32), (ix0, iy0, ix1, iy1): (i32, i32, i32, i32), (black, white): (u32, u32), scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color, index: &rabbithole_layout::ItemIndex) -> Option<MattePixels> {
         let (w, ih) = (x1 - x0, iy1 - iy0);
         // Top, bottom, left and right bands, the left and right ones between them.
         let bands = [(x0, y0, w, iy0 - y0), (x0, iy1, w, y1 - iy1), (x0, iy0, ix0 - x0, ih), (ix1, iy0, x1 - ix1, ih)];
         let regions: Vec<Rect> = bands.iter().filter(|b| b.2 > 0 && b.3 > 0).map(|b| Rect::new(b.0 as f32, b.1 as f32, b.2 as f32, b.3 as f32)).collect();
         let mut words: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
         for (slot, rgb) in [[0u8, 0, 0], [255, 255, 255]].into_iter().enumerate() {
-            words[slot] = self.raster_regions(canvas, cand, rgb, &regions, scale, scroll, background).into_iter().flatten().collect();
+            words[slot] = self.raster_regions(canvas, cand, rgb, &regions, scale, scroll, background, Some(index)).into_iter().flatten().collect();
         }
         let mut edge = Vec::with_capacity(words[0].len());
         for (&b, &wh) in words[0].iter().zip(&words[1]) {

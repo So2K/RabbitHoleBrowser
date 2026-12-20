@@ -1281,7 +1281,14 @@ fn dimmers_over_frames_at_fractional_positions_equal_the_raster_and_stay_compact
         <iframe style="position:absolute;left:210.45px;top:30.2px;width:150.6px;height:90.5px" src="https://child.test/b"></iframe>
         <div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div>
         <div style="position:fixed;left:-5px;top:-5px;width:450px;height:300px;background:rgba(20,80,200,.15);pointer-events:none"></div>"#;
-    let (owner, mut page, _) = matte_page(VIEW, body);
+    // Many items above, below and behind the frames (text, a shadow, a rotated box, a clipped scroller
+    // and a gradient) so that the band rasters, which walk only the items that reach them, must agree.
+    let filler: String = (0..120).map(|i| format!(r#"<p style="position:absolute;left:{}px;top:{}px;margin:0;font-size:11px">line {i} of text behind and around the frames</p>"#, 4 + (i % 5) * 70, 2 + i * 3)).collect();
+    let extras = r#"<div style="position:absolute;left:20px;top:150px;width:60px;height:30px;box-shadow:3px 3px 6px #333;background:#c80"></div>
+        <div style="position:absolute;left:300px;top:150px;width:60px;height:30px;transform:rotate(11deg);background:linear-gradient(#f00,#00f)"></div>
+        <div style="position:absolute;left:100px;top:170px;width:90px;height:40px;overflow:hidden;border-radius:9px;background:#0a8">clipped text that overflows its small box</div>"#;
+    let body = format!("{filler}{extras}{body}");
+    let (owner, mut page, _) = matte_page(VIEW, &body);
     wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
     let mut banded = 0;
     for scale in [1.0f32, 1.5, 2.0, 2.625, 3.5] {

@@ -392,6 +392,8 @@ pub struct Frames {
     observe_checked: Option<std::time::Instant>,
     /// The last `remote_frame_mattes` answer and what it was computed for.
     matte_cache: Option<matte::MatteCache>,
+    /// An index of the display list (for the band rasters of mattes) and the list it indexes.
+    matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
 }
 
 /// The `<iframe>` / `<frame>` elements of a document in tree order with
