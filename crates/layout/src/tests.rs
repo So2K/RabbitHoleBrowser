@@ -4156,6 +4156,87 @@ fn overwide_blocks_keep_the_specified_end_margin_for_scroll_alignment() {
 }
 
 #[test]
+fn shifted_children_keep_their_unshifted_end_margins_without_padding() {
+    // Relative offsets can extend the overflow at the moved border,
+    // but do not move the alignment subject or its margins.
+    for padding in [0., 12.] {
+        for top in [-500., -20., 0., 10., 650.] {
+            let fx = Fixture::new("<div id=s><div id=a></div><div id=i></div></div>", &format!(
+                "html,body{{margin:0}} #s{{width:300px;height:500px;overflow:auto;padding:{padding}px}}
+                 #a{{height:300px}} #i{{width:200px;height:200px;margin-bottom:500px;position:relative;top:{top}px}}"
+            ));
+            let mut tree = fx.layout();
+            let id = fx.doc.element_by_id("s").unwrap();
+            let height = (1000.0_f32 + padding * 2.).max(500.0 + padding + top);
+            for y in [0., 200., 2000., 0.] {
+                assert!(tree.set_scroll_offset(&fx.doc, id, (0., y)));
+                let b = tree.box_of(&fx.doc, id).unwrap();
+                assert_eq!(b.scroll_height, height, "{top}/{padding}/{y}");
+                assert_eq!(b.scroll_offset.1, y.min(height - 500.0 - 2. * padding), "{top}/{padding}/{y}");
+                assert_eq!(crate::scrolling_area(b).1, (1000.0_f32 + padding).max(500.0 + padding + top));
+            }
+        }
+    }
+}
+
+#[test]
+fn shifted_children_keep_alignment_in_the_inline_axis_at_both_origins() {
+    for (direction, offset, end, sign) in [("ltr", "left", "right", 1.), ("rtl", "right", "left", -1.)] {
+        for x in [-500., 10., 200.] {
+            let fx = Fixture::new("<div id=s><div></div></div>", &format!(
+                "html,body{{margin:0}} #s{{width:100px;height:100px;overflow:hidden;direction:{direction}}}
+                 #s>div{{height:40px;width:200px;position:relative;{offset}:{x}px;margin-{end}:50%}}"
+            ));
+            let mut tree = fx.layout();
+            let id = fx.doc.element_by_id("s").unwrap();
+            let width = 250.0_f32.max(200. + x);
+            assert!(tree.set_scroll_offset(&fx.doc, id, (sign * 2000., 0.)));
+            let b = tree.box_of(&fx.doc, id).unwrap();
+            assert_eq!(b.scroll_width, width, "{direction}/{x}");
+            assert_eq!(b.scroll_offset.0, sign * (width - 100.), "{direction}/{x}");
+        }
+    }
+}
+
+
+#[test]
+fn relative_overflow_uses_the_collapsed_end_margin() {
+    // The child's negative margin collapses with the parent's 100px.
+    // The unshifted alignment box, including that result, survives even
+    // when the positioned box is entirely outside the scroller.
+    for padding in [0., 10.] {
+        for width in [0., 80.] {
+            for (margin, collapsed) in [(-50., 50.), (0., 100.), (180., 180.)] {
+                for top in [-1000., -60., -5., 0., 10., 250.] {
+                    let fx = Fixture::new("<div id=s><div id=p><div></div></div></div>", &format!(
+                        "body{{margin:0}} #s{{width:100px;height:100px;overflow:scroll;line-height:0;padding:{padding}px 5px}}
+                         #p{{position:relative;width:{width}px;margin-bottom:100px;top:{top}px}}
+                         #p>div{{height:200px;margin-bottom:{margin}px}}"
+                    ));
+                    let t = fx.layout();
+                    let b = t.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+                    let end = if width > 0. { 200. + padding + top } else { 0. };
+                    let expected = (200.0_f32 + padding * 2. + collapsed).max(end);
+                    assert_eq!(b.scroll_height, expected, "{padding}/{width}/{margin}/{top}");
+                    assert!(crate::scrolling_area(b).1 <= expected, "{padding}/{width}/{margin}/{top}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_zero_width_shifted_parent_still_contributes_its_visible_descendants() {
+    let fx = Fixture::new("<div id=s><div id=p><div><div></div></div></div></div>",
+        "body{margin:0} #s{width:100px;height:100px;overflow:scroll}
+        #p{width:0;position:relative;top:220px} #p>div>div{width:25px;height:40px}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    assert_eq!(b.scroll_height, 260.);
+    assert_eq!(crate::scrolling_area(b).1, 260.);
+}
+
+#[test]
 fn only_the_alignment_subject_counts_for_a_shifted_zero_area_box() {
     for (height, expected) in [(0, 260.), (1, 1205.)] {
         let fx = Fixture::new("<div id=s><div></div></div>", &format!(

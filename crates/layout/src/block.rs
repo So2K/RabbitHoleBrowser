@@ -3601,17 +3601,21 @@ fn contained_out_of_flow(c: &LayoutBox, abs_in: bool, fixed_in: bool) -> bool {
 enum MarginArea {
     /// The border box.
     None,
+    /// Relative movement can add ink, but not move collapsed margins
+    /// into the overflow a second time. Those count back in flow.
+    Shifted,
     /// The margin box united with the border box (a negative margin does not shrink it).
     Union,
     /// The margin box.
     Exact,
 }
 
-/// Empty blocks can collapse both margins into their position. Keep
-/// their CSS margins for geometry queries without counting them again
-/// when measuring the reach of the scrollable area.
-fn scroll_margin_bottom(b: &LayoutBox) -> f32 {
-    if b.kind == BoxKind::Block && b.rect.h == 0. { b.collapsed_bottom_margin } else { b.margin.bottom }
+/// The block's used end margin can include a positive or negative
+/// collapsed margin from its last child. An empty block can also have
+/// collapsed both margins into its position. Neither changes the CSS
+/// margins exposed by geometry APIs.
+fn scroll_margin_bottom(b: &LayoutBox, block_flow: bool) -> f32 {
+    if b.kind == BoxKind::Block && (block_flow || b.rect.h == 0.) { b.collapsed_bottom_margin } else { b.margin.bottom }
 }
 
 impl MarginArea {
@@ -3630,11 +3634,11 @@ impl MarginArea {
     }
 
     fn of(self, b: &LayoutBox, transformed: bool) -> Rect {
-        if transformed || matches!(self, MarginArea::None) {
+        if transformed || matches!(self, MarginArea::None | MarginArea::Shifted) {
             return b.rect;
         }
         let mut r = b.margin_rect();
-        r.h += scroll_margin_bottom(b) - b.margin.bottom;
+        r.h += scroll_margin_bottom(b, matches!(self, MarginArea::Union)) - b.margin.bottom;
         if matches!(self, MarginArea::Union) { b.rect.union(&r) } else { r }
     }
 }
@@ -3673,10 +3677,10 @@ fn content_bounds_scoped(
     // A transformed box contributes its transformed border box (its auto
     // margins, turned, must not extend the overflow).
     let transformed = b.style.has_transform();
-    let empty_border = empty_scroll_border(b);
+    let empty_border = empty_scroll_border(b, matches!(margin, MarginArea::Shifted));
     let mut r = if empty_border { Rect::default() } else { margin.of(b, transformed) };
     // The bottom margin collapsed through the box (its last child's) ends the scrolling area too.
-    if !empty_border && !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
+    if !empty_border && !transformed && matches!(margin, MarginArea::Exact | MarginArea::Union) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
         r.h = b.rect.bottom() + b.collapsed_bottom_margin - r.y;
     }
     if b.flow == Flow::Absolute && b.fixed || b.wm_transform.is_some() {
@@ -3708,7 +3712,18 @@ fn content_bounds_scoped(
     let fixed_in = fixed_in || b.style.establishes_fixed_containing_block();
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         // (A box that starts a new block formatting context keeps its descendants' margins inside.)
-        let area = if nested { MarginArea::Exact } else { MarginArea::of_items(&b.style, if b.bfc_root { MarginArea::None } else { MarginArea::Union }) };
+        let area = if nested {
+            MarginArea::Exact
+        } else {
+            let flow = if matches!(margin, MarginArea::Shifted) {
+                MarginArea::Shifted
+            } else if b.bfc_root {
+                MarginArea::None
+            } else {
+                MarginArea::Union
+            };
+            MarginArea::of_items(&b.style, flow)
+        };
         let cr = content_bounds_scoped(c, abs_in, fixed_in, nested, area, contents);
         // A transformed empty box (nothing to draw) adds no overflow.
         if cr.w <= 0.0 && cr.h <= 0.0 || c.style.has_transform() && (cr.w <= 0.0 || cr.h <= 0.0) {
@@ -3736,29 +3751,28 @@ fn content_bounds_scoped(
     projected.map(r)
 }
 
-/// The block-end margin of the last in-flow child of a block container: CSS
-/// Overflow 3 puts the margin boxes of in-flow block-level children into
-/// the scrollable overflow, so a scroller can reach the margin after its
-/// last child (a scroll container is a formatting context root: that margin
-/// does not collapse through it). Returns the bottom edge it reaches.
+/// Keep the block-end margin of the last in-flow child reachable in
+/// a block scroller. The scroller establishes a formatting context, so
+/// this margin does not collapse through it.
 fn last_child_margin_end(b: &LayoutBox) -> Option<f32> {
     use rabbithole_style::{Display, WritingMode};
     if !crate::flex::is_scroll_container(&b.style) || b.style.writing_mode != WritingMode::HorizontalTb || !matches!(b.style.display, Display::Block | Display::FlowRoot | Display::ListItem) {
         return None;
     }
     let c = b.children.iter().rev().find(|c| c.flow.is_in_flow() && !c.clamped)?;
-    let margin = scroll_margin_bottom(c);
-    if c.rel_applied.1 != 0. || margin <= 0.0 || matches!(c.style.display, Display::Inline | Display::InlineBlock) || c.rect.w <= 0.0 && c.rect.h <= 0.0 {
+    let margin = scroll_margin_bottom(c, true);
+    if margin <= 0.0 || matches!(c.style.display, Display::Inline | Display::InlineBlock) || c.rect.w <= 0.0 && c.rect.h <= 0.0 {
         return None;
     }
-    Some(c.rect.bottom() + margin)
+    // A relative offset moves the border, not the space left in flow.
+    Some(c.rect.bottom() - c.rel_applied.1 + margin)
 }
 
 /// A zero-area border adds no shifted overflow of its own. An
 /// anonymous continuation left after a block-in-inline split can also
 /// be empty, with no line at its otherwise hypothetical position.
-fn empty_scroll_border(b: &LayoutBox) -> bool {
-    b.rect.is_empty() && (b.rel_applied != (0., 0.) || b.kind == BoxKind::AnonymousBlock && b.lines.is_empty())
+fn empty_scroll_border(b: &LayoutBox, shifted: bool) -> bool {
+    b.rect.is_empty() && (shifted || b.rel_applied != (0., 0.) || b.kind == BoxKind::AnonymousBlock && b.lines.is_empty())
 }
 
 /// Both the CSSOM walk and the cached scroll extent measure distances
@@ -3819,7 +3833,7 @@ impl ScrollBounds {
 /// inline start, mirrored for `*-reverse` flex containers). Returns the
 /// (width, height) — `scrollWidth` / `scrollHeight`.
 pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
-    fn walk(bx: &LayoutBox, u: &mut ScrollBounds, columns: bool, abs_in: bool, fixed_in: bool) {
+    fn walk(bx: &LayoutBox, u: &mut ScrollBounds, columns: bool, abs_in: bool, fixed_in: bool, shifted: bool) {
         let abs_in = abs_in || contains_absolutes(&bx.style);
         let fixed_in = fixed_in || bx.style.establishes_fixed_containing_block();
         for line in &bx.lines {
@@ -3845,17 +3859,17 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
                 u.add(r, (0., 0.));
                 continue;
             }
-            if !empty_scroll_border(c) {
+            if !empty_scroll_border(c, shifted) {
                 u.add(c.rect, (0., 0.));
             }
             let clamp_cut = c.style.line_clamp.is_some() && c.children.iter().any(|x| x.clamped);
             if !c.clips_painted_contents() && !clamp_cut {
-                walk(c, u, columns || c.style.multicol, abs_in, fixed_in);
+                walk(c, u, columns || c.style.multicol, abs_in, fixed_in, shifted || c.rel_applied != (0., 0.));
             }
         }
     }
     let mut bounds = ScrollBounds::new(b, b.padding_rect());
-    walk(b, &mut bounds, b.style.multicol, false, false);
+    walk(b, &mut bounds, b.style.multicol, false, false, false);
     bounds.finish(b)
 }
 
@@ -3920,7 +3934,8 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
         // Relative offsets move the border box. The alignment margins
         // belong to the unshifted position below.
-        let area = if c.rel_applied == (0., 0.) { margin } else { MarginArea::None };
+        let shifted = c.rel_applied != (0., 0.);
+        let area = if shifted { MarginArea::Shifted } else { margin };
         let r = content_bounds_scoped(c, abs_in, fixed_in, false, area, OverflowProjection::into_scroller(&bounds));
         // An empty box adds no overflow (as in `content_bounds`), nor do
         // the auto margins of one (moved by a relative offset).
@@ -3935,7 +3950,10 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
         // alignment rectangle to extend. Its one-dimensional extent
         // still contributes to the normal overflow above.
         let aligns = b.content_rect.w > 0. || b.content_rect.h > 0. || !c.rect.is_empty();
-        if padded && aligns && c.flow.is_in_flow() && !(c.kind == BoxKind::AnonymousBlock && empty_scroll_border(c)) && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Inline) {
+        // The shifted border above can extend the overflow but must
+        // not discard the unshifted margin box, even at zero padding.
+        let align_item = padded || (b.scroll_container && shifted);
+        if align_item && aligns && c.flow.is_in_flow() && !(c.kind == BoxKind::AnonymousBlock && empty_scroll_border(c, false)) && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Inline) {
             // Use the unshifted margin box, not the transformed ink or
             // the visible overflow of its descendants.
             let mut item = c.margin_rect().translate(-c.rel_applied.0, -c.rel_applied.1);
