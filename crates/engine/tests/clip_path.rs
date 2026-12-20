@@ -177,3 +177,22 @@ fn geometry_box_follows_corner_shape() {
     assert_eq!(rgb(&e, &p, 20, 20), WHITE);
     assert_eq!(rgb(&e, &p, 150, 50), WHITE);
 }
+
+#[test]
+fn inherited_clips_and_gradient_stops_follow_the_child_zoom() {
+    let mut e = engine(true);
+    let mut p = load(&mut e, r#"<!doctype html><style>
+        body { margin: 0 }
+        #outer { width:240px; height:120px; clip-path:inset(10px);
+            background-image:linear-gradient(to right, green 18px, red 18px);
+            background-size:0 0; background-repeat:no-repeat }
+        #inner { width:80px; height:40px; zoom:3; clip-path:inherit; background-image:inherit; background-size:100% 100% }
+        </style><div id=outer><div id=inner></div></div>"#);
+    // The parent's clip starts at 10, the child's at 30 and its color
+    // change at 54. An unscaled copy paints through the child's clip.
+    assert_eq!(rgb(&e, &p, 24, 50), WHITE);
+    assert_eq!(rgb(&e, &p, 48, 50), GREEN);
+    assert_eq!(rgb(&e, &p, 60, 50), (255, 0, 0));
+    let hits = e.eval_in_page(&mut p, "[24,48,60].map(x => document.elementFromPoint(x, 50).id).join('/')");
+    assert_eq!(hits.trim_matches(['"', '\'']), "outer/inner/inner");
+}

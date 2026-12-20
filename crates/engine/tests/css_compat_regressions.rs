@@ -578,3 +578,36 @@ fn typed_box_lengths_follow_anchor_queries_and_selected_position_fallbacks() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "33px/31px/25px/28px|40px/31px/25px/28px|40px/41px/27px/18px|10%/31px/25px/28px|16px");
 }
+
+#[test]
+fn explicit_inherit_scales_nested_lengths_but_not_percentages_or_angles() {
+    let (e, mut page) = load("<!doctype html><div id=outer><div id=inner></div></div>");
+    let js = r#"
+      const outer = document.getElementById('outer'), inner = document.getElementById('inner');
+      const a = getComputedStyle(outer), b = getComputedStyle(inner), errors = [];
+      for (const [prop, value] of [
+        ['background-image', 'linear-gradient(10deg, red 4px, green 25%, blue 12px)'],
+        ['mask-image', 'radial-gradient(ellipse 20px 10px at 5px 25%, red 3px, black)'],
+        ['clip-path', 'inset(5px 25% 7px 10px round 2px)'],
+        ['clip-path', 'polygon(1px 5%, 10% 12px, 30px 4px)'],
+        ['shape-outside', 'circle(12px at 10% 20px)'],
+        ['offset-path', 'inset(10px)'],
+        ['offset-distance', 'calc(25% + 15px)'],
+        ['offset-anchor', '8px 50%'],
+        ['offset-position', '10px 24px'],
+        ['text-decoration-inset', '10px'],
+        ['animation-range-start', 'entry 7px'],
+        ['animation-range-end', '12px'],
+        ['view-timeline-inset', '12px 25%']
+      ]) {
+        outer.style.cssText = 'zoom:2';
+        inner.style.cssText = 'zoom:1.5';
+        outer.style.setProperty(prop, value);
+        inner.style.setProperty(prop, 'inherit');
+        const parentValue = a.getPropertyValue(prop), childValue = b.getPropertyValue(prop);
+        if (!parentValue.includes('px') || parentValue !== childValue) errors.push(prop + ':' + parentValue + '/' + childValue);
+      }
+      errors.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "");
+}
