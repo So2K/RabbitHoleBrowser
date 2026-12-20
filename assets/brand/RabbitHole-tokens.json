@@ -1,0 +1,25 @@
+{
+  "brand": "RabbitHole",
+  "version": "2.0",
+  "colors": {
+    "void": "#090F19",
+    "lumen": "#70EDB0",
+    "ice": "#F0F7F9",
+    "slate": "#9BAEBD",
+    "fold": "#A49BFA",
+    "deep": "#111D2A",
+    "grid": "#243746",
+    "ink": "#142733"
+  },
+  "fonts": {
+    "display": "Space Grotesk",
+    "ui": "Inter"
+  },
+  "tagline": "A different way into the web.",
+  "clearSpaceFraction": 0.125,
+  "iconVariants": {
+    "16-24": "tiny",
+    "32-64": "small",
+    "128+": "full"
+  }
+}
