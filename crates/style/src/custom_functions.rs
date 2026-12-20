@@ -355,6 +355,7 @@ impl<'a> FunctionEvaluation<'a> {
         }
         let resolving = self.begin(Context::Custom(name))?;
         let value = vars.get(name)?;
+        if vars.from_attr(name) { super::attr_origin::note(); }
         let scope = self.declarations
             .iter()
             .rev()
