@@ -3650,9 +3650,10 @@ fn content_bounds_scoped(b: &LayoutBox, abs_in: bool, fixed_in: bool, nested: bo
     // A transformed box contributes its transformed border box (its auto
     // margins, turned, must not extend the overflow).
     let transformed = b.style.has_transform();
-    let mut r = margin.of(b, transformed);
+    let shifted_empty = shifted_empty_box(b);
+    let mut r = if shifted_empty { Rect::default() } else { margin.of(b, transformed) };
     // The bottom margin collapsed through the box (its last child's) ends the scrolling area too.
-    if !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
+    if !shifted_empty && !transformed && !matches!(margin, MarginArea::None) && b.collapsed_bottom_margin > 0.0 && b.rect.bottom() + b.collapsed_bottom_margin > r.bottom() {
         r.h = b.rect.bottom() + b.collapsed_bottom_margin - r.y;
     }
     if b.flow == Flow::Absolute && b.fixed {
@@ -3708,10 +3709,16 @@ fn last_child_margin_end(b: &LayoutBox) -> Option<f32> {
         return None;
     }
     let c = b.children.iter().rev().find(|c| c.flow.is_in_flow() && !c.clamped)?;
-    if c.margin.bottom <= 0.0 || matches!(c.style.display, Display::Inline | Display::InlineBlock) || c.rect.w <= 0.0 && c.rect.h <= 0.0 {
+    if c.rel_applied.1 != 0. || c.margin.bottom <= 0.0 || matches!(c.style.display, Display::Inline | Display::InlineBlock) || c.rect.w <= 0.0 && c.rect.h <= 0.0 {
         return None;
     }
     Some(c.rect.bottom() + c.margin.bottom)
+}
+
+/// Relative positioning moves the border, not the alignment subject.
+/// A zero-area border adds no shifted overflow of its own.
+fn shifted_empty_box(b: &LayoutBox) -> bool {
+    b.rel_applied != (0., 0.) && b.rect.is_empty()
 }
 
 /// The scrolling area of box `b` (CSSOM View "scrolling area"): its padding
@@ -3761,7 +3768,9 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
                 add(u, &r, dx, dy);
                 continue;
             }
-            add(u, &c.rect, dx, dy);
+            if !shifted_empty_box(c) {
+                add(u, &c.rect, dx, dy);
+            }
             let clamp_cut = c.style.line_clamp.is_some() && c.children.iter().any(|x| x.clamped);
             if !c.clips_painted_contents() && !clamp_cut {
                 walk(c, u, dx, dy, columns || c.style.multicol, abs_in, fixed_in);
@@ -3831,38 +3840,77 @@ fn scroll_extent(b: &LayoutBox) -> (f32, f32) {
     let abs_in = contains_absolutes(style);
     let fixed_in = style.establishes_fixed_containing_block();
     let (right, bottom) = scroll_origin_far_sides(style);
+    // The alignment subject must be able to reach the end padding
+    // (CSS Overflow 3 §2.2). Overflow beyond it, e.g. a positioned
+    // descendant, does not get another copy of that padding.
+    let pad_x = if right { b.content_rect.x - pr.x } else { pr.right() - b.content_rect.right() };
+    let pad_y = if bottom { b.content_rect.y - pr.y } else { pr.bottom() - b.content_rect.bottom() };
+    let padding = (pad_x.max(0.), pad_y.max(0.));
+    let padded = b.scroll_container && padding != (0., 0.);
     // Measure to the reachable edge, including for a far-side origin.
-    let mut add = |r: Rect| {
+    let mut add = |r: Rect, extra: (f32, f32)| {
         let x = if right { pr.right() + (pr.x - (r.x + sx)) } else { r.right() + sx };
         let y = if bottom { pr.bottom() + (pr.y - (r.y + sy)) } else { r.bottom() + sy };
-        max_r = max_r.max(x);
-        max_b = max_b.max(y);
+        max_r = max_r.max(x + extra.0);
+        max_b = max_b.max(y + extra.1);
     };
     // Overflow:clip may install a paint clip, but does not make the
     // alignment space after the children a scrollable margin.
     let margin = if b.scroll_container { MarginArea::of_items(style, MarginArea::Union) } else { MarginArea::None };
     for c in b.children.iter().filter(|c| !c.clamped && contained_out_of_flow(c, abs_in, fixed_in)) {
-        let r = content_bounds_scoped(c, abs_in, fixed_in, false, margin);
+        // Relative offsets move the border box. The alignment margins
+        // belong to the unshifted position below.
+        let area = if c.rel_applied == (0., 0.) { margin } else { MarginArea::None };
+        let r = content_bounds_scoped(c, abs_in, fixed_in, false, area);
         // An empty box adds no overflow (as in `content_bounds`), nor do
         // the auto margins of one (moved by a relative offset).
         let empty = c.rect.w <= 0.0 && c.rect.h <= 0.0 && c.children.is_empty() && c.lines.is_empty();
-        if empty || r.w <= 0.0 && r.h <= 0.0 || c.style.has_transform() && (r.w <= 0.0 || r.h <= 0.0) {
+        if empty {
             continue;
         }
-        add(r);
+        if !(r.w <= 0.0 && r.h <= 0.0 || c.style.has_transform() && r.is_empty()) {
+            add(r, (0., 0.));
+        }
+        // If both the content and the item are empty there is no
+        // alignment rectangle to extend. Its one-dimensional extent
+        // still contributes to the normal overflow above.
+        let aligns = b.content_rect.w > 0. || b.content_rect.h > 0. || !c.rect.is_empty();
+        if padded && aligns && c.flow.is_in_flow() && !matches!(c.kind, BoxKind::Text | BoxKind::LineBreak | BoxKind::Inline) {
+            // Use the unshifted margin box, not the transformed ink or
+            // the visible overflow of its descendants.
+            let mut item = c.margin_rect().translate(-c.rel_applied.0, -c.rel_applied.1);
+            if b.formatting == Formatting::Block && c.kind == BoxKind::Block {
+                item.h += c.collapsed_bottom_margin - c.margin.bottom;
+                // An over-constrained width can replace the inline-end
+                // margin by a negative remainder for positioning. The
+                // alignment subject still includes the specified margin.
+                let extra = if right {
+                    c.style.margin.left.resolve_or_zero(b.content_rect.w) - c.margin.left
+                } else {
+                    c.style.margin.right.resolve_or_zero(b.content_rect.w) - c.margin.right
+                };
+                if extra > 0. {
+                    item.w += extra;
+                    if right {
+                        item.x -= extra;
+                    }
+                }
+            }
+            add(item, padding);
+        }
     }
     for line in &b.lines {
         for f in &line.fragments {
-            add(f.rect);
+            add(f.rect, (0., 0.));
+        }
+        if padded {
+            add(line.rect, padding);
         }
     }
     if let Some(end) = last_child_margin_end(b) {
         max_b = max_b.max(end + sy);
     }
-    // Padding at the end of the scrollable area (CSS Overflow 3).
-    let pad_r = b.content_rect.right() - pr.right();
-    let pad_b = b.content_rect.bottom() - pr.bottom();
-    ((max_r - pr.x + pad_r.max(0.0)).max(pr.w), (max_b - pr.y + pad_b.max(0.0)).max(pr.h))
+    ((max_r - pr.x).max(pr.w), (max_b - pr.y).max(pr.h))
 }
 
 /// Move a scroll container's contents by its scroll offset change. Out-of-

@@ -3480,3 +3480,94 @@ fn dir_does_not_reset_an_ancestor_lists_numbering() {
     let markers: Vec<_> = fx.find(&t, "li").iter().filter_map(|b| b.marker_text.as_deref()).collect();
     assert_eq!(markers, ["5.", "6.", "7.", "8."]);
 }
+
+#[test]
+fn the_alignment_bounds_keep_end_padding_after_flex_items() {
+    for axes in ["", "direction:rtl;flex-direction:row-reverse", "flex-wrap:wrap-reverse", "writing-mode:vertical-rl;direction:rtl"] {
+        let fx = Fixture::new("<div id=s><div></div><div></div><div></div></div>", &format!(
+            "html,body{{margin:0}} #s{{display:flex;overflow:auto;width:100px;height:100px;gap:10px;padding:10px;align-items:start;{axes}}}
+             #s>div{{min-width:110px;min-height:110px}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        let expected = if axes.contains("wrap-reverse") { (130., 370.) } else { (370., 130.) };
+        assert_eq!((b.scroll_width, b.scroll_height), expected, "{axes}\n{}", tree.dump());
+    }
+}
+
+#[test]
+fn relative_position_does_not_remove_the_padding_after_the_alignment_subject() {
+    let fx = Fixture::new("<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{width:100px;height:100px;overflow:auto;padding:10px 5px}
+         #i{position:relative;width:0;height:200px;margin-bottom:50px;top:-1000px}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    assert_eq!((b.scroll_width, b.scroll_height), (110., 270.), "{}", tree.dump());
+}
+
+#[test]
+fn out_of_flow_overflow_does_not_receive_a_second_padding() {
+    let fx = Fixture::new("<div id=s><div id=i></div></div>",
+        "html,body{margin:0} #s{width:100px;height:100px;overflow:scroll;position:relative;padding:10px 5px}
+         #i{position:absolute;width:200px;height:150px;left:0;top:0}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    assert_eq!((b.scroll_width, b.scroll_height), (200., 150.), "{}", tree.dump());
+}
+
+#[test]
+fn overwide_blocks_keep_the_specified_end_margin_for_scroll_alignment() {
+    for (direction, offset, end) in [("ltr", "left", "right"), ("rtl", "right", "left")] {
+        let fx = Fixture::new("<div id=s><div></div></div>", &format!(
+            "html,body{{margin:0}} #s{{width:100px;height:100px;padding:10px 5px;overflow:auto;direction:{direction}}}
+             #s>div{{width:200px;height:0;position:relative;{offset}:-1000px;margin-{end}:50%}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!((b.scroll_width, b.scroll_height), (260., 120.), "{direction}");
+    }
+}
+
+#[test]
+fn only_the_alignment_subject_counts_for_a_shifted_zero_area_box() {
+    for (height, expected) in [(0, 260.), (1, 1205.)] {
+        let fx = Fixture::new("<div id=s><div></div></div>", &format!(
+            "html,body{{margin:0}} #s{{width:100px;height:100px;padding:10px 5px;overflow:auto}}
+             #s>div{{width:200px;height:{height}px;position:relative;left:1000px;margin-right:50px;display:inline-block}}"
+        ));
+        let tree = fx.layout();
+        let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+        assert_eq!(b.scroll_width, expected, "{height}");
+        assert!(crate::scrolling_area(b).0 <= expected, "{height}");
+    }
+}
+
+#[test]
+fn layout_containment_has_the_same_end_padding_for_visible_and_scrollable_overflow() {
+    for display in ["block", "flow-root", "flex", "inline-flex", "grid", "inline-grid"] {
+        let measure = |overflow: &str| {
+            let fx = Fixture::new("<div id=s><div></div></div>", &format!(
+                "html,body{{margin:0}} #s{{display:{display};width:0;height:0;padding:2px;contain:layout;overflow:{overflow}}}
+                 #s>div{{height:2000px}}"
+            ));
+            let tree = fx.layout();
+            let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+            let h = crate::scrolling_area(b).1;
+            if b.clips { h.max(b.scroll_height) } else { h }
+        };
+        let visible = measure("visible");
+        for overflow in ["clip", "hidden", "auto", "scroll"] {
+            assert_eq!(measure(overflow), visible, "{display} {overflow}");
+        }
+    }
+}
+
+#[test]
+fn scroll_padding_is_appended_to_the_child_border_even_when_it_fits_the_padding_box() {
+    let fx = Fixture::new("<div id=s><div></div></div>",
+        "html,body{margin:0} #s{width:100px;height:100px;padding:10px;overflow:auto}
+         #s>div{width:100%;height:100%;border:2px solid}");
+    let tree = fx.layout();
+    let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
+    assert_eq!((b.scroll_width, b.scroll_height), (124., 124.));
+}
