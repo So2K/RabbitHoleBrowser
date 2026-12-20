@@ -286,6 +286,37 @@ fn svg_parser_scripts_keep_external_csp_checks_and_html_src_semantics() {
 }
 
 #[test]
+fn svg_percentage_geometry_hits_the_laid_out_size_before_presentation() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<div id=host style='width:120px;height:80px'>\
+        <svg id=s style='display:block;width:100%;height:100%'>\
+        <rect id=r x='50%' width='50%' height='100%' fill='red'/></svg></div>"));
+    let at = |e: &mut Engine, p: &mut Page, x| eval(e, p, &format!("document.elementFromPoint({x},40).id"));
+    assert_eq!(at(&mut e, &mut p, 90), "r");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 90, 40), (255, 0, 0));
+    eval(&mut e, &mut p, "document.getElementById('host').style.width='240px'");
+    assert_eq!(at(&mut e, &mut p, 90), "s");
+    assert_eq!(at(&mut e, &mut p, 200), "r");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 90, 40), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 200, 40), (255, 0, 0));
+    assert_eq!(at(&mut e, &mut p, 90), "s");
+    assert_eq!(at(&mut e, &mut p, 200), "r");
+}
+
+#[test]
+fn svg_subpixel_width_does_not_inflate_the_height_of_the_raster() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s style='width:.01px;height:400px'><rect width='100%' height='100%'/></svg>"));
+    let root = p.doc.element_by_id("s").unwrap();
+    let size = |p: &Page| (p.images[&root].width, p.images[&root].height);
+    assert_eq!(size(&p), (1, 400));
+    e.present(&mut p);
+    assert_eq!(size(&p), (1, 400));
+}
+
+#[test]
 fn svg_document_paints_and_hit_tests_the_root_viewport() {
     let mut e = engine();
     let mut p = drawing(&mut e, "", "<rect id='r' width='90%' height='80%' fill='red'/>");
@@ -427,4 +458,66 @@ fn path_length_calibrates_dash_lengths_and_offsets_for_paint_and_hits() {
     eval(&mut e, &mut p, "document.getElementById('p').setAttribute('pathLength', '-1')");
     e.present(&mut p);
     probe(&mut e, &mut p, "p", 15, &[(17, false), (19, true), (20, true), (22, false)]);
+}
+
+#[test]
+fn css_path_length_overrides_the_svg_attribute_and_resolves_lengths() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=120 height=80>\
+        <g style='path-length:4px'><path id=p d='M10 15H110' pathLength=100 stroke=red stroke-width=8 stroke-dasharray='1 1'/></g></svg>"));
+    let length = |e: &mut Engine, p: &mut Page| eval(e, p, "getComputedStyle(document.getElementById('p')).getPropertyValue('path-length')");
+    assert_eq!(length(&mut e, &mut p), "100px");
+    let valid = "['none','0','12px','2em','calc(2px + 3px)','calc(-2px)'].every(v => CSS.supports('path-length',v))";
+    let invalid = "['10','1e2','-1px','10%','calc(1px + 5%)','auto'].some(v => CSS.supports('path-length',v))";
+    assert_eq!(eval(&mut e, &mut p, valid), "true");
+    assert_eq!(eval(&mut e, &mut p, invalid), "false");
+    assert_eq!(rgb(&e, &p, 17, 15), (255, 255, 255));
+    eval(&mut e, &mut p, "document.getElementById('p').style.cssText = '--k:5px;path-length:calc(2 * var(--k))'");
+    e.present(&mut p);
+    assert_eq!(length(&mut e, &mut p), "10px");
+    assert_eq!(rgb(&e, &p, 17, 15), (255, 0, 0));
+    assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(17,15).id"), "p");
+    eval(&mut e, &mut p, "document.getElementById('p').style.setProperty('path-length', 'none')");
+    e.present(&mut p);
+    assert_eq!(length(&mut e, &mut p), "none");
+    assert_eq!(rgb(&e, &p, 17, 15), (255, 255, 255));
+}
+
+#[test]
+fn css_path_length_interpolates_without_changing_the_geometry() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=120 height=80>\
+        <path id=p d='M10 15H110' stroke=red stroke-width=8 stroke-dasharray='1 1'/></svg>"));
+    eval(&mut e, &mut p, "var path = document.getElementById('p');
+        var tween = path.animate([{pathLength:'5px'}, {pathLength:'15px'}], {duration:1000,fill:'both'});
+        tween.pause(); tween.currentTime=500");
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(eval(&mut e, &mut p, "getComputedStyle(path).getPropertyValue('path-length')"), "10px");
+    assert_eq!(eval(&mut e, &mut p, "path.getTotalLength()"), "100");
+    assert_eq!(rgb(&e, &p, 17, 15), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 23, 15), (255, 255, 255));
+    eval(&mut e, &mut p, "tween.currentTime = 0");
+    e.tick(&mut p);
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 23, 15), (255, 0, 0));
+}
+
+#[test]
+fn css_path_length_resolves_units_and_serializes_specified_values() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=120 height=80><path id=p style='font-size:12px'/></svg>"));
+    for (input, specified, computed) in [
+        ("none", "none", "none"),
+        ("0", "0px", "0px"),
+        ("2em", "2em", "24px"),
+        ("2rem", "2rem", "32px"),
+        ("calc(1px + 2px)", "calc(3px)", "3px"),
+        ("calc(-1px)", "calc(-1px)", "0px"),
+    ] {
+        let js = format!("var path = document.getElementById('p');
+            path.style.setProperty('path-length', '{input}');
+            path.style.getPropertyValue('path-length') + '/' + getComputedStyle(path).getPropertyValue('path-length')");
+        assert_eq!(eval(&mut e, &mut p, &js), format!("{specified}/{computed}"), "{input}");
+    }
 }

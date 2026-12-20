@@ -5170,12 +5170,12 @@ const SVG_PROPS: &[&str] = &[
     "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-opacity", "stroke-linecap", "stroke-linejoin",
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "vector-effect", "stop-color",
     "stop-opacity", "clip-rule", "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters",
-    "color-interpolation",
+    "color-interpolation", "path-length",
 ];
 
 /// Numeric stroke properties shared by CSSOM and SVG presentation.
 pub fn svg_stroke_metric(name: &str) -> bool {
-    matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit")
+    matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit" | "path-length")
 }
 
 /// Parse stroke metrics once, preserving unitless numbers for CSSOM and
@@ -5188,7 +5188,17 @@ fn svg_stroke_terms(
 ) -> Option<()> {
     let list = name == "stroke-dasharray";
     let parts = values::components(value);
-    if list && matches!(parts.as_slice(), [c] if values::is_ident(c, "none")) {
+    if (list || name == "path-length") && matches!(parts.as_slice(), [c] if values::is_ident(c, "none")) {
+        return Some(());
+    }
+    // CSS path-length accepts a non-negative length, unlike the pathLength
+    // attribute, which takes a number. Neither percentages nor nonzero
+    // unitless values are CSS lengths here.
+    if name == "path-length" {
+        let [c] = parts.as_slice() else { return None };
+        if values::negative_literal(c) || c.iter().any(|t| matches!(t, Token::Percentage(_))) { return None; }
+        let Length::Px(px) = resolve_len_no_auto(c, ctx)? else { return None };
+        emit(c, Length::Px((px / ctx.zoom).max(0.0)), false);
         return Some(());
     }
     if !list && parts.len() != 1 { return None; }
@@ -5266,7 +5276,10 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 return;
             }
         }
-        let v = if svg_stroke_metric(name) && wide_keyword(value).is_none() {
+        let v = if name == "path-length" && values::is_ident(value, "inherit") {
+            parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
+                .unwrap_or_else(|| vec![Token::Ident("none".into())])
+        } else if svg_stroke_metric(name) && wide_keyword(value).is_none() {
             let Some(v) = svg_stroke_value(name, value, ctx) else { return };
             v
         } else {

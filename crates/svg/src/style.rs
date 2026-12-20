@@ -410,13 +410,14 @@ impl Specified {
                 }
             }
             "stroke-miterlimit" => self.stroke_miterlimit = parse_number(v),
-            "stroke-dasharray" | "stroke-dashoffset" => {
+            "path-length" if matches!(v, "initial" | "unset") => self.path_length = None,
+            "stroke-dasharray" | "stroke-dashoffset" | "path-length" => {
                 let tokens = rabbithole_css::Tokenizer::tokenize(v);
                 if let Some(mut lengths) = rabbithole_style::cascade::svg_stroke_lengths(name, &tokens, &LENGTH_CONTEXT) {
-                    if name == "stroke-dasharray" {
-                        self.stroke_dasharray = Some(lengths);
-                    } else {
-                        self.stroke_dashoffset = lengths.pop();
+                    match name {
+                        "stroke-dasharray" => self.stroke_dasharray = Some(lengths),
+                        "path-length" => self.path_length = lengths.pop().map(|l| l.resolve_or_zero(0.0)),
+                        _ => self.stroke_dashoffset = lengths.pop(),
                     }
                 }
             }
@@ -580,7 +581,7 @@ pub const PRESENTATION_ATTRS: &[&str] = &[
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "color", "opacity",
     "font-size", "font-family", "font-weight", "font-style", "text-anchor", "dominant-baseline", "visibility", "display",
     "paint-order", "vector-effect", "clip-path", "stop-color", "stop-opacity", "overflow", "clip-rule", "filter", "mask",
-    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events",
+    "flood-color", "flood-opacity", "lighting-color", "color-interpolation-filters", "pointer-events", "path-length",
 ];
 
 /// Serialize CSS tokens back to text (so declaration values can reuse the

@@ -27,6 +27,7 @@ const PROPS: &[(&str, bool, &str)] = &[
     ("color-interpolation-filters", true, "linearrgb"),
     ("color-interpolation", true, "srgb"),
     ("vector-effect", false, "none"),
+    ("path-length", false, "none"),
     ("stop-color", false, "rgb(0, 0, 0)"),
     ("stop-opacity", false, "1"),
     ("flood-color", false, "rgb(0, 0, 0)"),
@@ -132,8 +133,9 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
             [[Token::Number(n, _)]] if *n >= 0.0 => Some(number(*n as f32)),
             _ => None,
         },
-        "stroke-width" | "stroke-dashoffset" => match comps.as_slice() {
-            [c] => length(c, s).filter(|v| prop != "stroke-width" || !v.starts_with('-')),
+        "path-length" if one(&["none"]).is_some() => Some("none".into()),
+        "stroke-width" | "stroke-dashoffset" | "path-length" => match comps.as_slice() {
+            [c] => length(c, s).filter(|v| prop == "stroke-dashoffset" || !v.starts_with('-')),
             _ => None,
         },
         "stroke-dasharray" => {
