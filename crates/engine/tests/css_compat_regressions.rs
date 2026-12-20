@@ -550,3 +550,31 @@ fn shorthand_radii_reject_a_negative_component_even_on_the_second_axis() {
         out.join('|')";
     assert_eq!(eval(&e, &mut page, js), "8px 10px|9px 11px|var(--r)|0px|4px 7px");
 }
+
+#[test]
+fn typed_box_lengths_follow_anchor_queries_and_selected_position_fallbacks() {
+    let (e, mut page) = load(r#"<!doctype html><style>
+      @position-try --side { left:anchor(right); top:41px; width:anchor-size(width); height:18px }
+      #cb { position:relative; width:160px; height:100px }
+      #source { position:absolute; anchor-name:--a; left:13px; top:15px; width:20px; height:14px }
+      #box { position:absolute; position-anchor:--a; left:anchor(right); top:calc(anchor(bottom) + 2px);
+             width:anchor-size(--absent width, 25px); height:calc(anchor-size(height) * 2);
+             position-try-fallbacks:--side }
+    </style><div id=cb><div id=source></div><div id=box></div></div>"#);
+    let js = r#"
+      const box = document.getElementById('box'), source = document.getElementById('source');
+      const map = box.computedStyleMap(), read = () => ['left', 'top', 'inline-size', 'height'].map(p => {
+        const v = map.get(p);
+        return v instanceof CSSUnitValue ? String(v) : v.constructor.name;
+      }).join('/');
+      const out = [read()];
+      source.style.width = '27px';
+      out.push(read());
+      box.style.left = '999px';
+      out.push(read());
+      box.style.left = '10%';
+      out.push(read(), getComputedStyle(box).left);
+      out.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "33px/31px/25px/28px|40px/31px/25px/28px|40px/41px/27px/18px|10%/31px/25px/28px|16px");
+}

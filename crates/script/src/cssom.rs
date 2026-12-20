@@ -2854,10 +2854,10 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         // A same-origin frame's document. Grid templates have a dedicated
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
+        let s = anchor_style(n, prop, Some(frame), s);
         if stage == ValueStage::Computed {
             if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
         }
-        let s = anchor_style(n,prop,Some(frame),s);
         if let Some(rows) = grid::axis(prop).filter(|_| matches!(s.display, Display::Grid | Display::InlineGrid)) {
             if let Some(tracks) = with_env(|env| env.frame_used_grid_tracks(frame, n.node, rows)) {
                 return Some(grid::used(&tracks));
@@ -2873,10 +2873,12 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     // layout box only when the value actually depends on it, so scripts
     // that interleave style writes and reads don't force full layouts.
     let style = with_env(|env| env.computed_style(n.node))?;
+    // Anchor queries and the winning @position-try rule affect computed
+    // values too. Ordinary percentages stay unresolved in Typed OM.
+    let s = anchor_style(n, prop, None, style);
     if stage == ValueStage::Computed {
-        if let Some(value) = computed_box_value(&style, prop) { return Some(value); }
+        if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
     }
-    let s = anchor_style(n,prop,None,style);
     if let Some(value) = resolved_inset(n, &s, prop) { return Some(value); }
     let pct = |l: &rabbithole_style::Length| matches!(l, rabbithole_style::Length::Percent(_) | rabbithole_style::Length::Calc(..) | rabbithole_style::Length::Math(_));
     let needs_box = match prop {
