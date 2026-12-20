@@ -4530,3 +4530,97 @@ fn list_attributes_do_not_bypass_author_counter_declarations() {
     let items: Vec<String> = fx.find(&tree, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
     assert_eq!(items.join(","), "3 a,4 b,9 c,8 d");
 }
+
+#[test]
+fn sliced_inline_edges_follow_the_span_across_line_breaks() {
+    for direction in ["ltr", "rtl"] {
+        for span in ["ltr", "rtl"] {
+            for outer in ["", "direction:rtl", "direction:ltr"] {
+                for (width, split) in [(300., "<br>"), (100., " ")] {
+                    let fx = Fixture::new(&format!("<div><i><span id=s>One{split}Two</span></i></div>"), &format!(r#"
+                        body {{ margin:0 }} div {{ width:{width}px;direction:{direction};font:18px/30px monospace }}
+                        i {{ font:inherit;{outer} }}
+                        span {{ direction:{span};border:2px solid;padding:0 10px 0 5px;margin:0 60px 0 30px }}"#));
+                    let tree = fx.layout();
+                    let b = fx.find(&tree, "div")[0];
+                    let id = fx.doc.element_by_id("s").unwrap();
+                    let hint = format!("{direction}/{outer}/{span}/{width}");
+                    assert_eq!(b.lines.len(), 2, "{hint}");
+                    for (n, line) in b.lines.iter().enumerate() {
+                        let left = (span == "ltr") == (n == 0);
+                        let (border, edges) = line.fragments.iter().find_map(|f| match &f.kind {
+                            FragmentKind::InlineBox { left_edge, right_edge, .. } if f.node == Some(id) =>
+                                Some((f.rect, (*left_edge, *right_edge))),
+                            _ => None,
+                        }).unwrap();
+                        let text = line.fragments.iter().find(|f| matches!(f.kind, FragmentKind::Text { .. })).unwrap().rect;
+                        assert_eq!(edges, (left, !left), "{hint}, line {n}");
+                        let near = |x: f32, y: f32| assert!((x - y).abs() < 0.1, "{hint}, line {n}: {x} != {y}");
+                        near(text.x - border.x, if left { 7. } else { 0. });
+                        near(border.right() - text.right(), if left { 0. } else { 12. });
+                        if direction == "ltr" {
+                            near(border.x, if left { 30. } else { 0. });
+                        } else {
+                            near(width - border.right(), if left { 0. } else { 60. });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reversed_empty_slices_and_clones_keep_their_edges() {
+    for (mode, expected) in [("slice", [(false,true), (true,false)]), ("clone", [(true,true), (true,true)])] {
+        let fx = Fixture::new("<div><span><br>ab</span></div>", &format!("body{{margin:0}} span{{direction:rtl;box-decoration-break:{mode};border-right:4px solid;border-left:7px solid}}"));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        let got: Vec<_> = b.lines.iter().flat_map(|l| &l.fragments).filter_map(|f| {
+            if let FragmentKind::InlineBox { left_edge, right_edge, .. } = &f.kind {
+                Some((*left_edge, *right_edge))
+            } else {
+                None
+            }
+        }).collect();
+        assert_eq!(got, expected, "{mode}");
+    }
+}
+
+#[test]
+fn reversed_slices_place_nested_content_and_keep_the_final_margin_in_scroll_width() {
+    for direction in ["ltr", "rtl"] {
+        let span = if direction == "ltr" { "rtl" } else { "ltr" };
+        let fx = Fixture::new("<div><span id=s><em><b></b><br><b></b></em></span></div>", &format!(r#"
+            body {{ margin:0 }} div {{ width:100px;direction:{direction};overflow:hidden }}
+            span {{ direction:{span};padding-inline-start:5px;margin-inline-start:40px;margin-inline-end:-7px }}
+            em {{ background:blue }} b {{ display:inline-block;width:90px;height:20px }}
+        "#));
+        let tree = fx.layout();
+        let b = fx.find(&tree, "div")[0];
+        let id = fx.doc.element_by_id("s").unwrap();
+        assert_eq!(b.lines.len(), 2);
+        for (i, line) in b.lines.iter().enumerate() {
+            let from_start = |r: Rect| if direction == "ltr" { r.x } else { 100. - r.right() };
+            for f in &line.fragments {
+                let (start, width) = if i == 0 { (0., if f.node == Some(id) { 95. } else { 90. }) } else { (-7., 90.) };
+                assert!((from_start(f.rect) - start).abs() < 0.1 && (f.rect.w - width).abs() < 0.1, "{direction}/{i}: {f:?}");
+            }
+        }
+        assert_eq!(b.scroll_width, 135., "{direction}");
+    }
+}
+
+#[test]
+fn reverse_edges_only_move_their_own_children() {
+    let fx = Fixture::new(r#"<div><b></b><u id=a></u><span><u id=b></u><b></b><br><u id=c></u><b></b></span><b></b></div>"#,
+        "body{margin:0}div{width:200px}b{display:inline-block;width:25px;height:20px}u{display:inline;position:absolute;width:4px;height:4px}
+         span{direction:rtl;border-right:15px solid;border-left:7px solid}");
+    let tree = fx.layout();
+    let starts: Vec<_> = fx.find(&tree, "b").iter().map(|b| b.rect.x).collect();
+    assert_eq!(starts, [0., 25., 7., 32.]);
+    for (name, x) in [("a",25.), ("b",25.), ("c",7.)] {
+        let id = fx.doc.element_by_id(name).unwrap();
+        assert_eq!(tree.box_of(&fx.doc, id).unwrap().rect.x, x, "{name}");
+    }
+}

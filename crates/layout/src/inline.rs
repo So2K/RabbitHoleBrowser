@@ -60,9 +60,14 @@ fn break_policy(style: &ComputedStyle) -> BreakPolicy {
 /// Pseudo item index for the list marker rendered inside.
 pub(crate) const MARKER_ITEM: usize = usize::MAX;
 
-/// Margin and decoration at one physical edge. Inline coordinates are
-/// laid out forward and the entire line is then mirrored for RTL, so the
-/// right edge opens a box on an RTL line, even in a bidi isolate.
+/// Across a line break browsers keep the opening side of a sliced
+/// inline on its first line (CSS 2 §8.6), even when its direction
+/// differs from the block's. Clones have both sides on each line.
+pub(crate) fn opening_right(style: &ComputedStyle, block: &ComputedStyle) -> bool {
+    (if style.box_decoration_clone { block } else { style }).direction == Direction::Rtl
+}
+
+/// Margin and decoration at one physical edge.
 pub(crate) fn inline_edge(s: &ComputedStyle, width: f32, right: bool) -> (f32, f32) {
     let (margin, border, padding) = if right {
         (s.margin.right, s.border_width.right, s.padding.right)
@@ -1291,6 +1296,8 @@ struct PF {
 #[derive(Debug, Clone)]
 struct OpenInline {
     item: usize,
+    /// Lower bound on the indices of its atomic and absolute children.
+    first_child: usize,
     start_x: f32,
     started_here: bool,
     /// Cloning the decoration on a continuation does not repeat the margin.
@@ -1624,6 +1631,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         if let Some((text, width)) = marker {
             self.place_word(text.clone(), *width, MARKER_ITEM, false);
         }
+        // Flattening assigns child indices in logical order. Keep the
+        // next one so an inline never has to scan past its own content.
+        let mut next_child = 0;
         for (i, p) in pieces.iter().enumerate() {
             if self.done {
                 // After the clamp point: floats and atomic inlines that were
@@ -1655,11 +1665,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                         self.cur.pending_space = Some((*width, *item));
                     }
                 }
-                Piece::Open(i) => self.open(*i),
+                Piece::Open(i) => self.open(*i, next_child),
                 Piece::Close(i) => self.close(*i),
-                Piece::Atomic(c, before) => self.place_atomic(*c, *before),
+                Piece::Atomic(c, before) => {
+                    self.place_atomic(*c, *before);
+                    next_child = *c + 1;
+                }
                 Piece::Float(c) => self.place_float(*c),
                 Piece::Abs(c) => {
+                    next_child = *c + 1;
                     // A hypothetical block starts at its block container's
                     // edge, even when the absolute occurs after inline text.
                     let block = !self.children[*c].style.display_before_blockification.is_inline_level();
@@ -1707,10 +1721,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         (self.cur.y - self.content_y).max(0.0)
     }
 
-    fn open(&mut self, i: usize) {
+    fn open(&mut self, i: usize, first_child: usize) {
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let (margin, decoration) = inline_edge(&style, cw, self.cstyle.direction == Direction::Rtl);
+        let (margin, decoration) = inline_edge(&style, cw, opening_right(&style, self.cstyle));
         let start = margin + decoration;
         if start != 0.0 {
             self.cur.boxed = true;
@@ -1721,6 +1735,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let pending = if self.cur.has_content { self.pending_w() } else { 0.0 };
         self.cur.open.push(OpenInline {
             item: i,
+            first_child,
             start_x: self.cur.x + margin,
             started_here: true,
             start_margin: margin != 0.0,
@@ -1738,7 +1753,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let o = self.cur.open.remove(pos);
         let style = self.style(i).clone();
         let cw = self.content_w;
-        let (margin, decoration) = inline_edge(&style, cw, self.cstyle.direction != Direction::Rtl);
+        let (margin, decoration) = inline_edge(&style, cw, !opening_right(&style, self.cstyle));
         let end = self.cur.x + decoration;
         // (Only a box that started on the line: the end of one continued
         // from the previous line, after a forced break, makes no line.)
@@ -1757,7 +1772,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         let visible = needs_bg(&style) || nested_margin || (o.started_here && end == o.start_x && item_elem(self.items, i).is_some());
         if visible || margin != 0.0 || o.start_margin {
             let tail_space = end == self.cur.x && margin == 0.0 && self.cur.has_content && self.cur.pending_space.is_some_and(|(_, item)| item > i && item != MARKER_ITEM);
-            self.cur.bg.push(BgFrag {
+            let mut bg = BgFrag {
                 x: o.start_x,
                 w: (end - o.start_x).max(0.0),
                 item: i,
@@ -1767,9 +1782,54 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 spacing_only: !visible,
                 start_margin: o.start_margin,
                 end_margin: margin != 0.0,
-            });
+            };
+            self.orient_edges(&mut bg, self.cur.bg.len(), o.first_child);
+            self.cur.bg.push(bg);
         }
         self.cur.x = end + margin;
+    }
+
+    /// The line builder advances in the block's direction. A sliced
+    /// inline that runs the other way charges its own opening decoration
+    /// first for wrapping, then needs that decoration after its content.
+    /// Exchange physical sides before L2, preserving the total advance.
+    /// This also works for empty inlines and negative margins, where the
+    /// visual span alone does not identify which runs belong to the box.
+    fn orient_edges(&mut self, bg: &mut BgFrag, closed: usize, first_child: usize) -> f32 {
+        let i = bg.item;
+        let style = self.style(i);
+        if style.direction == self.cstyle.direction || style.box_decoration_clone {
+            return 0.0;
+        }
+        let rtl = style.direction == Direction::Rtl;
+        let edge = |right: bool, side: bool| if side { inline_edge(style, self.content_w, right) } else { (0.0, 0.0) };
+        let (a, start) = edge(rtl, bg.left_edge);
+        let (z, end) = edge(!rtl, bg.right_edge);
+        bg.x += z - a;
+        std::mem::swap(&mut bg.left_edge, &mut bg.right_edge);
+        std::mem::swap(&mut bg.start_margin, &mut bg.end_margin);
+        let dx = (z + end) - (a + start);
+        if dx == 0.0 {
+            return 0.0;
+        }
+        // Still in logical order. The descendants form a suffix of the
+        // text, closed boxes and hypothetical inlines placed so far.
+        for f in self.cur.frags.iter_mut().rev() {
+            match f.kind {
+                PFKind::Text { item, .. } if item >= self.items.len() => continue,
+                PFKind::Text { item, .. } if item <= i => break,
+                PFKind::Box(c) if c < first_child => break,
+                _ => f.x += dx,
+            }
+        }
+        for b in self.cur.bg[..closed].iter_mut().rev().take_while(|b| b.item > i) {
+            b.x += dx;
+        }
+        for (c, x) in self.line_abs.iter_mut().rev() {
+            if *c < first_child { break; }
+            *x += dx;
+        }
+        dx
     }
 
     /// Distance from the content box's start edge to the line's start
@@ -3331,6 +3391,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
             }
         }
+        let closed = self.cur.bg.len();
+        let mut inner_shift = 0.0;
         for idx in 0..self.cur.open.len() {
             let (start_x, item, started_here) = {
                 let o = &self.cur.open[idx];
@@ -3345,8 +3407,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let visible = needs_bg(style);
             let start_margin = self.cur.open[idx].start_margin;
             if visible || start_margin {
-                self.cur.bg.push(BgFrag {
-                    x: start_x,
+                let mut bg = BgFrag {
+                    x: start_x + inner_shift,
                     w: (ends.get(idx).copied().unwrap_or(line_end) + edge - start_x).max(0.0),
                     item,
                     left_edge: started_here,
@@ -3355,9 +3417,15 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     spacing_only: !visible,
                     start_margin,
                     end_margin: false,
-                });
+                };
+                inner_shift += self.orient_edges(&mut bg, closed, self.cur.open[idx].first_child);
+                self.cur.bg.push(bg);
             }
             self.cur.open[idx].started_here = false;
+        }
+        // A reversed opening margin can now trail the last glyph.
+        if inner_shift < 0.0 && overflows {
+            self.end_overflow = self.end_overflow.max(self.cur.x - self.content_x - self.content_w);
         }
         self.bidi_line();
         self.cur.bg.retain(|b| !b.spacing_only);
