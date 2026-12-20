@@ -1028,3 +1028,56 @@ fn current_color_in_svg_paint_expressions_repaints_after_ancestor_changes() {
     assert_eq!(rgb(&e, &p, 30, 30), (0, 255, 0));
     assert_eq!(rgb(&e, &p, 20, 30), (0, 128, 128));
 }
+
+#[test]
+fn svg_zoom_changes_stroke_paint_and_hits_at_a_constant_layout_size() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <div style="padding-left:12px;padding-top:8px">
+          <div id="host" style="zoom:2">
+            <svg id="drawing" width="50" height="50" viewBox="0 0 10 10">
+              <path id="line" d="M1 5H9" stroke="red" stroke-width="10" vector-effect="non-scaling-stroke"/>
+            </svg>
+          </div>
+        </div>"#));
+    let hit = |e: &mut Engine, p: &mut Page| eval(e, p, "[50,58,66].map(y => document.elementFromPoint(60,y).id).join('/')");
+    assert_eq!(hit(&mut e, &mut p), "line/line/line");
+    assert_eq!(rgb(&e, &p, 60, 50), (255, 0, 0));
+    eval(&mut e, &mut p, "var host = document.getElementById('host'), drawing = document.getElementById('drawing');
+        host.style.zoom = '1'; drawing.style.width = drawing.style.height = '100px'");
+    // Read before presentation, with the original 100 by 100 content box.
+    assert_eq!(hit(&mut e, &mut p), "drawing/line/drawing");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 60, 50), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 60, 58), (255, 0, 0));
+    eval(&mut e, &mut p, "drawing.style.cssText='zoom:2;width:50px;height:50px'");
+    assert_eq!(hit(&mut e, &mut p), "line/line/line");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 60, 66), (255, 0, 0));
+}
+
+#[test]
+fn svg_zoom_keeps_lengths_in_user_units_in_a_percentage_viewport() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="drawing" style="width:80px;height:40px;zoom:2">
+          <rect id="percent" width="50%" height="100%" fill="blue"/>
+          <rect id="fixed" x="10" y="4" width="15" height="12" fill="red"/>
+        </svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "[42,70,95].map(x => document.elementFromPoint(x,20).id).join('/')"), "fixed/percent/drawing");
+    assert_eq!(rgb(&e, &p, 42, 20), (255, 0, 0));
+    assert_eq!(rgb(&e, &p, 70, 20), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 95, 20), (255, 255, 255));
+}
+
+#[test]
+fn svg_zoom_below_one_is_distinct_from_the_viewbox_scale() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="drawing" width="200" height="100" viewBox="0 0 20 10" style="zoom:50%">
+          <path id="line" d="M0 5H20" style="stroke:blue;stroke-width:20px;vector-effect:non-scaling-stroke"/>
+        </svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "[17,25,33].map(y => document.elementFromPoint(60,y).id).join('/')"), "drawing/line/drawing");
+    assert_eq!(rgb(&e, &p, 60, 25), (0, 0, 255));
+    assert_eq!(rgb(&e, &p, 60, 33), (255, 255, 255));
+}
