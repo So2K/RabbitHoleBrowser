@@ -45,7 +45,7 @@ impl Mode {
         let mut budget = MobileLayerBudget::new();
         let mut layers = Vec::with_capacity(n);
         for _ in 0..n {
-            let mut layer = super::read_layer(r, budget.remaining(), budget.remaining_bands())?;
+            let mut layer = super::read_layer(r, budget.next_limit(), budget.remaining_bands())?;
             if self == Self::Compact {
                 let count = r.len(SolidBand::BYTES)?;
                 if count > SolidBudget::MAX_BANDS { return Err(WireError::Length(count as u64)); }
@@ -153,6 +153,20 @@ mod tests {
     }
 
     #[test]
+    fn a_viewport_snapshot_over_the_budget_travels_once() {
+        let (w, h) = (1080usize, 2340usize);
+        let snap = Arc::new(PageLayer::from_bands(LayerMotion::Fixed,
+            vec![(Rect::new(0., 0., w as f32, h as f32), RasterForeground::from_parts(w, vec![0xff44_7766; w * h]).unwrap())]).unwrap());
+        assert!(snap.approx_bytes() > crate::gui::content::MOBILE_LAYER_BYTES);
+        assert!(read(&encode(false, &[snap.clone()])).is_ok());
+        assert!(read(&encode(false, &[Arc::new(layer()), snap.clone()])).is_ok());
+        assert!(read(&encode(false, &[snap.clone(), snap.clone()])).is_err());
+        let huge = Arc::new(PageLayer::from_bands(LayerMotion::Fixed,
+            vec![(Rect::new(0., 0., 2160., 4680.), RasterForeground::from_parts(2160, vec![0xff44_7766; 2160 * 4680]).unwrap())]).unwrap());
+        assert!(read(&encode(false, &[huge])).is_err());
+    }
+
+    #[test]
     fn charge_cached_raster_and_solid_storage_together() {
         // Exactly the 8 MiB budget, then one more band just above it.
         assert_eq!(crate::gui::content::MOBILE_LAYER_BYTES, 2048 * 1024 * 4);
@@ -161,7 +175,8 @@ mod tests {
             vec![(Rect::new(0., 0., 2048., 1024.), raster)]).unwrap());
         assert!(read(&encode(false, &[exact.clone()])).is_ok());
         let full = encode(false, &[exact.clone(), Arc::new(layer())]);
-        assert!(matches!(read(&full), Err(WireError::Length(300))));
+        // (Rejected whichever way: as too long for what is left, or as over the budget once decoded.)
+        assert!(read(&full).is_err());
         let solid = Arc::new(PageLayer::from_bands(LayerMotion::Fixed, vec![]).unwrap()
             .with_solids(vec![SolidBand::new(0, 1, 100, 0xff00_0000).unwrap()]).unwrap());
         assert!(read(&encode(false, &[exact, solid])).is_err());

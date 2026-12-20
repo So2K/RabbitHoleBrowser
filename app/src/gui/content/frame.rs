@@ -222,11 +222,17 @@ impl Pixels {
 #[cfg(any(test, target_os = "android"))]
 pub(crate) const MOBILE_LAYER_BYTES: usize = 8 << 20;
 
+/// One viewport-sized snapshot (a blurred full-viewport overlay reads the page below it) may
+/// exceed the budget above, once per frame, up to this size (a 1080x2340 viewport is 10 MiB).
+#[cfg(any(test, target_os = "android"))]
+pub(crate) const MOBILE_BACKDROP_BYTES: usize = 12 << 20;
+
 /// The same overlay storage and compositing limits apply during initial
 /// staging, when combining cached and new layers, and in the browser.
 #[cfg(any(test, target_os = "android"))]
 pub(crate) struct MobileLayerBudget {
     remaining: usize,
+    backdrop: bool,
     bands: usize,
     work: rabbithole_engine::layout::paint::SolidBudget,
 }
@@ -236,14 +242,33 @@ impl MobileLayerBudget {
     pub(crate) fn new() -> Self {
         // Even many single-pixel runs must fit an independent limit on
         // per-band allocations and dispatches across the whole frame.
-        Self { remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
+        Self { remaining: MOBILE_LAYER_BYTES, backdrop: true, bands: 16384, work: Default::default() }
     }
 
     pub(crate) fn remaining(&self) -> usize { self.remaining }
     pub(crate) fn remaining_bands(&self) -> usize { self.bands }
 
+    /// The most bytes the next layer may hold: the rest of the budget, or the one snapshot allowance.
+    pub(crate) fn next_limit(&self) -> usize {
+        if self.backdrop { self.remaining.max(MOBILE_BACKDROP_BYTES) } else { self.remaining }
+    }
+
+    /// [`charge`](Self::charge) without the snapshot allowance (the fixed runs staged before the base is painted).
+    pub(crate) fn charge_strict(&mut self, layer: &PageLayer) -> Option<()> {
+        let held = std::mem::replace(&mut self.backdrop, false);
+        let out = self.charge(layer);
+        self.backdrop = held;
+        out
+    }
+
     pub(crate) fn charge(&mut self, layer: &PageLayer) -> Option<()> {
-        self.remaining = self.remaining.checked_sub(layer.approx_bytes())?;
+        let bytes = layer.approx_bytes();
+        match self.remaining.checked_sub(bytes) {
+            Some(rest) => self.remaining = rest,
+            // Over the budget: a viewport snapshot uses the allowance, once (the budget stays as it was).
+            None if self.backdrop && bytes <= MOBILE_BACKDROP_BYTES => self.backdrop = false,
+            None => return None,
+        }
         self.bands = self.bands.checked_sub(layer.band_list().len())?;
         for &band in layer.solid_bands() { self.work.charge(band)?; }
         Some(())
