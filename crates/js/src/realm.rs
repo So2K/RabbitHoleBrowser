@@ -567,6 +567,9 @@ pub struct Realm {
     /// lexical bindings are the fields above; the others wait in
     /// `realms` (see [`Realm::create_realm`]).
     pub current_realm: u16,
+    /// Unlike a realm index this identity is not recycled on collection.
+    pub(crate) realm_serial: u32,
+    pub(crate) last_realm_serial: u32,
     /// The realm that entered the innermost run loop (see `Realm::run`).
     pub(crate) entry_realm: u16,
     /// Realm records by index; the running one's slot is empty. Empty
@@ -827,6 +830,8 @@ impl Realm {
             weak_realms: Vec::new(),
             free_realms: Vec::new(),
             current_realm: 0,
+            realm_serial: 0,
+            last_realm_serial: 0,
             entry_realm: 0,
             realms: Vec::new(),
             watchdog_aborts: 0,
@@ -2240,7 +2245,7 @@ impl Realm {
 
     pub fn new_promise_object(&mut self) -> ObjectId {
         let proto = self.intrinsics.promise_proto;
-        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false }))))
+        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, rejection_realm: 0 }))))
     }
 
     pub fn resolve_promise(&mut self, promise: ObjectId, value: Value) {
@@ -2279,6 +2284,18 @@ impl Realm {
             ObjectKind::Promise(pd) => pd.value.clone(),
             _ => Value::Undefined,
         }
+    }
+
+
+    /// The realm current when the host recorded the rejection, if still
+    /// alive. A pending notification must neither retain a retired document
+    /// nor be delivered to a new document that reused the same realm slot.
+    pub fn rejection_realm(&self, p: ObjectId) -> Option<u16> {
+        let ObjectKind::Promise(pd) = &self.obj(p).kind else { return None };
+        let serial = pd.rejection_realm;
+        if serial == u32::MAX { return None; }
+        if serial == self.realm_serial { return Some(self.current_realm); }
+        self.realms.iter().position(|r| r.as_ref().is_some_and(|r| r.serial == serial)).map(|r| r as u16)
     }
 }
 

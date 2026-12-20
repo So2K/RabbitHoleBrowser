@@ -164,12 +164,14 @@ fn fulfill_promise(realm: &mut Realm, promise: ObjectId, value: Value) {
 }
 
 pub fn reject_promise(realm: &mut Realm, promise: ObjectId, reason: Value) {
+    let rejection_realm = realm.realm_serial;
     let (reactions, handled) = match &mut realm.obj_mut(promise).kind {
         ObjectKind::Promise(pd) => {
             if pd.state != PromiseState::Pending {
                 return;
             }
             pd.state = PromiseState::Rejected;
+            pd.rejection_realm = rejection_realm;
             pd.value = reason.clone();
             pd.fulfill_reactions.clear();
             (std::mem::take(&mut pd.reject_reactions), pd.handled)
@@ -361,7 +363,7 @@ fn promise_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     realm.test_collect_here(0);
     let default_proto = realm.intrinsics.promise_proto;
     let proto = realm.proto_from_new_target_checked(default_proto)?;
-    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false }))));
+    let p = realm.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, rejection_realm: 0 }))));
     realm.native_root(Value::Object(p));
     let (res, rej) = create_resolving_functions(realm, p);
     realm.native_root(Value::Object(res));

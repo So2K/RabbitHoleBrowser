@@ -18,6 +18,7 @@ use crate::value::*;
 
 /// The per-realm part of [`Realm`] while another realm is running.
 pub struct RealmRecord {
+    pub(crate) serial: u32,
     pub intrinsics: Intrinsics,
     pub global: ObjectId,
     pub global_lex: crate::ic::GlobalLex,
@@ -102,6 +103,7 @@ impl Realm {
         };
         std::mem::swap(&mut self.intrinsics, &mut rec.intrinsics);
         std::mem::swap(&mut self.global, &mut rec.global);
+        std::mem::swap(&mut self.realm_serial, &mut rec.serial);
         std::mem::swap(&mut self.global_lex, &mut rec.global_lex);
         std::mem::swap(&mut self.regexp_pristine, &mut rec.regexp_pristine);
         self.realms[cur as usize] = Some(rec);
@@ -122,7 +124,9 @@ impl Realm {
         let reuse = self.free_realms.pop();
         let id = reuse.unwrap_or(self.realms.len() as u16);
         let (intrinsics, global) = Self::bootstrap_intrinsics(&mut self.heap, id);
-        let rec = Some(Box::new(RealmRecord { intrinsics, global, global_lex: Default::default(), regexp_pristine: None }));
+        // Reserve MAX as an unavailable identity if the counter is exhausted.
+        self.last_realm_serial = self.last_realm_serial.saturating_add(1);
+        let rec = Some(Box::new(RealmRecord { serial: self.last_realm_serial, intrinsics, global, global_lex: Default::default(), regexp_pristine: None }));
         match reuse {
             Some(r) => self.realms[r as usize] = rec,
             None => self.realms.push(rec),
@@ -357,6 +361,25 @@ impl Realm {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_tracking_neither_pins_a_realm_nor_follows_a_recycled_slot() {
+        let mut realm = Realm::new();
+        let p = realm.new_promise_object();
+        let _keep = realm.root(Value::Object(p));
+        let frame = realm.create_realm();
+        realm.in_realm(frame, |r| r.reject_promise(p, Value::str("reason")));
+        assert_eq!(realm.take_unhandled_rejection_promises(), vec![p]);
+        assert_eq!(realm.rejection_realm(p), Some(frame));
+        realm.set_realm_weak(frame, Vec::new());
+        realm.gc();
+        realm.gc();
+        assert!(realm.realm_collected(frame));
+        assert_eq!(realm.rejection_realm(p), None);
+        let next = realm.create_realm();
+        assert_eq!(next, frame);
+        realm.in_realm(next, |r| assert_eq!(r.rejection_realm(p), None));
+    }
 
     #[test]
     fn weak_realm_modules_do_not_keep_it_alive() {
