@@ -1822,31 +1822,47 @@ fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult
     Ok(Value::Undefined)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScrollAncestors {
+    All,
+    Nearest,
+    IfNeeded,
+}
+
 fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollIntoView")?;
     // ScrollIntoViewOptions: block "start" / inline "nearest" by default;
     // `false` is block "end".
     let (mut block, mut inline) = ("start".to_string(), "nearest".to_string());
+    let mut ancestors = ScrollAncestors::All;
     match args.first().map(Value::v) {
         Some(V::Bool(false)) => block = "end".into(),
         Some(v) if v.is_object() => {
             let o = v.to_value();
-            for (key, slot) in [("block", &mut block), ("inline", &mut inline)] {
-                if let Some(s) = dict_str(realm, &o, key)? {
+            for key in ["block", "container", "inline"] {
+                let Some(s) = dict_str(realm, &o, key)? else { continue };
+                if key == "container" {
+                    ancestors = match s.as_str() {
+                        "nearest" => ScrollAncestors::Nearest,
+                        "all" => ScrollAncestors::All,
+                        _ => return Err(realm.throw_type_error("Invalid ScrollIntoViewContainer")),
+                    };
+                } else {
                     if !matches!(s.as_str(), "start" | "center" | "end" | "nearest") {
                         return Err(realm.throw_type_error(&format!("Failed to execute 'scrollIntoView' on 'Element': The provided value '{s}' is not a valid enum value of type ScrollLogicalPosition.")));
                     }
-                    *slot = s;
+                    if key == "block" { block = s } else { inline = s }
                 }
             }
         }
         _ => {}
     }
-    scroll_into_view(n, &block, &inline, false);
+    scroll_into_view(n, &block, &inline, ancestors);
     Ok(Value::Undefined)
 }
 
-fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool) {
+fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAncestors) {
+    let only_if_needed = ancestors == ScrollAncestors::IfNeeded;
     if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
         return;
     }
@@ -1898,9 +1914,16 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
         if p == rabbithole_dom::Document::ROOT {
             break;
         }
-        let style = with_env(|env| env.computed_style(p));
-        let is_root = with_doc(0, |doc| doc.is_element(p, "html") || doc.is_element(p, "body"));
-        if let Some(s) = style.filter(|s| !is_root && (matches!(s.overflow_x, rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto | rabbithole_style::Overflow::Hidden) || matches!(s.overflow_y, rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto | rabbithole_style::Overflow::Hidden))) {
+        cur = with_doc(0, |doc| doc.flat_parent(p));
+        if with_doc(0, |doc| doc.is_element(p, "html") || doc.is_element(p, "body")) {
+            continue;
+        }
+        let Some(s) = with_env(|env| env.computed_style(p)) else { continue };
+        // Query layout only for potential scroll containers. An inline
+        // with overflow:hidden need not generate a scrolling box.
+        use rabbithole_style::Overflow::{Auto, Hidden, Scroll};
+        if matches!(s.overflow_x, Scroll | Auto | Hidden) || matches!(s.overflow_y, Scroll | Auto | Hidden) {
+            let Some((pr, (sx, sy))) = with_env(|env| env.element_scrollport(p)) else { continue };
             // A sticky box between the target and this scroller is stuck
             // in view (its layout rect does not show that): leave it.
             let stuck = {
@@ -1918,16 +1941,10 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
                 }
                 found
             };
-            if stuck {
-                cur = with_doc(0, |doc| doc.flat_parent(p));
-                continue;
-            }
-            if let Some(((sx, sy), _)) = with_env(|env| env.element_scroll(p)) {
+            if !stuck {
                 let t = node_rect(n);
-                let pr = node_rect(NodeRef::main(p));
-                let (bl, bt) = (s.border_width.left, s.border_width.top);
-                let (cw, ch) = client_size(NodeRef::main(p));
-                let (lo_x, lo_y, hi_x, hi_y) = viewing_region(Some(&s), pr.x + bl, pr.y + bt, cw, ch);
+                let (cw, ch) = (pr.w, pr.h);
+                let (lo_x, lo_y, hi_x, hi_y) = viewing_region(Some(&s), pr.x, pr.y, cw, ch);
                 let vertical = !matches!(s.writing_mode, rabbithole_style::WritingMode::HorizontalTb);
                 let rtl = s.direction == rabbithole_style::Direction::Rtl;
                 let (bx, by) = if vertical { (block, inline) } else { (inline, block) };
@@ -1937,8 +1954,10 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
                 let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, flip_y);
                 with_env(|env| env.set_element_scroll(p, nx, ny));
             }
+            if ancestors == ScrollAncestors::Nearest {
+                return;
+            }
         }
-        cur = with_doc(0, |doc| doc.flat_parent(p));
     }
     let t = node_rect(n);
     let mut c = Some(n.node);
@@ -2187,7 +2206,7 @@ pub(crate) fn e_focus(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     };
     let applied = set_script_focus(realm, Some(target));
     if applied && !prevent_scroll && current_script_focus() == Some(target) {
-        scroll_into_view(NodeRef::main(target), "center", "center", true);
+        scroll_into_view(NodeRef::main(target), "center", "center", ScrollAncestors::IfNeeded);
     }
     Ok(Value::Undefined)
 }

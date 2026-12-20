@@ -197,6 +197,9 @@ pub trait HostEnv {
     fn element_scroll(&mut self, _node: NodeId) -> Option<((f32, f32), (f32, f32))> {
         None
     }
+    /// Physical padding box and current offset of a scrolling box.
+    /// A zero scroll range still counts for scrollIntoView's nearest option.
+    fn element_scrollport(&mut self, _node: NodeId) -> Option<(Rect, (f32, f32))> { None }
     /// Scroll an element's scroll container (clamped). Returns whether it moved.
     fn set_element_scroll(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {
         false

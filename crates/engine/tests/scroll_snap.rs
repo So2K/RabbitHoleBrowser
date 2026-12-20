@@ -407,3 +407,59 @@ fn scroll_into_view_uses_physical_insets_even_when_both_axes_are_reversed() {
     })()"#);
     assert_eq!(result, "-207,-147|-109,-109");
 }
+
+#[test]
+fn nearest_stops_only_at_real_scroll_containers_even_without_overflow() {
+    for (style, nearest, all) in [
+        ("overflow:auto", "0,120,150", "150,120,0"),
+        ("overflow:hidden", "0,120,150", "150,120,0"),
+        ("overflow:clip", "270,0,0", "270,0,0"),
+        ("overflow:visible", "270,0,0", "270,0,0"),
+        ("overflow:hidden;display:contents", "270,0,0", "270,0,0"),
+        ("overflow:hidden;display:inline", "270,0,0", "270,0,0"),
+        ("overflow:hidden;display:inline-block", "0,120,150", "150,120,0"),
+        ("overflow:hidden;height:300px", "0,0,270", "270,0,0"),
+    ] {
+        let (engine, mut page) = load(&format!(r#"
+            <div id=outer style="width:240px;height:80px;overflow:auto;line-height:0">
+              <div style="height:150px"></div>
+              <div id=inner style="width:180px;height:70px;{style}">
+                <div style="height:120px"></div>
+                <div id=t style="width:20px;height:16px"></div>
+                <div style="height:100px"></div>
+              </div>
+              <div style="height:400px"></div>
+            </div>"#));
+        let result = eval(&engine, &mut page, r#"(() => {
+            const outer=document.getElementById('outer'), inner=document.getElementById('inner');
+            const t=document.getElementById('t');
+            return ['nearest','all',undefined].map(container=>{
+                outer.scrollTop=inner.scrollTop=0;
+                t.scrollIntoView({block:'start',container});
+                return [outer.scrollTop,inner.scrollTop,t.getBoundingClientRect().top].join();
+            }).join('|');
+        })()"#);
+        assert_eq!(result, format!("{nearest}|{all}|{all}"), "{style}");
+    }
+}
+
+#[test]
+fn an_invalid_scroll_into_view_container_is_rejected_before_moving_the_target() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="height:80px;overflow:auto">
+          <div style="height:180px"></div><div id=t>target</div>
+        </div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const t=document.getElementById('t'), order=[];
+        try {
+            t.scrollIntoView({
+                get block(){ order.push('block'); return 'start' },
+                get inline(){ order.push('inline'); return 'center' },
+                get container(){ order.push('container'); return 'outer' }
+            });
+        } catch(e) { order.push(e.name) }
+        order.push(document.getElementById('p').scrollTop);
+        return order.join();
+    })()"#);
+    assert_eq!(at, "block,container,TypeError,0");
+}
