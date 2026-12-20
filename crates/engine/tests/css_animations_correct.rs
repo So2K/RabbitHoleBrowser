@@ -325,3 +325,57 @@ fn system_font_calculations_and_monospace_keywords_agree_in_cascade_and_keyframe
         </script>"#);
     assert_eq!(logs(&mut p), vec!["16px/24px", "16px/24px|14.5px/25px|13px/26px"]);
 }
+
+#[test]
+fn motion_composition_adds_positions_before_interpolation_and_replaces_keywords() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <style>
+          @keyframes shift {
+            from { offset-anchor: 5px 15px; offset-position: 20% 30%; }
+            to { offset-anchor: 15px 25px; offset-position: 40% 50%; }
+          }
+          #box { offset-anchor: 10px 20px; offset-position: 30% 10%;
+                 animation: shift 1s linear -.5s both paused; animation-composition: add; }
+        </style>
+        <div id=box></div><div id=t style="offset-anchor: auto; offset-position: 10px 30px"></div>
+        <script>
+        const box = getComputedStyle(document.getElementById('box'));
+        console.log([box.offsetAnchor,box.offsetPosition].join('|'));
+        const t = document.getElementById('t'), s = getComputedStyle(t);
+        const a = t.animate([
+             {offsetAnchor:'8px 12px', offsetPosition:'1px 5px',composite:'replace'},
+             {offsetAnchor:'2px 6px', offsetPosition:'5px 3px',composite:'add'}
+        ], {duration:1000,fill:'both'});
+        a.pause(); a.currentTime=500;
+        console.log([s.offsetAnchor,s.offsetPosition].join('|'));
+        </script>"#);
+    assert_eq!(logs(&mut p), vec!["20px 40px|60% 50%", "5px 9px|8px 19px"]);
+}
+
+#[test]
+fn motion_composition_requires_compatible_rays_and_coordinate_boxes() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div id=t style="offset-path: ray(30deg sides at 10px 20px) padding-box"></div>
+        <script>
+        const t = document.getElementById('t'), s = getComputedStyle(t);
+        function sample(value) {
+            const a = t.animate({offsetPath:[value,value]}, {duration:1000,composite:'accumulate'});
+            a.pause(); a.currentTime=500;
+            const result = s.offsetPath;
+            a.cancel();
+            return result;
+        }
+        console.log(sample('ray(40deg sides at 20px 30px) padding-box'));
+        console.log(sample('ray(40deg sides at 20px 30px)'));
+        console.log(sample('ray(40deg sides contain at 20px 30px) padding-box'));
+        console.log(sample('ray(40deg sides) padding-box'));
+        </script>"#);
+    assert_eq!(logs(&mut p), vec![
+        "ray(70deg sides at 30px 50px) padding-box",
+        "ray(40deg sides at 20px 30px)",
+        "ray(40deg sides contain at 20px 30px) padding-box",
+        "ray(40deg sides) padding-box",
+    ]);
+}

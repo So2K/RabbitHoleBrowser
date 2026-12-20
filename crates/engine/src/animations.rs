@@ -1119,18 +1119,29 @@ fn lerp_bg_size(a: &rabbithole_style::BackgroundSize, b: &rabbithole_style::Back
     }
 }
 
-/// Rays interpolate their angles (and positions) when their size and
-/// `contain` match and both or neither have a position.
-fn lerp_ray(a: &rabbithole_style::props::motion::Ray, b: &rabbithole_style::props::motion::Ray, t: f32) -> Option<rabbithole_style::props::motion::Ray> {
+/// Rays combine only when their size and containment agree and both
+/// either have a position or omit it. The caller checks the reference box.
+fn combine_ray(
+    a: &rabbithole_style::props::motion::Ray,
+    b: &rabbithole_style::props::motion::Ray,
+    progress: Option<f32>,
+) -> Option<rabbithole_style::props::motion::Ray> {
     if a.size != b.size || a.contain != b.contain {
         return None;
     }
     let at = match (&a.at, &b.at) {
         (None, None) => None,
-        (Some(p), Some(q)) => Some(lerp_pair(p, q, t)?),
+        (Some(p), Some(q)) => Some(match progress {
+            Some(t) => lerp_pair(p, q, t)?,
+            None => add_pair(p, q)?,
+        }),
         _ => return None,
     };
-    Some(rabbithole_style::props::motion::Ray { angle: lerp(a.angle, b.angle, t), at, ..*a })
+    let angle = match progress {
+        Some(t) => lerp(a.angle, b.angle, t),
+        None => a.angle + b.angle,
+    };
+    Some(rabbithole_style::props::motion::Ray { angle, at, ..*a })
 }
 
 /// A color list with currentcolor resolved.
@@ -2277,6 +2288,10 @@ fn add_lp(a: Length, b: Length) -> Option<Length> {
     Some(if ap + bp == 0.0 { Length::Px(ax + bx) } else { Length::Calc(ax + bx, ap + bp) })
 }
 
+fn add_pair(a: &(Length, Length), b: &(Length, Length)) -> Option<(Length, Length)> {
+    Some((add_lp(a.0, b.0)?, add_lp(a.1, b.1)?))
+}
+
 /// `shape()` commands with every end point made absolute (`to`).
 fn absolute_commands(from: (Length, Length), cmds: &[ShapeCommand]) -> Option<Vec<ShapeCommand>> {
     use ShapeCommand::*;
@@ -2951,7 +2966,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
             lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
         }
-        (Val::Ray(x, bx), Val::Ray(y, by)) => lerp_ray(x, y, t).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
+        (Val::Ray(x, bx), Val::Ray(y, by)) => combine_ray(x, y, Some(t)).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
         // Lengths with the same `auto` flag interpolate (never below 0).
         (Val::Cis(Some(x), a), Val::Cis(Some(y), b)) if a == b => Val::Cis(Some(lerp(*x, *y, t).max(0.0)), *a),
@@ -5143,6 +5158,12 @@ fn resolve_sum(v: Val) -> Val {
 
 fn add_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
+        // A position keyword does not add to a coordinate pair. If one
+        // component cannot be combined, replace the whole value.
+        (Val::MotionPosition(MotionPosition::Coordinates(x, y)), Val::MotionPosition(MotionPosition::Coordinates(u, w))) =>
+            add_pair(&(*x, *y), &(*u, *w)).map(|(x, y)| Val::MotionPosition(MotionPosition::Coordinates(x, y))).unwrap_or_else(|| v.clone()),
+        (Val::Ray(a, bx), Val::Ray(b, by)) if bx == by =>
+            combine_ray(a, b, None).map(|r| Val::Ray(r, *bx)).unwrap_or_else(|| v.clone()),
         // (Angles add when both follow the path or neither does.)
         (Val::MotionRotation(a), Val::MotionRotation(b)) if a.follows_path == b.follows_path => Val::MotionRotation(rabbithole_style::props::motion::OffsetRotate {
             follows_path: a.follows_path,
@@ -5234,7 +5255,7 @@ fn add_values(under: &Val, v: &Val) -> Val {
             Val::C(c) => Val::OptColor(Some(c)),
             _ => v.clone(),
         },
-        (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, |p, q| Some((add_lp(p.0, q.0)?, add_lp(p.1, q.1)?))).map(Val::Positions).unwrap_or_else(|| v.clone()),
+        (Val::Positions(a), Val::Positions(b)) => zip_lists(a, b, add_pair).map(Val::Positions).unwrap_or_else(|| v.clone()),
         (Val::Sizes(a), Val::Sizes(b)) => zip_lists(a, b, |p, q| match (p, q) {
             (rabbithole_style::BackgroundSize::Explicit(w, h), rabbithole_style::BackgroundSize::Explicit(x, y)) => {
                 let one = |a: &Length, b: &Length| if a.is_auto() && b.is_auto() { Some(Length::Auto) } else if a.is_auto() || b.is_auto() { None } else { add_lp(*a, *b) };
@@ -5456,7 +5477,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
             matches!((gap_color_list(a), gap_color_list(b)), (Some(x), Some(y)) if combine_gap_lists(&x, &y, |p, _| Some(*p)).is_some())
         }
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => lerp_lp(x, y, 0.5).is_some(),
-        (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && lerp_ray(x, y, 0.5).is_some(),
+        (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && combine_ray(x, y, Some(0.5)).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
         (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
