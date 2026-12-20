@@ -266,7 +266,7 @@ impl App {
             }
             _ if gpu => None,
             Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
-            None => { self.canvas.fill_rect(area, pal().page_bg); None }
+            None => { self.canvas.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
         };
         // The damage the page's tiles give since the last redraw (diagnostic:
         // the window diff above still decides what is copied).

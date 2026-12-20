@@ -147,6 +147,21 @@ pub const DARK: Palette = Palette {
     toast_fg: Color::rgb(0xf0, 0xf7, 0xf9),
 };
 
+/// The brand Void colour (`rh_void` in the Android resources): the launch
+/// screen's background.
+pub const VOID: Color = Color::rgb(0x09, 0x0f, 0x19);
+
+/// What the page area shows before a tab has any frame. On Android that is
+/// the launch screen's Void in both chrome themes, so the first presented
+/// frames continue the splash instead of flashing white (light theme).
+pub fn unpainted_page_bg(p: &Palette, android: bool) -> Color {
+    if android {
+        VOID
+    } else {
+        p.page_bg
+    }
+}
+
 static DARK_THEME: AtomicBool = AtomicBool::new(false);
 
 /// Use the dark chrome palette.
@@ -1094,6 +1109,15 @@ mod tests {
 
     fn chrome() -> Chrome {
         Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, prompt_open: false, consent_icon: false, mobile: false }
+    }
+
+    #[test]
+    fn empty_page_uses_void_on_android_in_both_themes() {
+        assert_eq!(VOID, DARK.tab_bar_bg);
+        assert_eq!(unpainted_page_bg(&LIGHT, true), VOID);
+        assert_eq!(unpainted_page_bg(&DARK, true), VOID);
+        assert_eq!(unpainted_page_bg(&LIGHT, false), LIGHT.page_bg);
+        assert_eq!(unpainted_page_bg(&DARK, false), DARK.page_bg);
     }
 
     #[test]
