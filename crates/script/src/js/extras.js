@@ -104,25 +104,19 @@
   // CSSStyleProperties (element.style / rule.style) and CSSPageDescriptors.
   const CSD = g.CSSStyleDeclaration;
   if (CSD) {
-    class CSSStyleProperties extends CSD { constructor() { super(); ILLEGAL(); } }
-    Object.defineProperty(CSSStyleProperties, 'name', { value: 'CSSStyleProperties' });
-    tag(CSSStyleProperties, 'CSSStyleProperties');
+    const CSSStyleProperties = g.CSSStyleProperties;
     acc(CSSStyleProperties, 'cssFloat', function () { return this.getPropertyValue('float'); }, function (v) { this.setProperty('float', v); });
-    define('CSSStyleProperties', CSSStyleProperties);
     if (!Object.prototype.hasOwnProperty.call(CSD.prototype, Symbol.iterator)) {
       Object.defineProperty(CSD.prototype, Symbol.iterator, {
         value: function values() { const out = []; for (let i = 0, n = this.length; i < n; i++) out.push(this.item(i)); return out[Symbol.iterator](); },
         writable: true, configurable: true,
       });
     }
-    class CSSPageDescriptors extends CSD { constructor() { super(); ILLEGAL(); } }
-    Object.defineProperty(CSSPageDescriptors, 'name', { value: 'CSSPageDescriptors' });
-    tag(CSSPageDescriptors, 'CSSPageDescriptors');
+    const CSSPageDescriptors = g.CSSPageDescriptors;
     for (const p of ['margin', 'margin-top', 'margin-right', 'margin-bottom', 'margin-left', 'size', 'page-orientation', 'marks', 'bleed']) {
       const camel = p.replace(/-([a-z])/g, (m, c) => c.toUpperCase());
       for (const name of new Set([p, camel])) acc(CSSPageDescriptors, name, function () { return this.getPropertyValue(p); }, function (v) { this.setProperty(p, v); });
     }
-    define('CSSPageDescriptors', CSSPageDescriptors);
     void N;
   }
 })();
