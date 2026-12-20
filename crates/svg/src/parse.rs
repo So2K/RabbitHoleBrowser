@@ -451,10 +451,12 @@ impl<'a> Builder<'a> {
 
     /// Collect the specified presentation properties of an element.
     fn specified(&self, n: NodeId) -> Specified {
-        self.specified_with_path(n, None)
+        self.specified_values(n, None, None)
     }
 
-    fn specified_with_path(&self, n: NodeId, mut path: Option<&mut StyledPath>) -> Specified {
+    fn specified_values(
+        &self, n: NodeId, mut path: Option<&mut StyledPath>, mut server_transform: Option<&mut Option<Matrix>>,
+    ) -> Specified {
         let mut spec = Specified::default();
         // 1. presentation attributes
         if let Some(el) = self.doc.element(n) {
@@ -480,6 +482,17 @@ impl<'a> Builder<'a> {
         let mut apply = |name: &str, value: &str| {
             if name == "d" {
                 if let Some(path) = path.as_deref_mut() { path.apply(value); }
+            } else if name == "transform" {
+                // Standalone images have no page cascade. An invalid
+                // declaration must leave the preceding value untouched.
+                if let Some(transform) = server_transform.as_deref_mut() {
+                    let view = Rect::new(0.0, 0.0, self.viewport.0, self.viewport.1);
+                    if matches!(value.trim().to_ascii_lowercase().as_str(), "none" | "initial" | "unset") {
+                        *transform = Some(IDENTITY);
+                    } else if let Some(m) = crate::units::parse_css_transform(value, view) {
+                        *transform = Some(m);
+                    }
+                }
             } else {
                 spec.apply(name, value);
             }
@@ -598,7 +611,14 @@ impl<'a> Builder<'a> {
         // SVG element names are matched lower-cased (`linearGradient`).
         let tag = self.doc.tag(n)?.to_ascii_lowercase();
         let mut data = StyledPath::Attribute;
-        let spec = self.specified_with_path(n, (tag == "path").then_some(&mut data));
+        let server_attr = match tag.as_str() {
+            "lineargradient" | "radialgradient" => Some("gradienttransform"),
+            "pattern" => Some("patterntransform"),
+            _ => None,
+        };
+        let mut server_transform = server_attr.and_then(|name| self.attr(n, name)).and_then(crate::units::parse_transform_strict);
+        let spec = self.specified_values(n, (tag == "path").then_some(&mut data),
+            (server_attr.is_some() && self.styles.is_none()).then_some(&mut server_transform));
         let transform = self.attr(n, "transform").map(parse_transform).unwrap_or(IDENTITY);
         let id = self.attr(n, "id").map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let (vw, vh) = self.viewport;
@@ -609,7 +629,17 @@ impl<'a> Builder<'a> {
             let css = (self.style_of)(n, "transform");
             let origin = (self.style_of)(n, "transform-origin").or_else(|| self.attr(n, "transform-origin").map(str::to_string));
             let tbox = (self.style_of)(n, "transform-box");
-            (css.is_some() || origin.is_some()).then(|| Box::new(XformSpec { css, origin, tbox, view: (vw, vh) }))
+            let x = XformSpec { css, origin, tbox, view: (vw, vh) };
+            if server_attr.is_some() {
+                // Resolve on the paint server before walking its href chain.
+                // Its transform acts on the paint, not on the definition node.
+                if x.css.is_some() || (x.origin.is_some() && server_transform.is_some()) {
+                    server_transform = Some(crate::units::css_transform(&x, server_transform.unwrap_or(IDENTITY), None, 0.0));
+                }
+                None
+            } else {
+                (x.css.is_some() || x.origin.is_some()).then(|| Box::new(x))
+            }
         };
         let mk = |kind: Kind, children: Vec<usize>| Node { kind, spec: spec.clone(), transform, children, id: id.clone(), bbox: None, xform: xform.clone(), dom: Some(n) };
 
@@ -702,7 +732,7 @@ impl<'a> Builder<'a> {
                 while matches!(data, StyledPath::Inherit) {
                     source = self.doc.parent(source)?;
                     data = StyledPath::Attribute;
-                    self.specified_with_path(source, Some(&mut data));
+                    self.specified_values(source, Some(&mut data), None);
                 }
                 let path = match data {
                     StyledPath::Data(path) => path,
@@ -791,7 +821,7 @@ impl<'a> Builder<'a> {
             }
             "lineargradient" | "radialgradient" => {
                 let linear = tag == "lineargradient";
-                let g = self.build_gradient(n, linear);
+                let g = self.build_gradient(n, linear, server_transform);
                 mk(Kind::Gradient(g), Vec::new())
             }
             "clippath" => {
@@ -816,7 +846,7 @@ impl<'a> Builder<'a> {
                     height: l("height"),
                     units_bbox: self.attr(n, "patternunits").map(|u| !u.eq_ignore_ascii_case("userSpaceOnUse")),
                     content_bbox: self.attr(n, "patterncontentunits").map(|u| u.eq_ignore_ascii_case("objectBoundingBox")),
-                    transform: self.attr(n, "patterntransform").and_then(crate::units::parse_transform_strict),
+                    transform: server_transform,
                     viewbox: self.attr(n, "viewbox").and_then(parse_viewbox),
                     par: self.attr(n, "preserveaspectratio").map(|p| parse_aspect_ratio(Some(p))),
                     href: self.href(n).map(|h| h.trim_start_matches('#').to_string()),
@@ -887,9 +917,9 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn build_gradient(&mut self, n: NodeId, linear: bool) -> Gradient {
+    fn build_gradient(&mut self, n: NodeId, linear: bool, transform: Option<Matrix>) -> Gradient {
         let (vw, vh) = self.viewport;
-        let mut g = Gradient { linear, ..Default::default() };
+        let mut g = Gradient { linear, transform, ..Default::default() };
         let l = |name: &str| self.attr(n, name).and_then(parse_length);
         g.x1 = l("x1");
         g.y1 = l("y1");
@@ -902,7 +932,6 @@ impl<'a> Builder<'a> {
         g.fy = l("fy");
         let _ = (vw, vh);
         g.units_bbox = self.attr(n, "gradientunits").map(|u| !u.eq_ignore_ascii_case("userSpaceOnUse"));
-        g.transform = self.attr(n, "gradienttransform").and_then(crate::units::parse_transform_strict);
         g.spread = self.attr(n, "spreadmethod").map(|s| match s.to_ascii_lowercase().as_str() {
             "reflect" => Spread::Reflect,
             "repeat" => Spread::Repeat,

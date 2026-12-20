@@ -233,7 +233,7 @@ pub(super) fn geometry_attribute(tag: &str, prop: &str, attr: &dyn Fn(&str) -> O
         return None;
     }
     if prop == "transform" {
-        if !s.transform.is_empty() {
+        if s.transform_specified || !s.transform.is_empty() {
             return None;
         }
         let name = match tag {
