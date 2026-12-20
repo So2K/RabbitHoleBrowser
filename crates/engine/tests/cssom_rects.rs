@@ -683,3 +683,30 @@ fn root_filter_does_not_capture_fixed_or_absolute_descendants() {
     })()"#);
     assert_eq!(result, "true,8,8|true");
 }
+
+#[test]
+fn changing_a_relative_offset_does_not_clamp_the_scroll_past_a_flow_margin() {
+    let (engine, mut page) = load(r#"
+      <style>
+        #s { width: 300px; height: 500px; overflow: scroll }
+        #first { height: 200px }
+        #last { position: relative; top: 0; width: 200px; height: 200px; margin-bottom: 500px }
+      </style>
+      <div id=s><div id=first></div><div id=last></div></div>
+    "#);
+    let result = eval(&engine, &mut page, r#"
+        (() => {
+          s.scrollTop = 200;
+          const values = [s.scrollHeight, s.scrollTop];
+          last.style.top = '10px';
+          first.style.height = '300px';
+          values.push(s.scrollTop, s.scrollHeight);
+          last.style.top = '-10px';
+          values.push(s.scrollHeight, s.scrollTop);
+          last.style.marginBottom = '0px';
+          values.push(s.scrollHeight, s.scrollTop);
+          return values.join('/');
+        })()
+    "#);
+    assert_eq!(result, "900/200/200/1000/1000/200/500/0");
+}
