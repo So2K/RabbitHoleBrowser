@@ -286,6 +286,37 @@ fn svg_parser_scripts_keep_external_csp_checks_and_html_src_semantics() {
 }
 
 #[test]
+fn svg_percentage_geometry_hits_the_laid_out_size_before_presentation() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<div id=host style='width:120px;height:80px'>\
+        <svg id=s style='display:block;width:100%;height:100%'>\
+        <rect id=r x='50%' width='50%' height='100%' fill='red'/></svg></div>"));
+    let at = |e: &mut Engine, p: &mut Page, x| eval(e, p, &format!("document.elementFromPoint({x},40).id"));
+    assert_eq!(at(&mut e, &mut p, 90), "r");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 90, 40), (255, 0, 0));
+    eval(&mut e, &mut p, "document.getElementById('host').style.width='240px'");
+    assert_eq!(at(&mut e, &mut p, 90), "s");
+    assert_eq!(at(&mut e, &mut p, 200), "r");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 90, 40), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 200, 40), (255, 0, 0));
+    assert_eq!(at(&mut e, &mut p, 90), "s");
+    assert_eq!(at(&mut e, &mut p, 200), "r");
+}
+
+#[test]
+fn svg_subpixel_width_does_not_inflate_the_height_of_the_raster() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s style='width:.01px;height:400px'><rect width='100%' height='100%'/></svg>"));
+    let root = p.doc.element_by_id("s").unwrap();
+    let size = |p: &Page| (p.images[&root].width, p.images[&root].height);
+    assert_eq!(size(&p), (1, 400));
+    e.present(&mut p);
+    assert_eq!(size(&p), (1, 400));
+}
+
+#[test]
 fn svg_document_paints_and_hit_tests_the_root_viewport() {
     let mut e = engine();
     let mut p = drawing(&mut e, "", "<rect id='r' width='90%' height='80%' fill='red'/>");

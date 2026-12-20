@@ -3430,7 +3430,10 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         // are CSS px.
         let (tree, kind) = if tree.viewport_dependent() {
             let tree = build_inline_svg(doc, styles, n, Some((w, h)), Some(&filters)).unwrap_or(tree);
-            let scale = (pw as f32 / w).min(2048.0 / h);
+            // Rounding a subpixel width up to one pixel must not magnify
+            // the other axis. Preserve the chosen sampling scale instead.
+            let scale = if w < 1.0 { scale } else { pw as f32 / w };
+            let scale = scale.min(2048.0 / h);
             (tree, present::SvgRaster::Viewport(w, h, scale))
         } else {
             (tree, present::SvgRaster::Fixed(pw, ph))
@@ -4231,11 +4234,17 @@ impl Page {
         let fonts = &self.fonts;
         let mut svg = |root: NodeId, content: Rect, x: f32, y: f32| match trees.get(&root) {
             Some(svg) => {
+                let resized = svg.kind.resized(content);
                 let as_image = matches!(svg.kind, present::SvgRaster::Viewport(..));
                 match &svg.tree {
-                    Some(tree) => tree.hit_test(fonts, content, as_image, x, y),
-                    // (Changed since it was drawn: as it will be drawn.)
-                    None => build_inline_svg(&self.doc, &self.styles, root, svg.kind.viewport(), None).map_or_else(Vec::new, |t| t.hit_test(fonts, content, as_image, x, y)),
+                    Some(tree) if resized.is_none() => tree.hit_test(fonts, content, as_image, x, y),
+                    // A script can hit a changed or resized drawing before
+                    // presentation. Use the same viewport as its next paint.
+                    _ => {
+                        let viewport = resized.unwrap_or(svg.kind).viewport();
+                        build_inline_svg(&self.doc, &self.styles, root, viewport, None)
+                            .map_or_else(Vec::new, |t| t.hit_test(fonts, content, as_image, x, y))
+                    }
                 }
             }
             None => Vec::new(),

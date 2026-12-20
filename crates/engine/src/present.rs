@@ -49,6 +49,14 @@ pub(crate) enum SvgRaster {
 }
 
 impl SvgRaster {
+    /// The new SVG viewport when layout has changed the content box.
+    pub(crate) fn resized(self, content: Rect) -> Option<Self> {
+        let Self::Viewport(w, h, scale) = self else { return None };
+        let (cw, ch) = (content.w, content.h);
+        (cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5))
+            .then_some(Self::Viewport(cw, ch, scale))
+    }
+
     /// The viewport the tree is built for (an image of its laid-out size).
     pub(crate) fn viewport(self) -> Option<(f32, f32)> {
         match self {
@@ -92,10 +100,9 @@ impl PendingSvg {
     fn render(&self, engine: &Engine, page: &Page) -> Option<(Arc<rabbithole_svg::SvgTree>, SvgRaster, Image)> {
         let mut kind = self.kind;
         let mut tree = None;
-        if let SvgRaster::Viewport(w, h, scale) = self.kind {
-            let size = page.layout.box_of(&page.doc, self.node).map(|b| (b.content_rect.w, b.content_rect.h));
-            if let Some((cw, ch)) = size.filter(|&(cw, ch)| cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5)) {
-                kind = SvgRaster::Viewport(cw, ch, scale);
+        if matches!(self.kind, SvgRaster::Viewport(..)) {
+            if let Some(next) = page.layout.box_of(&page.doc, self.node).and_then(|b| self.kind.resized(b.content_rect)) {
+                kind = next;
                 let filters = crate::svg_filters::Resolver::for_page(&engine.loader, page);
                 tree = crate::build_inline_svg(&page.doc, &page.styles, self.node, kind.viewport(), Some(&filters)).map(Arc::new);
             }
@@ -484,10 +491,9 @@ impl Engine {
     fn queue_resized_svgs(&self, page: &mut Page) {
         let mut resized = Vec::new();
         for (&node, svg) in &page.incr.svg_trees {
-            let SvgRaster::Viewport(w, h, _) = svg.kind else { continue };
+            let SvgRaster::Viewport(..) = svg.kind else { continue };
             let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
-            let (cw, ch) = (b.content_rect.w, b.content_rect.h);
-            if cw >= 1.0 && ch >= 1.0 && ((cw - w).abs() > 0.5 || (ch - h).abs() > 0.5) {
+            if svg.kind.resized(b.content_rect).is_some() {
                 resized.push((node, svg.kind));
             }
         }
