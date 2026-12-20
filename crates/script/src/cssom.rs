@@ -1281,6 +1281,19 @@ fn scroll_edge_property(name: &str) -> bool {
     name.starts_with("scroll-padding") || name.starts_with("scroll-margin")
 }
 
+/// Textual alpha values normalize percentages to numbers. A CSSUnitValue
+/// assigned directly retains its unit until that declaration is replaced.
+fn alpha_bit(name: &str) -> u8 {
+    match name {
+        "opacity" => 1,
+        "fill-opacity" => 2,
+        "stroke-opacity" => 4,
+        "stop-opacity" => 8,
+        "flood-opacity" => 16,
+        _ => 0,
+    }
+}
+
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
@@ -1298,7 +1311,7 @@ fn checked_property(name: &str) -> bool {
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || name == "opacity" || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -1951,7 +1964,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             _ => tokens_to_css(tokens),
         });
     }
-    if name == "opacity" {
+    if alpha_bit(name) != 0 {
         let parts = rabbithole_style::values::components(tokens);
         let [c] = parts.as_slice() else { return None };
         if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) {
@@ -2381,23 +2394,26 @@ pub(crate) fn cssom_specified_value(realm: &mut Realm, _: Value, args: &[Value])
 }
 
 fn parse_style(n: NodeRef) -> DeclList {
-    parse_style_text(&visible_style_attr(n).unwrap_or_default())
-}
-
-/// The `style` attribute as CSSOM sees it: absent when a CSP refused it.
-fn visible_style_attr(n: NodeRef) -> Option<String> {
-    if with_doc(n.doc, |doc| !doc.csp_blocked_style_attrs.is_empty() && doc.csp_blocked_style_attrs.contains(&n.node)) {
-        return None;
-    }
-    get_attribute(n, "style")
+    // Read text and unit information together. A CSP-refused attribute
+    // remains invisible to CSSOM, including its typed declarations.
+    let (text, bits) = with_doc(n.doc, |d| {
+        if d.csp_blocked_style_attrs.contains(&n.node) {
+            return (String::new(), 0);
+        }
+        let text = d.attr(n.node, "style").unwrap_or_default().to_owned();
+        (text, d.typed_style_percentages(n.node))
+    });
+    parse_style_text(&text, bits)
 }
 
 /// The declarations of a style attribute value.
-fn parse_style_text(text: &str) -> DeclList {
+fn parse_style_text(text: &str, percentages: u8) -> DeclList {
     let decls: Vec<Declaration> = parse_declaration_list(text);
     let mut list = DeclList { items: Vec::with_capacity(decls.len()) };
     for d in decls {
-        if let Some(value) = specified_value(&d.name, &d.value) {
+        if percentages != 0 && percentages & alpha_bit(&d.name) != 0 && matches!(d.value.as_slice(), [Token::Percentage(_)]) {
+            list.push(d.name, tokens_to_css(&d.value), d.important);
+        } else if let Some(value) = specified_value(&d.name, &d.value) {
             // (Only color functions can keep their text: other declarations
             // are not serialized a second time on every parse.)
             let keeps = single_color_property(&d.name) && d.value.iter().any(|t| matches!(t, Token::Function(_)));
@@ -2416,7 +2432,10 @@ fn write_style(realm: &mut Realm, n: NodeRef, list: &DeclList) {
         return;
     }
     let text = list.css_text();
-    set_attribute(realm, n, "style", Some(&text));
+    let bits = if text.contains('%') {
+        list.items.iter().filter(|(_, v, _)| v.ends_with('%')).fold(0, |mask, (k, _, _)| mask | alpha_bit(k))
+    } else { 0 };
+    crate::element::set_style_declarations(realm, n, &text, bits);
 }
 
 // A declaration's private owner slot is its Web IDL brand and a traced
@@ -2470,7 +2489,7 @@ fn declaration_text(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
     let Some(n) = inline_declaration(realm, &this) else {
         return other_declaration(realm, this, &[], "cssText", cs_empty);
     };
-    Ok(Value::str(&if visible_style_attr(n).is_some() { parse_style(n).css_text() } else { String::new() }))
+    Ok(Value::str(&parse_style(n).css_text()))
 }
 
 fn set_declaration_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
@@ -2479,7 +2498,7 @@ fn set_declaration_text(realm: &mut Realm, this: Value, args: &[Value]) -> JsRes
     };
     let value = arg(args, 0);
     let value = if value.is_null() { String::new() } else { realm.to_rust_string(value)? };
-    let list = parse_style_text(&value);
+    let list = parse_style_text(&value, 0);
     let text = if list.items.is_empty() { String::new() } else { list.css_text() };
     set_attribute(realm, n, "style", Some(&text));
     Ok(Value::Undefined)
@@ -2600,6 +2619,24 @@ fn set_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, import
         serialized = if keeps_source_text(prop, value) { value.to_string() } else { v };
         serialized.as_str()
     } else { value };
+    replace_style_prop(realm, n, prop, value, important);
+}
+
+// Like a proxy trap, the Typed OM setter receives the declaration first.
+pub(crate) const CSSOM_TYPED_PERCENTAGE: rabbithole_js::NativeFn = style_trap!(set_typed_percentage);
+
+fn set_typed_percentage(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let n = style_target(realm, args)?;
+    let prop = arg_str(realm, args, 1)?;
+    let text = arg_str(realm, args, 2)?;
+    let tokens = rabbithole_css::Tokenizer::tokenize(&text);
+    if alpha_bit(&prop) != 0 && matches!(tokens.as_slice(), [Token::Percentage(_)]) {
+        replace_style_prop(realm, n, &prop, &text, false);
+    }
+    Ok(Value::Undefined)
+}
+
+fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, important: bool) {
     let mut list = parse_style(n);
     // Updating a declaration that is already present keeps its index, so a
     // script that walks `style[i]` while re-setting each property (consent

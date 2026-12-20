@@ -56,6 +56,8 @@ impl Document {
         let mut sheet_roots = Vec::new();
         let has_adopted_sheets = !self.adopted_styles.is_empty();
         for (index, &node) in original.iter().enumerate() {
+            // The destination copy already owns the inline declaration.
+            self.set_style_percentages(node, 0);
             if has_adopted_sheets && self.is_shadow_root(node) && self.adopted_styles.contains_key(&node) {
                 self.adopted_styles.remove(&node);
                 sheet_roots.push(index);

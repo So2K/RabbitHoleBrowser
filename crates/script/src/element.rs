@@ -85,6 +85,14 @@ fn attr_name_for(n: NodeRef, name: &str) -> std::borrow::Cow<'_, str> {
 }
 
 pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>) {
+    set_attribute_inner(realm, n, name, value, None);
+}
+
+pub(crate) fn set_style_declarations(realm: &mut Realm, n: NodeRef, text: &str, percentages: u8) {
+    set_attribute_inner(realm, n, "style", Some(text), Some(percentages));
+}
+
+fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<&str>, percentages: Option<u8>) {
     let name = attr_name_for(n, name);
     let (old, close_popover, aria, changed_selection) = with_doc(n.doc, |doc| {
         let old = doc.attr(n.node, &name).map(|s| s.to_string());
@@ -100,6 +108,9 @@ pub(crate) fn set_attribute(realm: &mut Realm, n: NodeRef, name: &str, value: Op
             && old.as_deref().map(Document::popover_mode) != value.map(Document::popover_mode);
         if close_popover {
             doc.set_popover_attribute(n.node, value);
+        } else if let Some(bits) = percentages {
+            // Publish units before any attribute reaction can read them.
+            doc.set_style_declarations(n.node, value.unwrap_or_default(), bits);
         } else {
             doc.set_attr(n.node, &name, value);
         }

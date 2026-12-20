@@ -3217,3 +3217,26 @@ fn retained_inline_style_keeps_the_adopted_document_across_collection() {
          Reflect.ownKeys(retained).includes('height')].join('/')
     "#), "27px/57px/43px//true");
 }
+
+#[test]
+fn typed_percentage_units_follow_the_element_after_its_frame_retires() {
+    let mut e = engine();
+    e.shared_frame_agents = true;
+    let mut page = load(&mut e, "<body><iframe id=f></iframe></body>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const f = document.getElementById('f'), w = f.contentWindow;
+        w.eval("var b=document.createElement('i'), map=b.attributeStyleMap, value=CSS.percent(75); map.set('opacity',CSS.percent(25))");
+        const b = w.b, map = w.map, value = w.value;
+        document.body.appendChild(b);
+        const first = b.style.opacity;
+        w.eval("map.set('fill-opacity',CSS.percent(50))");
+        const second = b.style.fillOpacity;
+        f.remove();
+        map.set('opacity', value);
+        const after = b.style.opacity;
+        b.style.fillOpacity = '10%';
+        return [first, second, after, b.attributeStyleMap === map, map.get('fill-opacity').unit,
+            b.style.fillOpacity, b.getAttribute('style').includes('75%')].join('/');
+    })()"#);
+    assert_eq!(out, "25%/50%/75%/true/number/0.1/true");
+}

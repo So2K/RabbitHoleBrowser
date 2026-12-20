@@ -1430,3 +1430,73 @@ fn svg_opacity_keyframes_interpolate_math_values_and_restore_on_cancel() {
         assert_eq!(rgb(&e, &p, x, 50), (255, 255, 255));
     }
 }
+
+#[test]
+fn opacity_percentages_distinguish_typed_writes_from_css_text() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<style>#box{{fill-opacity:50%}}</style><div id=box></div>"));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box'), rule=document.styleSheets[1].cssRules[0];
+        var props=['opacity','fill-opacity','stroke-opacity','stop-opacity','flood-opacity'];
+        function exercise(s,map) {
+            for(let k of props) {
+                s.setProperty(k,'50%');
+                if(s.getPropertyValue(k)!=='0.5' || map.get(k).unit!=='number')return 'text '+k;
+                if(String(CSSStyleValue.parse(k,'50%'))!=='0.5')return 'parse '+k;
+                s.setProperty(k,'2 3'); s.setProperty(k,'1.');
+                if(s.getPropertyValue(k)!=='0.5')return 'invalid '+k;
+                map.set(k,CSS.percent(50));
+                if(s.getPropertyValue(k)!=='50%'||map.get(k).unit!=='percent'||map.get(k).value!==50)return 'typed '+k;
+                s.color='red';
+                if(s.getPropertyValue(k)!=='50%')return 'color '+k;
+                map.set(k,'70%');
+                if(map.get(k).unit!=='number'||s.getPropertyValue(k)!=='0.7')return 'set string '+k;
+                map.set(k,CSS.percent(50));
+            }
+            return 'ok';
+        }
+        exercise(b.style,b.attributeStyleMap)"), "ok");
+    assert_eq!(eval(&mut e, &mut p, "props.every(k=>b.computedStyleMap().get(k).unit==='number'&&
+        b.computedStyleMap().get(k).value===0.5&&getComputedStyle(b).getPropertyValue(k)==='0.5')"), "true");
+    assert_eq!(eval(&mut e, &mut p, "rule.cssText.includes('fill-opacity: 0.5;')"), "true");
+    assert_eq!(eval(&mut e, &mut p, "rule.style.fillOpacity"), "0.5");
+    assert_eq!(eval(&mut e, &mut p, "exercise(rule.style,rule.styleMap)"), "ok");
+}
+
+#[test]
+fn typed_percentage_units_follow_copies_adoption_and_attribute_replacement() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<section id=wrap><div id=box></div></section>"));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box'),wrap=b.parentNode,
+        other=document.implementation.createHTMLDocument(''), m=b.attributeStyleMap,
+        read=el=>[el.style.opacity,el.style.fillOpacity].join('/');
+        m.set('opacity',CSS.percent(50));m.set('fill-opacity',CSS.percent(70));
+        var s=b.getAttribute('style');
+        read(b)+' '+read(b.cloneNode(false))+' '+read(wrap.cloneNode(true).firstChild)
+            +' '+read(other.importNode(wrap,true).firstChild)"), "50%/70% 50%/70% 50%/70% 50%/70%");
+    assert_eq!(eval(&mut e, &mut p, "other.adoptNode(wrap);var away=read(b);
+        document.body.appendChild(wrap);away+' '+read(b)"), "50%/70% 50%/70%");
+    assert_eq!(eval(&mut e, &mut p, "b.setAttribute('style',s);read(b)"), "50%/70%");
+    assert_eq!(eval(&mut e, &mut p, "b.style.opacity='50%';read(b)"), "0.5/70%");
+    assert_eq!(eval(&mut e, &mut p, "b.setAttribute('style',s+' ');read(b)"), "0.5/0.7");
+    assert_eq!(eval(&mut e, &mut p, "m.set('opacity',CSS.percent(50));m.set('fill-opacity',CSS.percent(70));
+        b.style.cssText=b.style.cssText;read(b)"), "0.5/0.7");
+    assert_eq!(eval(&mut e, &mut p, "m.set('opacity',CSS.percent(50));m.delete('opacity');b.style.opacity"), "");
+    assert_eq!(eval(&mut e, &mut p, "m.set('opacity',CSS.percent(50));b.removeAttribute('style');
+        b.setAttribute('style',s);read(b)"), "0.5/0.7");
+}
+
+#[test]
+fn typed_percentage_units_are_ready_during_attribute_reactions() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<x-box id=box></x-box>"));
+    assert_eq!(eval(&mut e,&mut p,"var seen=[];
+        customElements.define('x-box',class extends HTMLElement {
+            static get observedAttributes(){return ['style']}
+            attributeChangedCallback() {
+                seen.push(this.style.fillOpacity);
+                if(seen.length===1)this.style.fillOpacity='40%';
+            }
+        });
+        var b=document.getElementById('box');b.attributeStyleMap.set('fill-opacity',CSS.percent(60));
+        seen.join('/')+' '+b.style.fillOpacity"),"60%/0.4 0.4");
+}
