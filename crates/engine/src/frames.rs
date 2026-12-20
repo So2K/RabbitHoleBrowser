@@ -396,6 +396,8 @@ pub struct Frames {
     matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
     /// Regions of the display list rastered for mattes so far (tests and benchmarks).
     matte_rasters: u64,
+    /// Rasters of local children with their remote frame painted black or white, for nested mattes.
+    nested_stand_ins: Vec<(matte::StandInKey, Arc<Image>)>,
 }
 
 /// The `<iframe>` / `<frame>` elements of a document in tree order with

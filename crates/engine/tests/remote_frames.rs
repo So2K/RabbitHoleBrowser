@@ -1752,7 +1752,43 @@ fn nested_matte_cost_is_bounded_and_cached() {
         let mean = t.elapsed() / 5;
         let t = Instant::now();
         for k in 0..5 { page.remote_frame_mattes(scale, (0., 0.25 * (k + 1) as f32), dev); }
-        eprintln!("nested matte cost scale {scale}: first {cold:?}, cached mean of 5 {mean:?}, uncached mean of 5 {:?}, {} mattes", t.elapsed() / 5, first.len());
+        let fractional = t.elapsed() / 5;
+        let t = Instant::now();
+        for k in 0..5 { page.remote_frame_mattes(scale, (0., (k + 1) as f32 * 3.0), dev); }
+        eprintln!("nested matte cost scale {scale}: first {cold:?}, cached mean of 5 {mean:?}, uncached mean of 5 {fractional:?} (whole-pixel scroll {:?}), {} mattes", t.elapsed() / 5, first.len());
         assert_eq!(first.len(), 1);
+    }
+}
+
+#[test]
+fn nested_mattes_reusing_the_stand_in_rasters_equal_the_unoptimised_ones() {
+    // Owner scrolls (also fractional ones) and the local child scrolls: the cached stand-in rasters
+    // of the child must give the very mattes the always-rastered reference gives.
+    for scale in [1.0f32, 1.5, 2.0, 2.625] {
+        let (mut owner, _) = isolated(OWNER);
+        owner.set_device_pixel_ratio(scale);
+        let doc = "<style>*{margin:0;border:0}</style><div style='height:90px;background:#468'></div><p style='margin:0 0 0 11px;height:20px'>text</p><iframe style='display:block;margin-left:23px;width:200px;height:100px' src='https://child.test/a'></iframe><div style='height:900px'></div>".replace('"', "&quot;");
+        let body = format!(r#"<style>*{{margin:0;border:0}}</style><iframe style="width:300px;height:260px;margin:13px 0 0 17px" srcdoc="{doc}"></iframe><div style="height:1500px"></div><div style="position:fixed;left:0;top:0;width:420px;height:300px;background:rgba(0,0,0,.2);pointer-events:none"></div>"#);
+        let mut page = owner.load_html(&body, url(OWNER), VIEW);
+        wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+        settle(&owner, &mut page);
+        let dev = ((420. * scale) as u32, (300. * scale) as u32);
+        let mut compared = 0;
+        for child_scroll in [0.0f32, 7.25, 30.5] {
+            if child_scroll > 0.0 {
+                let child = page.frames.children.iter_mut().find_map(|c| c.page.as_mut()).unwrap();
+                owner.set_page_scroll(child, 0., child_scroll);
+                settle(&owner, &mut page);
+            }
+            for scroll in [0.0f32, 0.3, 4.0, 17.5, 0.0] {
+                owner.set_page_scroll(&mut page, 0., scroll);
+                settle(&owner, &mut page);
+                let fast = page.remote_frame_mattes(scale, (0., scroll), dev);
+                let slow = page.remote_frame_mattes_raster(scale, (0., scroll), dev);
+                assert_eq!(fast, slow, "scale {scale} child scroll {child_scroll} owner scroll {scroll}");
+                compared += fast.len();
+            }
+        }
+        assert!(compared > 0, "scale {scale}: no nested matte");
     }
 }

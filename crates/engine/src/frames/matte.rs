@@ -39,6 +39,10 @@ fn nested_host(f: &ChildFrame) -> bool {
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct MatteKey { list: (u64, u64), scale: u32, scroll: (u32, u32), viewport: (u32, u32), nested: u64 }
 
+/// What a nested stand-in raster of a local child depends on.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct StandInKey { child: usize, stamp: u64, scale: u32, marker: usize, rgb: [u8; 3] }
+
 pub(super) struct MatteCache { key: MatteKey, mattes: Vec<RemoteMatte> }
 
 struct Cand {
@@ -428,6 +432,7 @@ impl Page {
             cands.push(Cand { id: frame.id, node: frame.node, image: frame.image.clone().unwrap(), clip: visible, origin: (x as i32, y as i32), live: layer.interactive, nested: None });
         }
         self.nested_cands(&mut cands, &layers, scale, scroll, view);
+        if !cands.iter().any(|c| c.nested.is_some()) { self.frames.nested_stand_ins.clear(); }
         if cands.is_empty() { return none; }
 
         let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], under: vec![Vec::new(); cands.len()], warp: vec![None; cands.len()], ..Walk::default() };
@@ -509,16 +514,24 @@ impl Page {
                 }) {
                 (banded, None)
             } else {
-                let (Some(black), Some(white)) = (self.raster_cand(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background), self.raster_cand(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background)) else { continue };
+                let (Some(black), Some(white)) = (self.raster_cand(&mut canvas, cand, [0, 0, 0], region, scale, scroll, background, analytic, walk.placed[k]), self.raster_cand(&mut canvas, cand, [255, 255, 255], region, scale, scroll, background, analytic, walk.placed[k])) else { continue };
                 let mut pixels = MatteBuilder::default();
                 let mut tint = MatteBuilder::default();
                 let mut tinted = false;
+                // Equal (black, white) pairs make one run: decide once per run.
+                let (mut pair, mut count, mut word) = (None, 0u32, (0u32, 0u32));
                 for (&b, &wh) in black.iter().zip(&white) {
-                    let (p, t, d) = matte_pixel(b, wh);
-                    tinted |= d;
-                    pixels.push(p, 1);
-                    tint.push(t, 1);
+                    if pair != Some((b, wh)) {
+                        pixels.push(word.0, count);
+                        tint.push(word.1, count);
+                        let (p, t, d) = matte_pixel(b, wh);
+                        tinted |= d;
+                        (pair, count, word) = (Some((b, wh)), 0, (p, t));
+                    }
+                    count += 1;
                 }
+                pixels.push(word.0, count);
+                tint.push(word.1, count);
                 (pixels.finish(), tinted.then(|| tint.finish()))
             };
             // The frame shows exactly as painted: the plain marker rule serves it.
@@ -647,15 +660,18 @@ impl Page {
     }
 
     /// The region of a candidate's raster with its frame painted `rgb`.
-    fn raster_cand(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], region: Rect, scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color) -> Option<Vec<u32>> {
+    fn raster_cand(&mut self, canvas: &mut Canvas, cand: &Cand, rgb: [u8; 3], region: Rect, scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color, analytic: bool, placed: Option<Rect>) -> Option<Vec<u32>> {
         let Some(n) = &cand.nested else { return Some(self.raster_regions(canvas, cand, rgb, &[region], scale, scroll, background, None).remove(0)) };
-        let child_image = self.raster_local_child(n, &cand.image, rgb, scale)?;
+        let child_image = self.raster_local_child(n, &cand.image, rgb, scale, analytic)?;
         // The child's raster can be drawn resampled (at a fractional position):
         // a pixel on the region's border then reads outside it. Raster a margin
         // and crop it, so those pixels see the same neighbours as the full paint.
         const MARGIN: i32 = 2;
         let wide = Rect::new(region.x - MARGIN as f32, region.y - MARGIN as f32, region.w + 2.0 * MARGIN as f32, region.h + 2.0 * MARGIN as f32);
-        let all = self.raster_regions_with(canvas, &cand.image, child_image, &[wide], scale, scroll, background, None, 0.002).remove(0);
+        // Painted at whole device pixels the raster is copied, not resampled: no half to round
+        // either way, and the nudge would only force the slow resampling path.
+        let nudge = if placed.is_some_and(|r| r.x == r.x.trunc() && r.y == r.y.trunc()) { 0.0 } else { 0.002 };
+        let all = self.raster_regions_with(canvas, &cand.image, child_image, &[wide], scale, scroll, background, None, nudge).remove(0);
         let (w, h) = (region.w as usize, region.h as usize);
         let stride = w + 2 * MARGIN as usize;
         let mut out = Vec::with_capacity(w * h);
@@ -665,14 +681,21 @@ impl Page {
 
     /// The local child's raster (like `Engine::render_frame`) with the
     /// placeholder of its remote frame painted `rgb`. None when the raster
-    /// would not have the size of the one this page paints.
-    fn raster_local_child(&mut self, n: &Nested, shown: &Arc<Image>, rgb: [u8; 3], scale: f32) -> Option<Arc<Image>> {
+    /// would not have the size of the one this page paints. `analytic_cache` off
+    /// (the raster reference) never reuses a stand-in raster.
+    fn raster_local_child(&mut self, n: &Nested, shown: &Arc<Image>, rgb: [u8; 3], scale: f32, analytic_cache: bool) -> Option<Arc<Image>> {
         let c = self.frames.children.get_mut(n.child)?;
         let size = c.size;
-        let child = c.page.as_mut()?;
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         if (pw, ph) != (shown.width, shown.height) { return None; }
+        // The stand-in raster depends on the child alone, not on this page's scroll
+        // or list: keep it while the child, the scale and the placeholder stay.
+        let key = StandInKey { child: n.child, stamp: child_stamp(c), scale: scale.to_bits(), marker: Arc::as_ptr(&n.marker) as usize, rgb };
+        let reuse = analytic_cache;
+        if reuse { if let Some((_, image)) = self.frames.nested_stand_ins.iter().find(|(k, _)| *k == key) { return Some(Arc::clone(image)); } }
+        let child = c.page.as_mut()?;
+        let animated = list_animated(&child.display_list.items);
         let stand_in = solid(&n.marker, rgb);
         swap(&mut child.display_list.items, &n.marker, &stand_in);
         let mut canvas = Canvas::new(pw, ph);
@@ -686,7 +709,15 @@ impl Page {
         swap(&mut child.display_list.items, &stand_in, &n.marker);
         let mut image = (**shown).clone();
         image.rgba = Arc::new(canvas.to_rgba8());
-        Some(Arc::new(image))
+        let image = Arc::new(image);
+        if reuse && !animated {
+            let stands = &mut self.frames.nested_stand_ins;
+            // Older answers for this placeholder are stale; bound the rest.
+            stands.retain(|(k, _)| !(k.child == key.child && k.marker == key.marker && k.rgb == key.rgb));
+            if stands.len() >= 16 { stands.clear(); }
+            stands.push((key, Arc::clone(&image)));
+        }
+        Some(image)
     }
 
     /// What the nested mattes depend on beyond this page's own list: each
@@ -694,11 +725,7 @@ impl Page {
     fn nested_stamp(&self) -> u64 {
         let mut h = 0u64;
         for f in self.frames.children.iter().filter(|f| nested_host(f)) {
-            let Some(child) = f.page.as_ref() else { continue };
-            let image = f.image.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize as u64);
-            for v in [image, f.unpainted as u64, child.incr.generation(), child.incr.stats.paint_only_patches, child.page_scroll.0.to_bits() as u64, child.page_scroll.1.to_bits() as u64] {
-                h = (h.rotate_left(7) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            }
+            h = (h.rotate_left(7) ^ child_stamp(f)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         }
         h
     }
@@ -733,6 +760,27 @@ impl Page {
             }
         }
     }
+}
+
+/// What a local child's own raster depends on: its raster, scroll and display list.
+fn child_stamp(f: &ChildFrame) -> u64 {
+    let Some(child) = f.page.as_ref() else { return 0 };
+    let image = f.image.as_ref().map_or(0, |i| Arc::as_ptr(i) as usize as u64);
+    let mut h = 0u64;
+    for v in [image, f.unpainted as u64, child.incr.generation(), child.incr.stats.paint_only_patches, child.page_scroll.0.to_bits() as u64, child.page_scroll.1.to_bits() as u64] {
+        h = (h.rotate_left(7) ^ v).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    h
+}
+
+/// Whether the list draws a picture that can change behind an unchanged list.
+fn list_animated(items: &[DisplayItem]) -> bool {
+    items.iter().any(|item| match item {
+        DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } => image.is_animated() || image.video_frame,
+        DisplayItem::Filtered { items, .. } | DisplayItem::Blended { items, .. } | DisplayItem::Isolated { items, .. } => list_animated(items),
+        DisplayItem::Transform3d(group) => list_animated(&group.items),
+        _ => false,
+    })
 }
 
 /// An opaque image of `rgb` the size of `like`.
