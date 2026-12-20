@@ -358,3 +358,52 @@ fn clipping_one_axis_still_allows_scroll_into_view_and_snap_on_the_other() {
         assert_eq!(got, "0,130,300,270", "zoom {zoom}");
     }
 }
+
+#[test]
+fn scroll_into_view_combines_physical_scroll_margins_and_percentage_insets() {
+    for zoom in [1, 2] {
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="zoom:{zoom};width:200px;height:120px;overflow:hidden;
+                 border:solid 3px;scroll-padding:10% 12px 10px 5%">
+              <div style="width:500px;height:400px;position:relative">
+                <div id=t style="position:absolute;left:230px;top:170px;width:60px;height:40px;
+                     scroll-margin:7px 11px 13px 9px"></div>
+              </div>
+            </div>"#));
+        let result = eval(&engine, &mut page, r#"(() => {
+            const p=document.getElementById('p'), t=document.getElementById('t');
+            const to=how=>{
+                t.scrollIntoView({block:how,inline:how});
+                return [p.scrollLeft,p.scrollTop].join();
+            };
+            const ends=[to('nearest'),to('start'),to('end'),to('center'),to('nearest')];
+            t.style.scrollMarginLeft='-4px';
+            ends.push(to('start'));
+            t.style.scrollMargin='0';
+            p.style.scrollPadding='auto';
+            ends.push(to('start'));
+            return ends.join('|');
+        })()"#);
+        assert_eq!(result, "113,113|211,151|113,113|162,132|162,132|224,151|230,170", "zoom={zoom}");
+    }
+}
+
+#[test]
+fn scroll_into_view_uses_physical_insets_even_when_both_axes_are_reversed() {
+    let (engine, mut page) = load(r#"
+        <div id=p style="width:200px;height:120px;overflow:hidden;writing-mode:vertical-rl;
+             direction:rtl;border:solid 3px;scroll-padding:10% 12px 10px 5%">
+          <div style="width:500px;height:400px;position:relative">
+            <div id=t style="position:absolute;right:230px;bottom:170px;width:60px;height:40px;
+                 scroll-margin:7px 11px 13px 9px"></div>
+          </div>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const p=document.getElementById('p'), t=document.getElementById('t');
+        return ['start','end'].map(how=>{
+            t.scrollIntoView({block:how,inline:how});
+            return [p.scrollLeft,p.scrollTop].join();
+        }).join('|');
+    })()"#);
+    assert_eq!(result, "-207,-147|-109,-109");
+}

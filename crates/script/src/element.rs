@@ -1884,6 +1884,14 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
     let [mt, mr, mb, ml] = with_env(|env| env.computed_style(n.node))
         .and_then(|s| s.rare.as_ref()?.scroll().map(|e| e.margin))
         .unwrap_or_default();
+    let viewing_region = |style: Option<&rabbithole_style::ComputedStyle>, x: f32, y: f32, w: f32, h: f32| {
+        let edges = style.and_then(|s| s.rare.as_ref()?.scroll());
+        let pad = |i: usize, base| edges.and_then(|e| e.padding[i].resolve(base)).unwrap_or(0.0).max(0.0);
+        let (lo_x, lo_y) = (x + pad(3, w), y + pad(0, h));
+        let hi_x = (x + w - pad(1, w)).max(lo_x);
+        let hi_y = (y + h - pad(2, h)).max(lo_y);
+        (lo_x, lo_y, hi_x, hi_y)
+    };
     // Scrolling boxes from the innermost out, then the viewport.
     let mut cur = with_doc(0, |doc| doc.flat_parent(n.node));
     while let Some(p) = cur {
@@ -1919,14 +1927,14 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
                 let pr = node_rect(NodeRef::main(p));
                 let (bl, bt) = (s.border_width.left, s.border_width.top);
                 let (cw, ch) = client_size(NodeRef::main(p));
-                let (lo_x, lo_y) = (pr.x + bl, pr.y + bt);
+                let (lo_x, lo_y, hi_x, hi_y) = viewing_region(Some(&s), pr.x + bl, pr.y + bt, cw, ch);
                 let vertical = !matches!(s.writing_mode, rabbithole_style::WritingMode::HorizontalTb);
                 let rtl = s.direction == rabbithole_style::Direction::Rtl;
                 let (bx, by) = if vertical { (block, inline) } else { (inline, block) };
                 let flip_x = if vertical { s.writing_mode == rabbithole_style::WritingMode::VerticalRl } else { rtl };
                 let flip_y = vertical && (rtl != (s.writing_mode == rabbithole_style::WritingMode::SidewaysLr));
-                let nx = aligned(sx, lo_x, lo_x + cw, t.x, t.x + t.w, bx, flip_x);
-                let ny = aligned(sy, lo_y, lo_y + ch, t.y, t.y + t.h, by, flip_y);
+                let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, bx, flip_x);
+                let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, flip_y);
                 with_env(|env| env.set_element_scroll(p, nx, ny));
             }
         }
@@ -1947,11 +1955,7 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
         let (vw, vh) = env.viewport();
         let (sx, sy) = env.scroll();
         let style = root.and_then(|id| env.computed_style(id));
-        let edges = style.as_ref().and_then(|s| s.rare.as_ref()?.scroll());
-        let pad = |i: usize, base| edges.and_then(|e| e.padding[i].resolve(base)).unwrap_or(0.0).max(0.0);
-        let (lo_x, lo_y) = (sx + pad(3, vw), sy + pad(0, vh));
-        let hi_x = (sx + vw - pad(1, vw)).max(lo_x);
-        let hi_y = (sy + vh - pad(2, vh)).max(lo_y);
+        let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), sx, sy, vw, vh);
         let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, inline, false).max(0.0);
         let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, block, false).max(0.0);
         if !only_if_needed || (nx, ny) != (sx, sy) {
