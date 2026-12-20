@@ -1310,20 +1310,42 @@ pub fn mime_for_extension(ext: &str) -> &'static str {
 /// Lenient base64 decoder (standard and URL-safe alphabets, optional
 /// padding, whitespace ignored). Returns None on an invalid character.
 pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    const DIGITS: [u8; 256] = {
+        let mut table = [0xff; 256];
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut i = 0;
+        while i < alphabet.len() {
+            table[alphabet[i] as usize] = i as u8;
+            i += 1;
+        }
+        table[b'-' as usize] = 62;
+        table[b'_' as usize] = 63;
+        table
+    };
+
+    let mut out = Vec::with_capacity(input.len() / 4 * 3 + input.len() % 4 * 3 / 4);
+    // Serialized buffers typically contain long runs of complete quartets.
+    // Stop before any whitespace, padding or invalid character so the
+    // tail uses the same forgiving rules, even across a quartet boundary.
+    let mut bytes = input.as_bytes();
+    while let [a, b, c, d, rest @ ..] = bytes {
+        let (a, b, c, d) = (DIGITS[*a as usize], DIGITS[*b as usize], DIGITS[*c as usize], DIGITS[*d as usize]);
+        if a | b | c | d == 0xff {
+            break;
+        }
+        out.extend_from_slice(&[(a << 2) | (b >> 4), (b << 4) | (c >> 2), (c << 6) | d]);
+        bytes = rest;
+    }
+
     let mut acc: u32 = 0;
     let mut bits = 0u32;
-    for c in input.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            b'=' => break,
-            c if c.is_ascii_whitespace() => continue,
-            _ => return None,
-        };
+    for &c in bytes {
+        let v = DIGITS[c as usize];
+        if v == 0xff {
+            if c == b'=' { break; }
+            if c.is_ascii_whitespace() { continue; }
+            return None;
+        }
         acc = (acc << 6) | v as u32;
         bits += 6;
         if bits >= 8 {
@@ -3330,6 +3352,27 @@ mod tests {
         assert_eq!(base64_decode("").unwrap(), b"");
         assert_eq!(base64_decode("_-8").unwrap(), base64_decode("/+8").unwrap());
         assert!(base64_decode("SGV*").is_none());
+    }
+
+    #[test]
+    fn base64_quartets_and_partial_groups_handle_the_same_alphabets() {
+        let raw: Vec<u8> = (0..4099).map(|i| (i * 197 + 3) as u8).collect();
+        for n in (0..15).chain(4094..raw.len()) {
+            let input = crate::transport::base64_encode(&raw[..n]);
+            for encoded in [input.clone(), input.trim_end_matches('=').replace('+', "-").replace('/', "_")] {
+                assert_eq!(base64_decode(&encoded).unwrap(), &raw[..n]);
+                for split in 0..=encoded.len().min(9) {
+                    let mut spaced = encoded.clone();
+                    spaced.insert_str(split, " \r\n\t");
+                    assert_eq!(base64_decode(&spaced).unwrap(), &raw[..n]);
+                }
+            }
+        }
+        for pos in 0..12 {
+            let mut s = "AAAAAQIDBAUG".to_string();
+            s.insert(pos, '!');
+            assert!(base64_decode(&s).is_none());
+        }
     }
 
     #[test]
