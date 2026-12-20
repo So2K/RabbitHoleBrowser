@@ -815,6 +815,72 @@ fn read_layer(r: &mut Reader, mut bytes: usize, max_bands: usize) -> Result<Page
     PageLayer::from_bands(motion, bands).ok_or(WireError::Invalid("layer bands"))
 }
 
+/// Most mattes, their pixel bytes together, pixels of one, and occluders of one
+/// a frame may carry: a renderer is not trusted with the browser's memory.
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+const MAX_MATTES: usize = 64;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+const MAX_MATTE_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+const MAX_MATTE_PIXELS: u64 = 16 * 1024 * 1024;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+const MAX_OCCLUDERS: usize = 256;
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn encode_mattes(mattes: &[rabbithole_engine::RemoteMatte], w: &mut Writer) {
+    w.len(mattes.len());
+    for m in mattes {
+        m.id.encode(w);
+        w.u32(m.offset.0 as u32);
+        w.u32(m.offset.1 as u32);
+        w.u32(m.width);
+        w.u32(m.height);
+        w.u32_vec(&m.pixels);
+        m.tint.is_some().encode(w);
+        if let Some(tint) = &m.tint { w.u32_vec(tint); }
+        w.len(m.occluders.len());
+        for &(x, y, ow, oh) in &m.occluders {
+            w.u32(x as u32);
+            w.u32(y as u32);
+            w.u32(ow);
+            w.u32(oh);
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, WireError> {
+    // Each matte takes at least an id, an offset, a size and three lengths.
+    let n = r.len(8 + 8 + 8 + 8 + 8 + 1 + 8)?;
+    if n > MAX_MATTES { return Err(WireError::Length(n as u64)); }
+    let mut left = MAX_MATTE_BYTES;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let id = u64::decode(r)?;
+        let offset = (r.u32()? as i32, r.u32()? as i32);
+        let (width, height) = (r.u32()?, r.u32()?);
+        let area = u64::from(width) * u64::from(height);
+        if area > MAX_MATTE_PIXELS { return Err(WireError::Invalid("matte size")); }
+        let pixels = r.u32_vec_bounded(left / 4)?;
+        if pixels.len() as u64 != area { return Err(WireError::Invalid("matte pixels")); }
+        left -= pixels.len() * 4;
+        let tint = if bool::decode(r)? {
+            let tint = r.u32_vec_bounded(left / 4)?;
+            if tint.len() as u64 != area { return Err(WireError::Invalid("matte tint")); }
+            left -= tint.len() * 4;
+            Some(Arc::from(tint))
+        } else { None };
+        let count = r.len(16)?;
+        if count > MAX_OCCLUDERS { return Err(WireError::Length(count as u64)); }
+        let mut occluders = Vec::with_capacity(count);
+        for _ in 0..count {
+            occluders.push((r.u32()? as i32, r.u32()? as i32, r.u32()?, r.u32()?));
+        }
+        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels: Arc::from(pixels), tint, occluders });
+    }
+    Ok(out)
+}
+
 /// Encode a frame. With `pixels == false` the canvas pixels are left out
 /// (only its size is written): the transport delivers them through shared
 /// memory and hands them to [`decode_frame`]. `video` and `raster_timing`
@@ -829,7 +895,10 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
     #[cfg(target_os = "android")]
     mode.encode(w);
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    frame.remote_revision.encode(w);
+    {
+        frame.remote_revision.encode(w);
+        encode_mattes(&frame.mattes, w);
+    }
     frame.content.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
@@ -874,7 +943,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     #[cfg(target_os = "android")]
     let mode = mobile::Mode::decode(r)?;
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-    let remote_revision = u64::decode(r)?;
+    let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
     let content = <(f32, f32)>::decode(r)?;
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
@@ -908,6 +977,8 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         hold_scroll: mode == mobile::Mode::Held,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        mattes: Arc::new(mattes),
         seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
@@ -1801,6 +1872,16 @@ mod tests {
         PageLayer::from_bands(motion, vec![(Rect::new(0.0, 4.0, 3.0, 2.0), band)]).unwrap()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn matte(id: u64) -> rabbithole_engine::RemoteMatte {
+        rabbithole_engine::RemoteMatte {
+            id, offset: (-3, 4), width: 3, height: 2,
+            pixels: vec![0xff00_0001, 0x8000_0002, 3, 4, 5, 0x0100_0006].into(),
+            tint: (id == 9).then(|| vec![1, 2, 3, 4, 5, 6].into()),
+            occluders: vec![(-1, 0, 2, 1), (1, 1, 1, 1)],
+        }
+    }
+
     fn frame() -> Frame {
         let patch = StickyPatch {
             item: 3, scope: 2,
@@ -1812,6 +1893,8 @@ mod tests {
             seq: 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 17,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            mattes: Arc::new(vec![matte(5), matte(9)]),
             video: Vec::new(),
             layers: vec![
                 Arc::new(layer(LayerMotion::Fixed)),
@@ -1900,6 +1983,8 @@ mod tests {
         assert_eq!(a.seq, b.seq);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(a.remote_revision, b.remote_revision);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        assert_eq!(*a.mattes, *b.mattes);
         assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
@@ -1922,6 +2007,59 @@ mod tests {
             (FromContent::Frame(x), FromContent::Frame(y)) => frames_equal(x, y),
             _ => assert_eq!(format!("{a:?}"), format!("{b:?}")),
         }
+    }
+
+    /// A frame message carrying `mattes` (no pixels), as the transport would send it.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn matte_frame(mattes: Vec<rabbithole_engine::RemoteMatte>) -> Result<Frame, WireError> {
+        let mut f = frame();
+        f.mattes = Arc::new(mattes);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        decode_frame(&mut Reader::new(&w.buf), None)
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn frame_mattes_round_trip_and_are_validated() {
+        let ok = matte_frame(vec![matte(5), matte(9)]).unwrap();
+        assert_eq!(*ok.mattes, vec![matte(5), matte(9)]);
+        assert!(matte_frame(Vec::new()).unwrap().mattes.is_empty());
+        let reject = |m: rabbithole_engine::RemoteMatte| assert!(matte_frame(vec![m]).is_err());
+        let mut m = matte(5);
+        m.pixels = vec![0; 5].into();
+        reject(m);
+        let mut m = matte(5);
+        m.tint = Some(vec![0; 7].into());
+        reject(m);
+        let mut m = matte(5);
+        m.occluders = vec![(0, 0, 1, 1); 257];
+        reject(m);
+        let mut m = matte(5);
+        m.occluders = vec![(0, 0, 1, 1); 256];
+        assert!(matte_frame(vec![m]).is_ok());
+        // Too many mattes, and a matte above 16 Mi pixels (cheap lie: a size alone, no pixels).
+        assert!(matte_frame(vec![matte(1); 65]).is_err());
+        assert!(matte_frame(vec![matte(1); 64]).is_ok());
+        let mut m = matte(5);
+        (m.width, m.height) = (4097, 4097);
+        reject(m);
+        // Truncated input never panics.
+        let mut f = frame();
+        f.mattes = Arc::new(vec![matte(5)]);
+        let mut w = Writer::new();
+        encode_frame(&f, &mut w, true);
+        for cut in 0..w.buf.len() { let _ = decode_frame(&mut Reader::new(&w.buf[..cut]), None); }
+    }
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    fn matte_bytes_are_bounded_in_total() {
+        // Five 4096 x 4096 mattes are 80 MiB of pixels: above the 64 MiB total.
+        let big = |id| rabbithole_engine::RemoteMatte {
+            id, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(),
+        };
+        assert!(matte_frame(vec![big(1), big(2), big(3), big(4), big(5)]).is_err());
     }
 
     #[test]
