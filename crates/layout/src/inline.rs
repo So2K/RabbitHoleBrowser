@@ -1343,7 +1343,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
     /// box insets it (`text-decoration-inset` at the box's start and end).
     /// The extents are resolved once all lines are laid out (percentages
     /// refer to the box's whole inline size): this records them.
-    fn decoration_extents(&mut self, item: usize, style: &ComputedStyle, box_ext: &std::collections::HashMap<usize, (f32, f32)>, x: f32, w: f32, frag: usize) -> Vec<Option<(f32, f32)>> {
+    fn decoration_extents(&mut self, item: usize, style: &ComputedStyle, box_ext: &std::collections::HashMap<usize, (f32, f32)>, x: f32, w: f32, frag: usize) {
         let list = &style.applied_decorations;
         let mut chain = Vec::new();
         let mut p = self.parent_open.get(item).copied().flatten();
@@ -1355,7 +1355,7 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
         }
         chain.reverse();
         if chain.len() > list.len() {
-            return Vec::new();
+            return;
         }
         let first = list.len() - chain.len();
         for (j, &o) in chain.iter().enumerate() {
@@ -1395,7 +1395,6 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                 }
             }
         }
-        vec![None; list.len()]
     }
 
     /// Resolve the recorded decoration insets (see `decoration_extents`).
@@ -1414,9 +1413,9 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
             let r = fx.hi - fx.inset.1.map(|v| v.resolve_or_zero(base)).unwrap_or(0.0);
             let a = if fx.lo.abs() < 0.01 { l } else { l.max(0.0) };
             let b = if (fx.w - fx.hi).abs() < 0.01 { r } else { r.min(fx.w) };
-            if let Some(FragmentKind::Text { decoration_info, .. }) = self.lines.get_mut(fx.line).and_then(|ln| ln.fragments.get_mut(fx.frag)).map(|f| &mut f.kind) {
-                if let Some(e) = decoration_info.extents.get_mut(fx.deco) {
-                    *e = Some((a, b));
+            if let Some(FragmentKind::Text { decoration_info: Some(info), .. }) = self.lines.get_mut(fx.line).and_then(|ln| ln.fragments.get_mut(fx.frag)).map(|f| &mut f.kind) {
+                if let Some(entry) = info.list.get_mut(fx.deco) {
+                    entry.extent = Some((a, b));
                 }
             }
         }
@@ -3471,6 +3470,10 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                     };
                     let bl = baseline - fm.shift + ry;
                     let oblique = self.lay.synthetic_oblique(tm.font, &style);
+                    let decorated = !style.applied_decorations.is_empty();
+                    if decorated && !box_ext.is_empty() && item != MARKER_ITEM {
+                        self.decoration_extents(item, &style, &box_ext, f.x, f.w, fragments.len());
+                    }
                     fragments.push(Fragment {
                         rect: Rect::new(f.x + shift_x + rx, bl - tm.asc, f.w, tm.asc + tm.desc),
                         baseline: bl,
@@ -3488,10 +3491,8 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                             letter_spacing: style.letter_spacing,
                             word_spacing: self.cur.frag_ws.get(fi).copied().unwrap_or(0.0),
                             hidden: style.visibility == Visibility::Hidden,
-                            decoration_info: DecorationInfo {
-                                list: style.applied_decorations.clone(),
-                                extents: if box_ext.is_empty() || item == MARKER_ITEM { Vec::new() } else { self.decoration_extents(item, &style, &box_ext, f.x, f.w, fragments.len()) },
-                                metrics: style
+                            decoration_info: decorated.then(|| Box::new(DecorationInfo {
+                                list: style
                                     .applied_decorations
                                     .iter()
                                     .map(|d| {
@@ -3514,13 +3515,24 @@ impl<'l, 'a> InlineLayout<'l, 'a> {
                                         };
                                         // (Relative to the decorating box's alphabetic
                                         // baseline, below the central one in vertical lines.)
-                                        (fm.shift - d.baseline_shift + if central { (a - de) / 2.0 } else { 0.0 }, a, de)
+                                        let shift = fm.shift - d.baseline_shift + if central { (a - de) / 2.0 } else { 0.0 };
+                                        crate::tree::FragmentDecoration {
+                                            lines: d.lines,
+                                            color: d.color,
+                                            style: d.style,
+                                            thickness: d.thickness,
+                                            from_font: d.from_font,
+                                            underline_offset: d.underline_offset,
+                                            underline_position: d.underline_position,
+                                            metrics: (shift, a, de),
+                                            extent: None,
+                                        }
                                     })
                                     .collect(),
-                                variations: if style.applied_decorations.is_empty() { Vec::new() } else { style.font_variation_settings.clone() },
+                                variations: style.font_variation_settings.as_slice().into(),
                                 skip_ink: style.text_decoration_skip_ink,
                                 skip_spaces: skip_spaces.get(fi).copied().unwrap_or((0.0, 0.0)),
-                            },
+                            })),
                             shadows: style.text_shadow.clone(),
                             // Real small capitals when the face has them (the
                             // smcp feature); otherwise synthesized, unless

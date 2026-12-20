@@ -70,6 +70,23 @@ fn lines(b: &LayoutBox) -> Vec<Vec<(String, Rect)>> {
 }
 
 #[test]
+fn only_decorated_fragments_carry_line_metrics() {
+    let fx = Fx::new("<div id=t>plain<span style='text-decoration:underline'>under<span style='text-decoration:overline'>both</span></span>end</div>");
+    let tree = fx.layout();
+    let mut found = Vec::new();
+    for fragment in fx.block(&tree, "t").lines.iter().flat_map(|l| &l.fragments) {
+        if let FragmentKind::Text { text, decoration_info, .. } = &fragment.kind {
+            let count = decoration_info.as_ref().map(|info| {
+                assert!(info.list.iter().all(|d| d.metrics.1 > 0.0));
+                info.list.len()
+            });
+            found.push((text.as_ref(), count));
+        }
+    }
+    assert_eq!(found, [("plain", None), ("under", Some(1)), ("both", Some(2)), ("end", None)]);
+}
+
+#[test]
 fn justify_expands_spaces_but_not_the_last_line() {
     let fx = Fx::new("<div id=d style='width:200px;text-align:justify'>aa bb cc dd ee ff gg</div>");
     let t = fx.layout();

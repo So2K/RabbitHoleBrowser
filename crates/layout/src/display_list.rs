@@ -3632,8 +3632,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         // below the text and its decorations (CSS Text
                         // Decoration 3 §4): one layer per shadow, the
                         // first on top.
-                        let decorated_shadows = decoration_info.any() && !shadows.is_empty();
-                        if decorated_shadows {
+                        let decoration_info = decoration_info.as_deref();
+                        if let Some(decoration_info) = decoration_info {
                             for sh in shadows.iter().rev() {
                                 let off = Some((sh.x, sh.y, sh.color));
                                 self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, off);
@@ -3652,8 +3652,6 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                                 });
                                 self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, off);
                             }
-                        }
-                        if decoration_info.any() {
                             self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, false, None);
                         }
                         let item = DisplayItem::Text {
@@ -3665,7 +3663,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             text: text.to_string(),
                             letter_spacing: *letter_spacing,
                             word_spacing: *word_spacing,
-                            shadows: if decorated_shadows { Vec::new() } else { shadows.clone() },
+                            shadows: if decoration_info.is_some() { Vec::new() } else { shadows.clone() },
                             small_caps: *small_caps,
                             oblique: *oblique,
                         };
@@ -3673,7 +3671,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             None => self.list.push(item),
                             Some(ranges) => self.paint_highlighted_text(f, item, &ranges, crate::tree::text_src(*src), decoration_info),
                         }
-                        if decoration_info.any() {
+                        if let Some(decoration_info) = decoration_info {
                             self.paint_decorations(f.rect, f.baseline, *font, *size, (text, *letter_spacing, *word_spacing), decoration_info, true, None);
                         }
                         if self.flipped {
@@ -3699,7 +3697,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// overlay order. Highlight backgrounds go under the text; each part
     /// of the text takes the colors of the topmost highlight that sets
     /// them (CSS Pseudo-Elements 4 §3.6, CSS Custom Highlight API §5).
-    fn paint_highlighted_text(&mut self, f: &Fragment, item: DisplayItem, ranges: &[(usize, usize, usize)], src: Option<NodeId>, decorations: &DecorationInfo) {
+    fn paint_highlighted_text(&mut self, f: &Fragment, item: DisplayItem, ranges: &[(usize, usize, usize)], src: Option<NodeId>, decorations: Option<&DecorationInfo>) {
         use rabbithole_style::highlight::HighlightStyle;
         let DisplayItem::Text { font, size, ref text, letter_spacing, word_spacing, .. } = item else {
             self.list.push(item);
@@ -3758,7 +3756,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             let (x0, x1) = (f.rect.x + x_at(b0), f.rect.x + x_at(b1));
             if x1 > x0 {
                 self.list.push(DisplayItem::Rect { rect: Rect::new(x0, f.rect.y, x1 - x0, f.rect.h), color: bg, radius: 0.0 });
-                if decorations.any() {
+                if let Some(decorations) = decorations {
                     // The originating underlines stay visible over it.
                     self.list.push(DisplayItem::PushClip(Rect::new(x0, top, x1 - x0, height)));
                     self.paint_decorations(f.rect, f.baseline, font, size, (text, letter_spacing, word_spacing), decorations, false, None);
@@ -3902,13 +3900,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let mut ink: Option<std::rc::Rc<Vec<(f32, f32, f32, f32)>>> = None;
         let text_baseline = baseline;
         let fm = self.ctx.fonts.decoration_metrics(font, size, &info.variations);
-        let asc = baseline - rect.y;
-        let desc = rect.bottom() - baseline;
-        for (i, d) in info.list.iter().enumerate() {
-            let (x0, x1) = info.extents.get(i).copied().flatten().map(|(a, b)| (rect.x + a, rect.x + b)).unwrap_or((rect.x, rect.right()));
+        for d in &info.list {
+            let (x0, x1) = d.extent.map(|(a, b)| (rect.x + a, rect.x + b)).unwrap_or((rect.x, rect.right()));
             let x0 = if info.skip_spaces.0 > 0.0 { x0.max(rect.x + info.skip_spaces.0) } else { x0 };
             let x1 = if info.skip_spaces.1 > 0.0 { x1.min(rect.right() - info.skip_spaces.1) } else { x1 };
-            let (bo, asc, desc) = info.metrics.get(i).copied().unwrap_or((0.0, asc, desc));
+            let (bo, asc, desc) = d.metrics;
             let baseline = baseline + bo;
             if x1 <= x0 {
                 continue;
