@@ -151,10 +151,7 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
         "text-anchor" => one(&["start", "middle", "end"]),
         "vector-effect" => one(&["none", "non-scaling-stroke"]),
         "color-interpolation-filters" | "color-interpolation" => one(&["auto", "srgb", "linearrgb"]),
-        "paint-order" => {
-            let words: Option<Vec<String>> = comps.iter().map(|c| values::ident(c).filter(|k| matches!(k.as_str(), "normal" | "fill" | "stroke" | "markers"))).collect();
-            words.filter(|w| !w.is_empty()).map(|w| w.join(" "))
-        }
+        "paint-order" => rabbithole_style::cascade::svg_paint_order(tokens).map(|(css, _)| css.to_string()),
         _ => None,
     }
 }

@@ -547,3 +547,36 @@ fn svg_stroke_calculations_keep_percentages_and_resolve_font_lengths() {
     probe(&mut e, &mut p, 30, 93, true);
     probe(&mut e, &mut p, 30, 87, false);
 }
+
+#[test]
+fn svg_paint_order_validates_and_serializes_the_omitted_suffix() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=120 height=100>
+        <g paint-order='markers stroke fill' fill='blue' stroke='red' stroke-width='16'>
+          <rect id='p' x='20' y='20' width='60' height='60' paint-order='fill fill'/>
+        </g></svg>"));
+    let css = |e: &mut Engine, p: &mut Page| eval(e, p, "[box.style.paintOrder, getComputedStyle(box).paintOrder].join('/')");
+    eval(&mut e, &mut p, "var box = document.getElementById('p')");
+    assert_eq!(css(&mut e, &mut p), "/markers stroke");
+    assert_eq!(rgb(&e, &p, 22, 40), (0, 0, 255));
+    let invalid = "['normal stroke','stroke stroke','fill markers fill','markers, stroke','notstroke'].some(v => CSS.supports('paint-order',v))";
+    assert_eq!(eval(&mut e, &mut p, invalid), "false");
+    eval(&mut e, &mut p, "box.style.paintOrder='FILL stroke markers'; box.style.paintOrder='markers normal'");
+    assert_eq!(css(&mut e, &mut p), "fill/fill");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (255, 0, 0));
+    eval(&mut e, &mut p, "box.style.setProperty('--order','stroke markers fill'); box.style.paintOrder='var(--order)'");
+    assert_eq!(css(&mut e, &mut p), "var(--order)/stroke markers");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (0, 0, 255));
+    let rules = eval(&mut e, &mut p, "var rule = document.styleSheets[0].cssRules[0].style;
+        rule.paintOrder='stroke fill'; rule.paintOrder='fill fill';
+        rule.strokeDasharray='1 2'; rule.strokeDasharray='-1 2';
+        rule.setProperty('path-length','4px'); rule.setProperty('path-length','7');
+        [rule.paintOrder,rule.strokeDasharray,rule.getPropertyValue('path-length')].join('/')");
+    assert_eq!(rules, "stroke/1, 2/4px");
+    eval(&mut e, &mut p, "box.style.paintOrder='initial'");
+    assert_eq!(css(&mut e, &mut p), "initial/normal");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (255, 0, 0));
+}

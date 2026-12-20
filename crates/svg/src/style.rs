@@ -509,8 +509,11 @@ impl Specified {
                 }
             }
             "paint-order" => {
-                let l = v.to_ascii_lowercase();
-                self.paint_order_stroke_first = Some(l.starts_with("stroke") || (l.contains("stroke") && !l.starts_with("fill") && !l.starts_with("markers fill")));
+                if v.eq_ignore_ascii_case("initial") {
+                    self.paint_order_stroke_first = Some(false);
+                } else if let Some((_, first)) = rabbithole_style::cascade::svg_paint_order(&rabbithole_css::Tokenizer::tokenize(v)) {
+                    self.paint_order_stroke_first = Some(first);
+                }
             }
             "vector-effect" => self.non_scaling_stroke = Some(v.eq_ignore_ascii_case("non-scaling-stroke")),
             "clip-path" => {

@@ -5179,6 +5179,32 @@ const SVG_PROPS: &[&str] = &[
     "color-interpolation", "path-length",
 ];
 
+/// Canonical CSS and relative fill/stroke order for an SVG paint-order.
+/// Missing operations follow in their default order: fill, stroke, markers.
+pub fn svg_paint_order(value: &[Token]) -> Option<(&'static str, bool)> {
+    let mut order = [""; 3];
+    let mut len = 0;
+    for token in value {
+        if matches!(token, Token::Whitespace) { continue; }
+        let Token::Ident(word) = token else { return None };
+        let name = ["normal", "fill", "stroke", "markers"].into_iter().find(|k| word.eq_ignore_ascii_case(k))?;
+        if order[..len].contains(&name) { return None; }
+        *order.get_mut(len)? = name;
+        len += 1;
+    }
+    Some(match &order[..len] {
+        ["normal"] => ("normal", false),
+        words if words.contains(&"normal") => return None,
+        ["fill", "markers", ..] => ("fill markers", false),
+        ["fill", ..] => ("fill", false),
+        ["stroke", "markers", ..] => ("stroke markers", true),
+        ["stroke", ..] => ("stroke", true),
+        ["markers", "stroke", ..] => ("markers stroke", true),
+        ["markers", ..] => ("markers", false),
+        _ => return None,
+    })
+}
+
 /// Numeric stroke properties shared by CSSOM and SVG presentation.
 pub fn svg_stroke_metric(name: &str) -> bool {
     matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit" | "path-length")
@@ -5291,6 +5317,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if name != "clip-path" && name != "filter" {
                 return;
             }
+        }
+        if name == "paint-order" && wide_keyword(value).is_none() && svg_paint_order(value).is_none() {
+            return;
         }
         let v = if name == "path-length" && values::is_ident(value, "inherit") {
             parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
@@ -6288,6 +6317,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if name == "paint-order" {
+        return Some(crate::specified_math::pending_substitution(value) || svg_paint_order(value).is_some());
     }
     if svg_stroke_metric(name) {
         return Some(crate::specified_math::pending_substitution(value) ||
