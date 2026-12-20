@@ -1098,3 +1098,53 @@ fn css_page_values_lazy_rules_validate_page_declarations_before_first_read() {
     })()"#);
     assert_eq!(out, "p { page: Invoice; }|display: block;");
 }
+
+#[test]
+fn css_corners_computed_shapes_use_parameters_and_logical_edges_follow_writing_mode() {
+    let (e, mut page) = load(r#"<div style="corner-shape: bevel squircle square scoop;
+        border-radius: 10px 20px 30px 40px / 1% 2% 3% 4%; writing-mode:vertical-rl; direction:rtl"></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('div'), s = getComputedStyle(d);
+        const first = [s.cornerTopLeftShape, s.cornerBlockStartShape, s.cornerStartStartShape, s.borderStartStartRadius, s.borderRadius].join('|');
+        d.style.direction = 'ltr';
+        d.style.cornerInlineEndShape = 'notch superellipse(0.25)';
+        return first + '|' + [s.cornerBottomShape,s.cornerInlineEndShape,s.borderStartStartRadius].join('|');
+    })()"#);
+    assert_eq!(out, "superellipse(0)|superellipse(infinity) superellipse(2)|superellipse(infinity)|30px 3%|10px 20px 30px 40px / 1% 2% 3% 4%|superellipse(0.25) superellipse(-infinity)|superellipse(-infinity) superellipse(0.25)|20px 2%");
+}
+
+#[test]
+fn css_corners_single_inherit_keeps_the_other_three_radii_and_shapes() {
+    let (e, mut page) = load(r#"<div style="corner-shape: bevel square; border-radius: 12px 24px">
+        <p style="corner-shape: scoop; border-radius: 5px;
+           corner-top-right-shape: inherit; border-top-right-radius: inherit"></p></div>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const p = document.querySelector('p'), s = getComputedStyle(p);
+        const before = [s.cornerShape,s.borderRadius].join('|');
+        p.style.cornerLeftShape = 'inherit';
+        p.style.borderBottomLeftRadius = 'initial';
+        return before + '|' + [s.cornerShape,s.borderRadius].join('|');
+    })()"#);
+    assert_eq!(out, "superellipse(-1) superellipse(infinity) superellipse(-1) superellipse(-1)|5px 24px 5px 5px|superellipse(0) superellipse(infinity) superellipse(-1)|5px 24px 5px 0px");
+}
+
+#[test]
+fn css_corners_interpolate_the_normalized_half_corner() {
+    let (e, mut page) = load("<div style='corner-shape:bevel'><p style='corner-shape:square'></p></div>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d = document.querySelector('p'), s = getComputedStyle(d);
+        const a = d.animate([
+            {cornerTopLeftShape:'notch',cornerTopRightShape:'round',cornerBottomLeftShape:'inherit'},
+            {cornerTopLeftShape:'square',cornerTopRightShape:'scoop',cornerBottomLeftShape:'square'}
+        ], {duration:1000,fill:'both'});
+        a.pause();
+        a.currentTime = 500;
+        const center = [s.cornerTopLeftShape,s.cornerTopRightShape,s.cornerBottomRightShape];
+        a.currentTime = 600;
+        const parse = v => Math.round(100 * parseFloat(v.slice(13)));
+        const part = [parse(s.cornerTopRightShape),parse(s.cornerBottomLeftShape)];
+        a.currentTime = 1000;
+        return [...center,...part,s.cornerTopLeftShape].join(' ');
+    })()"#);
+    assert_eq!(out, "superellipse(0) superellipse(0) superellipse(infinity) -18 164 superellipse(infinity)");
+}

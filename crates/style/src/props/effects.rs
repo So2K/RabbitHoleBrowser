@@ -123,7 +123,7 @@ pub(crate) fn resolve_filter_urls(value: &[Token], ctx: &ApplyCtx) -> Option<Vec
 }
 
 /// Largest px radius, for the compatibility `border_radius` field.
-fn max_px_radius(radii: &[(Length, Length); 4], font_size: f32) -> f32 {
+pub(crate) fn max_px_radius(radii: &[(Length, Length); 4], font_size: f32) -> f32 {
     let mut m: f32 = 0.0;
     for (h, v) in radii {
         for l in [h, v] {
@@ -166,15 +166,7 @@ pub fn corner_shape(c: &[Token]) -> Option<CornerShape> {
     if k.is_nan() {
         return None;
     }
-    Some(match k {
-        f32::INFINITY => CornerShape::Square,
-        2.0 => CornerShape::Squircle,
-        1.0 => CornerShape::Round,
-        0.0 => CornerShape::Bevel,
-        -1.0 => CornerShape::Scoop,
-        f32::NEG_INFINITY => CornerShape::Notch,
-        k => CornerShape::Superellipse(k),
-    })
+    Some(CornerShape::from_parameter(k))
 }
 
 /// The border-radius shorthand and its physical and logical corners.

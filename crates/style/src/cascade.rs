@@ -3905,8 +3905,13 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         p if props::motion::property(p) => props::motion::copy(p, from, to),
         "shape-margin" => to.shape_margin = from.shape_margin,
         "border-shape" => to.border_shape = from.border_shape.clone(),
-        "corner-shape" | "corner-top-left-shape" | "corner-top-right-shape" | "corner-bottom-right-shape" | "corner-bottom-left-shape" => {
-            to.corner_shape = from.corner_shape
+        "corner-shape" => to.corner_shape = from.corner_shape,
+        p if p.starts_with("corner-") && p.ends_with("-shape") => {
+            if let Some(indices) = props::effects::corner_indices(p, to) {
+                for i in indices {
+                    to.corner_shape[i] = from.corner_shape[i];
+                }
+            }
         }
         "clip-path" | "-webkit-clip-path" => {
             to.clip_path = from.clip_path.clone();
@@ -4001,8 +4006,14 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
             }
         }
         "border-top-left-radius" | "border-top-right-radius" | "border-bottom-right-radius" | "border-bottom-left-radius" => {
-            to.border_radii = from.border_radii;
-            to.border_radius = from.border_radius;
+            let i = match prop {
+                "border-top-left-radius" => 0,
+                "border-top-right-radius" => 1,
+                "border-bottom-right-radius" => 2,
+                _ => 3,
+            };
+            to.border_radii[i] = from.border_radii[i];
+            to.border_radius = props::effects::max_px_radius(&to.border_radii, to.font_size);
         }
         "box-shadow" => to.box_shadow = from.box_shadow.clone(),
         "border-image" | "-webkit-border-image" => to.border_image = from.border_image.clone(),
