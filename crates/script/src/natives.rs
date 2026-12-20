@@ -1119,6 +1119,8 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "cssomSpecifiedValue", 2, crate::cssom::cssom_specified_value);
     realm.define_method(o, "cssomFontFamilies", 1, crate::cssom::cssom_font_families);
     realm.define_method(o, "cssomFontFaceDescriptor", 2, crate::cssom::cssom_font_face_descriptor);
+    realm.define_method(o, "cssomPageSelector", 1, crate::cssom::page::page_selector);
+    realm.define_method(o, "cssomPageDescriptor", 2, crate::cssom::page::page_descriptor);
     realm.define_method(o, "editingColor", 1, crate::cssom::editing_color);
     realm.define_method(o, "canvasColor", 1, crate::cssom::canvas_color);
     realm.define_method(o, "editingStoreClipboard", 2, editing_store_clipboard);

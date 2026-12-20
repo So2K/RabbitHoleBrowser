@@ -1018,3 +1018,83 @@ fn css_page_rules_and_style_rules_handle_box_shorthands_and_priorities() {
     })()"#);
     assert_eq!(out, "ok");
 }
+
+#[test]
+fn css_page_values_descriptor_context_and_invalid_mutations() {
+    let (e, mut page) = load(r#"<style>@page {
+        size: landscape JIS-B5; size: 2in 25%; size: 1cm 2cm 3cm;
+        page-orientation: rotate-right; page-orientation: 90deg;
+      } i { page-orientation: upright; display: inline }
+    </style>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const [rule, ordinary] = document.styleSheets[0].cssRules, d = rule.style;
+        if (d.size !== 'jis-b5 landscape' || d.pageOrientation !== 'rotate-right') return 'initial:' + d.cssText;
+        d.setProperty('size','LETTER portrait','important');
+        d.setProperty('size','portrait landscape');
+        d.setProperty('page-orientation','schmotate-schmeft');
+        if (d.size !== 'letter' || d.pageOrientation !== 'rotate-right' || d.getPropertyPriority('size') !== 'important') return 'update:' + d.cssText;
+        d.size = '0 4in';
+        d.size = '-1px';
+        d.size = 'min-content';
+        if (d.size !== '0px 4in') return 'length:' + d.size;
+        d.cssText = 'size: 5in 5in; page-orientation: ROTATE-LEFT;';
+        if (d.cssText !== 'size: 5in 5in; page-orientation: rotate-left;') return d.cssText;
+        ordinary.style.pageOrientation = 'rotate-right';
+        document.body.style.pageOrientation = 'rotate-right';
+        if (ordinary.style.getPropertyValue('page-orientation') || document.body.style.getPropertyValue('page-orientation')) return 'outside';
+        d.removeProperty('page-orientation');
+        return d.pageOrientation || 'ok';
+    })()"#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn css_page_values_selectors_use_identifiers_lists_and_page_pseudo_classes() {
+    let (e, mut page) = load("<style>@page :hover {} @page note:FIRST:left, invoice {} @page x :right {} @page --letter {}</style>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const sheet = document.styleSheets[0], list = sheet.cssRules, r = list[0];
+        if (list.length !== 2 || r.selectorText !== 'note:first:left, invoice' || list[1].selectorText !== '--letter') return 'initial:' + r.selectorText;
+        r.selectorText = 'foo\\,bar:RIGHT, :blank';
+        for (const bad of ['-2', '1in', ':visited','x: first',':first :left','1,',',x','a,']) {
+            r.selectorText = bad;
+            try { sheet.insertRule('@page ' + bad + ' {}'); return 'accepted:' + bad; }
+            catch (e) { if (e.name !== 'SyntaxError') return e.name; }
+        }
+        if (r.selectorText !== 'foo\\,bar:right, :blank') return 'escape:' + r.selectorText;
+        r.selectorText = '';
+        return r.selectorText || 'ok';
+    })()"#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn css_page_values_page_name_is_case_sensitive_non_inherited_and_accepts_explicit_inherit() {
+    let (e, mut page) = load(r#"<section style="page:Invoice"><p></p></section>"#);
+    let out = eval(&e, &mut page, r#"(() => {
+        const p = document.querySelector('p'), s = getComputedStyle(p);
+        if (s.page !== 'auto' || getComputedStyle(p.parentNode).page !== 'Invoice') return 'initial:' + s.page;
+        p.style.page = 'inherit';
+        if (s.page !== 'Invoice') return 'inherit:' + s.page;
+        p.style.page = 'Cover';
+        for (const bad of ['123px','default','title page','auto title','page,other']) {
+            p.style.page = bad;
+            if (CSS.supports('page', bad) || p.style.page !== 'Cover' || s.page !== 'Cover') return 'invalid:' + bad;
+        }
+        p.style.page = 'AUTO';
+        return p.style.page === 'auto' && s.page === 'auto' ? 'ok' : s.page;
+    })()"#);
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn css_page_values_lazy_rules_validate_page_declarations_before_first_read() {
+    let (e, mut page) = load("<style>p { page: Invoice; page: auto other; page-orientation: rotate-right } h5 {page-orientation: upright; display:block}</style>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const [p,h] = document.styleSheets[0].cssRules;
+        const text = p.cssText;
+        const htext = h.style.cssText;
+        if (p.style.page !== 'Invoice' || text !== p.cssText) return 'unstable:' + text;
+        return text + '|' + htext;
+    })()"#);
+    assert_eq!(out, "p { page: Invoice; }|display: block;");
+}

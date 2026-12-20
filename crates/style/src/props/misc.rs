@@ -938,7 +938,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "column-gap-x"
-        | "image-orientation" | "speak" | "page" | "size" | "marks" | "quotes-x" | "all-x"
+        | "image-orientation" | "speak" | "size" | "marks" | "quotes-x" | "all-x"
         | "anchor-name" | "position-anchor" | "forced-color-adjust"
         | "-webkit-box-sizing" | "-moz-box-sizing" | "-webkit-user-drag" | "-webkit-user-modify" | "-webkit-locale"
         | "-webkit-margin-before" | "-webkit-margin-after" | "-webkit-margin-start" | "-webkit-margin-end"

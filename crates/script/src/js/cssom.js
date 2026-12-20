@@ -135,7 +135,7 @@
   }
 
   // Parse "a: b; c: d !important" into [[name, value, important]].
-  const checkedProperties = new Set(['flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
+  const checkedProperties = new Set(['page', 'page-orientation', 'flex', 'flex-grow', 'flex-shrink', 'flex-basis', 'display', 'object-position', 'reading-flow', 'reading-order', 'unicode-range', 'animation-timing-function', 'transition-timing-function', 'font', 'font-family', 'font-variant', 'font-variant-caps', 'font-variant-ligatures', 'font-variant-numeric', 'font-variant-east-asian', 'font-variant-position', 'font-variant-emoji', 'font-variant-alternates', 'font-synthesis', 'font-synthesis-weight', 'font-synthesis-style', 'font-synthesis-small-caps', 'font-synthesis-position', 'font-size-adjust', 'font-variation-settings', 'font-feature-settings', 'font-language-override', 'font-kerning', 'font-optical-sizing', 'font-stretch', 'font-width', 'font-size', 'font-weight', 'font-style', 'offset-path', 'offset-distance', 'offset-rotate', 'offset-position', 'offset-anchor', 'shape-outside', 'shape-margin', 'color', 'background-color', 'border-top-color', 'border-right-color',
     'z-index', 'order', '-webkit-order', '-ms-flex-order', 'initial-letter', 'column-count', '-webkit-column-count', '-moz-column-count',
     'orphans', 'widows', 'flex-line-count', '-webkit-line-clamp', 'counter-reset', 'counter-increment', 'counter-set', 'content', 'quotes',
     'list-style', 'list-style-position', 'list-style-type', 'list-style-image',
@@ -268,6 +268,7 @@
     if (i < n) value = value.slice(0, i) + (quote ? '' : '\ufffd');
     return value + quote + ')'.repeat(paren);
   }
+  const pageDescriptor = (kind, name) => kind === 'page' && (name === 'size' || name === 'page-orientation');
   function parseDecls(text, allowed, validate = false, kind = null) {
     if (allowed === functionDescriptors) {
       const byName = new Map();
@@ -308,6 +309,11 @@
         return;
       }
       if (allowed && (important || !allowed.has(name) || (allowed !== counterDescriptors && !CSS.supports(name, value)) || (allowed === counterDescriptors && N.cssomCounterDescriptor(name, value) === null))) return;
+      if (pageDescriptor(kind, name)) {
+        const descriptor = N.cssomPageDescriptor(name, value);
+        if (descriptor !== null) appendDeclaration(out, name, descriptor, important);
+        return;
+      }
       if (validate && !CSS.supports(name, value)) return;
       if (checkedProperties.has(name) || typedValue(value) || (value.includes('.') && !name.startsWith('--'))) {
         value = N.cssomSpecifiedValue(name, value);
@@ -377,6 +383,10 @@
     if (!methods) throw new TypeError('Illegal invocation');
     return methods[op](...args);
   });
+  // Some blocks cannot be returned as raw text. In particular a page
+  // descriptor is invalid in an ordinary rule, even before the first
+  // property read forces parsing. Share this check with lazyStyle.
+  const requiresParsedText = (text) => /(^|[;{\s])(?:font(?:-family)?|page(?:-orientation)?)\s*:/i.test(text);
   function makeDecl(rule, text, allowed, parsed = null, kind = null) {
     // Parsed on first use: most rules are only serialized back.
     const st = { raw: text || '', parsed, rule };
@@ -391,7 +401,10 @@
         if (p === 'font-width') p = 'font-stretch';
       } else
       if (allowed && (!allowed.has(p) || imp || (allowed !== functionDescriptors && allowed !== counterDescriptors && v && !CSS.supports(p,v)))) return;
-      if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
+      if (v && pageDescriptor(kind, p)) {
+        v = N.cssomPageDescriptor(p, v);
+        if (v === null) return;
+      } else if (kind !== 'face' && v && (checkedProperties.has(p) || typedValue(v) || (v.includes('.') && !p.startsWith('--')))) {
         v = N.cssomSpecifiedValue(p, v);
         if (v === null) return;
       }
@@ -415,9 +428,7 @@
     };
     const cssText = () => {
       if (allowed || st.parsed || kind) return declarationText(st.decls, allowed === functionDescriptors);
-      // A raw block holding a font declaration is validated: an invalid
-      // family or shorthand is dropped like any other invalid declaration.
-      if (/(^|[;{\s])font(-family)?\s*:/i.test(st.raw)) return declarationText(st.decls, false);
+      if (requiresParsedText(st.raw)) return declarationText(st.decls, false);
       const t = st.raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -654,11 +665,9 @@
   class CSSPageRule extends CSSGroupingRule {
     get selectorText() { return this[S].selector; }
     set selectorText(v) {
-      const text = String(v).trim();
-      // <ident>? followed by page pseudo-classes, no whitespace in between.
-      const m = /^((?:[-\w\u0080-\uffff]|\\.)*)((?::(?:first|left|right|blank))*)$/i.exec(text);
-      if (!m || /^[0-9]/.test(m[1])) return;
-      this[S].selector = m[1] + m[2].toLowerCase();
+      const selector = N.cssomPageSelector(String(v));
+      if (selector === null) return;
+      this[S].selector = selector;
       touch(this);
     }
     get style() { return this[S].style; }
@@ -1116,7 +1125,7 @@
     let made = null;
     Object.defineProperty(st, 'style', { get() { return made || (made = makeDecl(r, raw)); }, set(v) { made = v; }, configurable: true, enumerable: true });
     st.declText = () => {
-      if (made || /(^|[;{\s])font(-family)?\s*:/i.test(raw)) return (made || (made = makeDecl(r, raw))).cssText;
+      if (made || requiresParsedText(raw)) return (made || (made = makeDecl(r, raw))).cssText;
       const t = raw.trim();
       return t && !t.endsWith(';') ? t + ';' : t;
     };
@@ -1335,7 +1344,9 @@
           break;
         case 'page': {
           if (block === null) return null;
-          r = newRule(CSSPageRule, TYPES.PAGE_RULE, { ...context, selector: rest });
+          const selector = N.cssomPageSelector(rest);
+          if (selector === null) return null;
+          r = newRule(CSSPageRule, TYPES.PAGE_RULE, { ...context, selector });
           pageBody(r, block);
           break;
         }
