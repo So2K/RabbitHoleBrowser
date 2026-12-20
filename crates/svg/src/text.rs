@@ -2,7 +2,8 @@
 
 use crate::style::Specified;
 use crate::units::{parse_length, parse_number, Length};
-use rabbithole_gfx::Rect;
+use rabbithole_gfx::{Matrix, Rect};
+use rabbithole_style::{TextOrientation, WritingMode};
 use std::sync::Arc;
 
 /// Inherited whitespace and line spacing are only needed while collecting
@@ -11,6 +12,9 @@ use std::sync::Arc;
 pub(crate) struct TextFlow {
     space: Space,
     height: Option<Length>,
+    mode: Option<WritingMode>,
+    sideways: bool,
+    orientation: Option<TextOrientation>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -43,6 +47,25 @@ impl TextFlow {
                     _ => return,
                 };
             }
+            "writing-mode" => {
+                let keyword = value.trim().to_ascii_lowercase();
+                self.mode = match keyword.as_str() {
+                    "vertical-rl" | "tb" | "tb-rl" | "sideways-rl" => Some(WritingMode::VerticalRl),
+                    "vertical-lr" | "tb-lr" => Some(WritingMode::VerticalLr),
+                    "sideways-lr" => Some(WritingMode::SidewaysLr),
+                    "horizontal-tb" | "lr" | "lr-tb" | "rl" | "rl-tb" | "initial" => None,
+                    _ => return,
+                };
+                self.sideways = keyword.starts_with("sideways-");
+            }
+            "text-orientation" => {
+                self.orientation = match value.trim().to_ascii_lowercase().as_str() {
+                    "upright" => Some(TextOrientation::Upright),
+                    "sideways" | "sideways-right" => Some(TextOrientation::Sideways),
+                    "mixed" | "initial" => None,
+                    _ => return,
+                };
+            }
             "line-height" => {
                 let value = value.trim().to_ascii_lowercase();
                 if matches!(value.as_str(), "normal" | "initial") {
@@ -58,6 +81,9 @@ impl TextFlow {
     }
 
     pub fn apply_page(&mut self, style: &rabbithole_style::ComputedStyle) {
+        self.mode = style.writing_mode.is_vertical().then_some(style.writing_mode);
+        self.sideways = style.writing_sideways;
+        self.orientation = Some(style.text_orientation);
         self.space = match style.ws_collapse {
             2 => Space::PreserveBreaks,
             1 | 3 => Space::Preserve,
@@ -67,6 +93,12 @@ impl TextFlow {
         };
         self.height = style.line_height_number.map(|v| Length::Percent(v * 100.0))
             .or_else(|| style.line_height.map(Length::Px));
+    }
+
+    /// Runs rendered sideways retain horizontal shaping. Upright
+    /// vertical glyphs require their own metrics and are not rotated.
+    pub fn axis(self) -> Option<WritingMode> {
+        if self.orientation == Some(TextOrientation::Upright) && !self.sideways { None } else { self.mode }
     }
 
     pub fn trims_edges(self) -> bool {
@@ -149,7 +181,8 @@ impl Chunk {
         if let Some(cy) = self.y { *y = cy; }
         if self.breaks > 0 {
             let step = self.flow.height.map(|h| h.resolve(size)).unwrap_or_else(normal);
-            *y += self.breaks as f32 * step;
+            let advance = self.breaks as f32 * step;
+            *y += if self.flow.axis() == Some(WritingMode::VerticalLr) { -advance } else { advance };
         }
     }
 }
@@ -176,9 +209,33 @@ pub struct TextNode {
     pub chunks: Vec<Chunk>,
     pub(crate) groups: Vec<OpacityGroup>,
     pub(crate) lengths: Vec<TextLength>,
+    axis: Option<WritingMode>,
+    pub(crate) central: bool,
 }
 
 impl TextNode {
+    /// Transpose physical x/y lists into the local shaping coordinates
+    /// exactly once. Rotation applies to the whole text, including clips.
+    pub fn orient(&mut self, flow: TextFlow) {
+        let Some(mode) = flow.axis() else { return };
+        self.axis = Some(mode);
+        self.central = !flow.sideways && flow.orientation != Some(TextOrientation::Sideways);
+        let sign = if mode == WritingMode::SidewaysLr { -1.0 } else { 1.0 };
+        for c in &mut self.chunks {
+            (c.x, c.y) = (c.y.map(|y| y * sign), c.x.map(|x| -x * sign));
+            (c.dx, c.dy) = (c.dy * sign, -c.dx * sign);
+        }
+    }
+
+    pub fn rotation(&self) -> Option<Matrix> {
+        let sign = if self.axis? == WritingMode::SidewaysLr { -1.0 } else { 1.0 };
+        Some([0.0, sign, -sign, 0.0, 0.0, 0.0])
+    }
+
+    pub fn physical_bounds(&self, rect: Rect) -> Rect {
+        self.rotation().map_or(rect, |m| crate::units::transform_rect_bounds(&m, rect))
+    }
+
     /// Resolve textLength on the element, before positioning and
     /// anchoring each run. Absolute coordinates are not advances.
     pub fn adjust_lengths<T>(&self, items: &mut [T], width: impl Fn(&T) -> f32, scale: impl Fn(&mut T, f32)) {
@@ -221,7 +278,7 @@ impl TextNode {
             });
             x += w;
         }
-        bbox
+        bbox.map(|r| self.physical_bounds(r))
     }
 }
 
