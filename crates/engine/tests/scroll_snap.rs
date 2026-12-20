@@ -52,6 +52,44 @@ fn the_viewport_snaps_too() {
 }
 
 #[test]
+fn viewport_scroll_into_view_uses_root_padding_and_the_target_scroll_area() {
+    let (engine, mut page) = load(r#"
+        <style>
+          html { scroll-padding:10% 12.5% 15% 5% }
+          body { scroll-padding:90px }
+          #a { position:absolute;left:1300px;top:1050px;width:50px;height:80px;
+               scroll-margin:20px 30px 40px -10px }
+        </style>
+        <div style="width:2500px;height:2000px"></div><div id=a></div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const a = document.getElementById('a');
+        return ['nearest','start','nearest','center','end'].map(v => {
+            a.scrollIntoView({block:v,inline:v});
+            return [scrollX,scrollY].join();
+        }).join('|');
+    })()"#);
+    assert_eq!(at, "680,660|1270,970|1270,970|975,815|680,660");
+}
+
+#[test]
+fn viewport_scroll_into_view_starts_an_oversized_area_at_the_requested_edge() {
+    let (engine, mut page) = load(r#"
+        <style>
+          html { scroll-snap-type:block mandatory; scroll-padding:25%; overflow:hidden }
+          #a { margin-bottom:120vh; height:24px; scroll-margin:25vh; scroll-snap-align:start }
+        </style>
+        <div style="height:180vh"></div><div id=a></div>"#);
+    let at = eval(&engine, &mut page, r#"(() => {
+        const a = document.getElementById('a');
+        return ['start','nearest','center','end'].map(block => {
+            a.scrollIntoView({block});
+            return scrollY;
+        }).join();
+    })()"#);
+    assert_eq!(at, "780,780,792,804");
+}
+
+#[test]
 fn a_mandatory_container_snaps_again_when_its_slides_move() {
     let (engine, mut page) = load(r#"
         <style>#port{width:300px;height:100px;overflow:auto;scroll-snap-type:y mandatory} .s{height:100px;scroll-snap-align:start}</style>

@@ -1875,6 +1875,11 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
             }
         }
     };
+    // Scroll Snap §4 and §5: these insets apply to scrollIntoView
+    // even when snapping is disabled.
+    let [mt, mr, mb, ml] = with_env(|env| env.computed_style(n.node))
+        .and_then(|s| s.rare.as_ref()?.scroll().map(|e| e.margin))
+        .unwrap_or_default();
     // Scrolling boxes from the innermost out, then the viewport.
     let mut cur = with_doc(0, |doc| doc.flat_parent(n.node));
     while let Some(p) = cur {
@@ -1932,11 +1937,19 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, only_if_needed: bool)
         }
         c = with_doc(0, |doc| doc.flat_parent(x));
     }
+    // The viewport uses the root element's padding, never the body's.
+    let root = with_doc(0, |doc| doc.html_element());
     with_env(|env| {
         let (vw, vh) = env.viewport();
         let (sx, sy) = env.scroll();
-        let nx = aligned(sx, sx, sx + vw, t.x, t.x + t.w, inline, false).max(0.0);
-        let ny = aligned(sy, sy, sy + vh, t.y, t.y + t.h, block, false).max(0.0);
+        let style = root.and_then(|id| env.computed_style(id));
+        let edges = style.as_ref().and_then(|s| s.rare.as_ref()?.scroll());
+        let pad = |i: usize, base| edges.and_then(|e| e.padding[i].resolve(base)).unwrap_or(0.0).max(0.0);
+        let (lo_x, lo_y) = (sx + pad(3, vw), sy + pad(0, vh));
+        let hi_x = (sx + vw - pad(1, vw)).max(lo_x);
+        let hi_y = (sy + vh - pad(2, vh)).max(lo_y);
+        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, inline, false).max(0.0);
+        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, block, false).max(0.0);
         if !only_if_needed || (nx, ny) != (sx, sy) {
             env.set_scroll(nx, ny);
         }
