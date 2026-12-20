@@ -2668,6 +2668,7 @@ impl Worker {
         // How the base pixels were brought up to date: rows shifted and
         // device rows repainted. Layers anchored to the document follow.
         let mut update: Option<(i64, Vec<Rect>)> = None;
+        let independent_before = self.cache.as_ref().is_some_and(|c| c.fixed_scroll.is_none());
         let mut old_origin = None;
         // The plan's runs from tiles: each is a transparent layer with its own tile grid.
         let mut tile_layers: Option<Vec<tiled_layers::RunFrame>> = None;
@@ -3041,26 +3042,19 @@ impl Worker {
                 let reuse = no_damage_reuse(reuse);
                 let moved = || -> Option<Arc<PageLayer>> {
                     // The same run of the previous frame, shifted with the canvas.
-                    let (dy, regions) = layer_update?;
                     if kind != LayerKind::Scroll { return None; }
-                    // (The kinds match one by one, and `cache` holds the layers so far.)
                     let old = self.layer_cache.get(cache.len())?;
-                    if old.key.1 != h || old.key.3 != fonts { return None; }
-                    let mut rows: Vec<(u32, u32)> = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
-                    rows.sort_unstable();
-                    let mut merged: Vec<(u32, u32)> = Vec::new();
-                    for r in rows {
-                        match merged.last_mut() {
-                            Some(m) if r.0 <= m.1 => m.1 = m.1.max(r.1),
-                            _ => merged.push(r),
-                        }
-                    }
-                    Some(Arc::new(old.layer.shifted(w, h, *dy, &merged, |canvas, a, b| {
-                        // Rows `a..b` of the canvas, painted at the top of the strip.
-                        canvas.push_transform([s, 0.0, 0.0, s, 0.0, -(a as f32)]);
-                        let view = Rect::new(0.0, a as f32 / s - 2.0, w as f32 / s, (b - a) as f32 / s + 4.0);
-                        paint_items(items, canvas, &page.fonts, origin.0, origin.1, view, fixed_origin);
-                        canvas.pop_transform();
+                    if old.kind != kind || old.key.0 != w || old.key.2 != s || old.key.3 != fonts { return None; }
+                    let (dy, mut rows) = if let Some((dy, regions)) = layer_update.filter(|_| old.key.1 == h) {
+                        let rows = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
+                        (*dy, rows)
+                    } else {
+                        if !reusable || !independent_before || nested_sticky || old_origin != Some(old.key.4) { return None; }
+                        scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)?
+                    };
+                    merge_layer_rows(&mut rows);
+                    Some(Arc::new(old.layer.shifted(w, h, dy, &rows, |canvas, a, b| {
+                        PageLayer::paint_scroll_rows(items, canvas, a, b, s, &page.fonts, origin, fixed_origin);
                     })))
                 };
                 // The same sticky run, only moved with the page: the old
@@ -4709,6 +4703,102 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
     assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
     let opaque = make(960.0);
     assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+}
+
+/// A document layer is independent of the canvas beneath it. Even if that
+/// canvas lost its tiles (e.g. the overscan changed height, or a hover added
+/// items), the old layer can supply its overlapping rows. Damage in both item
+/// runs is measured in CSS pixels relative to the *new* origin.
+fn scroll_layer_rows(
+    old: (&[DisplayItem], (f32, f32), u32),
+    new: (&[DisplayItem], (f32, f32), u32),
+    scale: f32,
+) -> Option<(i64, Vec<(u32, u32)>)> {
+    let (before, from, old_h) = old;
+    let (items, to, h) = new;
+    let row = |y: f32| {
+        let v = y * scale;
+        (v.is_finite() && (v - v.round()).abs() < 1e-3).then_some(v.round() as i32)
+    };
+    if from.0 != to.0 { return None; }
+    let dy = i64::from(row(to.1)?) - i64::from(row(from.1)?);
+    let start = (-dy).max(0);
+    let end = (i64::from(old_h) - dy).min(i64::from(h));
+    if start >= end { return None; }
+    let mut rows = Vec::new();
+    if start > 0 { rows.push((0, start as u32)); }
+    if end < i64::from(h) { rows.push((end as u32, h)); }
+    for r in rabbithole_engine::layout::items_damage(before, items, to)? {
+        // Include antialiasing and edge snapping around the changed pixels.
+        let a = (r.y * scale).floor() - 2.;
+        let b = (r.bottom() * scale).ceil() + 2.;
+        if !a.is_finite() || !b.is_finite() { return None; }
+        let (a, b) = (a.max(0.) as u32, (b as u32).min(h));
+        if a < b { rows.push((a, b)); }
+    }
+    Some((dy, rows))
+}
+
+#[test]
+fn scroll_layer_matches_a_full_paint_when_the_overlap_and_display_list_change() {
+    use rabbithole_engine::gfx::FontContext;
+    let fonts = FontContext::new();
+    let w = 146;
+    let rect = |x, y, w, h, color| DisplayItem::Rect { rect: Rect::new(x, y, w, h), color, radius: 0. };
+    let mut items = vec![rect(1., 0., 48., 800., Color::rgba(25, 45, 54, 190))];
+    for i in 0..24 {
+        items.push(rect(2., (i * 32) as f32, 36., 8., Color::rgb(i * 7, 42, 114)));
+    }
+    items.push(DisplayItem::Filtered {
+        bounds: Rect::new(8., 116., 22., 79.),
+        filters: vec![rabbithole_engine::style::FilterOp::DropShadow {
+            x: 3., y: 13., blur: 20., color: Color::rgba(0, 0, 0, 200), current: false,
+        }],
+        svg: None, items: vec![rect(8., 116., 22., 79., Color::BLACK)],
+    });
+    let mut updated = items.clone();
+    updated.insert(4, rect(36., 112., 32., 8., Color::BLACK));
+    updated[6] = rect(20., 132., 16., 28., Color::WHITE);
+    for s in [1.0, 1.25, 2.0, 2.625] {
+        for (from, to, old_h, h, before, now) in [
+            (24., 56., 620, 480, &items, &updated),
+            (56., 24., 480, 620, &updated, &items),
+            (24., 24., 400, 440, &items, &items),
+            (24., 24., 440, 400, &items, &items),
+            (24., 24., 640, 640, &items, &updated),
+            (24., 24. + 13. / s, 640, 600, &updated, &items),
+        ] {
+            let from = (0., from);
+            let to = (0., to);
+            let (dy, mut rows) = scroll_layer_rows((before, from, old_h), (now, to, h), s).unwrap();
+            merge_layer_rows(&mut rows);
+            assert!(rows.iter().map(|(a, b)| b - a).sum::<u32>() < h);
+            let paint = |items: &[DisplayItem], height, origin| PageLayer::scrolling(items, w, height, s, &fonts, origin, (0., 0.), LayerMotion::Scroll);
+            let moved = paint(before, old_h, from).shifted(w, h, dy, &rows, |cv, a, b| {
+                PageLayer::paint_scroll_rows(now, cv, a, b, s, &fonts, to, (0., 0.));
+            });
+            let pixels = |layer: PageLayer| {
+                let mut cv = Canvas::new(w, h);
+                layer.paint(&mut cv, Rect::new(0., 0., w as f32, h as f32), (0., 0.));
+                cv.data
+            };
+            let (got, want) = (pixels(moved), pixels(paint(now, h, to)));
+            let diff = got.iter().zip(&want).position(|(a, b)| a != b);
+            assert_eq!(diff.map(|i| (i % w as usize, i / w as usize, got[i], want[i])), None, "scale {s} dy {dy} rows {rows:?}");
+        }
+    }
+    for to in [(0., 600.), (1., 0.), (0., 1.25)] {
+        assert!(scroll_layer_rows((&items, (0., 0.), 600), (&items, to, 400), 1.).is_none());
+    }
+}
+
+fn merge_layer_rows(rows: &mut Vec<(u32, u32)>) {
+    rows.sort_unstable();
+    rows.dedup_by(|next, previous| {
+        if next.0 > previous.1 { return false; }
+        previous.1 = previous.1.max(next.1);
+        true
+    });
 }
 
 /// Does every fixed or page-sticky box of `list` have a layer of its own in
