@@ -1044,6 +1044,10 @@ impl HostEnv for EngineEnv<'_> {
         let (b, port, axes) = self.page.layout.scrollport(&self.page.doc, node)?;
         b.scroll_container.then(|| (port, axes.to_physical(b.scroll_offset)))
     }
+    fn element_scroll_offset(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        self.ensure_layout();
+        self.engine.read_element_offset(self.page, node)
+    }
     fn set_element_scroll(&mut self, node: NodeId, x: f32, y: f32) -> bool {
         self.ensure_layout();
         let t = std::time::Instant::now();

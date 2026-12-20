@@ -2306,7 +2306,7 @@ pub struct Page {
     pub(crate) snapping: bool,
     /// A `scrollBy` is in progress (snapping keeps its direction).
     pub(crate) scroll_by: bool,
-    pub(crate) snap_sigs: Vec<(Option<NodeId>, u64)>,
+    pub(crate) snap_sigs: Vec<snap::SnapSignature>,
     /// Smooth keyboard scrolls in progress and when the next step is due.
     pub(crate) scroll_animations: Vec<keyscroll::ScrollAnimation>,
     pub(crate) scroll_animation_due: f64,

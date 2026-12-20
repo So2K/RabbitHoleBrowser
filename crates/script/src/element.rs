@@ -1721,7 +1721,7 @@ fn element_scroll_offset(n: NodeRef) -> Option<(f32, f32)> {
     if n.doc != 0 {
         return None;
     }
-    with_env(|env| env.element_scroll(n.node)).map(|(o, _)| o)
+    with_env(|env| env.element_scroll_offset(n.node))
 }
 
 /// Scroll an element; a moved container re-runs observers (its `scroll`

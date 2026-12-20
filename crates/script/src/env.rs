@@ -200,6 +200,10 @@ pub trait HostEnv {
     /// Physical padding box and current offset of a scrolling box.
     /// A zero scroll range still counts for scrollIntoView's nearest option.
     fn element_scrollport(&mut self, _node: NodeId) -> Option<(Rect, (f32, f32))> { None }
+    /// Offset-only reads need not traverse descendants to measure overflow.
+    fn element_scroll_offset(&mut self, node: NodeId) -> Option<(f32, f32)> {
+        self.element_scroll(node).map(|(offset, _)| offset)
+    }
     /// Scroll an element's scroll container (clamped). Returns whether it moved.
     fn set_element_scroll(&mut self, _node: NodeId, _x: f32, _y: f32) -> bool {
         false
