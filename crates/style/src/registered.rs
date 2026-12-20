@@ -253,6 +253,36 @@ fn color_text(c: rabbithole_gfx::Color) -> String {
     }
 }
 
+/// Keep the declared transform functions (including their axes) when
+/// resolving lengths. Percentages stay relative to the reference box.
+fn compute_transforms(value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>> {
+    let mut out = Vec::new();
+    for part in values::components(value) {
+        let [Token::Function(f), args @ .., Token::CloseParen] = part else { return None };
+        if !out.is_empty() {
+            out.push(Token::Whitespace);
+        }
+        let name = f.to_ascii_lowercase();
+        if !(name.starts_with("translate") || name == "perspective") {
+            out.extend_from_slice(part);
+            continue;
+        }
+        out.push(Token::Function(f.clone()));
+        for (i, arg) in split_on(args, &Token::Comma).into_iter().enumerate() {
+            if i != 0 {
+                out.extend([Token::Comma, Token::Whitespace]);
+            }
+            if matches!(trim(arg), [Token::Ident(word)] if word.eq_ignore_ascii_case("none")) {
+                out.extend_from_slice(trim(arg));
+            } else {
+                out.extend(compute_item("length-percentage", true, arg, ctx)?);
+            }
+        }
+        out.push(Token::CloseParen);
+    }
+    Some(out)
+}
+
 /// The computed value of one item of type `name`.
 fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -> Option<Vec<Token>> {
     use crate::color_calc::Ty;
@@ -327,7 +357,7 @@ fn compute_item(name: &str, typed: bool, value: &[Token], ctx: &LengthContext) -
                 },
             },
         },
-        "custom-ident" | "string" | "url" | "image" | "transform-function" | "transform-list" => value.to_vec(),
+        "transform-function" | "transform-list" => compute_transforms(value, ctx)?,
         _ => value.to_vec(),
     })
 }

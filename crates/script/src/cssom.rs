@@ -56,6 +56,38 @@ pub(crate) fn custom_tokens_to_css(tokens: &[Token]) -> String {
     serialize_tokens(tokens, true)
 }
 
+/// Registered <number> values follow CSS numeric serialization. Keep
+/// full precision in the computed tokens used for var() substitution.
+fn computed_custom_css(name: &str, tokens: &[Token]) -> String {
+    if !tokens.iter().all(|t| matches!(t, Token::Number(..) | Token::Whitespace | Token::Comma))
+        || !rabbithole_style::registered::lookup(name)
+            .is_some_and(|r| r.syntax.components().any(|(n, typed, _)| typed && n == "number"))
+    {
+        return custom_tokens_to_css(tokens);
+    }
+    let mut out = String::new();
+    for token in tokens {
+        match token {
+            Token::Number(n, _) if *n == 0.0 => out.push('0'),
+            Token::Number(n, _) if n.is_finite() => {
+                let digits = format!("{n:.5e}");
+                let (mantissa, exponent) = digits.split_once('e').unwrap();
+                let exponent: i32 = exponent.parse().unwrap();
+                if (-4..6).contains(&exponent) {
+                    out.push_str(&digits.parse::<f64>().unwrap().to_string());
+                } else {
+                    out.push_str(mantissa.trim_end_matches('0').trim_end_matches('.'));
+                    out.push_str(&format!("e{exponent:+03}"));
+                }
+            }
+            Token::Comma => out.push(','),
+            Token::Whitespace => out.push(' '),
+            _ => return custom_tokens_to_css(tokens),
+        }
+    }
+    out
+}
+
 fn serialize_tokens(tokens: &[Token], custom: bool) -> String {
     if custom && !tokens.is_empty() && tokens.iter().all(|t| *t == Token::Whitespace) {
         return " ".to_string();
@@ -3911,7 +3943,7 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
                 None
             }
         });
-        return Ok(Value::str(&tokens.as_deref().map(custom_tokens_to_css).unwrap_or_default()));
+        return Ok(Value::str(&tokens.as_deref().map(|t| computed_custom_css(property, t)).unwrap_or_default()));
     }
     let value = match pseudo.filter(|_| node.doc == 0) {
         Some(pseudo) if property == "content" => {
