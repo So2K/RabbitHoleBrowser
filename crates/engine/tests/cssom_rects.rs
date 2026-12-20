@@ -377,3 +377,99 @@ fn auto_margins_resolve_to_used_values() {
     let s = eval(&engine, &mut page, "var g = id => getComputedStyle(document.getElementById(id)); [g('a').marginTop, g('a').marginLeft, g('b').marginLeft, g('c').marginLeft].join(',')");
     assert_eq!(s, "40px,75px,350px,auto");
 }
+
+#[test]
+fn geometry_uses_the_physical_edges_and_direction_of_the_transformed_box() {
+    let (engine, mut page) = load(r#"
+      <div id=t style="position:absolute;left:30px;top:20px;border:3px solid;padding:7px;
+          width:100px;height:80px;transform-origin:0 0;transform:translate(4px,6px) scale(2)">
+        <div id=s style="position:absolute;left:11px;top:13px;margin:4px 5px 6px 7px;
+            border:2px solid;padding:3px;width:30px;height:20px;transform-origin:0 0;transform:rotate(90deg)"></div>
+      </div>"#);
+    // Border origin (21,20) in the target. Its own 90-degree rotation
+    // maps local (x,y) to (-y,x), then the target doubles both axes.
+    let actual = eval(&engine, &mut page, r#"(() => {
+        const s=document.getElementById('s'), t=document.getElementById('t');
+        const q=s.getBoxQuads()[0];
+        const from=t.convertPointFromNode({x:4,y:6,z:9,w:7},s,{fromBox:'content',toBox:'content'});
+        const back=s.convertPointFromNode(from,t,{fromBox:'content',toBox:'content'});
+        const m=t.convertPointFromNode({},s,{fromBox:'margin',toBox:'padding'});
+        return [q.p1.x,q.p1.y,q.p2.x,q.p2.y,q.p3.x,q.p3.y,q.p4.x,q.p4.y,
+                from.x,from.y,from.z,from.w,back.x,back.y,m.x,m.y].map(Math.round).join();
+    })()"#);
+    assert_eq!(actual, "76,66,76,146,16,146,16,66,0,19,0,1,4,6,22,10");
+}
+
+#[test]
+fn geometry_distinguishes_empty_boxes_absent_boxes_and_scrolled_viewports() {
+    let (engine,mut page)=load(r#"
+        <div style="width:200px;height:80px;position:relative;overflow:scroll">
+          <div id=e style="position:absolute;left:20px;top:80px;width:0;height:0"></div>
+          <div style="height:300px"></div>
+        </div><div id=h style="display:none"></div>"#);
+    let actual=eval(&engine,&mut page,r#"(() => {
+        const e=document.getElementById('e'), h=document.getElementById('h');
+        e.parentNode.scrollTop=30;
+        const a=document.convertRectFromNode({x:3,y:7,width:11,height:5},e);
+        const b=e.convertQuadFromNode(a,document);
+        const error=f=>{try {f();} catch(err) {return err.name;}};
+        return [e.getBoxQuads().length,h.getBoxQuads().length,
+                a.p1.x,a.p1.y,a.p3.x,a.p3.y,b.p1.x,b.p1.y,b.p3.x,b.p3.y,
+                error(()=>h.convertPointFromNode({},e)),error(()=>e.convertPointFromNode({},h)),
+                error(()=>e.getBoxQuads({box:'ink'})),error(()=>e.convertQuadFromNode({},{}))].join();
+    })()"#);
+    assert_eq!(actual,"1,0,23,57,34,62,3,7,14,12,NotFoundError,NotFoundError,TypeError,TypeError");
+}
+
+#[test]
+fn geometry_does_not_publish_a_measurement_of_skipped_contents() {
+    let (engine,mut page)=load(r#"
+      <div style="content-visibility:hidden;position:absolute;left:10px;top:20px">
+        <div id=a style="width:60px;height:12px"></div>
+      </div>
+      <div style="content-visibility:hidden;position:absolute;left:3px;top:9px">
+        <div id=b style="width:8px;height:10px"></div>
+      </div>"#);
+    let result=eval(&engine,&mut page,r#"(() => {
+        const a=document.getElementById('a'), b=document.getElementById('b');
+        const before=a.getClientRects().length;
+        const first=a.getBoxQuads({relativeTo:b})[0];
+        const after=a.getClientRects().length;
+        a.style.width='30px';
+        const second=a.getBoxQuads({relativeTo:b})[0];
+        return [before,first.p1.x,first.p1.y,first.p3.x,first.p3.y,after,
+                second.p3.x,second.p3.y,a.getClientRects().length,b.getClientRects().length].join();
+    })()"#);
+    assert_eq!(result, "0,7,11,67,23,0,37,23,0,0");
+}
+
+#[test]
+fn nested_transforms_bound_the_corners_only_after_composition() {
+    let (engine,mut page)=load(r#"
+        <div style="position:absolute;left:30px;top:40px;transform-origin:0 0;transform:rotate(30deg)">
+          <div id=t style="width:80px;height:20px;transform-origin:0 0;transform:rotate(-30deg)"></div>
+        </div>"#);
+    let result=eval(&engine,&mut page,r#"(() => {
+        const t=document.getElementById('t');
+        const rect=t.getBoundingClientRect(), q=t.getBoxQuads()[0];
+        return [rect.x,rect.y,rect.width,rect.height,q.p1.x,q.p1.y,q.p3.x,q.p3.y].map(Math.round).join();
+    })()"#);
+    assert_eq!(result, "30,40,80,20,30,40,110,60");
+}
+
+#[test]
+fn geometry_of_an_svg_shape_starts_at_its_own_transformed_bounds() {
+    let (engine,mut page)=load(r#"
+        <svg style="position:absolute;left:24px;top:32px" width="160" height="100">
+          <rect id=r x="4" y="6" width="30" height="14" transform="translate(8 3)"/>
+          <defs><rect id=h width="10" height="10"/></defs>
+        </svg>"#);
+    let result=eval(&engine,&mut page,r#"(() => {
+        const r=document.getElementById('r'), h=document.getElementById('h');
+        const q=r.getBoxQuads()[0];
+        const p=document.convertPointFromNode({x:1,y:2}, r);
+        const b=r.convertPointFromNode(p, document);
+        return [q.p1.x,q.p1.y,q.p3.x,q.p3.y,p.x,p.y,b.x,b.y,h.getBoxQuads().length].map(Math.round).join();
+    })()"#);
+    assert_eq!(result, "36,41,66,55,37,43,1,2,0");
+}

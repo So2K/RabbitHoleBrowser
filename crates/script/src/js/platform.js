@@ -855,12 +855,83 @@
   method(g.Document, 'requestStorageAccess', function () { return Promise.resolve(); });
 
   // ------------------------------------------------------ CSSOM View extras
-  const boxQuads = function () { const r = this.getBoundingClientRect ? this.getBoundingClientRect() : (() => { const rg = document.createRange(); rg.selectNodeContents(this); return rg.getBoundingClientRect(); })(); return [g.DOMQuad.fromRect(r)]; };
-  for (const C of [g.Element, g.Text, g.Document]) {
-    method(C, 'getBoxQuads', C === g.Document ? function () { return [g.DOMQuad.fromRect(new g.DOMRect(0, 0, g.innerWidth, g.innerHeight))]; } : boxQuads);
-    method(C, 'convertQuadFromNode', function (q) { return g.DOMQuad.fromQuad(q); });
-    method(C, 'convertRectFromNode', function (r) { return g.DOMQuad.fromRect(r); });
-    method(C, 'convertPointFromNode', function (p) { return g.DOMPoint.fromPoint(p); });
+  // GeometryUtils uses a single host read for both endpoints and all
+  // corners. An omitted reference is the source document's viewport.
+  const geometryOptions = value => {
+    if (value == null) return {};
+    if (typeof value !== 'object' && typeof value !== 'function') throw new TypeError('Expected a dictionary.');
+    return value;
+  };
+  const geometryBox = value => {
+    switch (value === undefined ? 'border' : String(value)) {
+      case 'border': return 0;
+      case 'padding': return 1;
+      case 'content': return 2;
+      case 'margin': return 3;
+      default: throw new TypeError('Invalid CSS box type.');
+    }
+  };
+  const geometryNode = node => {
+    if (node instanceof g.CSSPseudoElement) {
+      const type = node.type;
+      return [node.element, type === '::before' ? 1 : type === '::after' ? 2 : 3];
+    }
+    if (node == null) throw new TypeError('Expected a geometry node.');
+    const svg = N.svgGeometry && N.svgGeometry(node);
+    return [node, svg ? 4 : 0, svg];
+  };
+  const geometryPoint = (coords, i) => new g.DOMPoint(coords[i], coords[i + 1]);
+  const geometryQuad = (coords, i) => new g.DOMQuad(
+    geometryPoint(coords, i), geometryPoint(coords, i + 2), geometryPoint(coords, i + 4), geometryPoint(coords, i + 6));
+  const mapSVGCoords = (xy, m) => {
+    for (let i = 0; i < xy.length; i += 2) {
+      const x = xy[i], y = xy[i + 1];
+      xy[i] = m.a * x + m.c * y + m.e;
+      xy[i + 1] = m.b * x + m.d * y + m.f;
+    }
+  };
+  const readGeometry = (from, box, to, refBox, coords) => {
+    const [a, sourceType, sourceSVG] = geometryNode(from);
+    const [b, targetType, targetSVG] = to === undefined ? [null, 0] : geometryNode(to);
+    if ((sourceSVG && sourceSVG.empty) || (targetSVG && targetSVG.empty)) {
+      if (sourceSVG && sourceSVG.empty && !coords.length) return [];
+      throw domError('The node has no box.', 'NotFoundError');
+    }
+    if (sourceSVG) {
+      const {matrix, width, height} = sourceSVG;
+      if (!coords.length) coords = [0, 0, width, 0, width, height, 0, height];
+      mapSVGCoords(coords, matrix);
+    }
+    const localSVG = sourceSVG && !b;
+    const out = N.geometry(a, sourceType, box, localSVG ? a : b, localSVG ? sourceType : targetType, refBox, ...coords);
+    if (targetSVG) mapSVGCoords(out, targetSVG.matrix.inverse());
+    return out;
+  };
+  const convertGeometry = (from, to, options, ...coords) => {
+    const o = geometryOptions(options);
+    return readGeometry(from, geometryBox(o.fromBox), to, geometryBox(o.toBox), coords);
+  };
+  const convertQuad = (q, from, to, options) => geometryQuad(convertGeometry(from, to, options,
+    q.p1.x, q.p1.y, q.p2.x, q.p2.y, q.p3.x, q.p3.y, q.p4.x, q.p4.y), 0);
+  for (const C of [g.Element, g.Text, g.Document, g.CSSPseudoElement]) {
+    method(C, 'getBoxQuads', function (options = {}) {
+      const o = geometryOptions(options);
+      const box = geometryBox(o.box), relative = o.relativeTo;
+      const coords = readGeometry(this, box, relative, 0, []);
+      const result = [];
+      for (let i = 0; i < coords.length; i += 8) result.push(geometryQuad(coords, i));
+      return result;
+    });
+    method(C, 'convertQuadFromNode', function (quad, from, options = {}) {
+      return convertQuad(g.DOMQuad.fromQuad(quad), from, this, options);
+    });
+    method(C, 'convertRectFromNode', function (rect, from, options = {}) {
+      return convertQuad(g.DOMQuad.fromRect(rect), from, this, options);
+    });
+    method(C, 'convertPointFromNode', function (point, from, options = {}) {
+      const p = g.DOMPoint.fromPoint(point);
+      return geometryPoint(convertGeometry(from, this, options, p.x, p.y), 0);
+    });
   }
   acc(g.Element, 'currentCSSZoom', function () { return 1; });
   acc(g.HTMLElement, 'scrollParent', function () {

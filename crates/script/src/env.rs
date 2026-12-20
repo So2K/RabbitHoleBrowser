@@ -115,6 +115,16 @@ pub trait HostEnv {
     fn pseudo_rect(&mut self, _node: NodeId, _after: bool) -> Option<Rect> {
         None
     }
+    /// Convert a point or quad, or return the corners of all fragments
+    /// if no local coordinates are supplied.
+    fn geometry(
+        &mut self,
+        _from: crate::geometry::Node,
+        _to: Option<crate::geometry::Node>,
+        _points: Option<&[[f64; 2]]>,
+    ) -> Result<Vec<[f64; 2]>, crate::geometry::Error> {
+        Err(crate::geometry::Error::NoBox)
+    }
     /// Corrections to the layout position for offsetLeft and offsetTop.
     fn offset_adjustment(&mut self, _frame: Option<u64>, _node: NodeId, _parent: Option<NodeId>) -> (f32, f32) {
         (0.0, 0.0)

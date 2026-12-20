@@ -17,6 +17,7 @@ mod editing;
 mod permissions_policy;
 pub mod forms;
 pub mod frames;
+mod geometry;
 pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteFrame, RemoteMessage, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
@@ -4411,9 +4412,17 @@ impl Page {
     /// plus the boxes of block-level children split out of it (CSS 2.1
     /// §9.2.1.1), in tree order. Empty without layout.
     pub fn client_rects_of(&self, node: NodeId) -> Vec<Rect> {
-        if self.layout_rect_of(node).is_none() {
-            return Vec::new();
+        let mut rects = self.fragment_boxes(node);
+        for r in &mut rects {
+            *r = self.client_fragment_rect(node, *r);
         }
+        rects
+    }
+
+    /// Physical border boxes in layout coordinates, before transforming
+    /// them to client rectangles or projecting the individual corners.
+    fn fragment_boxes(&self, node: NodeId) -> Vec<Rect> {
+        let Some(outer) = self.layout_rect_of(node) else { return Vec::new() };
         if self.layout.box_of(&self.doc, node).is_none()
             && self.styles.get(node).is_some_and(|s| s.display == rabbithole_style::Display::Inline)
         {
@@ -4431,14 +4440,10 @@ impl Page {
                     Some(Wm::VerticalRl) => rects.sort_by(|a, b| b.x.total_cmp(&a.x).then(a.y.total_cmp(&b.y))),
                     _ => rects.sort_by(|a, b| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x))),
                 }
-                return rects.into_iter().map(|r| self.client_fragment_rect(node, r)).collect();
+                return rects;
             }
         }
-        if let Some(rects) = self.layout.fragment_rects(&self.doc, node) {
-            // A box broken across columns: one rect per fragment.
-            return rects.into_iter().map(|r| self.client_fragment_rect(node, r)).collect();
-        }
-        self.client_rect_of(node).into_iter().collect()
+        self.layout.fragment_rects(&self.doc, node).unwrap_or_else(|| vec![outer])
     }
 
     /// The node's layout rectangle with its own and its ancestors' CSS
@@ -4541,6 +4546,11 @@ impl Page {
         if let Some(rect) = self.client_rect_3d(node, r) {
             return (rect, false);
         }
+        // Accumulate transforms before taking bounds. Applying a second
+        // rotation to the first bounding rectangle would retain corners
+        // that are not on the original shape.
+        let mut matrix = None;
+        let mut fixed = false;
         // Only nested sticky boxes allocate this list. Keep translations
         // separate so each CSS transform still acts at the right level.
         let mut sticky = Vec::new();
@@ -4551,14 +4561,16 @@ impl Page {
                 let motion = if s.has_motion_path() {
                     self.layout.motion_matrix_in_document(&self.doc, n)
                 } else { None };
-                if let Some(m) = motion {
-                    r = rabbithole_gfx::path::transform_rect_bounds(&m, r);
-                } else if let Some(b) = self.layout_rect_of(n) {
+                let next = motion.or_else(|| {
+                    let b = self.layout_rect_of(n)?;
                     let m = rabbithole_style::transform_matrix(&s.transform_ops(), b.w, b.h, s.font_size);
                     let ox = b.x + s.transform_origin.0.resolve_or_zero(b.w);
                     let oy = b.y + s.transform_origin.1.resolve_or_zero(b.h);
                     let full = rabbithole_style::multiply_matrix(rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, ox, oy], m), [1.0, 0.0, 0.0, 1.0, -ox, -oy]);
-                    r = rabbithole_gfx::path::transform_rect_bounds(&full, r);
+                    Some(full)
+                });
+                if let Some(next) = next {
+                    matrix = Some(matrix.map_or(next, |m| rabbithole_style::multiply_matrix(next, m)));
                 }
             }
             // The painter wraps each sticky subtree outside its own CSS
@@ -4573,14 +4585,20 @@ impl Page {
                         self.layout.sticky_offset_with_ancestors(&self.doc, n, self.page_scroll, |id, delta| sticky.push((id, delta)))
                     }
                 };
-                r = r.translate(dx, dy);
+                if let Some(m) = &mut matrix {
+                    m[4] += dx;
+                    m[5] += dy;
+                } else {
+                    r = r.translate(dx, dy);
+                }
             }
             // Layout stores viewport-fixed boxes in viewport coordinates.
             let top_layer = self.doc.top_layer.contains(&n);
             if style.is_some_and(|s| s.position == rabbithole_style::Position::Fixed)
                 && (if top_layer { self.layout.top_layer_box(&self.doc, n) } else { self.layout.box_of(&self.doc, n) }).is_some_and(|b| b.fixed)
             {
-                return (r, true);
+                fixed = true;
+                break;
             }
             // The top layer is painted outside the DOM ancestors' transforms.
             if top_layer {
@@ -4588,7 +4606,10 @@ impl Page {
             }
             cur = self.doc.flat_parent(n);
         }
-        (r, false)
+        if let Some(m) = matrix {
+            r = rabbithole_gfx::path::transform_rect_bounds(&m, r);
+        }
+        (r, fixed)
     }
 
     /// Scroll container under a document point.

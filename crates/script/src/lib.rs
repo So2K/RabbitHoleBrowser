@@ -32,6 +32,7 @@ mod events;
 pub mod focus;
 mod fetch;
 mod frames;
+pub mod geometry;
 mod host;
 mod indexed_db;
 pub use indexed_db::{IndexedDbRegistry, IdbSession};
