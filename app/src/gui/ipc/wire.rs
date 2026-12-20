@@ -61,7 +61,9 @@ impl Writer {
     pub fn u32_vec(&mut self, v: &[u32]) {
         self.len(v.len());
         self.buf.reserve(v.len() * 4);
-        for x in v { self.buf.extend_from_slice(&x.to_le_bytes()); }
+        // A fixed-size array per word gives extend the full byte count.
+        // Keep the wire order explicit on both little and big endian.
+        self.buf.extend(v.iter().flat_map(|x| x.to_le_bytes()));
     }
 }
 
@@ -253,6 +255,27 @@ tuple!(0 A, 1 B, 2 C, 3 D);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pixel_vectors_round_trip_at_unaligned_offsets_in_little_endian_order() {
+        for n in [0, 1, 3, 64, 257, 65_539] {
+            let rgba: Vec<_> = (0..n as u32).map(|i| 0xff012345 ^ i.rotate_right(11)).collect();
+            let mut w = Writer::new();
+            w.u8(42);
+            w.u32_vec(&rgba);
+            w.u8(43);
+            assert_eq!(w.buf.len(), 10 + 4 * n);
+            assert_eq!(&w.buf[1..9], &(n as u64).to_le_bytes());
+            for (pixel, bytes) in rgba.iter().zip(w.buf[9..].chunks_exact(4)) {
+                assert_eq!(bytes, &pixel.to_le_bytes());
+            }
+            let mut r = Reader::new(&w.buf);
+            assert_eq!(r.u8().unwrap(), 42);
+            assert_eq!(r.u32_vec_bounded(n).unwrap(), rgba);
+            assert_eq!(r.u8().unwrap(), 43);
+            assert!(r.is_empty());
+        }
+    }
 
     #[test]
     fn primitives_round_trip() {

@@ -520,12 +520,28 @@ pub(super) fn write_frame_message(
     epoch.encode(w);
     buffer.encode(w);
     buffer_len.encode(w);
+    write_metadata(w, write_meta);
+}
+
+/// Tile-frame metadata can also include large layer bands. Write into
+/// the outgoing message and report just the metadata size for its limit.
+pub(super) fn write_tile_frame_message(
+    w: &mut Writer, tab: u64, epoch: u64, write_meta: impl FnOnce(&mut Writer),
+) -> usize {
+    w.tag(23);
+    tab.encode(w);
+    epoch.encode(w);
+    write_metadata(w, write_meta)
+}
+
+fn write_metadata(w: &mut Writer, write_meta: impl FnOnce(&mut Writer)) -> usize {
     let offset = w.buf.len();
     w.len(0);
     let start = w.buf.len();
     write_meta(w);
-    let len = (w.buf.len() - start) as u64;
-    w.buf[offset..start].copy_from_slice(&len.to_le_bytes());
+    let len = w.buf.len() - start;
+    w.buf[offset..start].copy_from_slice(&(len as u64).to_le_bytes());
+    len
 }
 
 impl Encode for ToBrowser {
@@ -535,7 +551,9 @@ impl Encode for ToBrowser {
             ToBrowser::Frame { tab, epoch, buffer, buffer_len, meta } => {
                 write_frame_message(w, *tab, *epoch, *buffer, *buffer_len, |w| w.bytes(meta));
             }
-            ToBrowser::TileFrame { tab, epoch, meta } => { w.tag(23); tab.encode(w); epoch.encode(w); w.byte_vec(meta); }
+            ToBrowser::TileFrame { tab, epoch, meta } => {
+                write_tile_frame_message(w, *tab, *epoch, |w| w.bytes(meta));
+            }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
@@ -1157,6 +1175,28 @@ mod tests {
         check((0..=IDB_SCOPE_COUNT_LIMIT).map(|i| i.to_string()).collect(), false);
         check(vec!["猫".into(), "a".repeat(IDB_SCOPE_BYTES_LIMIT - 3)], true);
         check(vec!["猫".into(), "a".repeat(IDB_SCOPE_BYTES_LIMIT - 2)], false);
+    }
+
+    #[test]
+    fn tile_frame_metadata_has_the_original_wire_layout_and_length() {
+        let mut w = Writer::new();
+        w.u8(17);
+        let size = write_tile_frame_message(&mut w, 2, 3, |w| {
+            w.u8(7);
+            w.u32_vec(&[0x23014567, 0x89abcdef]);
+        });
+        assert_eq!(size, 17);
+        let mut expected = Writer::new();
+        expected.u8(17);
+        expected.tag(23);
+        expected.u64(2);
+        expected.u64(3);
+        let meta = vec![7, 2, 0, 0, 0, 0, 0, 0, 0, 0x67, 0x45, 0x01, 0x23, 0xef, 0xcd, 0xab, 0x89];
+        expected.byte_vec(&meta);
+        assert_eq!(w.buf, expected.buf);
+        let ToBrowser::TileFrame { tab: 2, epoch: 3, meta: decoded } = from_bytes(&w.buf[1..]).unwrap()
+            else { panic!("expected a tile frame") };
+        assert_eq!(decoded, meta);
     }
 
     #[test]

@@ -1763,14 +1763,16 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
         sender.add_grant(id, buf);
     };
     let mut w = Writer::new();
-    write_frame_metadata(&mut w, frame, video);
-    super::codec::encode_tiles(&tiles.tree, &prepared.wire, &mut w);
-    if w.buf.len() > super::transport::MAX_PAYLOAD - 64 {
+    let len = super::protocol::write_tile_frame_message(&mut w, tab, epoch, |w| {
+        write_frame_metadata(w, frame, video);
+        super::codec::encode_tiles(&tiles.tree, &prepared.wire, w);
+    });
+    if len > super::transport::MAX_PAYLOAD - 64 {
         lock(&ctx.tiles).rollback(prepared);
         return false;
     }
     let written = prepared.wire.iter().filter(|t| matches!(t.data, super::codec::WireTileData::Slot { .. })).count() * crate::gui::content::tiles::TILE_BYTES;
-    let payload = to_bytes(&ToBrowser::TileFrame { tab, epoch, meta: w.buf });
+    let payload = w.buf;
     if out.0.send(Outbound::Control(payload)).is_ok() {
         lock(&ctx.tiles).commit(prepared);
         // The copy into the slots is the frame's only copy.
@@ -1793,17 +1795,19 @@ fn send_tile_frame(out: &Out, ctx: &TabCtx, tab: u64, epoch: u64, frame: &Frame,
         Err(_) => return false,
     };
     let mut w = Writer::new();
-    write_frame_metadata(&mut w, frame, video);
     let credit = prepared.credit;
     let pixels = prepared.pixels;
     let prepared = prepared.prepared;
-    super::codec::encode_tiles(&tiles.tree, &prepared.wire, &mut w);
-    if w.buf.len() > super::transport::MAX_PAYLOAD - 64 {
+    let len = super::protocol::write_tile_frame_message(&mut w, tab, epoch, |w| {
+        write_frame_metadata(w, frame, video);
+        super::codec::encode_tiles(&tiles.tree, &prepared.wire, w);
+    });
+    if len > super::transport::MAX_PAYLOAD - 64 {
         if let Some(id) = credit { ctx.tile_credits.release(id); }
         return false;
     }
     let written = pixels.len() * crate::gui::content::tiles::TILE_BYTES;
-    let payload = to_bytes(&ToBrowser::TileFrame { tab, epoch, meta: w.buf });
+    let payload = w.buf;
     let sent = match credit {
         // The writer emits the chunks and the message in FIFO order with the tab's other messages.
         Some(buffer) => {
