@@ -394,6 +394,53 @@ pub fn from_opaque(data: &[u32], w: usize, h: usize) -> Pixels {
 /// to RGBA floats can cost more memory than the whole visible page.
 /// Preserve the summation order and partial edge blocks of `reduce`.
 pub fn reduced_backdrop(data: &[u32], w: usize, h: usize, inset: usize, sigma: f32) -> Option<Pixels> {
+    let (small, f) = reduced_backdrop_small(data, w, h, inset, sigma)?;
+    let mut out = Pixels::new(w - 2 * inset, h - 2 * inset);
+    enlarge_inset(&small, f, &mut out, inset);
+    Some(out)
+}
+
+/// [`reduced_backdrop`] composited over `data` itself and packed as opaque straight RGBA bytes
+/// (the box's part: `(w - 2 * inset)` x `(h - 2 * inset)`), the same values as converting the
+/// float interior pixel by pixel, without holding the enlarged surface.
+pub fn reduced_backdrop_over(data: &[u32], w: usize, h: usize, inset: usize, sigma: f32) -> Option<Vec<u8>> {
+    let (small, f) = reduced_backdrop_small(data, w, h, inset, sigma)?;
+    let (ow, oh) = (w - 2 * inset, h - 2 * inset);
+    // (The 8-bit channel as a float in 0..=1, exactly as `v as f32 / 255.0`.)
+    let lut: Vec<f32> = (0..256).map(|v| v as f32 / 255.0).collect();
+    let inv = 1.0 / f as f32;
+    let (sw, sh) = (small.w, small.h);
+    let xs: Vec<(usize, usize, f32)> = (0..ow).map(|x| {
+        let sx = (((x + inset) as f32 + 0.5) * inv - 0.5).max(0.0);
+        let x0 = (sx as usize).min(sw - 1);
+        (x0, (x0 + 1).min(sw - 1), sx - x0 as f32)
+    }).collect();
+    let mut out = vec![255u8; ow * oh * 4];
+    for (y, dst) in out.chunks_exact_mut(ow * 4).enumerate() {
+        let sy = (((y + inset) as f32 + 0.5) * inv - 0.5).max(0.0);
+        let y0 = (sy as usize).min(sh - 1);
+        let (y1, ty) = ((y0 + 1).min(sh - 1), sy - y0 as f32);
+        let (r0, r1) = (&small.px[y0 * sw..(y0 + 1) * sw], &small.px[y1 * sw..(y1 + 1) * sw]);
+        let orig = &data[(y + inset) * w + inset..(y + inset) * w + inset + ow];
+        for ((px, &(x0, x1, tx)), &o) in dst.chunks_exact_mut(4).zip(&xs).zip(orig) {
+            let mut c = [0.0f32; 4];
+            for k in 0..4 {
+                let top = r0[x0][k] + (r0[x1][k] - r0[x0][k]) * tx;
+                let bot = r1[x0][k] + (r1[x1][k] - r1[x0][k]) * tx;
+                c[k] = top + (bot - top) * ty;
+            }
+            let inv_a = 1.0 - c[3];
+            let ch = [lut[(o >> 16 & 0xff) as usize], lut[(o >> 8 & 0xff) as usize], lut[(o & 0xff) as usize]];
+            for k in 0..3 {
+                px[k] = ((c[k] + ch[k] * inv_a).clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// The reduced and blurred copy of the padded backdrop, and its reduction.
+fn reduced_backdrop_small(data: &[u32], w: usize, h: usize, inset: usize, sigma: f32) -> Option<(Pixels, usize)> {
     let f = blur_reduction(sigma);
     if f == 1 || inset >= w.div_ceil(2) || inset >= h.div_ceil(2) || w.checked_mul(h)? != data.len() {
         return None;
@@ -414,9 +461,7 @@ pub fn reduced_backdrop(data: &[u32], w: usize, h: usize, inset: usize, sigma: f
         }
     }
     blur(&mut small, sigma / f as f32);
-    let mut out = Pixels::new(w - 2 * inset, h - 2 * inset);
-    enlarge_inset(&small, f, &mut out, inset);
-    Some(out)
+    Some((small, f))
 }
 
 /// Straight RGBA bytes of premultiplied pixels.
@@ -471,6 +516,31 @@ mod tests {
         let mut outside = original.clone();
         drop_shadow(&mut outside, i64::MIN, 0, 16.0, color);
         assert!(outside == original);
+    }
+
+    #[test]
+    fn reduced_backdrop_over_equals_compositing_the_float_interior() {
+        for sigma in [8.0, 10.5, 36.75] {
+            for (w, h, inset) in [(59, 33, 5), (209, 94, 33), (75, 171, 37)] {
+                let data: Vec<_> = (0..w * h).map(|i| (i as u32).wrapping_mul(0x9e3779b9) & 0x00ffffff).collect();
+                let interior = reduced_backdrop(&data, w, h, inset, sigma).unwrap();
+                let mut want = Vec::new();
+                for y in 0..h - 2 * inset {
+                    for x in 0..w - 2 * inset {
+                        let c = interior.px[y * interior.w + x];
+                        let o = data[(y + inset) * w + x + inset];
+                        let ch = |s: u32| ((o >> s) & 0xff) as f32 / 255.0;
+                        let inv = 1.0 - c[3];
+                        for (k, s) in [16u32, 8, 0].into_iter().enumerate() {
+                            want.push(((c[k] + ch(s) * inv).clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
+                        }
+                        want.push(255);
+                    }
+                }
+                assert!(reduced_backdrop_over(&data, w, h, inset, sigma).unwrap() == want, "sigma {sigma} {w}x{h}+{inset}");
+            }
+        }
+        assert!(reduced_backdrop_over(&[0], 1, 1, 0, 7.99).is_none());
     }
 
     #[test]
