@@ -2363,21 +2363,23 @@ pub fn apply_over_resolving(
         // when they precede the size declaration in the same frame.
         let (ch, ex, ic) = crate::values::font_units(parent);
         let zratio = if parent.effective_zoom > 0.0 { base.effective_zoom / parent.effective_zoom } else { 1.0 };
-        let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.font_size * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(parent) };
+        let pctx = LengthContext { zoom: base.effective_zoom, font_size: parent.computed_font_size() * zratio, root_font_size, viewport_w: viewport.0, viewport_h: viewport.1, ch, ex, ic, lh: line_height(parent) };
         crate::values::set_calc_context(pctx);
+        let mut size_keyword = None;
         for d in font {
             if let Some(size) = declared_font_size(&d.name, &d.value) {
-                style.font_size_keyword = apply_font_size(&size, &mut style, parent, &pctx).is_some();
+                size_keyword = apply_font_size(&size, &mut style, parent, &pctx);
+                style.font_size_keyword = size_keyword.is_some();
             }
         }
-        if style.font_size_keyword {
+        if let Some(px) = size_keyword {
             let mut probe = style.clone();
             let ctx = ApplyCtx { len: pctx, pseudo: false, base: None, document_base: "", resolve: &|_, url| resolve(url) };
             for d in decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-family") && active(d)) {
                 apply_property(&d.name, &d.value, &mut probe, parent, &ctx);
             }
             if probe.font_monospace_only {
-                style.font_size *= MONO_SCALE;
+                style.font_size = px * MONO_SCALE;
             }
         }
     }
@@ -4468,10 +4470,10 @@ fn apply_font_size(value: &[Token], style: &mut ComputedStyle, parent: &Computed
         return None;
     }
     if let Some(lv) = values::parse_length(comps[0]) {
-        match lv.resolve(ctx) {
-            Length::Px(v) => style.font_size = v.max(0.0),
-            Length::Percent(p) => style.font_size = (parent.computed_font_size() * p / 100.0).max(0.0),
-            _ => {}
+        // A percentage in a math expression has the same basis as a
+        // standalone percentage: the parent's computed size.
+        if let Some(px) = lv.resolve(ctx).resolve(ctx.font_size) {
+            style.font_size = px.max(0.0);
         }
     }
     None

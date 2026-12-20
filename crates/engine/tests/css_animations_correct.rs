@@ -302,3 +302,26 @@ fn system_font_relative_sizes_use_the_parent_and_line_height_uses_the_keyframe_s
         </script>"#);
     assert_eq!(logs(&mut p), vec!["40px/60px/serif|25px/40px/monospace|10px/20px/monospace"]);
 }
+
+#[test]
+fn system_font_calculations_and_monospace_keywords_agree_in_cascade_and_keyframes() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <div style="font-size:20px">
+          <span id=t style="font-size:12px"></span>
+          <span id=u style="font: calc(50% + 6px)/1.5em serif"></span>
+        </div>
+        <script>
+        const t = document.getElementById('t'), s = getComputedStyle(t);
+        const u = getComputedStyle(document.getElementById('u'));
+        console.log([u.fontSize, u.lineHeight].join('/'));
+        const a = t.animate([{font: 'calc(50% + 6px)/1.5em serif'}, {font:'medium/2em monospace'}],
+                             {duration:1000,fill:'both'});
+        a.pause();
+        console.log([0,.5,1].map(p => {
+            a.currentTime = p * 1000;
+            return [s.fontSize,s.lineHeight].join('/');
+        }).join('|'));
+        </script>"#);
+    assert_eq!(logs(&mut p), vec!["16px/24px", "16px/24px|14.5px/25px|13px/26px"]);
+}
