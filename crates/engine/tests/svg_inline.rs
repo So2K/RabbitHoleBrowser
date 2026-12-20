@@ -1567,3 +1567,124 @@ fn svg_vertical_text_tracks_the_page_writing_mode_and_hit_transform() {
     assert_eq!(eval(&mut e, &mut p, hit), "line");
     assert!(vertical.rgba == e.snapshot(&p).rgba);
 }
+
+#[test]
+fn svg_text_metrics_follow_positioned_glyphs_and_keep_span_indices_local() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="320" height="120"><g font-size="32">
+          <text id="line" x="85 185 285" y="60" text-anchor="end" textLength="150"
+              lengthAdjust="spacingAndGlyphs">X<tspan id="part">XX</tspan></text>
+        </g></svg>"#));
+    let before = eval(&mut e, &mut p, r#"var t = document.getElementById("line"), s = document.getElementById("part");
+        function details(el, i) {
+          const box = el.getBBox();
+          return [el.getNumberOfChars(), el.getComputedTextLength(), el.getSubStringLength(i, 1),
+              el.getStartPositionOfChar(i).x, el.getEndPositionOfChar(i).x, el.getExtentOfChar(i).width,
+              box.x, box.width, el.getCharNumAtPosition({x:170,y:56}), el.getCharNumAtPosition({x:120,y:56})]
+              .map(Math.round).join(",");
+        }
+        details(t, 1)"#);
+    assert_eq!(before, "3,150,50,135,185,50,35,250,1,-1");
+    assert_eq!(eval(&mut e, &mut p, "details(s, 0)"), "2,100,50,135,185,50,135,150,0,-1");
+    assert_eq!(eval(&mut e, &mut p, "t.setAttribute('textLength', '90'); details(t, 1)"), "3,90,30,155,185,30,55,230,1,-1");
+    assert_eq!(eval(&mut e, &mut p, "try {s.getExtentOfChar(2)} catch(e) {e.name}"), "IndexSizeError");
+}
+
+#[test]
+fn svg_text_metrics_use_vertical_axes_without_adding_alignment_or_zoom_to_positions() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="200" height="180"><text id="line" x="75" y="20" font-size="30"
+            style="writing-mode:vertical-rl;zoom:2" textLength="100" lengthAdjust="spacingAndGlyphs">XX</text></svg>"#));
+    let positions = eval(&mut e, &mut p, r#"var t = document.getElementById('line');
+        function positions() {
+          const start = t.getStartPositionOfChar(0), end = t.getEndPositionOfChar(1);
+          return [start.x, start.y, end.x, end.y, t.getExtentOfChar(0).height,
+              t.getBBox().height, t.getCharNumAtPosition({x:75,y:90})].map(Math.round).join(',');
+        }
+        positions()"#);
+    assert_eq!(positions, "75,20,75,120,50,100,1");
+    assert_eq!(eval(&mut e, &mut p, "t.setAttribute('dominant-baseline', 'middle'); positions()"), positions);
+    assert_eq!(eval(&mut e, &mut p, "t.style.writingMode='sideways-lr'; t.setAttribute('y','150'); positions()"),
+        "75,150,75,50,50,100,1");
+}
+
+#[test]
+fn svg_text_metrics_refresh_after_styles_and_viewport_changes_before_paint() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg id="root" width="200" height="100"><text id="line" x="50%" y="25"
+            style="white-space:pre-line;line-height:50px">A
+            <tspan id="part">B</tspan></text></svg>"#));
+    let before = eval(&mut e, &mut p, r#"var t = document.getElementById('line'), s = document.getElementById('part');
+        function pos() {
+          const a = t.getStartPositionOfChar(0), b = s.getStartPositionOfChar(0);
+          return [a.x, a.y, b.x, b.y].map(Math.round).join(',');
+        }
+        pos()"#);
+    assert_eq!(before, "100,25,100,75");
+    assert_eq!(eval(&mut e, &mut p, "document.getElementById('root').setAttribute('width','300'); pos()"), "150,25,150,75");
+    assert_eq!(eval(&mut e, &mut p, "t.style.lineHeight='35px'; pos()"), "150,25,150,60");
+    assert_eq!(eval(&mut e, &mut p, "var w = s.getComputedTextLength(); s.style.fontSize='48px'; s.getComputedTextLength() > w * 2"), "true");
+}
+
+#[test]
+fn svg_text_metrics_preserve_cluster_boundaries_and_use_rendered_characters() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="240" height="100">
+          <text id="line" x="20" y="60" style="font-size:30px">  A😀<tspan id="last">X</tspan>   </text>
+        </svg>"#));
+    let before = eval(&mut e, &mut p, r#"var t = document.getElementById('line'), last = document.getElementById('last');
+        const a = t.getExtentOfChar(1), b = t.getExtentOfChar(2);
+        [t.getNumberOfChars(), a.width > 0, a.x === b.x, a.width === b.width,
+         t.getCharNumAtPosition({x:a.x + a.width / 2, y:58}),
+         t.getSubStringLength(1,2) === t.getSubStringLength(1,1),
+         t.getSubStringLength(3,0), t.getSubStringLength(3,99) === last.getComputedTextLength()].join(',')"#);
+    assert_eq!(before, "4,true,true,true,1,true,0,true");
+    assert_eq!(eval(&mut e, &mut p, "last.style.visibility='hidden'; t.getNumberOfChars()"), "4");
+    assert_eq!(eval(&mut e, &mut p, "last.style.display='none'; t.getNumberOfChars()"), "3");
+}
+
+#[test]
+fn svg_text_ranges_follow_the_selected_cells_and_viewbox() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="300" height="140" viewBox="0 0 150 70">
+          <text id="line" x="10 90" y="50" textLength="40" lengthAdjust="spacingAndGlyphs">XX</text>
+        </svg>"#));
+    let selection = eval(&mut e, &mut p, r#"var t = document.getElementById('line'), r = document.createRange();
+        r.setStart(t.firstChild, 1); r.setEnd(t.firstChild, 2);
+        function box() {
+          const b = r.getBoundingClientRect();
+          return [b.x, b.width].map(Math.round).join(',');
+        }
+        box()"#);
+    assert_eq!(selection, "180,40");
+    assert_eq!(eval(&mut e, &mut p, "t.setAttribute('x','25 75'); box()"), "150,40");
+}
+
+#[test]
+fn svg_spacing_changes_positions_and_extents_without_stretching_the_glyphs() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="220" height="220"><text id="line" x="20" y="30" font-size="20"
+            textLength="180">X<tspan id="part">XX</tspan>X</text></svg>"#));
+    let initial = eval(&mut e, &mut p, r#"var t = document.getElementById('line'), s = document.getElementById('part');
+        function spacing(axis, base) {
+          const start = i => t.getStartPositionOfChar(i)[axis], end = i => t.getEndPositionOfChar(i)[axis];
+          const w = t.getSubStringLength(0, 1), d = (180 - w) / 3;
+          const same = (a,b) => Math.abs(a-b) < .001;
+          const hit = v => t.getCharNumAtPosition(axis === 'x' ? {x:v, y:28} : {x:20, y:v});
+          return [same(start(0),base), same(start(1),base+d), same(end(3),base+180),
+              same(s.getStartPositionOfChar(0)[axis],start(1)), same(s.getComputedTextLength(),2*w),
+              same(t.getComputedTextLength(),4*w), same(t.getBBox()[axis === 'x' ? 'width' : 'height'],180),
+              hit(base+d+w/2), hit(base+(d+w)/2)].join(',');
+        }
+        spacing('x', 20)"#);
+    assert_eq!(initial, "true,true,true,true,true,true,true,1,-1");
+    assert_eq!(eval(&mut e, &mut p, "t.style.writingMode = 'vertical-rl'; spacing('y', 30)"), initial);
+    assert_eq!(eval(&mut e, &mut p, "t.setAttribute('lengthAdjust','spacingAndGlyphs'); Math.round(t.getComputedTextLength())"), "180");
+    assert_eq!(eval(&mut e, &mut p, "t.removeAttribute('lengthAdjust'); t.setAttribute('textLength','35'); Math.round(t.getEndPositionOfChar(3).y)"), "65");
+}

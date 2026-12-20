@@ -21,6 +21,19 @@ pub enum Family {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FontId(pub usize);
 
+/// A query over the character cells of an SVG text element, in its own
+/// user coordinates. Positions describe the pen, bounds the glyph cells.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SvgTextMetrics {
+    pub count: usize,
+    pub length: f32,
+    pub bounds: Option<crate::Rect>,
+    pub start: crate::Point,
+    pub end: crate::Point,
+    pub hit: Option<usize>,
+    pub rotation: f32,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LineMetrics {
     /// Distance from baseline to top of the line box (positive).

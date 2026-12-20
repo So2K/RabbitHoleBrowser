@@ -1189,12 +1189,13 @@ impl<'a> Builder<'a> {
         // Descendants are recorded first so an enclosing adjustment sees
         // their resolved lengths. The default spacing mode never scales ink.
         let end = out.chunks.len();
-        if end > start && self.attr(n, "lengthAdjust").map(str::trim) == Some("spacingAndGlyphs") {
+        if end > start {
             let basis = if flow.axis().is_some() { vh } else { vw };
             if let Some(width) = self.attr(n, "textLength").and_then(parse_length)
                 .map(|length| length.resolve(basis)).filter(|&w| w.is_finite() && w >= 0.0)
             {
-                out.lengths.push(crate::text::TextLength { start, end, width });
+                let spacing = self.attr(n, "lengthAdjust").map(str::trim) != Some("spacingAndGlyphs");
+                out.lengths.push(crate::text::TextLength { start, end, width, spacing });
             }
         }
         if let Some(i) = group {

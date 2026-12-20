@@ -3494,8 +3494,14 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
             // inherits (the root starts from the renderer's 16px), so the
             // renderer's own `font-size` attributes keep working.
             "font-size" => {
-                let size = s.computed_font_size();
-                let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| p.computed_font_size()) };
+                // The SVG viewport already maps user units through the
+                // page zoom. Compare both sizes in the same local units.
+                let local = |style: &rabbithole_style::ComputedStyle| {
+                    let size = style.computed_font_size();
+                    if style.effective_zoom > 0.0 { size / style.effective_zoom } else { size }
+                };
+                let size = local(s);
+                let inherited = if node == n { 16.0 } else { doc.parent(node).and_then(|p| styles.get(p)).map_or(16.0, |p| local(p)) };
                 (size != inherited).then(|| format!("{size}px"))
             }
             // Likewise the page's font family list.

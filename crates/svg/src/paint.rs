@@ -908,8 +908,8 @@ impl<'a> Painter<'a> {
     /// unscaled stroke has its width in host units, not scaled font units.
     fn text_bounds(&self, runs: &[TextRun]) -> Rect {
         let mut host_radius = None;
-        runs.iter().filter(|r| r.props.visible && !r.text.is_empty()).map(|r| {
-            let p = &r.props;
+        runs.iter().filter(|r| r.style.props.visible && !r.text.is_empty()).map(|r| {
+            let p = &r.style.props;
             let size = p.font_size.max(1.0);
             let mut pad = size;
             if p.stroke != PaintSpec::None && p.stroke_width > 0.0 {
@@ -924,7 +924,8 @@ impl<'a> Painter<'a> {
                 pad += stroke;
             }
             let pad_x = pad * r.scale_x.max(1.0);
-            Rect::new(r.x - pad_x, r.y - size - pad, r.width + 2.0 * pad_x, size + 2.0 * pad)
+            Rect::new(r.x - pad_x + r.extra.min(0.0), r.y - size - pad,
+                r.width + r.extra.abs() + 2.0 * pad_x, size + 2.0 * pad)
         }).reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0))
     }
 
@@ -977,18 +978,18 @@ impl<'a> Painter<'a> {
     }
 
     fn paint_text_run(&mut self, run: &TextRun) {
-        let p = &run.props;
+        let p = &run.style.props;
         if !p.visible || run.text.is_empty() || run.scale_x == 0.0 { return; }
         if run.scale_x != 1.0 {
             self.canvas.push_transform([run.scale_x, 0.0, 0.0, 1.0, run.x * (1.0 - run.scale_x), 0.0]);
         }
         let fill = |painter: &mut Self| {
             if let Some(color) = painter.text_color(p) {
-                if run.scale_x != 1.0 {
-                    // Rasterizing a large horizontal stretch into an
-                    // intermediate square bitmap loses edges and wastes
-                    // memory. Keep the same outlines as the clip.
-                    let glyphs = painter.fonts.shape(run.font, p.font_size, &run.text, 0.0);
+                if run.scale_x != 1.0 || run.gap != 0.0 {
+                    // Use the same spaced outlines as the clip. This also
+                    // avoids a square intermediate bitmap for stretched
+                    // text and keeps marks and ligatures together.
+                    let glyphs = run.glyphs(painter.fonts);
                     let mut drew = false;
                     rabbithole_gfx::raster_fonts::glyph_paths(painter.fonts, &glyphs, p.font_size,
                         Point::new(run.x, run.y), None, |path| {
@@ -997,15 +998,15 @@ impl<'a> Painter<'a> {
                         });
                     if drew { return; }
                 }
-                painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &run.text, run.x, run.y, color, 0.0, false, false);
+                painter.canvas.draw_text_ext(painter.fonts, run.style.font, p.font_size, &run.text, run.x, run.y, color, run.gap / run.scale_x, false, false);
             }
         };
         if !p.paint_order_stroke_first { fill(self); }
         if p.stroke_width > 0.0 && p.stroke_opacity > 0.0 && p.stroke != PaintSpec::None {
-            let bbox = Rect::new(run.x, run.y - p.font_size, run.width / run.scale_x, p.font_size);
+            let bbox = Rect::new(run.x, run.y - p.font_size, run.advance() / run.scale_x, p.font_size);
             let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
             if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
-                self.stroke_text(run, &run.text, &stroke, &space.transform);
+                self.stroke_text(run, &stroke, &space.transform);
             }
         }
         if p.paint_order_stroke_first { fill(self); }
@@ -1014,23 +1015,23 @@ impl<'a> Painter<'a> {
 
     /// Only stroked text needs outlines. Batch whole glyphs so the
     /// temporary path and its expanded stroke stay bounded on long runs.
-    fn stroke_text(&mut self, run: &TextRun, text: &str, stroke: &Paint, transform: &rabbithole_gfx::Matrix) {
-        let size = run.props.font_size;
+    fn stroke_text(&mut self, run: &TextRun, stroke: &Paint, transform: &rabbithole_gfx::Matrix) {
+        let size = run.style.props.font_size;
         let origin = Point::new(run.x, run.y);
         // A complete glyph outline outside an expanded clip need never
         // be flattened or stroked. Allow for AA, caps and miter joins.
-        let clip = if run.props.non_scaling_stroke {
+        let clip = if run.style.props.non_scaling_stroke {
             None
         } else {
             crate::units::invert(&self.canvas.transform()).map(|inv| {
                 let r = crate::units::transform_rect_bounds(&inv, self.canvas.clip().inset(-1.0, -1.0, -1.0, -1.0));
-                let pad = run.props.stroke_width.max(0.1) * run.props.stroke_miterlimit.max(2.0) / 2.0;
+                let pad = run.style.props.stroke_width.max(0.1) * run.style.props.stroke_miterlimit.max(2.0) / 2.0;
                 r.inset(-pad, -pad, -pad, -pad)
             })
         };
-        let glyphs = self.fonts.shape(run.font, size, text, 0.0);
+        let glyphs = run.glyphs(self.fonts);
         rabbithole_gfx::raster_fonts::glyph_paths(self.fonts, &glyphs, size, origin, clip, |path| {
-            self.paint_stroke(path, &run.props, stroke, transform);
+            self.paint_stroke(path, &run.style.props, stroke, transform);
         });
     }
 
@@ -1089,8 +1090,94 @@ pub(crate) struct TextRun<'a> {
     pub y: f32,
     pub width: f32,
     pub scale_x: f32,
-    pub props: Rc<Props>,
+    /// Inter-cluster gap and total added advance (including any gap
+    /// before the next span), both in user coordinates after scaling.
+    pub gap: f32,
+    extra: f32,
+    pub style: Rc<RunStyle>,
+}
+
+// All runs sharing the resolved properties also share the font.
+// Keep one font ID per style instead of one per positioned chunk.
+pub(crate) struct RunStyle {
+    pub props: Props,
     pub font: rabbithole_gfx::FontId,
+}
+
+impl TextRun<'_> {
+    fn advance(&self) -> f32 { self.width + self.extra }
+
+    /// Keep shaping, ligatures and marks unchanged when inserting
+    /// space. Only the positions of complete clusters move.
+    pub(crate) fn glyphs(&self, fonts: &FontContext) -> Vec<rabbithole_gfx::ShapedGlyph> {
+        let mut glyphs = fonts.shape(self.style.font, self.style.props.font_size, &self.text, 0.0);
+        if self.gap != 0.0 && self.scale_x > 0.0 {
+            let step = self.gap / self.scale_x;
+            let mut index = 0usize;
+            for cluster in glyphs.chunk_by_mut(|a, b| a.byte_index == b.byte_index) {
+                let dx = index as f32 * step;
+                for g in cluster.iter_mut() { g.x += dx; }
+                if cluster.iter().any(|g| g.advance != 0.0) { index += 1; }
+            }
+        }
+        glyphs
+    }
+
+    pub(crate) fn baseline_shift(&self, fonts: &FontContext, text: &crate::text::TextNode) -> f32 {
+        let size = self.style.props.font_size;
+        let fm = fonts.metrics(self.style.font, size);
+        // The alignment point of the run: the baseline moves by the distance
+        // from it to the chosen baseline.
+        match self.style.props.dominant_baseline {
+            DominantBaseline::Auto if !text.central => 0.0,
+            DominantBaseline::Alphabetic => 0.0,
+            DominantBaseline::Central | DominantBaseline::Auto => (fm.ascent - fm.descent) / 2.0,
+            DominantBaseline::Middle => size * 0.25,
+            DominantBaseline::Hanging => fm.ascent * 0.8,
+            DominantBaseline::Mathematical => fm.ascent * 0.5,
+            DominantBaseline::TextTop => fm.ascent,
+            DominantBaseline::TextBottom => -fm.descent,
+        }
+    }
+}
+
+/// Resolve textLength before anchoring. Absolute positions are not
+/// advances. A descendant with its own length forms one spacing unit
+/// for an ancestor, so its internal glyphs are never stretched apart.
+fn adjust_lengths(text: &crate::text::TextNode, runs: &mut [TextRun], counts: &mut [usize]) {
+    for group in &text.lengths {
+        let span = &mut runs[group.start..group.end];
+        let measured: f32 = span.iter().map(TextRun::advance).sum();
+        if group.spacing {
+            let units = &counts[group.start..group.end];
+            let mut remaining: usize = units.iter().sum();
+            if remaining > 1 {
+                let gap = (group.width - measured) / (remaining - 1) as f32;
+                if !gap.is_finite() { continue; }
+                for (run, &n) in span.iter_mut().zip(units) {
+                    if n == 0 { continue; }
+                    remaining -= n;
+                    if n > 1 { run.gap = gap; }
+                    // A gap cannot trail the last cluster or displace
+                    // the end of a separately anchored group.
+                    let end = remaining == 0 || text.chunks.get(run.chunk + 1)
+                        .is_some_and(|c| c.x.is_some() || c.breaks > 0);
+                    run.extra += gap * (n - usize::from(end)) as f32;
+                }
+            }
+        } else if let Some(factor) = group.scale(measured) {
+            for run in span {
+                run.width *= factor;
+                run.scale_x *= factor;
+                run.gap *= factor;
+                run.extra *= factor;
+            }
+        }
+        if !counts.is_empty() {
+            counts[group.start..group.end].fill(0);
+            counts[group.end - 1] = 1;
+        }
+    }
 }
 
 /// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
@@ -1100,6 +1187,8 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
     let mut cursor_y = 0.0f32;
     let mut i = 0;
     let chunks = &text.chunks;
+    let spacing = text.lengths.iter().any(|g| g.spacing);
+    let mut counts = if spacing { Vec::with_capacity(chunks.len()) } else { Vec::new() };
     let mut mid_word = false;
     // Build each run once. Advance, anchoring, outlines and hit cells
     // must all use the same transformed and shaped text.
@@ -1107,14 +1196,15 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
         if c.breaks > 0 { mid_word = false; }
         // Splitting one span into lines must not duplicate its dash
         // array, font list and other owned properties for each line.
-        let (props, font) = if i > 0 && std::sync::Arc::ptr_eq(&chunks[i - 1].spec, &c.spec) {
+        let style = if i > 0 && std::sync::Arc::ptr_eq(&chunks[i - 1].spec, &c.spec) {
             let previous = &out[i - 1];
-            (previous.props.clone(), previous.font)
+            previous.style.clone()
         } else {
             let props = base.inherit(&c.spec, diag);
             let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
-            (Rc::new(props), font)
+            Rc::new(RunStyle { props, font })
         };
+        let props = &style.props;
         let (case, extra) = props.text_transform;
         let text = if case == rabbithole_style::TextTransform::None && extra == 0 {
             Cow::Borrowed(c.text.as_str())
@@ -1124,13 +1214,19 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
         if let Some(last) = c.text.chars().next_back() {
             mid_word = last.is_alphanumeric();
         }
-        let width = fonts.measure(font, props.font_size, &text);
-        out.push(TextRun { chunk: i, text, x: 0.0, y: 0.0, width, scale_x: 1.0, props, font });
+        let width = if spacing {
+            // Count adjustable clusters during the same shaping operation
+            // that measures each run. Retain no per-character objects.
+            let glyphs = fonts.shape(style.font, props.font_size, &text, 0.0);
+            counts.push(glyphs.chunk_by(|a, b| a.byte_index == b.byte_index)
+                .filter(|cluster| cluster.iter().any(|g| g.advance != 0.0)).count());
+            glyphs.last().map_or(0.0, |g| g.x + g.advance)
+        } else {
+            fonts.measure(style.font, props.font_size, &text)
+        };
+        out.push(TextRun { chunk: i, text, x: 0.0, y: 0.0, width, scale_x: 1.0, gap: 0.0, extra: 0.0, style });
     }
-    text.adjust_lengths(&mut out, |r| r.width, |r, factor| {
-        r.width *= factor;
-        r.scale_x *= factor;
-    });
+    adjust_lengths(text, &mut out, &mut counts);
     while i < chunks.len() {
         // A positioned run: this chunk and the following ones without an explicit x.
         let mut j = i + 1;
@@ -1139,29 +1235,17 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
         }
         let run = &chunks[i..j];
         let placed = &mut out[i..j];
-        let total: f32 = placed.iter().map(|r| r.width).sum();
-        let size = placed[0].props.font_size;
+        let total: f32 = placed.iter().map(TextRun::advance).sum();
+        let size = placed[0].style.props.font_size;
         run[0].position(chunks[0].x.unwrap_or(0.0), &mut cursor_x, &mut cursor_y, size,
-            || fonts.normal_line_height(placed[0].font, size));
-        let anchor_shift = match placed[0].props.text_anchor {
+            || fonts.normal_line_height(placed[0].style.font, size));
+        let anchor_shift = match placed[0].style.props.text_anchor {
             TextAnchor::Start => 0.0,
             TextAnchor::Middle => total / 2.0,
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
-        let fm = fonts.metrics(placed[0].font, size);
-        // The alignment point of the run: the baseline moves by the distance
-        // from it to the chosen baseline.
-        let baseline_shift = match placed[0].props.dominant_baseline {
-            DominantBaseline::Auto if !text.central => 0.0,
-            DominantBaseline::Alphabetic => 0.0,
-            DominantBaseline::Central | DominantBaseline::Auto => (fm.ascent - fm.descent) / 2.0,
-            DominantBaseline::Middle => size * 0.25,
-            DominantBaseline::Hanging => fm.ascent * 0.8,
-            DominantBaseline::Mathematical => fm.ascent * 0.5,
-            DominantBaseline::TextTop => fm.ascent,
-            DominantBaseline::TextBottom => -fm.descent,
-        };
+        let baseline_shift = placed[0].baseline_shift(fonts, text);
         for (k, (c, item)) in run.iter().zip(placed).enumerate() {
             cursor_x += c.dx;
             cursor_y += c.dy;
@@ -1172,7 +1256,7 @@ pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNo
             }
             item.x = cursor_x;
             item.y = cursor_y + baseline_shift;
-            cursor_x += item.width;
+            cursor_x += item.advance();
         }
         i = j;
     }

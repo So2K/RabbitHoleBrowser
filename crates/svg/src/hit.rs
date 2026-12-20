@@ -180,15 +180,22 @@ impl Hitter<'_> {
                     if chunk.text.is_empty() {
                         continue;
                     }
-                    let rp = &run.props;
+                    let rp = &run.style.props;
                     let element = chunk.dom.or(node.dom);
                     let (fill, stroke) = hit_areas(rp.pointer_events, rp.visible, self.painted(&rp.fill), self.painted(&rp.stroke));
                     if !fill && !stroke {
                         continue;
                     }
-                    let metrics = self.fonts.metrics(run.font, rp.font_size);
+                    let metrics = self.fonts.metrics(run.style.font, rp.font_size);
                     let cell = Rect::new(run.x, run.y - metrics.ascent, run.width, metrics.ascent + metrics.descent);
-                    if cell.contains(p.x, p.y) {
+                    let mut hit = cell.contains(p.x, p.y);
+                    if run.gap != 0.0 && p.y >= cell.y && p.y < cell.bottom() {
+                        hit = false;
+                        crate::measure::each_cluster(self.fonts, &run, 0, &(0..usize::MAX), |_, x, width| {
+                            hit |= p.x >= run.x + x && p.x < run.x + x + width;
+                        });
+                    }
+                    if hit {
                         if let Some(t) = host.or(element) {
                             self.record(t);
                         }
