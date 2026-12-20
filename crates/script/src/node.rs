@@ -1,6 +1,7 @@
 //! `Node`, `CharacterData`/`Text`/`Comment`, `DocumentFragment`, the
 //! ParentNode/ChildNode mixins, selectors, and the shared mutation helpers.
 
+use crate::agent::node_read;
 use crate::env::with_env;
 use rabbithole_js::V;
 use crate::host::*;
@@ -2281,12 +2282,18 @@ fn arg_nodes(realm: &Realm, args: &[Value]) -> Vec<NodeId> {
 }
 
 fn n_append(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, args, n_append) {
+        return result;
+    }
     let n = this_node(realm, &this, "append")?;
     insert_many(realm, n, args, None)?;
     Ok(Value::Undefined)
 }
 
 fn n_prepend(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, args, n_prepend) {
+        return result;
+    }
     let n = this_node(realm, &this, "prepend")?;
     let Some(node) = convert_nodes(realm, n.doc, args)? else { return Ok(Value::Undefined) };
     let first = with_doc(n.doc, |doc| doc.first_child(n.node));
@@ -2360,6 +2367,9 @@ fn n_replace_with(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Va
 }
 
 fn n_replace_children(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(result) = crate::agent::in_adopted_node_realm(realm, &this, args, args, n_replace_children) {
+        return result;
+    }
     let n = this_node(realm, &this, "replaceChildren")?;
     // "Convert nodes into a node": one node, or a fragment of them all.
     let node = convert_nodes(realm, n.doc, args)?;
@@ -2885,20 +2895,20 @@ pub(crate) fn install(realm: &mut Realm) {
         }
     }
     let acc = |realm: &mut Realm, name: &str, g: rabbithole_js::NativeFn| realm.define_accessor(node, name, Some(g), None, rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
-    acc(realm, "nodeType", n_node_type);
-    acc(realm, "nodeName", n_node_name);
+    acc(realm, "nodeType", node_read!(n_node_type));
+    acc(realm, "nodeName", node_read!(n_node_name));
     acc(realm, "parentNode", n_parent_node);
     acc(realm, "parentElement", n_parent_element);
-    acc(realm, "childNodes", n_child_nodes);
-    acc(realm, "firstChild", n_first_child);
-    acc(realm, "lastChild", n_last_child);
-    acc(realm, "previousSibling", n_prev_sibling);
-    acc(realm, "nextSibling", n_next_sibling);
+    acc(realm, "childNodes", node_read!(n_child_nodes));
+    acc(realm, "firstChild", node_read!(n_first_child));
+    acc(realm, "lastChild", node_read!(n_last_child));
+    acc(realm, "previousSibling", node_read!(n_prev_sibling));
+    acc(realm, "nextSibling", node_read!(n_next_sibling));
     acc(realm, "ownerDocument", n_owner_document);
     acc(realm, "isConnected", n_is_connected);
-    acc(realm, "baseURI", n_base_uri);
-    realm.define_accessor(node, "nodeValue", Some(n_node_value_get), Some(n_node_value_set), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
-    realm.define_accessor(node, "textContent", Some(n_text_content_get), Some(n_text_content_set), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    acc(realm, "baseURI", node_read!(n_base_uri));
+    realm.define_accessor(node, "nodeValue", Some(node_read!(n_node_value_get)), Some(n_node_value_set), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
+    realm.define_accessor(node, "textContent", Some(node_read!(n_text_content_get)), Some(n_text_content_set), rabbithole_js::CONFIGURABLE | rabbithole_js::ENUMERABLE);
     let m = |realm: &mut Realm, name: &str, arity: u32, f: rabbithole_js::NativeFn| {
         realm.define_method(node, name, arity, f);
     };
@@ -2911,9 +2921,9 @@ pub(crate) fn install(realm: &mut Realm) {
     m(realm, "compareDocumentPosition", 1, n_compare_document_position);
     m(realm, "isEqualNode", 1, n_is_equal_node);
     m(realm, "isSameNode", 1, n_is_same_node);
-    m(realm, "hasChildNodes", 0, n_has_child_nodes);
+    m(realm, "hasChildNodes", 0, node_read!(n_has_child_nodes));
     m(realm, "normalize", 0, n_normalize);
-    m(realm, "getRootNode", 0, n_get_root_node);
+    m(realm, "getRootNode", 0, node_read!(n_get_root_node));
     // (lookupNamespaceURI / lookupPrefix / isDefaultNamespace: dom.js.)
 
     let cd = define_class(realm, "CharacterData", Some("Node"), illegal_ctor);
@@ -3071,10 +3081,10 @@ fn mixin_acc(realm: &mut Realm, p: ObjectId, name: &str, g: rabbithole_js::Nativ
 /// Kept off `Node.prototype`, where feature tests such as
 /// `Node.prototype.lastElementChild === null` must not hit a getter.
 pub(crate) fn install_parent_node(realm: &mut Realm, p: ObjectId) {
-    mixin_acc(realm, p, "children", n_children);
-    mixin_acc(realm, p, "firstElementChild", n_first_element_child);
-    mixin_acc(realm, p, "lastElementChild", n_last_element_child);
-    mixin_acc(realm, p, "childElementCount", n_child_element_count);
+    mixin_acc(realm, p, "children", node_read!(n_children));
+    mixin_acc(realm, p, "firstElementChild", node_read!(n_first_element_child));
+    mixin_acc(realm, p, "lastElementChild", node_read!(n_last_element_child));
+    mixin_acc(realm, p, "childElementCount", node_read!(n_child_element_count));
     realm.define_method(p, "prepend", 0, n_prepend);
     realm.define_method(p, "append", 0, n_append);
     realm.define_method(p, "replaceChildren", 0, n_replace_children);
@@ -3093,8 +3103,8 @@ pub(crate) fn install_child_node(realm: &mut Realm, p: ObjectId) {
 
 /// NonDocumentTypeChildNode (DOM §4.2.7): Element, CharacterData.
 pub(crate) fn install_non_document_type_child_node(realm: &mut Realm, p: ObjectId) {
-    mixin_acc(realm, p, "previousElementSibling", n_prev_element_sibling);
-    mixin_acc(realm, p, "nextElementSibling", n_next_element_sibling);
+    mixin_acc(realm, p, "previousElementSibling", node_read!(n_prev_element_sibling));
+    mixin_acc(realm, p, "nextElementSibling", node_read!(n_next_element_sibling));
 }
 
 /// getElementsByTagName / NS / ClassName: Document and Element.
