@@ -1365,3 +1365,21 @@ fn svg_radial_focal_radius_changes_repaint_existing_references() {
     eval(&mut e, &mut p, "g.removeAttribute('fr')");
     assert_eq!(rgb(&e, &p, 70, 50), before);
 }
+
+#[test]
+fn toggling_a_nested_or_instanced_viewbox_updates_paint_and_hits_together() {
+    for (viewport, target) in [
+        ("<svg id='v' overflow='visible'><rect id='front' width='40' height='40' fill='lime'/></svg>", "front"),
+        ("<symbol id='v'><rect width='40' height='40' fill='lime'/></symbol><use id='copy' href='#v'/>", "copy"),
+    ] {
+        let mut e = engine();
+        let mut p = load(&mut e, &format!("{STYLE}<svg width=40 height=40>
+            <rect id='back' width='40' height='40' fill='red'/>{viewport}</svg>"));
+        for (vb, visible) in [("0 0 40 40", true), ("0 0 0 40", false), ("0 0 40 20", true), ("0 0 40 0", false)] {
+            eval(&mut e, &mut p, &format!("document.getElementById('v').setAttribute('viewBox','{vb}')"));
+            assert_eq!(rgb(&e, &p, 20, 20), if visible { (0, 255, 0) } else { (255, 0, 0) }, "{viewport} {vb}");
+            assert_eq!(eval(&mut e, &mut p, "document.elementFromPoint(20,20).id"),
+                if visible { target } else { "back" }, "{viewport} {vb}");
+        }
+    }
+}
