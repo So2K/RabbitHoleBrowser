@@ -72,6 +72,9 @@ struct Walk {
     rects: Vec<Vec<(Rect, rabbithole_gfx::Color)>>,
     /// Per candidate: where the placeholder is painted (device px), when it can be known.
     placed: Vec<Option<Rect>>,
+    /// Per candidate: the device bounds of everything but plain rects drawn before its
+    /// placeholder, near its clip (anywhere: unbounded).
+    under: Vec<Vec<Rect>>,
 }
 
 impl Walk {
@@ -103,6 +106,27 @@ impl Walk {
                 _ => self.plain[c] = false,
             }
         }
+    }
+
+    /// Something that is not a plain rect is drawn in `bounds` (None: anywhere) before
+    /// the placeholders not yet seen: what may show beyond their edges.
+    fn before(&mut self, cands: &[Cand], bounds: Option<Rect>) {
+        let area = match bounds { Some(b) if self.unknown == 0 => self.device(b), _ => Rect::new(f32::MIN / 4.0, f32::MIN / 4.0, f32::MAX / 2.0, f32::MAX / 2.0) };
+        for c in 0..cands.len() {
+            if self.found[c] { continue; }
+            let k = cands[c].clip;
+            if !area.intersect(&Rect::new(k.x - 4.0, k.y - 4.0, k.w + 8.0, k.h + 8.0)).is_empty() { self.under[c].push(area); }
+        }
+    }
+
+    /// Whether everything drawn under frame `c` that is not a plain rect lies inside `inner`
+    /// or away from `region` (device px), so that the pixels around `inner` show nothing
+    /// but plain rects and the placeholder and can be rastered in bands.
+    fn clear_of_bands(&self, c: usize, (x0, y0, x1, y1): (i32, i32, i32, i32), (ix0, iy0, ix1, iy1): (i32, i32, i32, i32)) -> bool {
+        let region = Rect::new(x0 as f32 - 1.0, y0 as f32 - 1.0, (x1 - x0) as f32 + 2.0, (y1 - y0) as f32 + 2.0);
+        self.under[c].iter().all(|r| {
+            r.intersect(&region).is_empty() || (r.x >= ix0 as f32 + 1.0 && r.y >= iy0 as f32 + 1.0 && r.right() <= ix1 as f32 - 1.0 && r.bottom() <= iy1 as f32 - 1.0)
+        })
     }
 
     fn open(&mut self, altering: bool) {
@@ -145,12 +169,14 @@ impl Walk {
                 D::PushFixed => self.fixed = true,
                 D::PopFixed => self.fixed = false,
                 D::Filtered { items, .. } | D::Blended { items, .. } | D::Isolated { items, .. } => {
+                    self.before(cands, rabbithole_layout::display_item_bounds(item));
                     self.draws(cands, rabbithole_layout::display_item_bounds(item), None);
                     self.open(true);
                     self.walk(cands, items);
                     self.close(true);
                 }
                 D::Transform3d(group) => {
+                    self.before(cands, None);
                     self.draws(cands, None, None);
                     self.unknown += 1;
                     self.open(true);
@@ -160,6 +186,7 @@ impl Walk {
                 }
                 D::Image { image, .. } | D::ImageTiled { image, .. } if image.is_animated() || image.video_frame => {
                     self.animated = true;
+                    self.before(cands, rabbithole_layout::display_item_bounds(item));
                     self.draws(cands, rabbithole_layout::display_item_bounds(item), None);
                 }
                 D::Rect { rect, color, radius } if *radius <= 0.5 => self.draws(cands, Some(*rect), Some(*color)),
@@ -182,6 +209,7 @@ impl Walk {
                 other => {
                     if let Some(bounds) = rabbithole_layout::display_item_bounds(other) {
                         // Scope openers have bounds too but draw nothing themselves.
+                        self.before(cands, Some(bounds));
                         self.draws(cands, Some(bounds), None);
                     }
                 }
@@ -360,7 +388,7 @@ impl Page {
         }
         if cands.is_empty() { return none; }
 
-        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], ..Walk::default() };
+        let mut walk = Walk { scroll, scale, found: vec![false; cands.len()], altered: vec![false; cands.len()], covered: vec![false; cands.len()], stack: vec![Vec::new(); cands.len()], plain: vec![true; cands.len()], rects: vec![Vec::new(); cands.len()], placed: vec![None; cands.len()], under: vec![Vec::new(); cands.len()], ..Walk::default() };
         walk.walk(&cands, &self.display_list.items);
 
         // Owner elements above the frame that receive pointer events.
@@ -401,6 +429,7 @@ impl Page {
                 let (p, t, tinted) = matte_pixel(black, white);
                 (MattePixels::from_runs(vec![(n as u32, p)]).unwrap(), tinted.then(|| MattePixels::from_runs(vec![(n as u32, t)]).unwrap()))
             } else if let Some(banded) = (analytic && !walk.altered[k] && walk.plain[k]).then(|| uniform_interior(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev)).flatten()
+                .filter(|(inner, _)| walk.clear_of_bands(k, (x0, y0, x1, y1), *inner))
                 .and_then(|(inner, pair)| {
                     let ix = index.get_or_insert_with(|| rabbithole_layout::ItemIndex::build(&self.display_list));
                     let ix: &rabbithole_layout::ItemIndex = ix;

@@ -1281,33 +1281,45 @@ fn dimmers_over_frames_at_fractional_positions_equal_the_raster_and_stay_compact
         <iframe style="position:absolute;left:210.45px;top:30.2px;width:150.6px;height:90.5px" src="https://child.test/b"></iframe>
         <div style="position:fixed;inset:0;background:rgba(0,0,0,.3);pointer-events:none"></div>
         <div style="position:fixed;left:-5px;top:-5px;width:450px;height:300px;background:rgba(20,80,200,.15);pointer-events:none"></div>"#;
-    // Many items above, below and behind the frames (text, a shadow, a rotated box, a clipped scroller
-    // and a gradient) so that the band rasters, which walk only the items that reach them, must agree.
-    let filler: String = (0..120).map(|i| format!(r#"<p style="position:absolute;left:{}px;top:{}px;margin:0;font-size:11px">line {i} of text behind and around the frames</p>"#, 4 + (i % 5) * 70, 2 + i * 3)).collect();
-    let extras = r#"<div style="position:absolute;left:20px;top:150px;width:60px;height:30px;box-shadow:3px 3px 6px #333;background:#c80"></div>
+    // The same with many items under and around the frames: text that touches the frames' edges (the
+    // bands then have to be rastered whole), text, a shadow, a rotated gradient box and a rounded
+    // clipped box that stay away from them.
+    let near: String = (0..40).map(|i| format!(r#"<p style="position:absolute;left:{}px;top:{}px;margin:0;font-size:11px">line {i} of text behind and around the frames</p>"#, 4 + (i % 5) * 70, 2 + i * 3)).collect();
+    let away = r#"<div style="position:absolute;left:20px;top:150px;width:60px;height:30px;box-shadow:3px 3px 6px #333;background:#c80"></div>
         <div style="position:absolute;left:300px;top:150px;width:60px;height:30px;transform:rotate(11deg);background:linear-gradient(#f00,#00f)"></div>
         <div style="position:absolute;left:100px;top:170px;width:90px;height:40px;overflow:hidden;border-radius:9px;background:#0a8">clipped text that overflows its small box</div>"#;
-    let body = format!("{filler}{extras}{body}");
-    let (owner, mut page, _) = matte_page(VIEW, &body);
-    wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
-    let mut banded = 0;
-    for scale in [1.0f32, 1.5, 2.0, 2.625, 3.5] {
-        for scroll in [0.0f32, 0.37, 13.3, 27.71] {
-            owner.set_page_scroll(&mut page, 0., scroll);
-            owner.flush_display_list(&mut page);
-            let (w, h) = ((420. * scale).ceil() as u32, (260. * scale).ceil() as u32);
-            let fast = page.remote_frame_mattes(scale, (0., scroll), (w, h));
-            let raster = page.remote_frame_mattes_raster(scale, (0., scroll), (w, h));
-            assert_eq!(fast.len(), 2, "scale {scale} scroll {scroll}");
-            assert!(fast == raster, "scale {scale} scroll {scroll}: the analytic matte differs from the raster");
-            for m in &fast {
-                // Dense, the matte would be one word per pixel; here an interior run per row at most.
-                assert!(m.pixels.len() == (m.width * m.height) as usize);
-                if m.pixels.runs().len() <= 4 * m.height as usize + 16 { banded += 1; }
+    let mut banded = [0; 2];
+    for (variant, body) in [format!("{away}{body}"), format!("{near}{away}{body}")].iter().enumerate() {
+        let (owner, mut page, _) = matte_page(VIEW, body);
+        wait(&owner, &mut page, |p| p.remote_frames().len() == 2);
+        for scale in [1.0f32, 1.5, 2.0, 2.625, 3.5] {
+            for scroll in [0.0f32, 0.37, 13.3, 27.71] {
+                owner.set_page_scroll(&mut page, 0., scroll);
+                owner.flush_display_list(&mut page);
+                let (w, h) = ((420. * scale).ceil() as u32, (260. * scale).ceil() as u32);
+                let fast = page.remote_frame_mattes(scale, (0., scroll), (w, h));
+                let raster = page.remote_frame_mattes_raster(scale, (0., scroll), (w, h));
+                assert_eq!(fast.len(), 2, "variant {variant} scale {scale} scroll {scroll}");
+                for (f, r) in fast.iter().zip(&raster) {
+                    if f == r { continue; }
+                    let (mut a, mut b) = (vec![0; f.pixels.len()], vec![0; r.pixels.len()]);
+                    f.pixels.copy_to(0, &mut a);
+                    r.pixels.copy_to(0, &mut b);
+                    let at = a.iter().zip(&b).position(|(x, y)| x != y);
+                    let w = f.width as usize;
+                    panic!("variant {variant} scale {scale} scroll {scroll}: matte {} {}x{} at {:?}: first differing pixel {:?} (x {}, y {}): analytic {:#x}, raster {:#x}; {} pixels differ", f.id, f.width, f.height, f.offset, at, at.map_or(0, |i| i % w), at.map_or(0, |i| i / w), at.map_or(0, |i| a[i]), at.map_or(0, |i| b[i]), a.iter().zip(&b).filter(|(x, y)| x != y).count());
+                }
+                assert!(fast == raster, "variant {variant} scale {scale} scroll {scroll}: the analytic mattes differ from the raster");
+                for m in &fast {
+                    assert!(m.pixels.len() == (m.width * m.height) as usize);
+                    // Dense, the matte would be one word per pixel; here a few runs per row at most.
+                    if m.pixels.runs().len() <= 4 * m.height as usize + 16 { banded[variant] += 1; }
+                }
             }
         }
     }
-    assert!(banded >= 30, "most mattes are a few runs per row: {banded} of 40");
+    assert!(banded[0] >= 30, "most mattes are a few runs per row: {} of 40", banded[0]);
+    assert!(banded[1] >= 20, "and still when text lies around the frames: {} of 40", banded[1]);
 }
 
 #[test]
