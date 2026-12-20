@@ -3403,6 +3403,7 @@ pub(crate) mod tests {
     fn frames_with_unusable_numbers_are_dropped() {
         let mut frame = Frame {
             remote_revision: 0,
+            mattes: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),
@@ -4568,6 +4569,7 @@ pub(crate) mod tests {
         use crate::gui::content::{LayerInfo, LayerTree, TileLayerKind};
         let frame = Frame {
             remote_revision: 0,
+            mattes: Default::default(),
             seq: 1,
             video: Vec::new(),
             layers: Vec::new(),

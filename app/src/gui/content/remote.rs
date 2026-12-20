@@ -73,6 +73,9 @@ impl State {
         State { enabled: true, ..Default::default() }
     }
 
+    /// Whether the page has remote children placed, i.e. may need mattes.
+    pub(super) fn has_children(&self) -> bool { self.enabled && !self.sent.is_empty() }
+
     pub(super) fn has_anchored_child(&self) -> bool {
         self.sent.iter().any(|frame| frame.anchor != RemoteAnchor::Document && !frame.clip.is_empty())
     }

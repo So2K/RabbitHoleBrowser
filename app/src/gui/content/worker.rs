@@ -408,6 +408,8 @@ struct LastSent {
     content: (f32, f32),
     background: Color,
     remote_revision: u64,
+    /// The owner's mattes: a different matte is a different frame even when every pixel is equal.
+    mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
     containers: Arc<Vec<super::frame::ScrollContainer>>,
     /// The tiles of the frame: the store's generation counter, the window's
     /// device origin and size.
@@ -3323,7 +3325,17 @@ impl Worker {
         });
         scrollstats::end(Stat::CopyUs, pixels_t);
         let tail2_t = scrollstats::start();
+        // Under the owner's own translucent layers the markers are changed:
+        // ship how, over this viewport, with the frame they belong to.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        let mattes = if self.remote.has_children() {
+            Arc::new(page.remote_frame_mattes(s, (sx, sy), (self.view.width, self.view.height)))
+        } else {
+            Arc::default()
+        };
         let mut frame = Frame {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            mattes,
             #[cfg(target_os = "android")]
             hold_scroll,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -3369,13 +3381,14 @@ impl Worker {
         let sig = LastSent {
             layers: frame.layers.clone(),
             origin: frame.origin, scale: frame.scale, scroll: frame.scroll, content: frame.content, background: frame.background,
-            remote_revision: frame_remote_revision(&frame), containers: frame.scroll_containers.clone(),
+            remote_revision: frame_remote_revision(&frame), mattes: frame_mattes(&frame), containers: frame.scroll_containers.clone(),
             tiles: frame.tiles.as_ref().map(|t| (self.tiles.generation(), self.layer_tiles.generation(), t.tree.layers[0].origin_dev, t.tree.layers[0].size_dev, t.tree.layers.iter().map(|l| (l.origin_dev, l.size_dev, l.props)).collect())),
         };
         let same_as_sent = pure_frame && no_pixel_damage && partial_paint && (plan_is_some || defer_copy || transport) && video_paint.is_none() && !video_update && frame.video.is_empty() && frame.raster_timing.is_none()
             && !skip_send_off()
             && self.last_sent.as_ref().is_some_and(|l| l.layers.len() == sig.layers.len() && l.layers.iter().zip(&sig.layers).all(|(a, b)| Arc::ptr_eq(a, b)) && l.tiles == sig.tiles && l.origin == sig.origin && l.scale == sig.scale && l.scroll == sig.scroll
                 && l.content == sig.content && l.background == sig.background && l.remote_revision == sig.remote_revision
+                && (Arc::ptr_eq(&l.mattes, &sig.mattes) || *l.mattes == *sig.mattes)
                 && (Arc::ptr_eq(&l.containers, &sig.containers) || *l.containers == *sig.containers));
         if same_as_sent {
             self.frame_seq -= 1;
@@ -5352,6 +5365,10 @@ fn skip_send_off() -> bool {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
 fn frame_remote_revision(f: &Frame) -> u64 { f.remote_revision }
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+fn frame_mattes(f: &Frame) -> Arc<Vec<rabbithole_engine::RemoteMatte>> { f.mattes.clone() }
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+fn frame_mattes(_: &Frame) -> Arc<Vec<rabbithole_engine::RemoteMatte>> { Arc::default() }
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
 fn frame_remote_revision(_: &Frame) -> u64 { 0 }
 

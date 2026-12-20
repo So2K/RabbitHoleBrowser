@@ -61,6 +61,8 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
     Frame {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         remote_revision: 0,
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        mattes: Default::default(),
         seq: 1,
         canvas: Arc::new(super::content::Pixels::from_canvas(canvas)),
         tiles: None,

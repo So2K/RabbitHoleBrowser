@@ -279,6 +279,11 @@ pub struct Frame {
     /// Only composite remote children belonging to this layout snapshot.
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     pub remote_revision: u64,
+    /// How the owner's own layers (translucent masks, opacity groups, rounded
+    /// clips, gradients) change the remote frames' markers in this frame, so
+    /// the browser can compose a child under them. Empty for an ordinary page.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
     /// Document size (CSS px).
     pub content: (f32, f32),
     /// Page background (fills what the frame does not cover).
@@ -803,6 +808,8 @@ mod tests {
             scroll: (0.0, 60.0),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            mattes: Default::default(),
             content: (2.0, 1000.0),
             background: Color::WHITE,
             #[cfg(target_os = "android")]
@@ -833,6 +840,8 @@ mod tests {
             scroll: (0.0, 0.0),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote_revision: 0,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            mattes: Default::default(),
             content: (2.0, 1000.0),
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
