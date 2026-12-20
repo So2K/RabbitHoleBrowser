@@ -2278,6 +2278,14 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
         || style.float != Float::None
         || matches!(style.display, Display::InlineBlock | Display::InlineTable | Display::InlineFlex | Display::InlineGrid);
     style.applied_decorations = if blocks { Vec::new() } else { parent.applied_decorations.clone() };
+    // A shifted descendant moves away from each decorating ancestor.
+    // Its own decoration starts at the descendant's baseline below.
+    let raise = style.inline_baseline_raise();
+    if raise != 0.0 {
+        for d in &mut style.applied_decorations {
+            d.baseline_shift += raise;
+        }
+    }
     // (A `display: contents` element has no box to decorate: its decoration
     // does not reach its children.)
     if style.text_decoration.any() && style.display != Display::Contents {
@@ -2307,16 +2315,7 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
             font_family_list: style.font_family_list.clone(),
             font_weight: style.font_weight,
             font_style: style.font_style,
-            baseline_shift: if style.display == Display::Inline {
-                match style.vertical_align {
-                    VerticalAlign::Sub => -0.25 * fs,
-                    VerticalAlign::Super => 0.35 * fs,
-                    VerticalAlign::Length(v) => v,
-                    _ => 0.0,
-                }
-            } else {
-                0.0
-            },
+            baseline_shift: 0.0,
             inset: style.text_decoration_inset,
         });
     }

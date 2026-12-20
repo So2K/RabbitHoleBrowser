@@ -332,3 +332,50 @@ fn atomic_opening_a_nowrap_span_may_still_break_before_it() {
     let t = fx.layout();
     assert_eq!(fx.block(&t, "d").lines.len(), 2);
 }
+
+#[test]
+fn nested_inline_baselines_accumulate_and_end_at_the_closing_box() {
+    let fx = Fx::new("<div id=t>A<span style='vertical-align:6px'>B<span>C</span><span style='vertical-align:3px'>D</span><span style='display:inline-block;width:10px;height:10px'></span></span>E</div>");
+    let tree = fx.layout();
+    let line = &fx.block(&tree, "t").lines[0];
+    let mut shifts = Vec::new();
+    for f in &line.fragments {
+        match &f.kind {
+            FragmentKind::Text { text, .. } => shifts.push((text.as_ref(), (line.baseline - f.baseline).round() as i32)),
+            FragmentKind::Box(_) => shifts.push(("atom", (line.baseline - f.rect.bottom()).round() as i32)),
+            _ => {}
+        }
+    }
+    assert_eq!(shifts, [("A", 0), ("B", 6), ("C", 6), ("D", 9), ("atom", 6), ("E", 0)]);
+}
+
+#[test]
+fn nested_inline_baselines_survive_a_plain_span_in_script_text() {
+    for align in ["super", "sub", "-6px", "9px"] {
+        let fx = Fx::new(&format!("<div id=a>A<span style='vertical-align:{align}'>B</span></div>
+            <div id=b>A<span style='vertical-align:{align}'><span>B</span></span></div>"));
+        let tree = fx.layout();
+        let metrics = |id| {
+            let line = &fx.block(&tree, id).lines[0];
+            let raised = line.fragments.iter().find(|f| matches!(&f.kind, FragmentKind::Text { text, .. } if text.as_ref() == "B")).unwrap();
+            (line.rect.h.round() as i32, (line.baseline - raised.baseline).round() as i32)
+        };
+        let direct = metrics("a");
+        assert_ne!(direct.1, 0, "{align}");
+        assert_eq!(direct, metrics("b"), "{align}");
+    }
+}
+
+#[test]
+fn nested_inline_baselines_keep_each_decoration_on_its_own_box() {
+    let fx = Fx::new("<div id=t style='text-decoration:underline'>A<span style='vertical-align:6px'><span style='text-decoration:overline'>B<span style='vertical-align:3px'>C</span></span></span></div>");
+    let tree = fx.layout();
+    let mut offsets = Vec::new();
+    for f in &fx.block(&tree, "t").lines[0].fragments {
+        if let FragmentKind::Text { text, decoration_info: Some(info), .. } = &f.kind {
+            let shifts: Vec<_> = info.list.iter().map(|d| d.metrics.0.round() as i32).collect();
+            offsets.push((text.as_ref(), shifts));
+        }
+    }
+    assert_eq!(offsets, [("A", vec![0]), ("B", vec![6,0]), ("C", vec![9,3])]);
+}
