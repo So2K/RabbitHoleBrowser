@@ -1655,13 +1655,16 @@ mod tests {
         assert!(!fc.has_glyph(fc.select_ui(400), '\u{2315}'));
         let f = fc.fallback_for_char('\u{2315}', fc.select_ui(400));
         assert!(f.is_some_and(|f| f.0 < 7 || f.0 >= BUNDLED_COUNT), "{f:?}");
-        // The three faces load and cover Latin, Greek and Cyrillic.
+        // The faces load: Inter covers Latin, Greek and Cyrillic; Space
+        // Grotesk only Latin (other scripts fall back to DejaVu).
         for idx in [UI_SANS, UI_SANS_BOLD, UI_DISPLAY_BOLD] {
             assert!(fc.try_face(idx).is_some());
-            for ch in ['R', 'é', 'ñ', 'Ж', 'α'] {
+            let chars: &[char] = if idx == UI_DISPLAY_BOLD { &['R', 'é', 'ñ'] } else { &['R', 'é', 'ñ', 'Ж', 'α'] };
+            for &ch in chars {
                 assert!(fc.has_glyph(FontId(idx), ch), "{idx} lacks {ch:?}");
             }
         }
+        assert!(fc.fallback_for_char('Ж', FontId(UI_DISPLAY_BOLD)).is_some_and(|f| f.0 < 7));
         // The extra heap per context is the bundled bytes (copied per context).
         let extra = include_bytes!("../../../assets/fonts/Inter-Regular.subset.ttf").len()
             + include_bytes!("../../../assets/fonts/Inter-Bold.subset.ttf").len()
