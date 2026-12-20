@@ -44,3 +44,13 @@ fn negative_math_results_remain_valid_and_positive_variables_still_resolve() {
     assert_eq!((s.flex_grow, s.flex_shrink), (4., 1.));
     assert_eq!(s.flex_basis.resolve(100.), Some(-50.));
 }
+
+#[test]
+fn computed_basis_checks_the_whole_expression_after_substitution() {
+    let get = |v: &str| computed(&format!("--n:-30px;flex:0 0 42px;flex-basis:{v}")).computed_flex_basis();
+    assert_eq!(get("var(--n)"), Length::Auto);
+    assert_eq!(get("-30px"), Length::Px(42.));
+    assert_eq!(get("calc(var(--n))"), Length::Px(0.));
+    assert_eq!(get("calc(-12%)"), Length::Percent(0.));
+    assert_eq!(get("calc(var(--n) + 60%)").resolve(100.), Some(30.));
+}

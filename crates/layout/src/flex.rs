@@ -967,7 +967,7 @@ impl<'a> Layouter<'a> {
         let used_basis = if child_style.flex_basis == Length::Auto && !child_style.flex_basis_content {
             size_prop
         } else {
-            child_style.flex_basis
+            child_style.computed_flex_basis()
         };
         let basis = resolve_main(used_basis);
         // Content size along the main axis (also the automatic minimum).
@@ -1498,7 +1498,7 @@ impl<'a> Layouter<'a> {
                     lo = cmin;
                 }
                 let hi = resolve_size(c.style.max_width, None, border_box, pb).unwrap_or(f32::INFINITY).max(lo);
-                let base = match c.style.flex_basis {
+                let base = match c.style.computed_flex_basis() {
                     Length::Px(basis) => Some(if border_box { (basis - pb).max(0.0) } else { basis }),
                     _ => None,
                 };
@@ -1582,7 +1582,7 @@ impl<'a> Layouter<'a> {
                 Length::Px(v) => Some(if bb { (v - pb_v).max(0.0) } else { v.max(0.0) }),
                 _ => None,
             };
-            let basis = if cs.flex_basis == Length::Auto && !cs.flex_basis_content { cs.height } else { cs.flex_basis };
+            let basis = if cs.flex_basis == Length::Auto && !cs.flex_basis_content { cs.height } else { cs.computed_flex_basis() };
             let mut main = match px_inner(basis) {
                 Some(v) => v,
                 None => {

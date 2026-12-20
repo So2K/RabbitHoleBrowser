@@ -2735,6 +2735,8 @@ pub struct ComputedStyle {
     // ---- flexbox
     pub flex_grow: f32,
     pub flex_shrink: f32,
+    /// Cascaded length, before range checking a math result. For sizing,
+    /// interpolation and CSSOM use [Self::computed_flex_basis].
     pub flex_basis: Length,
     /// `content` uses the contents even when the preferred main size is set.
     /// Its numeric storage is `Auto`; keep it distinct from the `auto` keyword.
@@ -3156,6 +3158,17 @@ pub struct ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// Clamp a fully resolved flex basis (CSS Values §10.12). A mixed
+    /// calculation still depends on the container, so its individual terms
+    /// can be negative even though the final size cannot.
+    pub fn computed_flex_basis(&self) -> Length {
+        match self.flex_basis {
+            Length::Px(n) => Length::Px(n.max(0.0)),
+            Length::Percent(n) => Length::Percent(n.max(0.0)),
+            length => length,
+        }
+    }
+
     /// `field-sizing: content`: text fields, text areas and menus size
     /// to their content (CSS Basic UI 4 §6).
     pub fn field_sizing_content(&self) -> bool {

@@ -1786,3 +1786,35 @@ fn css_attribute_cycle_uses_the_outer_fallback_only_and_rejects_reentrant_proper
     })()"#);
     assert_eq!(out, "15px|15px|||17px|7|4px");
 }
+
+#[test]
+fn css_flex_basis_range_is_shared_by_sizing_cssom_and_animation_endpoints() {
+    let (e, mut page) = load("<main style='display:flex;width:200px'><div style='--n:-30px;flex:0 0 calc(var(--n));min-width:0'></div></main>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        const sample=()=>c.flexBasis+'/'+d.offsetWidth;
+        const initial=sample();
+        const a=d.animate({flexBasis:['calc(-40px)','60px']},{duration:1000,fill:'both'});
+        a.pause();a.currentTime=500;
+        const middle=sample();
+        a.cancel();
+        const after=sample();
+        d.style.flexBasis='calc(50% - 30px)';
+        return [initial,middle,after,d.offsetWidth].join('|');
+    })()"#);
+    assert_eq!(out, "0px/0|30px/30|0px/0|70");
+}
+
+#[test]
+fn css_flex_stretch_fills_the_margin_box_in_both_axes() {
+    let (e, mut page) = load("<main style='display:flex;width:200px;height:120px'><div style='padding:3px;margin:5px'></div></main>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const d=document.querySelector('div'),c=getComputedStyle(d);
+        d.style.flex='0 0 stretch';
+        const row=[d.style.flexBasis,c.flexBasis,d.offsetWidth];
+        d.parentElement.style.flexDirection='column';
+        d.style.flexBasis='stretch';
+        return [...row,c.flexBasis,d.offsetHeight,CSS.supports('flex','1 0 stretch')].join('|');
+    })()"#);
+    assert_eq!(out, "stretch|stretch|190|stretch|110|true");
+}
