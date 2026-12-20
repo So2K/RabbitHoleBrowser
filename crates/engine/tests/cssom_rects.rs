@@ -542,3 +542,47 @@ fn empty_inline_boxes_keep_an_offset_parent_even_on_an_omitted_line() {
     })()"#);
     assert_eq!(result, "cell,holder,-,-");
 }
+
+#[test]
+fn offsets_of_empty_inlines_follow_the_line_even_after_spaces_collapse() {
+    let (engine, mut page) = load(r#"
+        <div id=stage style="position:relative;padding:16px;width:160px;height:120px;font:16px/20px monospace">
+          before<br>left<span id=empty></span><span id=ref>right</span><span id=tail> </span>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const box=document.getElementById('stage'), e=document.getElementById('empty');
+        const text=document.getElementById('ref'), tail=document.getElementById('tail');
+        const values=[];
+        for (const mode of ['horizontal-tb','vertical-lr','vertical-rl']) {
+          box.style.writingMode=mode;
+          const horizontal=mode==='horizontal-tb';
+          const r=e.getClientRects()[0], t=tail.getClientRects()[0];
+          values.push(e.offsetLeft===text.offsetLeft && e.offsetTop===text.offsetTop &&
+              (horizontal ? r.width===0 && r.height>0 && t.width===0 : r.height===0 && r.width>0 && t.height===0) &&
+              tail.offsetLeft===text.offsetLeft+(horizontal?text.offsetWidth:0) &&
+              tail.offsetTop===text.offsetTop+(horizontal?0:text.offsetHeight));
+        }
+        return values.join();
+    })()"#);
+    assert_eq!(result, "true,true,true");
+}
+
+#[test]
+fn empty_inline_boxes_move_with_embedded_latin_runs_in_rtl_lines() {
+    let (engine, mut page) = load(r#"
+        <div id=stage dir=rtl style="position:relative;padding:16px;width:180px;height:140px;font:16px/20px monospace">
+          before<br>left<span id=empty></span><span id=ref>ok</span><span id=next></span><span id=end>x</span>
+        </div>"#);
+    let result = eval(&engine, &mut page, r#"(() => {
+        const ids=['empty','ref','next','end'].map(id=>document.getElementById(id));
+        const values=[];
+        for (const mode of ['horizontal-tb','vertical-lr','vertical-rl']) {
+          document.getElementById('stage').style.writingMode=mode;
+          const [a,b,c,d]=ids.map(e=>e.getBoundingClientRect());
+          values.push(Math.abs(a.x-b.x)<0.01 && Math.abs(a.y-b.y)<0.01 &&
+                      Math.abs(c.x-d.x)<0.01 && Math.abs(c.y-d.y)<0.01);
+        }
+        return values.join();
+    })()"#);
+    assert_eq!(result, "true,true,true");
+}
