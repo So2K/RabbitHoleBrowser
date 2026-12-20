@@ -279,6 +279,11 @@ impl ScrollAxes {
     }
 }
 
+/// CSSOM View: a scroll range runs from zero to a signed end offset.
+pub fn clamp_scroll(value: f32, end: f32) -> f32 {
+    value.clamp(end.min(0.0), end.max(0.0))
+}
+
 /// A user-scrollable box found by [`LayoutTree::scroll_container_at`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollInfo {
@@ -288,8 +293,11 @@ pub struct ScrollInfo {
     /// Scrollable content size (≥ the padding box).
     pub content_width: f32,
     pub content_height: f32,
-    /// Current offset applied.
+    /// Current and terminal offsets in physical document axes.
     pub offset: (f32, f32),
+    pub end: (f32, f32),
+    /// Map a physical gesture back into the box's own layout space.
+    pub axes: ScrollAxes,
     /// Axes open to user input. An axis with hidden overflow can have a
     /// nonzero offset from script, which a gesture must leave alone.
     pub user_axes: (bool, bool),
@@ -823,6 +831,21 @@ impl LayoutBox {
         Rect::new(x0, y0, x1 - x0, y1 - y0)
     }
 
+    /// End of the scroll range in the box's layout space. Match the
+    /// start edges used when measuring the scrolling area, including
+    /// reversed flex and right-to-left flow.
+    pub fn scroll_end(&self, size: (f32, f32)) -> (f32, f32) {
+        let p = self.padding_rect();
+        let (x, y) = ((size.0 - p.w).max(0.0), (size.1 - p.h).max(0.0));
+        let (right, bottom) = crate::block::scroll_origin_far_sides(&self.style);
+        (if right { -x } else { x }, if bottom { -y } else { y })
+    }
+
+    pub(crate) fn clamp_scroll_offset(&self, offset: (f32, f32)) -> (f32, f32) {
+        let end = self.scroll_end((self.scroll_width, self.scroll_height));
+        (clamp_scroll(offset.0, end.0), clamp_scroll(offset.1, end.1))
+    }
+
     /// CSS overflow permissions for wheel, keyboard and touch input.
     /// The caller still needs to check how much the content overflows.
     pub fn user_scroll_axes(&self) -> (bool, bool) {
@@ -836,20 +859,27 @@ impl LayoutBox {
         x || y
     }
 
-    fn user_scroll_info(&self, node: NodeId, axes: (bool, bool)) -> Option<ScrollInfo> {
+    fn user_scroll_info(&self, node: NodeId, axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
+        if !self.scroll_container { return None; }
+        let mapping = ScrollAxes::new(coordinates);
+        let axes = mapping.pair(axes);
         let (x, y) = self.user_scroll_axes();
         if !(axes.0 && x || axes.1 && y) { return None; }
         let pr = self.padding_rect();
         if !(axes.0 && x && self.scroll_width > pr.w + 0.5 || axes.1 && y && self.scroll_height > pr.h + 0.5) {
             return None;
         }
+        let size = (self.scroll_width.max(pr.w), self.scroll_height.max(pr.h));
+        let (content_width, content_height) = mapping.pair(size);
         Some(ScrollInfo {
             node,
-            viewport: pr,
-            content_width: self.scroll_width.max(pr.w),
-            content_height: self.scroll_height.max(pr.h),
-            offset: self.scroll_offset,
-            user_axes: (x, y),
+            viewport: physical_rect(coordinates, pr),
+            content_width,
+            content_height,
+            offset: mapping.to_physical(self.scroll_offset),
+            end: mapping.to_physical(self.scroll_end(size)),
+            axes: mapping,
+            user_axes: mapping.pair((x, y)),
         })
     }
 
@@ -1971,9 +2001,7 @@ impl LayoutTree {
             return false;
         }
         crate::block::extend_to_scrolling_area(b, offset);
-        let pr = b.padding_rect();
-        let ox = offset.0.clamp(0.0, (b.scroll_width - pr.w).max(0.0));
-        let oy = offset.1.clamp(0.0, (b.scroll_height - pr.h).max(0.0));
+        let (ox, oy) = b.clamp_scroll_offset(offset);
         let (dx, dy) = (b.scroll_offset.0 - ox, b.scroll_offset.1 - oy);
         crate::block::scroll_contents(b, dx, dy);
         b.scroll_offset = (ox, oy);
@@ -2034,21 +2062,26 @@ impl LayoutTree {
     }
 
     fn scroll_container_at_axes(&self, doc: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
-        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), axes: (bool, bool)) -> Option<ScrollInfo> {
+        fn walk(b: &LayoutBox, p: (f32, f32), view: (f32, f32), axes: (bool, bool), coordinates: Option<Matrix>) -> Option<ScrollInfo> {
             let (x, y) = if b.fixed { view } else { p };
             if b.overflow_contains(x, y) {
+                let child = b.child_coordinates(coordinates);
+                let point = match b.wm_transform {
+                    Some(m) => map_point(invert_matrix(m)?, x, y),
+                    None => (x, y),
+                };
                 for c in b.children.iter().rev() {
-                    if let Some(s) = walk(c, (x, y), view, axes) {
+                    if let Some(s) = walk(c, point, view, axes, child) {
                         return Some(s);
                     }
                 }
             }
             if b.scroll_container && b.border_contains(x, y) {
-                return b.user_scroll_info(b.node?, axes);
+                return b.user_scroll_info(b.node?, axes, coordinates);
             }
             None
         }
-        walk(&self.root, doc, view, axes)
+        walk(&self.root, doc, view, axes, None)
     }
 
     /// The scroll container a touch at `view` (viewport coordinates; `doc`
@@ -2069,7 +2102,7 @@ impl LayoutTree {
             return self.scroll_container_at_axes(doc, view, axes);
         };
         loop {
-            if let Some(info) = self.box_of(document, node).and_then(|b| b.user_scroll_info(node, axes)) {
+            if let Some(info) = self.box_and_coordinates(document, node).and_then(|(b, m)| b.user_scroll_info(node, axes, m)) {
                 return Some(info);
             }
             node = document.flat_parent(node)?;

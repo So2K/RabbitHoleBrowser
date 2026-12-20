@@ -33,14 +33,14 @@ impl Step {
     }
 
     /// Target offset on the step's axis for a scroller at `offset` with
-    /// `max` scroll range and `client` visible size on that axis.
-    fn target(self, offset: f32, max: f32, client: f32) -> f32 {
+    /// `limit` signed end offset and `client` visible size on that axis.
+    fn target(self, offset: f32, limit: f32, client: f32) -> f32 {
         let to = match self {
             Step::Line { sign, .. } => offset + sign * LINE_STEP,
             Step::Page { sign } => offset + sign * (client - LINE_STEP).max(LINE_STEP),
-            Step::Edge { end } => if end { max } else { 0.0 },
+            Step::Edge { end } => if end { limit } else { 0.0 },
         };
-        to.clamp(0.0, max.max(0.0))
+        rabbithole_layout::tree::clamp_scroll(to, limit)
     }
 }
 
@@ -114,22 +114,21 @@ impl Engine {
             if Some(n) == html || Some(n) == body {
                 break;
             }
-            let Some(b) = page.layout.box_of(&page.doc, n) else { continue };
+            let Some((b, client, axes)) = page.layout.scrollport(&page.doc, n) else { continue };
             // Only a container that scrolls on the key's axis takes part:
             // one clipping that axis neither scrolls nor stops the chain
             // there, whatever its overscroll-behavior.
-            let (can_x, can_y) = b.user_scroll_axes();
+            let (can_x, can_y) = axes.pair(b.user_scroll_axes());
             if !(if vertical { can_y } else { can_x }) {
                 continue;
             }
             let overscroll = if vertical { b.style.overscroll_y } else { b.style.overscroll_x };
             let smooth = b.style.scroll_smooth;
-            let client = b.padding_rect();
             let Some((offset, size)) = self.element_scroll(page, n) else { continue };
             // Repeated presses during a smooth scroll continue from where
             // it is heading.
             let offset = page.scroll_animations.iter().find(|a| a.node == Some(n)).map_or(offset, |a| a.to);
-            let (max_x, max_y) = ((size.0 - client.w).max(0.0), (size.1 - client.h).max(0.0));
+            let (max_x, max_y) = axes.to_physical(b.scroll_end(axes.pair(size)));
             let to = if vertical { (offset.0, step.target(offset.1, max_y, client.h)) } else { (step.target(offset.0, max_x, client.w), offset.1) };
             if (to.0 - offset.0).abs() >= 0.5 || (to.1 - offset.1).abs() >= 0.5 {
                 let out = self.scroll_to_by_key(page, Some(n), to, smooth);

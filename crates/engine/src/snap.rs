@@ -5,6 +5,7 @@
 
 use crate::{scrolling_area, Page};
 use rabbithole_dom::NodeId;
+use rabbithole_layout::tree::clamp_scroll;
 use std::hash::{Hash, Hasher};
 use rabbithole_style::props::keyword_props;
 use rabbithole_style::{ComputedStyle, Direction, Position, WritingMode};
@@ -96,10 +97,6 @@ fn orient(align: Align, style: &ComputedStyle, horizontal: bool) -> Align {
     }
 }
 
-fn bounded(value: f32, limit: f32) -> f32 {
-    value.clamp(limit.min(0.0), limit.max(0.0))
-}
-
 /// The snap position on one axis closest to `desired`, or `desired` when
 /// nothing applies. `port` is the snapport's size on the axis, `pad` its
 /// start inset, `max` the signed end offset. `from` is the offset a
@@ -125,7 +122,7 @@ pub(crate) fn snap_axis(desired: f32, max: f32, port: f32, pad_start: f32, areas
         } else {
             pos
         };
-        let pos = bounded(pos, max);
+        let pos = clamp_scroll(pos, max);
         let dist = (pos - desired).abs();
         cands.push((pos, dist, a.stop));
     }
@@ -194,8 +191,8 @@ impl crate::Engine {
         for c in containers {
             let cur = match c {
                 None => page.page_scroll,
-                Some(n) => match self.element_scroll(page, n) {
-                    Some((o, _)) => o,
+                Some(n) => match page.layout.box_of(&page.doc, n) {
+                    Some(b) => b.scroll_offset,
                     None => continue,
                 },
             };
@@ -237,9 +234,8 @@ impl crate::Engine {
                 if !b.scroll_container || b.style.column_count.is_some() || b.style.column_width.is_some() {
                     return None;
                 }
-                let raw = b.padding_rect();
                 let area = scrolling_area(b);
-                let max = ((b.scroll_width.max(area.0) - raw.w).max(0.0), (b.scroll_height.max(area.1) - raw.h).max(0.0));
+                let max = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
                 ((p.w, p.h), (p.x, p.y), axes.to_physical(b.scroll_offset), axes.to_physical(max), axes, n)
             }
         };
@@ -253,8 +249,8 @@ impl crate::Engine {
         let vertical = style.writing_mode.is_vertical();
         let shift = (offset.0 - origin.0, offset.1 - origin.1);
 
-        let dx = bounded(to.0, max.0);
-        let dy = bounded(to.1, max.1);
+        let dx = clamp_scroll(to.0, max.0);
+        let dy = clamp_scroll(to.1, max.1);
         let mut areas: Vec<(AreaAxis, AreaAxis)> = Vec::new();
         for d in page.doc.descendants(scan_root) {
             if d == html {

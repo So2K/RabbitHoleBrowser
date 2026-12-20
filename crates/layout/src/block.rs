@@ -1698,7 +1698,6 @@ impl<'a> Layouter<'a> {
         // scroll them (`scrollTop`), users cannot (see `user_scrollable`).
         use rabbithole_style::Overflow::{Auto, Hidden, Scroll};
         b.scroll_container = matches!(style.overflow_x, Auto | Scroll | Hidden) || matches!(style.overflow_y, Auto | Scroll | Hidden);
-        let pr = b.padding_rect();
         (b.scroll_width, b.scroll_height) = scroll_extent(b);
         if !b.scroll_container {
             return;
@@ -1710,10 +1709,7 @@ impl<'a> Layouter<'a> {
         // (as `LayoutTree::set_scroll_offset` does) instead of clamping it
         // by a different measure on the next layout.
         extend_to_scrolling_area(b, (ox, oy));
-        let max_x = (b.scroll_width - pr.w).max(0.0);
-        let max_y = (b.scroll_height - pr.h).max(0.0);
-        let ox = ox.clamp(0.0, max_x);
-        let oy = oy.clamp(0.0, max_y);
+        let (ox, oy) = b.clamp_scroll_offset((ox, oy));
         b.scroll_offset = (ox, oy);
         if ox != 0.0 || oy != 0.0 {
             scroll_contents(b, -ox, -oy);
@@ -3394,8 +3390,7 @@ impl<'a> Layouter<'a> {
         b.scroll_offset = (0.0, 0.0);
         scroll_contents(b, now.0, now.1);
         extend_to_scrolling_area(b, want);
-        let pr = b.padding_rect();
-        let to = (want.0.clamp(0.0, (b.scroll_width - pr.w).max(0.0)), want.1.clamp(0.0, (b.scroll_height - pr.h).max(0.0)));
+        let to = b.clamp_scroll_offset(want);
         b.scroll_offset = to;
         if to != (0.0, 0.0) {
             scroll_contents(b, -to.0, -to.1);
@@ -3867,7 +3862,7 @@ pub fn scrolling_area(b: &LayoutBox) -> (f32, f32) {
 /// The origin sides in the coordinates of the laid-out box. A turned
 /// subtree is already in logical space: x is inline, y is block, and
 /// its wrapper maps both axes to the physical writing mode.
-fn scroll_origin_far_sides(s: &rabbithole_style::ComputedStyle) -> (bool, bool) {
+pub(crate) fn scroll_origin_far_sides(s: &rabbithole_style::ComputedStyle) -> (bool, bool) {
     use rabbithole_style::{Direction, Display, FlexDirection, FlexWrap, WritingMode};
     let vertical = s.writing_mode.is_vertical() && !s.layout_transposed;
     let rtl = s.direction == Direction::Rtl;
@@ -3890,7 +3885,7 @@ fn scroll_origin_far_sides(s: &rabbithole_style::ComputedStyle) -> (bool, bool) 
 /// scrolling area when `offset` reaches past it (computed only then).
 pub(crate) fn extend_to_scrolling_area(b: &mut LayoutBox, offset: (f32, f32)) {
     let pr = b.padding_rect();
-    if offset.0 <= b.scroll_width - pr.w && offset.1 <= b.scroll_height - pr.h {
+    if offset.0.abs() <= b.scroll_width - pr.w && offset.1.abs() <= b.scroll_height - pr.h {
         return;
     }
     let area = scrolling_area(b);

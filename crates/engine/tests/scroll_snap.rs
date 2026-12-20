@@ -205,3 +205,103 @@ fn an_area_without_cross_axis_alignment_must_already_be_visible() {
         assert_eq!(at, expected);
     }
 }
+
+#[test]
+fn signed_scroll_offsets_move_content_in_physical_axes_and_survive_layout() {
+    for (mode, rtl, x, y) in [
+        ("horizontal-tb", false, 1, 1), ("horizontal-tb", true, -1, 1),
+        ("vertical-lr", false, 1, 1), ("vertical-lr", true, 1, -1),
+        ("vertical-rl", false, -1, 1), ("vertical-rl", true, -1, -1),
+        ("sideways-lr", false, 1, -1), ("sideways-lr", true, 1, 1),
+    ] {
+        let dir = if rtl { "rtl" } else { "ltr" };
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="overflow:hidden;width:90px;height:70px;writing-mode:{mode};direction:{dir}">
+              <div id=a style="width:250px;height:190px"></div>
+            </div>"#));
+        let result = eval(&engine, &mut page, &format!(r#"(() => {{
+            const p=document.getElementById('p'), a=document.getElementById('a'), x={x}, y={y};
+            const origin=()=>Object.is(p.scrollLeft,0)&&Object.is(p.scrollTop,0);
+            const initiallyZero=origin();
+            const before=a.getBoundingClientRect();
+            p.scrollLeft=x*61;
+            p.scrollTop=y*47;
+            const r=a.getBoundingClientRect();
+            const motion=[r.x===before.x-x*61, r.y===before.y-y*47];
+            p.style.border='3px solid';
+            const after=[p.scrollLeft===x*61, p.scrollTop===y*47];
+            p.scrollBy(x*13,y*11);
+            const more=[p.scrollLeft===x*74, p.scrollTop===y*58];
+            p.scrollTo(x*1000,y*1000);
+            const limits=[p.scrollLeft===x*160, p.scrollTop===y*120, p.scrollWidth, p.scrollHeight];
+            p.scrollTo(-x*10,-y*10);
+            return [...motion,...after,...more,...limits,initiallyZero,origin()].join();
+        }})()"#));
+        assert_eq!(result, "true,true,true,true,true,true,true,true,250,190,true,true", "{mode}/{dir}");
+    }
+}
+
+#[test]
+fn signed_scroll_into_view_reaches_the_left_edge_and_obeys_zoom_and_clip() {
+    for style in ["direction:rtl", "writing-mode:vertical-rl"] {
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="overflow:hidden;width:100px;height:50px;zoom:2;{style}">
+              <div style="width:300px;height:50px;position:relative">
+                <div id=t style="position:absolute;left:0;top:0;width:30px;height:20px"></div>
+              </div>
+            </div>"#));
+        let result = eval(&engine, &mut page, r#"(() => {
+            const p=document.getElementById('p'), t=document.getElementById('t');
+            t.scrollIntoView({block:'end',inline:'end'});
+            const reached=[p.scrollLeft,p.scrollTop,t.getBoundingClientRect().left===p.getBoundingClientRect().left];
+            p.style.overflow='clip';
+            p.scrollTo(-200,0);
+            return [...reached,p.scrollLeft,p.scrollTop].join();
+        })()"#);
+        assert_eq!(result, "-200,0,true,0,0", "{style}");
+    }
+}
+
+#[test]
+fn signed_scroll_ranges_use_reversed_flex_flow_and_start_the_timeline_at_zero() {
+    use rabbithole_engine::timelines::{self, Axis, Scroller};
+    for (direction, axis, offset) in [
+        ("row-reverse", Axis::X, (-60., 0.)),
+        ("column-reverse", Axis::Y, (0., -60.)),
+    ] {
+        let (engine, mut page) = load(&format!(r#"
+            <div id=p style="display:flex;flex-direction:{direction};overflow:auto;width:80px;height:80px">
+              <div style="flex:none;width:200px;height:200px"></div>
+            </div>"#));
+        let port = page.doc.element_by_id("p").unwrap();
+        let progress = |page: &Page| timelines::scroll_state(page, Scroller::Node(port), axis).unwrap().progress();
+        assert_eq!(progress(&page), Some(0.), "{direction}");
+        assert!(engine.set_element_scroll(&mut page, port, offset.0, offset.1), "{direction}");
+        assert_eq!(engine.element_scroll(&page, port).unwrap().0, offset);
+        assert_eq!(progress(&page), Some(0.5), "{direction}");
+        assert!(engine.set_element_scroll(&mut page, port, -1000., -1000.), "{direction}");
+        assert_eq!(progress(&page), Some(1.), "{direction}");
+    }
+}
+
+#[test]
+fn signed_scroll_state_reports_physical_edges_of_a_turned_container() {
+    let (engine, mut page) = load(r#"
+        <style>
+          #p { writing-mode:vertical-rl; overflow:auto; width:80px; height:100px; container-type:scroll-state }
+          #a { width:240px; height:100px; --left:no; --right:no }
+          @container scroll-state(scrollable: left) { #a { --left:yes } }
+          @container scroll-state(scrollable: right) { #a { --right:yes } }
+        </style>
+        <div id=p><div id=a></div></div>"#);
+    let read = r#"(() => {
+        const s=getComputedStyle(document.getElementById('a'));
+        return ['--left','--right'].map(k=>s.getPropertyValue(k).trim()).join();
+    })()"#;
+    assert_eq!(eval(&engine, &mut page, read), "yes,no");
+    let p = page.doc.element_by_id("p").unwrap();
+    assert!(engine.set_element_scroll(&mut page, p, -80., 0.));
+    assert_eq!(eval(&engine, &mut page, read), "yes,yes");
+    assert!(engine.set_element_scroll(&mut page, p, -160., 0.));
+    assert_eq!(eval(&engine, &mut page, read), "no,yes");
+}

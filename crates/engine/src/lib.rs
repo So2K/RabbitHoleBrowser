@@ -55,6 +55,7 @@ use rabbithole_css::{parse_media_query, MatchState, MediaQuery, PseudoElement, R
 use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
+use rabbithole_layout::tree::clamp_scroll;
 use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
@@ -3136,10 +3137,9 @@ impl Engine {
         let Some(info) = page.layout.scroll_container_under_axes(&page.doc, doc, view, (dx != 0.0, dy != 0.0)) else {
             return false;
         };
-        let max_x = (info.content_width - info.viewport.w).max(0.0);
-        let max_y = (info.content_height - info.viewport.h).max(0.0);
-        let nx = if info.user_axes.0 { (info.offset.0 + dx).clamp(0.0, max_x) } else { info.offset.0 };
-        let ny = if info.user_axes.1 { (info.offset.1 + dy).clamp(0.0, max_y) } else { info.offset.1 };
+        let (end_x, end_y) = info.end;
+        let nx = if info.user_axes.0 { clamp_scroll(info.offset.0 + dx, end_x) } else { info.offset.0 };
+        let ny = if info.user_axes.1 { clamp_scroll(info.offset.1 + dy, end_y) } else { info.offset.1 };
         if (nx, ny) == info.offset {
             return false;
         }
@@ -3147,16 +3147,16 @@ impl Engine {
         // contents move by whole pixels and what was painted can be kept. A step too small to move
         // a pixel keeps its fraction. Untiled rendering keeps the offset as it is.
         let tiled = crate::tiles::enabled();
-        let snap = |old: f32, new: f32, max: f32| {
+        let snap = |old: f32, new: f32, end: f32| {
             if !tiled || new == old {
                 return new;
             }
             let dpr = self.device_pixel_ratio.max(1.0);
-            let to = ((new * dpr).round() / dpr).clamp(0.0, max);
+            let to = clamp_scroll((new * dpr).round() / dpr, end);
             if to != old { to } else { new }
         };
-        let (nx, ny) = (snap(info.offset.0, nx, max_x), snap(info.offset.1, ny, max_y));
-        self.apply_scroll_offset(page, info.node, (nx, ny));
+        let (nx, ny) = (snap(info.offset.0, nx, end_x), snap(info.offset.1, ny, end_y));
+        self.apply_scroll_offset(page, info.node, info.axes.to_layout((nx, ny)));
         true
     }
 
@@ -3186,7 +3186,7 @@ impl Engine {
     /// Scroll state of an element's box: (scroll offset, scroll size). A
     /// box that does not clip reports its padding box (nothing scrolled).
     pub fn element_scroll(&self, page: &Page, node: NodeId) -> Option<((f32, f32), (f32, f32))> {
-        let b = page.layout.box_of(&page.doc, node)?;
+        let (b, _, axes) = page.layout.scrollport(&page.doc, node)?;
         if let Some(size) = b.unfragmented_scroll_size().filter(|_| !b.clips) {
             // Broken across columns: its scrolling area is that of the
             // unbroken box (CSSOM View in fragmentation, as browsers do).
@@ -3194,25 +3194,23 @@ impl Engine {
         }
         let area = scrolling_area(b);
         let size = if b.clips { (area.0.max(b.scroll_width), area.1.max(b.scroll_height)) } else { area };
-        // (A box laid out turned reports its physical sizes.)
-        let size = if b.style.writing_mode.is_vertical() && page.layout.box_turned(&page.doc, node) { (size.1, size.0) } else { size };
-        Some((if b.clips { b.scroll_offset } else { (0.0, 0.0) }, size))
+        Some((if b.clips { axes.to_physical(b.scroll_offset) } else { (0.0, 0.0) }, axes.pair(size)))
     }
 
     /// Scroll an element's scroll container to `(x, y)` (clamped; e.g.
     /// `element.scrollTop = ...`). Returns whether it moved.
     pub fn set_element_scroll(&self, page: &mut Page, node: NodeId, x: f32, y: f32) -> bool {
-        let Some(b) = page.layout.box_of(&page.doc, node) else { return false };
+        let Some((b, _, axes)) = page.layout.scrollport(&page.doc, node) else { return false };
         if !b.scroll_container {
             return false;
         }
-        let p = b.padding_rect();
+        let (x, y) = axes.to_layout((x, y));
         // The scrolling area may extend past what layout recorded (content
         // overflowing through negative margins, end padding).
         // (Layout records that larger size once an offset needs it.)
         let area = scrolling_area(b);
-        let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
-        let to = (x.clamp(0.0, max.0), y.clamp(0.0, max.1));
+        let end = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
+        let to = (clamp_scroll(x, end.0), clamp_scroll(y, end.1));
         let current = b.scroll_offset;
         let from = page.scroll_by.then_some(current);
         let to = self.snap_position(page, Some(node), to, from);

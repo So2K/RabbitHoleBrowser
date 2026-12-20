@@ -1557,12 +1557,19 @@ fn collect_containers(
                     let (is, ie) = if rtl { (ie, is) } else { (is, ie) };
                     let mut info = ScrollInfo { logical: [bs, be, is, ie], ..Default::default() };
                     if b.scroll_container {
-                        let p = b.padding_rect();
                         let area = super::scrolling_area(b);
-                        let max = ((b.scroll_width.max(area.0) - p.w).max(0.0), (b.scroll_height.max(area.1) - p.h).max(0.0));
+                        let (ex, ey) = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1)));
                         let (ox, oy) = b.scroll_offset;
-                        info.scrollable = [oy > 0.5, ox < max.0 - 0.5 && max.0 > 0.5, oy < max.1 - 0.5 && max.1 > 0.5, ox > 0.5];
-                        info.scrolled = [oy > 0.5, ox < max.0 - 0.5 && ox > 0.5, oy < max.1 - 0.5 && oy > 0.5, ox > 0.5];
+                        let available = [oy > ey.min(0.0) + 0.5, ox < ex.max(0.0) - 0.5, oy < ey.max(0.0) - 0.5, ox > ex.min(0.0) + 0.5];
+                        // In a turned box layout x runs along the inline
+                        // axis and y along the block axis.
+                        let sides = if s.layout_transposed {
+                            if rtl { [bs, is, be, ie] } else { [bs, ie, be, is] }
+                        } else { [0, 1, 2, 3] };
+                        for (i, edge) in sides.into_iter().enumerate() {
+                            info.scrollable[edge] = available[i];
+                            info.scrolled[edge] = available[i] && (if i % 2 == 0 { oy } else { ox }).abs() > 0.5;
+                        }
                     }
                     info
                 });
