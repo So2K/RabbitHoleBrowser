@@ -2999,8 +2999,6 @@ fn substitute_value<'a>(value: &[Token], vars: &'a Vars, depth: u32, evaluation:
 
 // ------------------------------------------------------- presentational
 
-/// Presentational hints of an element as CSS text (`None` when there are
-/// none); parsed through the cascade's declaration cache.
 /// Direction of the first strong character of a string (`Some(true)` for
 /// right-to-left).
 fn first_strong_rtl(s: &str) -> Option<bool> {
@@ -3183,6 +3181,23 @@ fn svg_presentation_css(el: &rabbithole_dom::ElementData, css: &mut String) {
     }
 }
 
+/// Parse an HTML integer attribute up to the first non-digit. CSS
+/// counters use signed 32-bit values, including at the clamped ends.
+fn html_counter_integer(raw: &str) -> Option<i32> {
+    let raw = raw.trim_start_matches(|c: char| c.is_ascii_whitespace());
+    let (negative, digits) = match raw.as_bytes().first()? {
+        b'-' => (true, &raw[1..]),
+        b'+' => (false, &raw[1..]),
+        _ => (false, raw),
+    };
+    let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 { return None; }
+    let value = digits[..n].parse::<i64>().unwrap_or(i64::MAX);
+    Some(if negative { (-value).max(i32::MIN as i64) as i32 } else { value.min(i32::MAX as i64) as i32 })
+}
+
+/// Presentational hints of an element as CSS text (`None` when there are
+/// none); parsed through the cascade's declaration cache.
 fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
     let el = doc.element(node)?;
     let mut css = String::new();
@@ -3432,6 +3447,23 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         }
         if el.attr("noshade").is_some() {
             css.push_str("border-style:solid;");
+        }
+    }
+    // HTML §15.3.7: list numbering attributes are presentational
+    // hints, so author declarations can replace or disable them.
+    if el.ns == rabbithole_dom::Namespace::Html {
+        if tag == "li" {
+            if let Some(value) = el.attr("value").and_then(html_counter_integer) {
+                css.push_str(&format!("counter-set:list-item {value};"));
+            }
+        } else if tag == "ol" {
+            let start = el.attr("start").and_then(html_counter_integer);
+            match (el.attr("reversed").is_some(), start) {
+                (true, Some(n)) => css.push_str(&format!("counter-reset:reversed(list-item) {};", n.saturating_add(1))),
+                (true, None) => css.push_str("counter-reset:reversed(list-item);"),
+                (false, Some(n)) => css.push_str(&format!("counter-reset:list-item {};", n.saturating_sub(1))),
+                (false, None) => {}
+            }
         }
     }
     if tag == "li" || tag == "ol" {

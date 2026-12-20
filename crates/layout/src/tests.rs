@@ -3966,3 +3966,14 @@ fn unwrapped_spaces_and_overwide_words_still_contribute_to_scrollable_overflow()
         assert!(crate::scrolling_area(b).0 > 80., "{white_space}");
     }
 }
+
+#[test]
+fn list_attributes_do_not_bypass_author_counter_declarations() {
+    let html = "<ol start=10><li value=25>a<li>b</ol><ol reversed start=5><li value=4>c<li>d</ol>";
+    let fx = Fixture::new(html, "li{list-style:none}li::before{content:counter(list-item) ' '}
+        ol{counter-reset:list-item 2}li{counter-set:none}
+        ol[reversed]{counter-reset:reversed(list-item) 10}");
+    let tree = fx.layout();
+    let items: Vec<String> = fx.find(&tree, "li").iter().map(|l| text_of(l).trim().to_string()).collect();
+    assert_eq!(items.join(","), "3 a,4 b,9 c,8 d");
+}

@@ -895,3 +895,29 @@ fn used_display_for_buttons_and_replaced_boxes_preserves_the_computed_keyword() 
     "#;
     assert_eq!(eval(&e, &mut page, js), "inline|100|40|inline|table-row|table|block|none|contents|ruby-base|inline-block|inline-block|table-cell|inline");
 }
+
+#[test]
+fn list_attributes_supply_counter_hints_in_cascade_order() {
+    let (e, mut page) = load(r#"<!doctype html><ol id=o start="  +10xyz">
+        <li id=i value="-5e4">five</li><li id=j value="2">two</li></ol>"#);
+    let js = r#"
+        const r = () => getComputedStyle(o).counterReset;
+        const s = () => getComputedStyle(i).counterSet;
+        const values = [r(), s()];
+        o.reversed = true;
+        values.push(r());
+        o.setAttribute('start','x2');
+        i.setAttribute('value','+8x');
+        values.push(r(),s());
+        i.style.counterSet = 'none';
+        o.style.counterReset = 'custom 3';
+        values.push(r(),s());
+        i.removeAttribute('style');
+        o.removeAttribute('style');
+        i.removeAttribute('value');
+        values.push(r(),s());
+        values.join('|')
+    "#;
+    assert_eq!(eval(&e, &mut page, js),
+        "list-item 9|list-item -5|reversed(list-item) 11|reversed(list-item)|list-item 8|custom 3|none|reversed(list-item)|none");
+}

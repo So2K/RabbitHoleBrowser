@@ -335,6 +335,10 @@ fn counter_reset_reversed_set_and_list_style_names() {
     assert!(d.counter_reset.is_empty(), "invalid counter-reset is dropped");
     assert_eq!(d.list_style_type, ListStyleType::Str);
     let ol = t.get(doc.find_element("ol").unwrap()).unwrap();
+    // A reversed list counts down from one above the explicit start.
+    assert_eq!(ol.counter_reset, vec![CounterReset { name: "list-item".into(), value: Some(4), reversed: true }]);
+    let (doc, t) = styled("<ol reversed></ol>", "");
+    let ol = t.get(doc.find_element("ol").unwrap()).unwrap();
     assert_eq!(ol.counter_reset, vec![CounterReset { name: "list-item".into(), value: None, reversed: true }]);
 }
 

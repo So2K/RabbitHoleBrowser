@@ -79,34 +79,19 @@ impl<'a> Builder<'a> {
     /// Apply `counter-reset`, `counter-increment` and `counter-set` of an
     /// element (or of a pseudo-element of `node`) to the counters set it has
     /// just entered, in that order (CSS Lists 3 §4.4), with the implicit
-    /// `list-item` counter of list items and the HTML `start` / `value`
-    /// attributes.
+    /// `list-item` counter of list items. The HTML `start` and `value`
+    /// hints have already participated in the cascade.
     fn apply_counters(&self, node: Option<NodeId>, pseudo: Option<PseudoElement>, style: &ComputedStyle) {
-        let doc = self.doc();
-        let html = node.filter(|_| pseudo.is_none()).and_then(|n| doc.element(n).filter(|e| e.ns == rabbithole_dom::Namespace::Html).map(|e| (n, e.tag.as_str())));
         let list_item = style.display == Display::ListItem;
-        let value_attr = match html {
-            Some((n, "li")) => doc.attr(n, "value").and_then(|v| parse_html_int(v)),
-            _ => None,
-        };
-        let sets_value = value_attr.is_some() && !style.counter_set.iter().any(|(n, _)| n == "list-item");
         let implicit_inc = list_item && !style.counter_increment.iter().any(|(n, _)| n == "list-item");
-        if style.counter_reset.is_empty() && style.counter_increment.is_empty() && style.counter_set.is_empty() && !implicit_inc && !sets_value {
+        if style.counter_reset.is_empty() && style.counter_increment.is_empty() && style.counter_set.is_empty() && !implicit_inc {
             self.counters.borrow_mut().seal();
             return;
         }
         self.used_counters.set(true);
         self.ops.set(self.ops.get() + 1);
         for op in &style.counter_reset {
-            let mut value = op.value;
-            if let (Some((n, tag)), "list-item", None) = (html, op.name.as_str(), op.value) {
-                if matches!(tag, "ol" | "ul" | "menu") {
-                    if let Some(start) = doc.attr(n, "start").and_then(parse_html_int) {
-                        value = Some(if op.reversed { start.saturating_add(1) } else { start.saturating_sub(1) });
-                    }
-                }
-            }
-            let value = match value {
+            let value = match op.value {
                 Some(v) => v,
                 None if op.reversed => self.reversed_start(node, pseudo, &op.name, style),
                 None => 0,
@@ -123,9 +108,6 @@ impl<'a> Builder<'a> {
         for (name, v) in &style.counter_set {
             c.set(name, *v);
         }
-        if let (true, Some(v)) = (sets_value, value_attr) {
-            c.set("list-item", v);
-        }
         c.seal();
     }
 
@@ -138,12 +120,9 @@ impl<'a> Builder<'a> {
         let Some(node) = node else { return 0 };
         let doc = self.doc();
         // Events of one element (its own style) for `name`.
-        let own_event = |style: &ComputedStyle, value_attr: Option<i32>| -> Option<(i32, Option<i32>)> {
+        let own_event = |style: &ComputedStyle| -> Option<(i32, Option<i32>)> {
             let inc: Vec<i32> = style.counter_increment.iter().filter(|(n, _)| n == name).map(|(_, v)| *v).collect();
-            let mut set = style.counter_set.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v);
-            if set.is_none() && name == "list-item" {
-                set = value_attr;
-            }
+            let set = style.counter_set.iter().rev().find(|(n, _)| n == name).map(|(_, v)| *v);
             let implicit = name == "list-item" && style.display == Display::ListItem && inc.is_empty();
             if inc.is_empty() && set.is_none() && !implicit {
                 return None;
@@ -158,7 +137,7 @@ impl<'a> Builder<'a> {
             events: &'s mut Vec<(i32, Option<i32>)>,
         }
         let mut scan = Scan { b: self, events: &mut events };
-        fn element(scan: &mut Scan, node: NodeId, creator: Option<NodeId>, name: &str, own_event: &dyn Fn(&ComputedStyle, Option<i32>) -> Option<(i32, Option<i32>)>, resets: &dyn Fn(&ComputedStyle) -> bool, sibling_level: bool) -> bool {
+        fn element(scan: &mut Scan, node: NodeId, creator: Option<NodeId>, name: &str, own_event: &dyn Fn(&ComputedStyle) -> Option<(i32, Option<i32>)>, resets: &dyn Fn(&ComputedStyle) -> bool, sibling_level: bool) -> bool {
             let doc = scan.b.doc();
             let Some(style) = scan.b.ctx.styles.get(node).cloned() else { return true };
             if style.display == Display::None {
@@ -172,8 +151,7 @@ impl<'a> Builder<'a> {
                 return !sibling_level;
             }
             if boxed {
-                let va = if doc.is_element(node, "li") { doc.attr(node, "value").and_then(parse_html_int) } else { None };
-                if let Some(ev) = own_event(&style, va) {
+                if let Some(ev) = own_event(&style) {
                     scan.events.push(ev);
                 }
             }
@@ -186,7 +164,7 @@ impl<'a> Builder<'a> {
                 if let Some(ps) = pseudo_style(scan.b.ctx.styles, node, which) {
                     if ps.display != Display::None && matches!(ps.content, Content::Items(_)) {
                         if !resets(&ps) {
-                            if let Some(ev) = own_event(&ps, None) {
+                            if let Some(ev) = own_event(&ps) {
                                 scan.events.push(ev);
                             }
                         }
@@ -200,7 +178,7 @@ impl<'a> Builder<'a> {
             }
             if let Some(ps) = pseudo_style(scan.b.ctx.styles, node, PseudoElement::After) {
                 if ps.display != Display::None && matches!(ps.content, Content::Items(_)) && !resets(&ps) {
-                    if let Some(ev) = own_event(&ps, None) {
+                    if let Some(ev) = own_event(&ps) {
                         scan.events.push(ev);
                     }
                 }
@@ -209,12 +187,12 @@ impl<'a> Builder<'a> {
         }
         match pseudo {
             Some(PseudoElement::After) => {
-                if let Some(ev) = own_event(own, None) {
+                if let Some(ev) = own_event(own) {
                     scan.events.push(ev);
                 }
             }
             Some(_) => {
-                if let Some(ev) = own_event(own, None) {
+                if let Some(ev) = own_event(own) {
                     scan.events.push(ev);
                 }
                 // The siblings of a `::before` are the element's children
@@ -226,7 +204,7 @@ impl<'a> Builder<'a> {
                 }
                 if let Some(ps) = pseudo_style(self.ctx.styles, node, PseudoElement::After) {
                     if ps.display != Display::None && matches!(ps.content, Content::Items(_)) && !resets(&ps) {
-                        if let Some(ev) = own_event(&ps, None) {
+                        if let Some(ev) = own_event(&ps) {
                             scan.events.push(ev);
                         }
                     }
@@ -2037,23 +2015,6 @@ impl Builder<'_> {
             CounterStyleRef::Symbols(system, symbols) => rabbithole_style::counter_style::symbols_text(system, symbols, value).unwrap_or_default(),
         }
     }
-}
-
-/// An integer attribute value (HTML "rules for parsing integers"): leading
-/// whitespace, an optional sign and the digits that follow.
-fn parse_html_int(v: &str) -> Option<i32> {
-    let v = v.trim_start_matches(|c: char| c.is_ascii_whitespace());
-    let (neg, rest) = match v.as_bytes().first()? {
-        b'-' => (true, &v[1..]),
-        b'+' => (false, &v[1..]),
-        _ => (false, v),
-    };
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
-        return None;
-    }
-    let n: i64 = digits.parse().unwrap_or(i64::MAX);
-    Some(if neg { (-n).max(i32::MIN as i64) as i32 } else { n.min(i32::MAX as i64) as i32 })
 }
 
 /// An image at a resolution (dppx): its natural size divided by it (None

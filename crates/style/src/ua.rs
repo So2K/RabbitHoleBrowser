@@ -30,7 +30,6 @@ listing, plaintext, pre, xmp { font-family: monospace; white-space: pre; tab-siz
 dd { margin-inline-start: 40px; }
 ol, ul, menu, dir { padding-inline-start: 40px; }
 ol, ul, menu { counter-reset: list-item; }
-ol[reversed] { counter-reset: reversed(list-item); }
 ol { list-style-type: decimal; }
 ul, menu, dir { list-style-type: disc; }
 :is(dir, menu, ol, ul) :is(dir, menu, ul) { list-style-type: circle; }
