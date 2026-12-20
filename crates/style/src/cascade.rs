@@ -5339,6 +5339,10 @@ pub fn svg_paint_for_color(name: &str) -> Option<&'static str> {
     }
 }
 
+fn svg_opacity(name: &str) -> bool {
+    matches!(name, "fill-opacity" | "stroke-opacity" | "flood-opacity" | "stop-opacity")
+}
+
 fn svg_valid_color(value: &[Token]) -> bool {
     matches!(values::components(value).as_slice(), [c] if crate::color_model::Spec::parse(c).is_some())
 }
@@ -5572,6 +5576,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         let v = if matches!(name, "path-length" | "d") && values::is_ident(value, "inherit") {
             parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
                 .unwrap_or_else(|| vec![Token::Ident("none".into())])
+        } else if svg_opacity(name) && wide_keyword(value).is_none() {
+            let Some(alpha) = values::computed_opacity(value) else { return };
+            vec![Token::computed_number(alpha.into())]
         } else if svg_marker_property(name) && wide_keyword(value).is_none() {
             let Some(url) = svg_marker_value(value) else { return };
             let mut tokens = value.to_vec();
@@ -6018,8 +6025,8 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         }
         "opacity" => {
             if comps.len() == 1 {
-                if let Some(n) = crate::color_model::alpha_value(c0).or_else(|| values::number(c0).map(f64::from)) {
-                    style.opacity = if n.is_nan() { 0.0 } else { n.clamp(0.0, 1.0) as f32 };
+                if let Some(n) = values::computed_opacity(c0) {
+                    style.opacity = n;
                 }
             }
         }
@@ -6494,6 +6501,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color") {
         return Some(props::text::text_stroke_parts(name, &values::components(value), &values::calc_context()).is_some());
+    }
+    if svg_opacity(name) {
+        return Some(crate::specified_math::pending_substitution(value) || values::computed_opacity(value).is_some());
     }
     if svg_paint_for_color(name).is_some() {
         return Some(crate::specified_math::pending_substitution(value) || svg_valid_color(value));

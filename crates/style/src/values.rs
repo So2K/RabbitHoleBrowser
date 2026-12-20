@@ -867,6 +867,14 @@ pub fn is_ident(c: &[Token], name: &str) -> bool {
     matches!(c, [Token::Ident(s)] if s.eq_ignore_ascii_case(name))
 }
 
+/// CSS and SVG opacity share the alpha grammar, including math functions.
+/// Clamp after evaluating the entire expression, in the number domain.
+pub fn computed_opacity(c: &[Token]) -> Option<f32> {
+    let c = rabbithole_css::function::trim(c);
+    let value = crate::color_model::alpha_value(c).or_else(|| number(c).map(f64::from))?;
+    Some(if value.is_nan() { 0.0 } else { value.clamp(0.0, 1.0) as f32 })
+}
+
 pub fn number(c: &[Token]) -> Option<f32> {
     number_f64(c).map(|n| n as f32)
 }

@@ -305,8 +305,7 @@ fn svg_get(s: &ComputedStyle, i: usize) -> SvgVal {
         (SvgKind::List, [c]) if values::is_ident(c, "none") => Some(SvgVal::List(Vec::new())),
         (SvgKind::List, list) => list.iter().filter(|c| !matches!(c, [rabbithole_css::Token::Comma])).map(|c| len(c)).collect::<Option<Vec<_>>>().map(SvgVal::List),
         (SvgKind::Number, [[rabbithole_css::Token::Number(n, _)]]) => Some(SvgVal::Num(*n as f32)),
-        (SvgKind::Opacity, [[rabbithole_css::Token::Number(n, _)]]) => Some(SvgVal::Num((*n as f32).clamp(0.0, 1.0))),
-        (SvgKind::Opacity, [[rabbithole_css::Token::Percentage(p)]]) => Some(SvgVal::Num((p / 100.0).clamp(0.0, 1.0))),
+        (SvgKind::Opacity, [c]) => values::computed_opacity(c).map(SvgVal::Num),
         (SvgKind::Paint, [c]) => rabbithole_style::color_model::Spec::parse(c)
             .and_then(|spec| spec.resolve(Some(&rabbithole_style::color_model::Abs::from_gfx(s.color))))
             .map(|abs| if abs.legacy { SvgVal::Color(abs.to_gfx()) } else { SvgVal::Wide(abs) }),

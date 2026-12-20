@@ -1383,3 +1383,50 @@ fn toggling_a_nested_or_instanced_viewbox_updates_paint_and_hits_together() {
         }
     }
 }
+
+#[test]
+fn svg_opacity_math_computes_for_attributes_styles_and_typed_values() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="100" height="100"><g style="--fade:15%;fill-opacity:calc(var(--fade) + 10%)">
+          <rect id="box" x="10" y="10" width="80" height="80" stroke="black" stroke-width="10"
+             stroke-opacity="clamp(10%, 50%, 80%)" />
+        </g></svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box'), s=b.style,
+        val=k=>getComputedStyle(b).getPropertyValue(k);
+        [val('fill-opacity'),val('stroke-opacity')].join('/')"), "0.25/0.5");
+    assert!((190..=192).contains(&rgb(&e, &p, 50, 50).0));
+    assert!((95..=97).contains(&rgb(&e, &p, 12, 50).0));
+    assert_eq!(eval(&mut e, &mut p, "['fill-opacity','stroke-opacity','stop-opacity','flood-opacity'].every(k=>{
+        s.setProperty(k,'calc(20% + 15%)');
+        if(val(k)!=='0.35'||CSS.supports(k,'calc(10px + 1px)'))return false;
+        s.setProperty(k,'calc(3px)');if(val(k)!=='0.35')return false;
+        s.setProperty(k,'min(2, 1.5)');if(val(k)!=='1')return false;
+        s.setProperty(k,'calc(10% - 25%)');return val(k)==='0';
+    })"), "true");
+    assert_eq!(rgb(&e, &p, 50, 50), (255, 255, 255));
+    assert_eq!(rgb(&e, &p, 12, 50), (255, 255, 255));
+}
+
+#[test]
+fn svg_opacity_keyframes_interpolate_math_values_and_restore_on_cancel() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!(r#"{STYLE}
+        <svg width="100" height="100"><rect id="box" x="10" y="10" width="80" height="80"
+            fill-opacity="0" stroke-opacity="0" stroke="black" stroke-width="10"/></svg>"#));
+    assert_eq!(eval(&mut e, &mut p, "var b=document.getElementById('box'),
+        a=b.animate([{fillOpacity:'calc(10% + 10%)',strokeOpacity:'calc(0.1 * 2)'},
+                     {fillOpacity:'calc(100% - 20%)',strokeOpacity:'calc( 1 - 0.2)'}],1000);
+        a.pause();a.currentTime=500;
+        var c=getComputedStyle(b);[c.fillOpacity,c.strokeOpacity].join('/')"), "0.5/0.5");
+    e.present(&mut p);
+    for x in [7, 50] {
+        assert!((127..=128).contains(&rgb(&e, &p, x, 50).0));
+    }
+    eval(&mut e, &mut p, "a.cancel()");
+    e.tick(&mut p);
+    e.present(&mut p);
+    for x in [7, 50] {
+        assert_eq!(rgb(&e, &p, x, 50), (255, 255, 255));
+    }
+}
