@@ -2959,3 +2959,54 @@ fn geometry_rejects_an_opaque_intermediate_document_even_with_same_origin_endpoi
     assert!(matches!(env.geometry(from, Some(to), Some(&point)), Err(Error::CrossOrigin)));
     assert!(matches!(env.geometry(to, Some(from), None), Err(Error::CrossOrigin)));
 }
+
+#[test]
+fn auxiliary_document_insertion_records_the_fragment_neighbors() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<!doctype html><body>");
+    let result = eval(&e, &mut page, r#"(() => {
+        const d = document.implementation.createHTMLDocument('');
+        const p = d.createElement('p');
+        d.body.appendChild(p);
+        p.append('a', 'd');
+        const left = p.firstChild, right = p.lastChild;
+        const fragment = d.createDocumentFragment();
+        fragment.append('b', 'c');
+        const observer = new MutationObserver(() => {});
+        observer.observe(d, {subtree:true, childList:true});
+        p.insertBefore(fragment, right);
+        const records = observer.takeRecords();
+        const r = records[0];
+        return [records.length, r.target === p, r.previousSibling === left, r.nextSibling === right,
+                r.addedNodes.length, r.addedNodes[0].ownerDocument === d, p.textContent].join('/');
+    })()"#);
+    assert_eq!(result, "1/true/true/true/2/true/abcd");
+}
+
+#[test]
+fn adopting_an_observed_frame_node_into_an_auxiliary_document_preserves_the_frame() {
+    let mut e = engine();
+    let mut page = load(&mut e, r#"<iframe id=f srcdoc="<!doctype html><body><p>old</p><script>window.marker=42</script>"></iframe>"#);
+    let result = eval(&e, &mut page, r#"(() => {
+        const frame = document.getElementById('f'), w = frame.contentWindow, d = frame.contentDocument;
+        const p = d.querySelector('p');
+        const other = d.implementation.createHTMLDocument('');
+        const text = other.createTextNode('abcdefgh');
+        other.body.appendChild(text);
+        const range = other.createRange();
+        range.setStart(text, 2);
+        range.setEnd(text, 6);
+        const fragment = range.extractContents();
+        p.removeChild(p.firstChild);
+        const observer = new w.MutationObserver(() => {});
+        observer.observe(d, {childList:true, subtree:true});
+        p.remove();
+        range.insertNode(p);
+        p.appendChild(fragment);
+        const records = observer.takeRecords();
+        return [p.ownerDocument === other, other.body.innerHTML, records.length,
+                records[1].target === p, records[1].addedNodes[0] === p.firstChild,
+                frame.contentDocument === d, frame.contentWindow === w, w.marker].join('/');
+    })()"#);
+    assert_eq!(result, "true/ab<p>cdef</p>gh/2/true/true/true/true/42");
+}
