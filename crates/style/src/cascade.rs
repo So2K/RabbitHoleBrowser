@@ -5230,7 +5230,8 @@ fn svg_stroke_terms(
             let length = match resolve_len_no_auto(c, ctx)? {
                 Length::Px(px) => Length::Px(bound(px / ctx.zoom)),
                 Length::Percent(p) => Length::Percent(bound(p)),
-                l @ (Length::Calc(..) | Length::Math(_)) if !is_calc_size(l) => l,
+                Length::Calc(px, p) => Length::Calc(px / ctx.zoom, p),
+                l @ Length::Math(_) if !is_calc_size(l) => l,
                 _ => return None,
             };
             emit(c, length, false);
@@ -5255,6 +5256,13 @@ fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<
             Length::Px(px) if unitless => out.push(Token::computed_number(f64::from(px))),
             Length::Px(px) => out.push(Token::Dimension(px, "px".into())),
             Length::Percent(p) => out.push(Token::Percentage(p)),
+            // Resolve font-relative units in their original element, while
+            // keeping percentages relative to the eventual SVG viewport.
+            Length::Calc(px, p) => out.extend([
+                Token::Function("calc".into()), Token::Percentage(p), Token::Whitespace,
+                Token::Delim(if px < 0.0 { '-' } else { '+' }), Token::Whitespace,
+                Token::Dimension(px.abs(), "px".into()), Token::CloseParen,
+            ]),
             _ => out.extend_from_slice(c),
         }
     })?;

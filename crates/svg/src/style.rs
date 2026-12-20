@@ -54,7 +54,7 @@ pub struct Specified {
     pub fill_rule: Option<FillRule>,
     pub clip_rule: Option<FillRule>,
     pub stroke: Option<PaintSpec>,
-    pub stroke_width: Option<Length>,
+    pub stroke_width: Option<StrokeLength>,
     pub stroke_opacity: Option<f32>,
     pub stroke_linecap: Option<LineCap>,
     pub stroke_linejoin: Option<LineJoin>,
@@ -166,7 +166,7 @@ impl Props {
             p.stroke = v.clone();
         }
         if let Some(v) = spec.stroke_width {
-            p.stroke_width = v.resolve(diag).max(0.0);
+            p.stroke_width = v.resolve_or_zero(diag).max(0.0);
         }
         if let Some(v) = spec.stroke_opacity {
             p.stroke_opacity = v.clamp(0.0, 1.0);
@@ -391,7 +391,11 @@ impl Specified {
                 }
             }
             "stroke" => self.stroke = parse_paint(v),
-            "stroke-width" => self.stroke_width = parse_length(v),
+            // Keep simple presentation attributes on the numeric fast path.
+            "stroke-width" if !v.contains('(') => self.stroke_width = parse_length(v).map(|l| match l {
+                Length::Px(px) => StrokeLength::Px(px),
+                Length::Percent(p) => StrokeLength::Percent(p),
+            }),
             "stroke-opacity" => self.stroke_opacity = parse_opacity(v),
             "stroke-linecap" => {
                 self.stroke_linecap = match v.to_ascii_lowercase().as_str() {
@@ -411,10 +415,11 @@ impl Specified {
             }
             "stroke-miterlimit" => self.stroke_miterlimit = parse_number(v),
             "path-length" if matches!(v, "initial" | "unset") => self.path_length = None,
-            "stroke-dasharray" | "stroke-dashoffset" | "path-length" => {
+            "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "path-length" => {
                 let tokens = rabbithole_css::Tokenizer::tokenize(v);
                 if let Some(mut lengths) = rabbithole_style::cascade::svg_stroke_lengths(name, &tokens, &LENGTH_CONTEXT) {
                     match name {
+                        "stroke-width" => self.stroke_width = lengths.pop(),
                         "stroke-dasharray" => self.stroke_dasharray = Some(lengths),
                         "path-length" => self.path_length = lengths.pop().map(|l| l.resolve_or_zero(0.0)),
                         _ => self.stroke_dashoffset = lengths.pop(),

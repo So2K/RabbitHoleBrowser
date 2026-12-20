@@ -265,7 +265,7 @@ pub fn build_in(doc: &Document, root: NodeId, style_of: &dyn Fn(NodeId, &str) ->
                 // the fill box.)
                 let stroked = matches!(spec.stroke, Some(ref p) if *p != crate::style::PaintSpec::None) && spec.non_scaling_stroke != Some(true);
                 let half = match spec.stroke_width {
-                    Some(Length::Px(w)) if stroked => w / 2.0,
+                    Some(width) if stroked => width.resolve_or_zero(x.view.0.hypot(x.view.1) / std::f32::consts::SQRT_2).max(0.0) / 2.0,
                     None if stroked => 0.5,
                     _ => 0.0,
                 };

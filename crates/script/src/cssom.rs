@@ -1317,6 +1317,17 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
             return None;
         }
+        if name == "stroke-dasharray" && !rabbithole_style::specified_math::pending_substitution(tokens) {
+            let mut out = Vec::new();
+            for c in &parts {
+                if matches!(*c, [Token::Comma]) { continue; }
+                out.push(match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                    Some(v) => v?,
+                    None => tokens_to_css(c),
+                });
+            }
+            return Some(out.join(", "));
+        }
         if name == "path-length" && matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) {
             return Some("0px".into());
         }

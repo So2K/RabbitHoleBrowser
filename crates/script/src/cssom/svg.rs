@@ -134,16 +134,15 @@ fn serialize(prop: &str, tokens: &[Token], s: &ComputedStyle) -> Option<String> 
             _ => None,
         },
         "path-length" if one(&["none"]).is_some() => Some("none".into()),
-        "stroke-width" | "stroke-dashoffset" | "path-length" => match comps.as_slice() {
-            [c] => length(c, s).filter(|v| prop == "stroke-dashoffset" || !v.starts_with('-')),
+        "path-length" => match comps.as_slice() {
+            [c] => length(c, s).filter(|v| !v.starts_with('-')),
             _ => None,
         },
-        "stroke-dasharray" => {
-            if one(&["none"]).is_some() {
-                return Some("none".into());
-            }
-            let parts: Option<Vec<String>> = comps.iter().filter(|c| !matches!(c, [Token::Comma])).map(|c| length(c, s).filter(|v| !v.starts_with('-'))).collect();
-            parts.filter(|p| !p.is_empty()).map(|p| p.join(", "))
+        "stroke-width" | "stroke-dashoffset" | "stroke-dasharray" => {
+            let ctx = values::LengthContext { font_size: s.unzoomed_font_size(), zoom: 1.0, ..values::calc_context() };
+            let lengths = rabbithole_style::cascade::svg_stroke_lengths(prop, tokens, &ctx)?;
+            if lengths.is_empty() { return Some("none".into()); }
+            Some(lengths.iter().map(super::position_css).collect::<Vec<_>>().join(", "))
         }
         "fill-rule" | "clip-rule" => one(&["nonzero", "evenodd"]),
         "stroke-linecap" => one(&["butt", "round", "square"]),
