@@ -697,6 +697,21 @@ pub struct HitList {
 }
 
 impl HitList {
+    /// Whether the scopes from `scope` outwards cut by a shape (`clip-path`, rounded corners of the
+    /// box or of an overflow clip), not just by rectangles.
+    pub fn shaped(&self, mut scope: Option<u32>) -> bool {
+        while let Some(index) = scope {
+            let Some(item) = self.scopes.get(index as usize) else { return true };
+            match item.scope {
+                HitScope::Shape { .. } => return true,
+                HitScope::Clip(_) if self.rounded_clips.0.binary_search_by_key(&(index as usize), |e| e.0).is_ok() => return true,
+                _ => {}
+            }
+            scope = item.parent;
+        }
+        false
+    }
+
     pub fn passive_frame(&self, node: NodeId) -> Option<&HitEntry> {
         self.passive_frames.iter().rev().find(|e| e.node == node)
     }

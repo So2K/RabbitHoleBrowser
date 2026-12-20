@@ -169,6 +169,23 @@ pub struct RemoteMatte {
     /// device bounding box of the frame's transformed clip, and the browser
     /// samples the child through this map instead of copying it by position.
     pub xform: Option<[f32; 6]>,
+    /// Where the owner shows nothing of the frame but no owner element takes the pointer, the
+    /// frame still gets it (other browsers hit test an invisible frame normally).
+    pub through: MatteThrough,
+}
+
+/// What the browser does with the pixels of a matte that show nothing (`T = 0`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatteThrough {
+    /// The owner keeps the input there (covered by a clip-path or rounded shape, or not live).
+    #[default]
+    No,
+    /// Pixels with `T = 0` outside the occluders, which the owner painted as `K`, go to the frame.
+    /// Nothing is composed: the owner's pixels stay as they are.
+    Clear,
+    /// The owner never painted the frame's placeholder (opacity 0): every owner pixel of the matte
+    /// outside the occluders goes to the frame, whatever `K` is. The matte is one run.
+    Blind,
 }
 
 /// Words of a matte (or of its tint plane), row-major, run-length coded: most
@@ -776,6 +793,10 @@ impl Page {
     pub fn remote_frame_mattes(&mut self, scale: f32, scroll: (f32, f32), viewport_dev: (u32, u32)) -> Vec<RemoteMatte> {
         self.compute_frame_mattes(scale, scroll, viewport_dev, true)
     }
+
+    /// How many regions of the display list the mattes have rastered so far.
+    #[doc(hidden)]
+    pub fn matte_rasters(&self) -> u64 { self.frames.matte_rasters }
 
     /// [`Page::remote_frame_mattes`] always rastered (no analytic shortcut, no
     /// cache): the reference the shortcut is tested against.

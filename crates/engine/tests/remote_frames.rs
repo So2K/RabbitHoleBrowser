@@ -995,7 +995,7 @@ fn remote_siblings_are_bound_to_the_announced_origin_and_document() {
 // ---- Mattes: how the owner's painting combines with a remote frame ----
 
 use rabbithole_engine::gfx::{Color, Rect};
-use rabbithole_engine::RemoteMatte;
+use rabbithole_engine::{MatteThrough, RemoteMatte};
 
 const MATTE_CSS: &str = "*{margin:0;border:0}iframe{display:block;width:200px;height:100px}";
 
@@ -1183,6 +1183,105 @@ fn only_overlays_that_receive_pointer_events_occlude_the_frame() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].occluders, vec![(0, 0, 50, 50)]);
     assert!(page.remote_frame_layers()[0].interactive);
+}
+
+/// `T = 0` at every pixel of the matte: nothing of the frame shows.
+fn shows_nothing(m: &RemoteMatte) -> bool {
+    (m.offset.1..m.offset.1 + m.height as i32).all(|y| (m.offset.0..m.offset.0 + m.width as i32).all(|x| matte_at(m, x, y).1 == [0; 3]))
+}
+
+/// The occluders of the one matte of `body` (a 200x100 frame at the top left), or None without a matte.
+fn occluders_of(body: &str) -> Option<Vec<(i32, i32, u32, u32)>> {
+    let (_owner, mut page, _) = matte_page(VIEW, body);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert!(found.len() <= 1, "{found:?}");
+    found.first().map(|m| m.occluders.clone())
+}
+
+#[test]
+fn only_what_lies_above_the_frame_and_takes_the_pointer_occludes_it() {
+    let frame = r#"<iframe style="position:absolute;left:0;top:0" src="https://child.test/a"></iframe>"#;
+    let at = |style: &str| format!(r#"{frame}<div style="position:absolute;left:30px;top:10px;width:60px;height:40px;{style}"></div>"#);
+    // Above the frame in paint order, whether it paints (a background) or nothing at all.
+    assert_eq!(occluders_of(&at("")), Some(vec![(30, 10, 60, 40)]));
+    assert_eq!(occluders_of(&at("background:transparent")), Some(vec![(30, 10, 60, 40)]));
+    assert_eq!(occluders_of(&at("background:#c33")), Some(vec![(30, 10, 60, 40)]));
+    // A sibling before the frame in the DOM lies below it.
+    assert_eq!(occluders_of(&format!(r#"<div style="position:absolute;left:30px;top:10px;width:60px;height:40px;background:rgba(0,0,0,.2)"></div>{frame}"#)), None);
+    // z-index puts it below, or above, whatever the DOM order says.
+    let z = |frame_z: i32, over_z: i32| format!(r#"<iframe style="position:absolute;left:0;top:0;z-index:{frame_z}" src="https://child.test/a"></iframe>
+        <div style="position:absolute;left:30px;top:10px;width:60px;height:40px;z-index:{over_z};background:rgba(0,0,0,.2)"></div>"#);
+    assert_eq!(occluders_of(&z(2, 1)), None);
+    assert_eq!(occluders_of(&z(1, 2)), Some(vec![(30, 10, 60, 40)]));
+    // A wrapper that ignores the pointer does not occlude; a child that takes it does, alone.
+    assert_eq!(occluders_of(&format!(r#"{frame}<div style="position:absolute;left:0;top:0;width:200px;height:100px;pointer-events:none;background:rgba(0,0,0,.2)">
+        <div style="position:absolute;left:10px;top:20px;width:50px;height:30px;pointer-events:auto"></div></div>"#)), Some(vec![(10, 20, 50, 30)]));
+}
+
+#[test]
+fn a_frame_the_owner_never_paints_gets_a_blind_matte_without_any_raster() {
+    // Opacity 0 skips the subtree: no placeholder is painted, K is the owner's own pixel and nothing of the
+    // frame shows, yet nothing above takes the pointer. One run, no raster: the browser leaves the pixels alone.
+    let body = r#"<iframe style="position:absolute;left:0;top:0;opacity:0" src="https://child.test/a"></iframe>"#;
+    let (_owner, mut page, frame) = matte_page(VIEW, body);
+    let before = page.matte_rasters();
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(page.matte_rasters(), before, "no region was rastered");
+    assert_eq!(found.len(), 1);
+    let m = &found[0];
+    assert_eq!((m.id, m.through), (frame.id, MatteThrough::Blind));
+    assert!(m.occluders.is_empty() && m.xform.is_none() && m.tint.is_none());
+    assert_eq!((m.width, m.height, m.pixels.runs().len()), (200, 100, 1));
+    assert!(page.remote_frame_layers()[0].interactive);
+    // A filter that hides it is skipped like opacity 0.
+    let filtered = body.replace("opacity:0", "filter:opacity(0)");
+    let (_owner, mut page, frame) = matte_page(VIEW, &filtered);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!((found.len(), found[0].id, found[0].through), (1, frame.id, MatteThrough::Blind));
+    // An owner element above that takes the pointer is still an occluder.
+    let covered = format!(r#"{body}<div style="position:absolute;left:30px;top:10px;width:60px;height:40px"></div>"#);
+    let (_owner, mut page, _) = matte_page(VIEW, &covered);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!((found[0].through, found[0].occluders.clone()), (MatteThrough::Blind, vec![(30, 10, 60, 40)]));
+    // A clip-path or rounded shape cuts the frame: the owner keeps its input and no matte is made.
+    for style in ["clip-path:circle(40px at 100px 50px)", "border-radius:50px"] {
+        let (_owner, mut page, _) = matte_page(VIEW, &format!(r#"<iframe style="position:absolute;left:0;top:0;opacity:0;{style}" src="https://child.test/a"></iframe>"#));
+        assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{style}");
+    }
+}
+
+#[test]
+fn a_frame_the_owner_covers_but_does_not_block_lets_the_pointer_through() {
+    // A layer that ignores the pointer hides the frame (T = 0) with nothing above it taking
+    // the pointer: through = Clear. The pixels stay as painted, nothing is made up.
+    let frame = r#"<iframe style="position:absolute;left:0;top:0;STYLE" src="https://child.test/a"></iframe>"#;
+    for (style, overlay) in [("", r#"<div style="position:absolute;left:0;top:0;width:200px;height:100px;background:#c33;pointer-events:none"></div>"#)] {
+        let (_owner, mut page, frame) = matte_page(VIEW, &format!("{}{overlay}", frame.replace("STYLE", style)));
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert_eq!(found.len(), 1, "{style}");
+        assert_eq!((found[0].id, found[0].through), (frame.id, MatteThrough::Clear), "{style}");
+        assert!(found[0].occluders.is_empty() && shows_nothing(&found[0]), "{style}");
+    }
+    // A mask that hides the right half: only that half shows nothing, and the owner's input is not taken there.
+    let masked = frame.replace("STYLE", "mask-image:linear-gradient(to right,#000 50%,transparent 50%)");
+    let (_owner, mut page, _) = matte_page(VIEW, &masked);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].through, MatteThrough::Clear);
+    assert_eq!((matte_at(&found[0], 50, 50).1, matte_at(&found[0], 150, 50).1), ([255; 3], [0; 3]));
+}
+
+#[test]
+fn a_shape_that_cuts_the_frame_keeps_the_owner_in_charge_of_what_it_hides() {
+    // The T = 0 of a clip-path or a rounded clip is outside the shape, where the owner has the pointer.
+    for style in ["clip-path:circle(0)", "clip-path:inset(50%)", "clip-path:circle(40px at 100px 50px)", "border-radius:60px"] {
+        let (_owner, mut page, _) = matte_page(VIEW, &format!(r#"<iframe style="position:absolute;left:0;top:0;{style}" src="https://child.test/a"></iframe>"#));
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert!(found.iter().all(|m| m.through == MatteThrough::No), "{style}: {found:?}");
+    }
+    let rounded = r#"<div style="position:absolute;left:0;top:0;width:200px;height:100px;border-radius:50px;overflow:hidden"><iframe src="https://child.test/a"></iframe></div>"#;
+    let (_owner, mut page, _) = matte_page(VIEW, rounded);
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).iter().all(|m| m.through == MatteThrough::No));
 }
 
 #[test]

@@ -27,7 +27,7 @@ use std::sync::Arc;
 
 mod remote;
 mod matte;
-pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
+pub use remote::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 pub(crate) use remote::{embedding_headers, FrameIsolation, InheritedPolicy};
 
 /// Most frames one document hosts, and deepest nesting.
@@ -394,6 +394,8 @@ pub struct Frames {
     matte_cache: Option<matte::MatteCache>,
     /// An index of the display list (for the band rasters of mattes) and the list it indexes.
     matte_index: Option<((u64, u64), rabbithole_layout::ItemIndex)>,
+    /// Regions of the display list rastered for mattes so far (tests and benchmarks).
+    matte_rasters: u64,
 }
 
 /// The `<iframe>` / `<frame>` elements of a document in tree order with

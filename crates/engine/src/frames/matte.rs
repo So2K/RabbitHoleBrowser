@@ -49,6 +49,8 @@ struct Cand {
     clip: Rect,
     /// The frame's placement origin in viewport device px.
     origin: (i32, i32),
+    /// The frame takes the pointer where it lies (its layer is interactive).
+    live: bool,
     /// A frame inside a local child: `image` is then the child's raster (what
     /// this page paints) and `node` the child's element.
     nested: Option<Nested>,
@@ -423,7 +425,7 @@ impl Page {
             let y = ((layer.rect.y - (scroll.1 - delta.1)) * scale).round();
             let visible = Rect::new(x + (layer.clip.x - layer.rect.x) * scale, y + (layer.clip.y - layer.rect.y) * scale, layer.clip.w * scale, layer.clip.h * scale).intersect(&view);
             if visible.is_empty() { continue; }
-            cands.push(Cand { id: frame.id, node: frame.node, image: frame.image.clone().unwrap(), clip: visible, origin: (x as i32, y as i32), nested: None });
+            cands.push(Cand { id: frame.id, node: frame.node, image: frame.image.clone().unwrap(), clip: visible, origin: (x as i32, y as i32), live: layer.interactive, nested: None });
         }
         self.nested_cands(&mut cands, &layers, scale, scroll, view);
         if cands.is_empty() { return none; }
@@ -455,7 +457,16 @@ impl Page {
             }
         }
 
-        let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| walk.found[k] && (walk.warp[k].is_some() || walk.altered[k] || walk.covered[k] || !occluders[k].is_empty() || cands[k].nested.as_ref().is_some_and(|n| n.inner.is_some()))).collect();
+        // A frame the owner hides completely or in part still takes the pointer, as in other
+        // browsers, unless a clip-path or rounded shape cuts it (the owner has it there).
+        let shaped: Vec<bool> = cands.iter().map(|c| {
+            let hit = hits.entries.iter().rev().find(|e| e.node == c.node).or_else(|| hits.passive_frame(c.node));
+            hit.is_none_or(|e| hits.shaped(e.scope)) || self.styles.get(c.node).is_some_and(|st| st.border_radius > 0.0)
+        }).collect();
+        // A live frame whose placeholder is never painted (opacity 0 skips the subtree) needs no raster:
+        // its matte is one run and the browser leaves the owner's pixels alone.
+        let blind = |k: usize| !walk.found[k] && cands[k].live && cands[k].nested.is_none() && !shaped[k];
+        let mut needed: Vec<usize> = (0..cands.len()).filter(|&k| blind(k) || walk.found[k] && (walk.warp[k].is_some() || walk.altered[k] || walk.covered[k] || !occluders[k].is_empty() || cands[k].nested.as_ref().is_some_and(|n| n.inner.is_some()))).collect();
         // A local child drawn under a rotation or scale has no map for the frame inside it: that frame stays hidden.
         needed.retain(|&k| !cands[k].clip.is_empty() && !(cands[k].nested.is_some() && walk.warp[k].is_some()));
         if needed.is_empty() { return none; }
@@ -474,6 +485,15 @@ impl Page {
             if x1 <= x0 || y1 <= y0 { continue; }
             let (w, h) = ((x1 - x0) as u32, (y1 - y0) as u32);
             let region = Rect::new(x0 as f32, y0 as f32, w as f32, h as f32);
+            if blind(k) {
+                let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
+                occ.shrink_to_fit();
+                out.push(RemoteMatte {
+                    id: cand.id, offset: (x0 - cand.origin.0, y0 - cand.origin.1), width: w, height: h,
+                    pixels: MattePixels::from_runs(vec![((w * h), 0)]).unwrap(), tint: None, occluders: occ, xform: None, through: MatteThrough::Blind,
+                });
+                continue;
+            }
             let exact = analytic && !walk.altered[k] && walk.plain[k] && walk.warp[k].is_none() && cand.nested.is_none();
             let uniform = if exact { uniform_matte(&walk.rects[k], cand.clip, walk.placed[k], (x0, y0, x1, y1), viewport_dev) } else { None };
             let n = (w * h) as usize;
@@ -508,6 +528,7 @@ impl Page {
                 let (ox, oy) = (cand.origin.0 as f32, cand.origin.1 as f32);
                 [inv[0], inv[1], inv[2], inv[3], inv[0] * ox + inv[2] * oy + inv[4], inv[1] * ox + inv[3] * oy + inv[5]]
             }).filter(|a| a.iter().all(|v| v.is_finite() && v.abs() < 1e7));
+            let through = if xform.is_none() && cand.nested.is_none() && !shaped[k] && cand.live && pixels.runs().iter().any(|r| r.1 >> 24 == 0) { MatteThrough::Clear } else { MatteThrough::No };
             let trivial = xform.is_none() && pixels.runs().iter().all(|r| r.1 == 0xff00_0000);
             let mut occ = occluder_rects(&occluders[k], (x0, y0, x1, y1));
             if trivial && occ.is_empty() { continue; }
@@ -520,6 +541,7 @@ impl Page {
                 tint,
                 occluders: occ,
                 xform,
+                through,
             });
         }
         if let Some(ix) = index { self.frames.matte_index = Some((list_key, ix)); }
@@ -556,6 +578,7 @@ impl Page {
     #[allow(clippy::too_many_arguments)]
     fn raster_regions_with(&mut self, canvas: &mut Canvas, target: &Arc<Image>, stand_in: Arc<Image>, regions: &[Rect], scale: f32, scroll: (f32, f32), background: rabbithole_gfx::Color, index: Option<&rabbithole_layout::ItemIndex>, nudge: f32) -> Vec<Vec<u32>> {
         swap(&mut self.display_list.items, target, &stand_in);
+        self.frames.matte_rasters += regions.len() as u64;
         let mut out = Vec::with_capacity(regions.len());
         for region in regions {
             // A canvas of the region alone, its pixel grid shifted by whole device
@@ -706,7 +729,7 @@ impl Page {
                 let visible = Rect::new(x + (layer.clip.x - layer.rect.x) * scale, y + (layer.clip.y - layer.rect.y) * scale, layer.clip.w * scale, layer.clip.h * scale).intersect(&view);
                 if visible.is_empty() { continue; }
                 let own = mattes.iter().find(|m| m.id == id).cloned();
-                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), nested: Some(Nested { child: bi, marker, inner: own }) });
+                cands.push(Cand { id, node, image: shown.clone(), clip: visible, origin: (x as i32, y as i32), live: false, nested: Some(Nested { child: bi, marker, inner: own }) });
             }
         }
     }

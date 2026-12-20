@@ -14,6 +14,8 @@ use std::time::{Duration, Instant};
 #[path = "support/scratch.rs"]
 mod scratch;
 use scratch::scratch_dir;
+#[path = "support/frame_input.rs"]
+mod frame_input;
 
 fn sites(template: &str, port: u16) -> String {
     template.replace("$A", &format!("http://127.0.0.1:{port}"))
@@ -724,6 +726,7 @@ fn respond(mut stream: TcpStream, port: u16, seen: &Mutex<Vec<Request>>) -> std:
             FIRST.into()
         }
         p if matte_page(p).is_some() => matte_page(p).unwrap(),
+        p if frame_input::page(p).is_some() => frame_input::page(p).unwrap(),
         "/consent-owner" => CONSENT_OWNER.into(),
         "/consent-ui" => CONSENT_UI.into(),
         "/channel-owner" => CHANNEL_OWNER.into(),
@@ -1905,4 +1908,56 @@ fn desktop_scales_a_full_viewport_remote_frame_without_changing_its_css_geometry
         assert!(report.contains(line), "{report}");
     }
     assert_eq!(seen.iter().filter(|r| r.path == "/dense-peer").count(), 1);
+}
+
+/// Who receives the pointer, per case and point: the browser must route a move, a press and a wheel
+/// to the cross-origin child or to the owner exactly where Chrome does (the expectations in
+/// `support/frame_input.rs`). `names` picks the cases, a few pages per browser session.
+fn check_input_routing(names: &[&str]) {
+    // A session lives 150 s at most.
+    for chunk in names.chunks(5) {
+        let mut script = String::new();
+        for name in chunk {
+            let (_, _, _, points) = frame_input::CASES.iter().find(|c| c.0 == *name).unwrap_or_else(|| panic!("no case {name}"));
+            // A hidden frame is never painted: wait for its page instead.
+            let ready = if ["iframe-visibility-hidden", "clip-path-circle0", "clip-path-inset50", "opacity0-clip-circle"].contains(name) { "wait 3" } else { "expect-frames 1 20\nwait 1" };
+            script += &format!("open $A/in-{name}\nwait-load 20\n{ready}\n");
+            for &(_, x, y, expected) in *points {
+                script += &format!("eval window.log = []\nclick {x} {y}\nwheel {x} {y} 0 10\nwait 1\n");
+                script += &format!("wait-eval seen() {expected}\nwait 0.5\nexpect-eval seen() {expected}\n");
+                // The wheel may have scrolled the owner.
+                script += "eval scrollTo(0, 0)\nwait 0.3\n";
+            }
+        }
+        let (report, _, _) = loopback_session(&script, 12, |_| {});
+        assert!(report.lines().any(|line| line == "crashes: 0"), "{report}");
+    }
+}
+
+#[test]
+fn desktop_pointer_over_a_frame_under_owner_layers_goes_where_chrome_sends_it() {
+    // A dimmer that ignores the pointer lets it through, whatever it paints (even all of the frame);
+    // anything that takes the pointer above the frame, painted or not, keeps it.
+    check_input_routing(&["plain", "dim-pe-none", "dim-translucent", "overlay-empty-div", "overlay-transparent-bg",
+        "overlay-opaque", "overlay-opaque-pe-none", "overlay-partial", "overlay-partial-empty"]);
+}
+
+#[test]
+fn desktop_pointer_follows_the_stacking_order_between_a_frame_and_owner_layers() {
+    check_input_routing(&["overlay-below-z", "overlay-above-z", "overlay-sibling-before", "owner-pe-none-child-auto"]);
+}
+
+#[test]
+fn desktop_pointer_reaches_hidden_frames_unless_they_ignore_it() {
+    // Opacity and filters do not take part in hit testing; a frame that is not rendered passes the
+    // pointer to what lies below. (A visible frame with pointer-events: none blocks it instead, on
+    // purpose, unlike other browsers: see `desktop_visible_passive_frames_do_not_deliver_clicks_through_to_the_owner`.)
+    check_input_routing(&["iframe-opacity0", "wrapper-opacity0", "iframe-opacity-half", "wrapper-opacity-half", "filter-opacity",
+        "iframe-visibility-hidden", "opacity0-pe-none-below", "mask-all-transparent", "mask-gradient"]);
+}
+
+#[test]
+fn desktop_pointer_outside_a_clipped_frame_goes_to_the_owner() {
+    check_input_routing(&["clip-path-circle", "clip-path-inset", "rounded-overflow-wrapper", "iframe-border-radius",
+        "overflow-clip-partial", "transform-translate", "clip-path-circle0", "clip-path-inset50", "opacity0-clip-circle"]);
 }

@@ -870,6 +870,7 @@ fn encode_mattes(mattes: &[rabbithole_engine::RemoteMatte], w: &mut Writer) {
         }
         m.xform.is_some().encode(w);
         if let Some(a) = &m.xform { for v in a { w.u32(v.to_bits()); } }
+        w.u8(m.through as u8);
     }
 }
 
@@ -901,7 +902,13 @@ fn decode_mattes(r: &mut Reader) -> Result<Vec<rabbithole_engine::RemoteMatte>, 
             if !a.iter().all(|v| v.is_finite() && v.abs() < MAX_XFORM) { return Err(WireError::Invalid("matte transform")); }
             Some(a)
         } else { None };
-        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels, tint, occluders, xform });
+        let through = match r.u8()? {
+            0 => rabbithole_engine::MatteThrough::No,
+            1 => rabbithole_engine::MatteThrough::Clear,
+            2 => rabbithole_engine::MatteThrough::Blind,
+            _ => return Err(WireError::Invalid("matte through")),
+        };
+        out.push(rabbithole_engine::RemoteMatte { id, offset, width, height, pixels, tint, occluders, xform, through });
     }
     Ok(out)
 }
@@ -1905,6 +1912,7 @@ mod tests {
             tint: (id == 9).then(|| vec![1, 2, 3, 4, 5, 6].into()),
             occluders: vec![(-1, 0, 2, 1), (1, 1, 1, 1)],
             xform: (id == 9).then_some([0.5, -0.25, 0.25, 0.5, -3.5, 7.0]),
+            through: [rabbithole_engine::MatteThrough::No, rabbithole_engine::MatteThrough::Clear, rabbithole_engine::MatteThrough::Blind][(id % 3) as usize],
         }
     }
 
@@ -2093,12 +2101,12 @@ mod tests {
         // Alternating words do not compress: 1536 x 1536 pixels are 18 MiB of runs each, so
         // four of them are above the 64 MiB total while one is fine. A dimmer of 4096 x 4096 is one run.
         let noisy = |id| rabbithole_engine::RemoteMatte {
-            id, offset: (0, 0), width: 1536, height: 1536, pixels: (0..1536u32 * 1536).map(|i| i & 1).collect::<Vec<u32>>().into(), tint: None, occluders: Vec::new(), xform: None,
+            id, offset: (0, 0), width: 1536, height: 1536, pixels: (0..1536u32 * 1536).map(|i| i & 1).collect::<Vec<u32>>().into(), tint: None, occluders: Vec::new(), xform: None, through: Default::default(),
         };
         assert!(matte_frame(vec![noisy(1)]).is_ok());
         assert!(matte_frame(vec![noisy(1), noisy(2), noisy(3), noisy(4)]).is_err());
         let dimmer = rabbithole_engine::RemoteMatte {
-            id: 1, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(), xform: None,
+            id: 1, offset: (0, 0), width: 4096, height: 4096, pixels: vec![0u32; 4096 * 4096].into(), tint: None, occluders: Vec::new(), xform: None, through: Default::default(),
         };
         assert_eq!(dimmer.pixels.runs().len(), 1);
         assert_eq!(matte_frame(vec![dimmer.clone(), dimmer]).unwrap().mattes[0].pixels.len(), 4096 * 4096);

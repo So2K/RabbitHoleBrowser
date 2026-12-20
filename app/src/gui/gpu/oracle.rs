@@ -850,7 +850,7 @@ fn a_matte_composed_child_in_a_patch_equals_the_whole_page_on_the_cpu() {
     let at = (300, 380);
     let clip = Rect::new(300.0, 380.0, 200.0, 150.0);
     let matte = rabbithole_engine::RemoteMatte {
-        id: 1, offset: (0, 0), width: 200, height: 150, pixels: vec![204u32 << 24; 200 * 150].into(), tint: None, occluders: Vec::new(), xform: None,
+        id: 1, offset: (0, 0), width: 200, height: 150, pixels: vec![204u32 << 24; 200 * 150].into(), tint: None, occluders: Vec::new(), xform: None, through: Default::default(),
     };
     let compose = |win: &mut Canvas| {
         let mut map = Surface::default();

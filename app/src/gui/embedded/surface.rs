@@ -2,7 +2,7 @@
 //! marker within the clipped content box. Input uses exactly the pixels
 //! copied, so an overlaid foreground or an occluded sibling wins hit tests.
 
-use rabbithole_engine::{RemoteAnchor, RemoteMatte, gfx::{Canvas, Rect}};
+use rabbithole_engine::{MatteThrough, RemoteAnchor, RemoteMatte, gfx::{Canvas, Rect}};
 
 /// How far (per channel) the owner's pixel may be from what its matte
 /// predicts and still count as "composed as the matte says".
@@ -439,6 +439,10 @@ impl Surface {
             }
             if marked { occ[ms..me].fill(0); }
         }
+        // Where the owner shows nothing of the frame and nothing above it takes the pointer, the frame still does.
+        if let Some((mt, mx, my)) = placed.filter(|(mt, ..)| mt.through != MatteThrough::No) {
+            if self.claim_through(dst, mt, (mx, my), (x0, y0, x1, y1), owner, token) { any = true; seen = true; }
+        }
         self.row_src = cbuf;
         self.row_occ = occ;
         if recorded { self.planar[usize::from(token >> 7)] |= 1 << (token & 127); }
@@ -447,6 +451,38 @@ impl Surface {
 }
 
 impl Surface {
+    /// Give the child the input of the owner's pixels the matte hides (`through`): `Clear`: those with
+    /// `T = 0` that the owner painted as `K` (within tolerance); `Blind`: all of the matte. Never under
+    /// an occluder. Nothing is composed: the owner's pixels stay exactly as they are. Run after the
+    /// matte's own composition, whose pixels are no longer the owner's.
+    fn claim_through(&mut self, dst: &Canvas, m: &RemoteMatte, (mx, my): (i64, i64), (x0, y0, x1, y1): (i64, i64, i64, i64), owner: u8, token: u8) -> bool {
+        let (lo, hi) = (x0.max(mx), x1.min(mx + i64::from(m.width)));
+        if lo >= hi { return false; }
+        let mut words = vec![0u32; (hi - lo) as usize];
+        let mut covered = vec![false; (hi - lo) as usize];
+        let mut any = false;
+        for dy in y0.max(my)..y1.min(my + i64::from(m.height)) {
+            if m.through == MatteThrough::Clear { m.pixels.copy_to((dy - my) as usize * m.width as usize + (lo - mx) as usize, &mut words); }
+            covered.fill(false);
+            for &(l, t, r, b) in &self.occluders {
+                let (a, z) = (l.max(lo), r.min(hi));
+                if dy >= t && dy < b && a < z { covered[(a - lo) as usize..(z - lo) as usize].fill(true); }
+            }
+            for dx in lo..hi {
+                let at = dy as usize * self.width + dx as usize;
+                if self.ownership[at] != owner || covered[(dx - lo) as usize] { continue; }
+                if m.through == MatteThrough::Clear {
+                    let word = words[(dx - lo) as usize];
+                    let (k, have) = (channels(word), channels(dst.data[at]));
+                    if word >> 24 != 0 || (0..3).any(|q| have[q].abs_diff(k[q]) > MATTE_TOLERANCE) { continue; }
+                }
+                self.ownership[at] = token;
+                any = true;
+            }
+        }
+        any
+    }
+
     /// Compose a child drawn under a rotation, scale or skew: `matte.xform`
     /// maps a device pixel relative to `origin` to the child's raster (at
     /// `size`, the box the child is shown in). Inside the matte, for every
@@ -902,7 +938,7 @@ mod tests {
 
     fn matte(offset: (i32, i32), width: u32, height: u32, pixels: Vec<u32>) -> RemoteMatte {
         assert_eq!(pixels.len(), (width * height) as usize);
-        RemoteMatte { id: 1, offset, width, height, pixels: pixels.into(), tint: None, occluders: Vec::new(), xform: None }
+        RemoteMatte { id: 1, offset, width, height, pixels: pixels.into(), tint: None, occluders: Vec::new(), xform: None, through: Default::default() }
     }
 
     /// What the owner composes over a marker: `K + T * M`.
@@ -989,6 +1025,52 @@ mod tests {
     }
 
     #[test]
+    fn a_matte_that_lets_the_pointer_through_hands_over_input_and_leaves_the_pixels_alone() {
+        // Pixel 0: shown (T = 128). 1: hidden, painted as K. 2: hidden but painted otherwise since (stale).
+        // 3: hidden and under an occluder. 4: hidden, painted as K.
+        let k = 0x0012_3456;
+        let mut m = matte((0, 0), 5, 1, vec![128 << 24, k, k, k, k]);
+        m.occluders = vec![(3, 0, 1, 1)];
+        m.through = MatteThrough::Clear;
+        let mut dst = owner(5, 1, &m, (0, 0));
+        dst.data[2] = 0x00ff_0000;
+        let hidden = dst.data.clone();
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(5, 1, 0xffffff), (5, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(&dst.data[1..], &hidden[1..], "hidden pixels are not touched");
+        assert_eq!((0..5).map(|x| map.hit(x as f32, 0.0)).collect::<Vec<_>>(), vec![Some(1), Some(1), Some(0), Some(0), Some(1)]);
+        // Without `through` those pixels stay with the owner.
+        m.through = MatteThrough::No;
+        let mut dst = owner(5, 1, &m, (0, 0));
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(5, 1, 0xffffff), (5, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!((0..5).map(|x| map.hit(x as f32, 0.0)).collect::<Vec<_>>(), vec![Some(1), Some(0), Some(0), Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn a_blind_matte_hands_over_every_owner_pixel_outside_its_occluders() {
+        // The owner never painted the marker: whatever the pixels are, they go to the frame.
+        let mut m = matte((1, 0), 3, 1, vec![0; 3]);
+        m.occluders = vec![(2, 0, 1, 1)];
+        m.through = MatteThrough::Blind;
+        let mut dst = fill(5, 1, 0x336699);
+        dst.data[1] = 0x102030;
+        let before = dst.data.clone();
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        assert!(compose(&mut dst, &mut map, &fill(5, 1, 0xffffff), (5, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(dst.data, before);
+        assert_eq!((0..5).map(|x| map.hit(x as f32, 0.0)).collect::<Vec<_>>(), vec![Some(0), Some(1), Some(1), Some(0), Some(0)]);
+        // A pixel another layer owns stays with it.
+        let mut map = Surface::default();
+        assert!(map.reset(&dst));
+        map.ownership[1] = 7;
+        assert!(compose(&mut dst, &mut map, &fill(5, 1, 0xffffff), (5, 1), (0.0, 0.0), Some(&m), 0, 1, false));
+        assert_eq!(map.hit(1.0, 0.0), Some(7));
+    }
+
+    #[test]
     fn an_occluder_keeps_the_owners_input_but_the_pixel_is_still_composed() {
         let mut m = matte((0, 0), 4, 1, vec![204 << 24; 4]);
         m.occluders = vec![(1, 0, 2, 1)];
@@ -1060,7 +1142,7 @@ mod tests {
         // A matte whose pixel count lies is ignored: the plain rule composes the child.
         assert!(compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&bad), 0, 1, false));
         assert_eq!(dst.data, vec![0x112233; 4]);
-        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: None };
+        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: None, through: Default::default() };
         assert!(map.reset(&dst));
         let _ = compose(&mut dst, &mut map, &fill(2, 2, 0x112233), (2, 2), (0.0, 0.0), Some(&wide), 0, 1, false);
     }
@@ -1287,7 +1369,7 @@ mod tests {
         }).collect();
         let tint = (r.below(3) == 0).then(|| (0..mw * mh).map(|_| r.next() & 0x00ff_ffff).collect::<Vec<u32>>().into());
         let occluders = (0..r.below(4)).map(|_| (r.range(-2, mw as i32), r.range(-2, mh as i32), r.below(mw + 2), r.below(mh + 2))).collect();
-        RemoteMatte { id: 1, offset: (r.range(-3, 4), r.range(-3, 4)), width: mw, height: mh, pixels: pixels.into(), tint, occluders, xform: None }
+        RemoteMatte { id: 1, offset: (r.range(-3, 4), r.range(-3, 4)), width: mw, height: mh, pixels: pixels.into(), tint, occluders, xform: None, through: Default::default() }
     }
 
     /// An owner raster that mostly follows `K + T * marker` per the matte, with noise.
@@ -1362,7 +1444,7 @@ mod tests {
     #[ignore]
     fn matte_timing_against_the_plain_rule() {
         let (w, h) = (1600u32, 1600u32);
-        let flat = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new(), xform: None };
+        let flat = RemoteMatte { id: 1, offset: (0, 0), width: w, height: h, pixels: vec![178u32 << 24; (w * h) as usize].into(), tint: None, occluders: Vec::new(), xform: None, through: Default::default() };
         let band: Vec<u32> = (0..w * h).map(|i| { let (x, y) = (i % w, i / w); if x < 3 || y < 3 || x + 3 >= w || y + 3 >= h { (100 + x % 3 * 20) << 24 | 0x0010_1010 } else { 178 << 24 } }).collect();
         let banded = RemoteMatte { pixels: band.into(), ..flat.clone() };
         let child = fill(w, h, 0xffffff);
@@ -1495,7 +1577,7 @@ mod tests {
         bad.xform = Some([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
         bad.pixels = vec![0xff00_0000; 3].into();
         assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &bad, 0, 1), (false, false));
-        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: Some([1.0; 6]) };
+        let wide = RemoteMatte { id: 1, offset: (i32::MIN, i32::MAX), width: u32::MAX, height: u32::MAX, pixels: Vec::<u32>::new().into(), tint: None, occluders: vec![(i32::MAX, i32::MIN, u32::MAX, u32::MAX)], xform: Some([1.0; 6]), through: Default::default() };
         assert_eq!(put_warped(&mut dst, &mut map, &child, (4, 4), (0.0, 0.0), Rect::new(0.0, 0.0, 4.0, 1.0), &wide, 0, 1), (false, false));
         // A child may not claim pixels for the owner's own token.
         assert!(map.reset(&dst));
