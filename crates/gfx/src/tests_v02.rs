@@ -788,3 +788,20 @@ fn css_paths_reject_incomplete_data_and_svg_renders_the_valid_prefix() {
         PathSeg::ArcTo { large_arc: false, sweep: true, to, .. }, PathSeg::Close, PathSeg::MoveTo(last)]
         if (to.x, to.y) == (7.0, 6.0) && (last.x, last.y) == (3.0, 4.0)));
 }
+
+#[test]
+fn thin_strokes_scale_before_rasterization() {
+    let line = parse_svg_path("M0 .5H1");
+    let poly = crate::path::flatten(&line, &crate::IDENTITY, 0.1);
+    for width in [0.0, -0.5, f32::NAN, f32::INFINITY] {
+        let style = StrokeStyle { width, ..Default::default() };
+        assert!(crate::stroke::stroke_polylines(&poly, &style).contours.is_empty());
+    }
+    let mut c = Canvas::new(64, 64);
+    c.push_transform([64.0, 0.0, 0.0, 64.0, 0.0, 0.0]);
+    c.stroke_path(&line, &StrokeStyle { width: 1.0 / 32.0, ..Default::default() }, &Paint::Solid(Color::BLACK));
+    assert_eq!(ink(&c), 128.0);
+    for y in 27..37 {
+        assert_eq!(px(&c, 30, y), if (31..=32).contains(&y) { Color::BLACK } else { Color::WHITE });
+    }
+}

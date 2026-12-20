@@ -512,3 +512,18 @@ fn svg_context_paint_keeps_quoted_reference_and_color_fallback() {
     assert_eq!(image.pixel(15, 15), [255, 0, 0, 255]);
     assert_eq!(image.pixel(35, 15), [0, 0, 255, 255]);
 }
+
+#[test]
+fn thin_strokes_paint_and_hit_in_transformed_user_units() {
+    let tree = SvgTree::parse(r#"<svg width="64" height="64" viewBox="0 0 1 1">
+        <path d="M0 .5H1" stroke="blue" stroke-width=".03125" fill="none" pointer-events="stroke"/>
+    </svg>"#).unwrap();
+    let fonts = fonts();
+    let img = tree.rasterize(&fonts, 64, 64);
+    for y in 26..38 {
+        let inside = (31..=32).contains(&y);
+        let hit = tree.hit_test(&fonts, Rect::new(0.0, 0.0, 64.0, 64.0), false, 32.5, y as f32 + 0.5);
+        assert_eq!(img.pixel(32, y)[3] != 0, inside, "paint at {y}");
+        assert_eq!(!hit.is_empty(), inside, "hit at {y}");
+    }
+}
