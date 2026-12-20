@@ -4915,3 +4915,16 @@ fn min_content_minimum_width_floors_the_contribution_above_max_width() {
         assert_eq!(get("s").rect.w, 60.0, "{css} parent");
     }
 }
+
+#[test]
+fn stretch_limits_of_a_block_formatting_context_root_fill_the_space_beside_floats() {
+    // CSS Sizing 4 §stretch-fit-sizing: the margin box of a BFC root cannot overlap a float, so
+    // `min-width: stretch` / `max-width: stretch` use the space beside it.
+    for limit in ["width:0;min-width:stretch", "width:1000px;max-width:stretch", "width:stretch"] {
+        let fx = Fixture::new("<div id=w><div id=f></div><div id=s></div></div>", &format!("body{{margin:0}} #w{{width:200px;margin-left:100px}} #f{{float:left;width:100px;height:75px}} #s{{display:flow-root;height:25px;{limit}}}"));
+        let t = fx.layout();
+        let divs = fx.find(&t, "div");
+        let b = *divs.iter().find(|b| b.node == fx.doc.element_by_id("s")).unwrap();
+        assert_eq!((b.rect.x, b.rect.w), (200.0, 100.0), "{limit}");
+    }
+}

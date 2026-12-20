@@ -410,6 +410,20 @@ fn avoid_floats(style: &ComputedStyle, bfc: &Bfc, cb: &Cb, (mut x, mut y, mut co
             x = left_edge;
             break;
         }
+        // A `stretch` minimum or maximum width fills the space beside the floats
+        // (CSS Sizing 4 §stretch-fit-sizing), not the whole containing block.
+        if (rabbithole_style::is_stretch(style.min_width) || rabbithole_style::is_stretch(style.max_width)) && (fits || bfc.next_y(y).is_none()) {
+            if let Some(w) = style.width.resolve(cbw) {
+                let mut w = if style.box_sizing == BoxSizing::BorderBox { (w - pb_h).max(0.0) } else { w };
+                let space = (room - pb_h).max(0.0);
+                let adj = |v: f32| if style.box_sizing == BoxSizing::BorderBox { (v - pb_h).max(0.0) } else { v };
+                if rabbithole_style::is_stretch(style.max_width) { w = w.min(space); } else if let Some(m) = style.max_width.resolve(cbw) { w = w.min(adj(m)); }
+                if rabbithole_style::is_stretch(style.min_width) { w = w.max(space); } else if let Some(m) = style.min_width.resolve(cbw) { w = w.max(adj(m)); }
+                content_w = w;
+                x = left_edge;
+                break;
+            }
+        }
         let rtl = style.direction == rabbithole_style::Direction::Rtl;
         let outer = content_w + pb_h;
         let no_auto = !style.margin.left.is_auto() && !style.margin.right.is_auto();
