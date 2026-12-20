@@ -2611,7 +2611,9 @@ impl StyleEngine {
     /// that is not rendered): what `getComputedStyle(node, "::before")`
     /// reports. `None` when no rule styles it.
     pub fn pseudo_computed_without_box(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
-        if !self.has_pseudo_rules(which) {
+        // (Only container queries depend on the originating element's
+        // state in a way the plain computed-style fallback cannot follow.)
+        if !self.index.has_container_queries || !self.has_pseudo_rules(which) {
             return None;
         }
         let origin = match tree.get(node) {

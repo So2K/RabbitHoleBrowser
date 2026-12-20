@@ -511,6 +511,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_size_query_functions: bool,
     /// Some rule has an `@container` query that asks about styles.
     pub(crate) has_style_queries: bool,
+    /// Some rule has an `@container` query.
+    pub(crate) has_container_queries: bool,
     /// Registered custom properties of the document-level `@property` rules.
     pub(crate) registrations: crate::registered::Registry,
 }
@@ -571,7 +573,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -762,6 +764,7 @@ impl ScopeIndex {
         }
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
+        self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
         self.has_functions = scopes().any(|index| !index.functions.is_empty());
         self.has_size_query_functions = self.has_functions && scopes().any(|index| {
             index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))
