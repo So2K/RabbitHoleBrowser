@@ -40,7 +40,12 @@
     if (name === 'TypeError') return new TypeError(message);
     return domError(message, name);
   };
-  const queueTask = (fn) => { setTimeout(fn, 0); };
+  const queueTask = (fn) => {
+    // A discarded frame no longer has rendering steps or a timer pump.
+    // Its caller can still observe the skipped transition and its callback.
+    if (!N.documentFullyActive()) Promise.resolve().then(fn);
+    else N.deferTask(fn, 0);
+  };
 
   // ------------------------------------------------------ the active transitions
   // Document-level (the engine's) and element-scoped transitions.
@@ -48,6 +53,35 @@
   const pending = new Set();     // transitions in a phase the frame step handles
 
   const isDocumentRoot = (root) => root === g.document;
+  const { getComputedStyle } = g;
+  const checkVisibility = g.Element.prototype.checkVisibility;
+  const activeFor = (element) => active.get(element === g.document.documentElement ? g.document : element);
+  // CSS View Transitions 2: the scope must keep its principal box and
+  // document through both captures. A scope becoming the document element
+  // in the interim cannot take over a global transition.
+  const qualifies = (st) => {
+    if (isDocumentRoot(st.root)) return st.scope === g.document.documentElement;
+    const scope = st.scope;
+    if (scope.ownerDocument !== g.document || scope === g.document.documentElement ||
+        !checkVisibility.call(scope)) return false;
+    const display = getComputedStyle(scope).display;
+    if (/^table-(?!cell$)|^ruby-/.test(display)) return false;
+    if (display !== 'inline') return true;
+    // Replaced inline elements and form controls generate atomic boxes.
+    return ['img', 'video', 'audio', 'iframe', 'object', 'embed', 'canvas', 'input',
+            'select', 'textarea', 'button', 'meter', 'progress', 'svg', 'math'].includes(scope.localName);
+  };
+  function validateScope(st) {
+    if (!N.documentFullyActive()) {
+      skip(st, domError('The document is no longer active.', 'AbortError'));
+    } else if (g.document.visibilityState === 'hidden' || !qualifies(st)) {
+      skip(st, domError('The view transition scope is not available for capture.', 'InvalidStateError'));
+    } else {
+      return true;
+    }
+    return false;
+  }
+
   const syncTypes = (root) => {
     if (!isDocumentRoot(root)) return;
     const t = active.get(root);
@@ -133,13 +167,13 @@
       if (!constructing) throw new TypeError("Failed to construct 'ViewTransition': Illegal constructor");
     }
   }
-  const create = (root, callback, types) => {
+  const create = (root, scope, callback, types) => {
     constructing = true;
     let t;
     try { t = new ViewTransition(); } finally { constructing = false; }
     const typeSet = makeTypeSet(types);
     const st = {
-      object: t, root, callback, phase: 'pending-capture', types: typeSet[S].items, typeSet,
+      object: t, root, scope, callback, phase: 'pending-capture', types: typeSet[S].items, typeSet,
       updateDone: deferred(), ready: deferred(), finished: deferred(),
       callbackScheduled: false, captured: false, suppressed: false, update: null, updateWaiters: [], timer: 0, waits: [],
       finishedResolved: false, viewport: null,
@@ -167,7 +201,7 @@
     get ready() { try { return state(this).ready.promise; } catch (e) { return Promise.reject(e); } },
     get finished() { try { return state(this).finished.promise; } catch (e) { return Promise.reject(e); } },
     get types() { return state(this).typeSet; },
-    get transitionRoot() { const r = state(this).root; return isDocumentRoot(r) ? r.documentElement : r; },
+    get transitionRoot() { return state(this).scope; },
   });
   tag(ViewTransition, 'ViewTransition');
 
@@ -230,7 +264,7 @@
 
   // The update callback settled: capture the new state and start animating.
   function activate(st) {
-    if (st.phase === 'done') return;
+    if (st.phase === 'done' || !validateScope(st)) return;
     clearTimeout(st.timer);
     suppress(st, false);
     const r = engine(st, 'capture-new');
@@ -244,10 +278,7 @@
 
   // Rendering opportunity of a transition still waiting for its capture.
   function setup(st) {
-    if (g.document.visibilityState === 'hidden') {
-      skip(st, domError('Skipped view transition due to the document being hidden.', 'InvalidStateError'));
-      return;
-    }
+    if (!validateScope(st)) return;
     st.captured = true;
     const r = engine(st, 'capture-old');
     if (typeof r === 'string') { skip(st, fromEngine(r)); return; }
@@ -263,10 +294,7 @@
 
   // Rendering opportunity of an animating transition.
   function handleFrame(st) {
-    if (g.document.visibilityState === 'hidden') {
-      skip(st, domError('Skipped view transition due to the document being hidden.', 'InvalidStateError'));
-      return;
-    }
+    if (!validateScope(st)) return;
     if (st.viewport && (g.innerWidth !== st.viewport[0] || g.innerHeight !== st.viewport[1])) {
       skip(st, domError('Skipped view transition due to viewport size change.', 'InvalidStateError'));
       return;
@@ -314,12 +342,13 @@
     } else {
       throw new TypeError(`${START} on '${interfaceName}': The provided value is not of type '(ViewTransitionUpdateCallback or StartViewTransitionOptions)'.`);
     }
-    const t = create(root, callback, types);
+    const scope = interfaceName === 'Document' ? root.documentElement : root;
+    if (scope === g.document.documentElement) root = g.document;
+    const t = create(root, scope, callback, types);
     const st = t[S];
-    if (g.document.visibilityState === 'hidden') {
-      skip(st, domError('Skipped view transition due to the document being hidden.', 'InvalidStateError'));
-      return t;
-    }
+    if (!validateScope(st)) return t;
+    // Independent scoped transitions share the pending queue. Keep
+    // callbacks ordered by creation when a global capture overlaps them.
     const previous = active.get(root);
     if (previous) skip(previous[S], domError('Skipped view transition due to a newer view transition starting.', 'AbortError'));
     active.set(root, t);
@@ -342,7 +371,7 @@
     writable: true, enumerable: true, configurable: true,
   });
   Object.defineProperty(g.Element.prototype, 'activeViewTransition', {
-    get: Object.getOwnPropertyDescriptor({ get activeViewTransition() { if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation'); return active.get(this) || null; } }, 'activeViewTransition').get,
+    get: Object.getOwnPropertyDescriptor({ get activeViewTransition() { if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation'); return activeFor(this) || null; } }, 'activeViewTransition').get,
     enumerable: true, configurable: true,
   });
 

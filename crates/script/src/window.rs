@@ -1506,21 +1506,28 @@ pub(crate) fn notify_rejections(realm: &mut Realm) -> bool {
         return false;
     }
     let roots: Vec<_> = rejected.iter().chain(handled.iter()).map(|&p| realm.root(Value::Object(p))).collect();
-    for &p in &rejected {
-        let reason = realm.promise_reason(p);
-        let _reason_root = realm.root(reason.clone());
-        match fire_rejection_event(realm, "unhandledrejection", p, reason.clone(), true) {
-            Ok(true) | Err(_) => {
-                let msg = realm.error_to_string(&reason);
-                crate::host::log("error", &format!("Uncaught (in promise) {msg}"));
+    // HTML HostPromiseRejectionTracker associates the notification with
+    // the rejecting global. A frame's last checkpoint can run in its
+    // parent, including after the frame was discarded.
+    for (promises, ty, cancelable) in [
+        (&rejected, "unhandledrejection", true),
+        (&handled, "rejectionhandled", false),
+    ] {
+        for &p in promises {
+            let Some(target) = realm.rejection_realm(p) else { continue };
+            if crate::agent::multi_realm(realm) && !crate::agent::realm_fully_active(realm, target) {
+                continue;
             }
-            Ok(false) => {}
+            realm.in_realm(target, |realm| {
+                let reason = realm.promise_reason(p);
+                let _reason_root = realm.root(reason.clone());
+                let uncanceled = fire_rejection_event(realm, ty, p, reason.clone(), cancelable);
+                if cancelable && !matches!(uncanceled, Ok(false)) {
+                    let msg = realm.error_to_string(&reason);
+                    crate::host::log("error", &format!("Uncaught (in promise) {msg}"));
+                }
+            });
         }
-    }
-    for &p in &handled {
-        let reason = realm.promise_reason(p);
-        let _reason_root = realm.root(reason.clone());
-        let _ = fire_rejection_event(realm, "rejectionhandled", p, reason, false);
     }
     drop(roots);
     true

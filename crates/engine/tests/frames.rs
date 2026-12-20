@@ -3044,3 +3044,42 @@ fn shared_adopted_tree_reads_use_the_current_document_after_retirement() {
     "#);
     assert_eq!(out, "1|3|SECTION|section|I|true|true|true|true|true|true|true|true|3|3|4|true|current|current|true|original|true");
 }
+
+#[test]
+fn rejection_target_matches_the_rejecting_global_across_frame_removal() {
+    let mut e = engine();
+    let mut page = load(&mut e, "<!doctype html><iframe id=f></iframe>");
+    eval(&e, &mut page, r#"
+        window.rejections = [];
+        const record = (win, name) => {
+          for (const type of ['unhandledrejection', 'rejectionhandled']) {
+            win.addEventListener(type, ev => {
+              ev.preventDefault();
+              rejections.push([name, ev.target === win, ev.reason, type].join(':'));
+            });
+          }
+        };
+        record(window, 'top');
+        const child = f.contentWindow;
+        record(child, 'child');
+        window.caughtLater = child.Promise.reject('one');
+        Promise.reject('two');
+        0
+    "#);
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "rejections.join(',')"),
+        "child:true:one:unhandledrejection,top:true:two:unhandledrejection");
+    eval(&e, &mut page, "rejections.length = 0; caughtLater.catch(() => {}); 0");
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "rejections.join(',')"), "child:true:one:rejectionhandled");
+    eval(&e, &mut page, r#"
+        rejections.length = 0;
+        const other = child.Promise;
+        f.remove();
+        other.reject('detached');
+        Promise.reject('active');
+        0
+    "#);
+    settle(&e, &mut page);
+    assert_eq!(eval(&e, &mut page, "rejections.join(',')"), "top:true:active:unhandledrejection");
+}
