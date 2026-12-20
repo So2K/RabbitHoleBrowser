@@ -3614,7 +3614,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             let (row, column) = (computed_from_style(s, "row-gap", r, cb), computed_from_style(s, "column-gap", r, cb));
             if row == column { row } else { format!("{row} {column}") }
         }
-        "flex-basis" => match &s.flex_basis {
+        "flex-basis" => match &s.computed_flex_basis() {
             _ if s.flex_basis_content => "content".into(),
             Length::Calc(px, pct) if *pct == 0.0 => {
                 let op = if *px < 0.0 { "-" } else { "+" };

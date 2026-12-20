@@ -1454,7 +1454,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         RowGap => Val::Tolerance((!s.row_gap_normal).then_some(s.row_gap)),
         ContainIntrinsicWidth => Val::Cis(s.contain_intrinsic_width, s.contain_intrinsic_width_auto),
         ContainIntrinsicHeight => Val::Cis(s.contain_intrinsic_height, s.contain_intrinsic_height_auto),
-        FlexBasis => Val::Basis(s.flex_basis, s.flex_basis_content),
+        FlexBasis => Val::Basis(s.computed_flex_basis(), s.flex_basis_content),
         AccentColor => Val::OptColor(s.accent_color),
         TextDecorationColor => Val::OptColor(s.text_decoration_color),
         TextEmphasisColor => Val::OptColor(s.text_emphasis_color),

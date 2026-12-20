@@ -248,7 +248,8 @@ pub fn valid_flex(name: &str, comps: &[&[Token]]) -> bool {
 fn flex_basis(c: &[Token], ctx: &values::LengthContext) -> Option<(Length, bool)> {
     // The flex-basis grammar excludes negative literal lengths/percentages.
     // Inspect the tokens, not the resolved Length: math functions may produce
-    // a negative result that is instead clamped when determining the used size.
+    // a negative result. Keep it through the cascade and apply the range
+    // restriction in ComputedStyle::computed_flex_basis.
     if values::negative_literal(c) {
         return None;
     }
@@ -259,6 +260,7 @@ fn flex_basis(c: &[Token], ctx: &values::LengthContext) -> Option<(Length, bool)
             "max-content" => Some((Length::MaxContent, false)),
             "min-content" => Some((Length::MinContent, false)),
             "fit-content" => Some((Length::FitContent, false)),
+            "stretch" => Some((stretch_length(), false)),
             _ => None,
         };
     }
@@ -268,8 +270,6 @@ fn flex_basis(c: &[Token], ctx: &values::LengthContext) -> Option<(Length, bool)
         // A percentage in a flex basis can depend on an indefinite
         // main size even when its coefficient is zero.
         Length::Px(px) if matches!(parsed, values::LengthValue::Calc(lin) if lin.pct_term) => Length::Calc(px, 0.0),
-        Length::Px(px) => Length::Px(px.max(0.0)),
-        Length::Percent(p) => Length::Percent(p.max(0.0)),
         l => l,
     };
     Some((length, false))
