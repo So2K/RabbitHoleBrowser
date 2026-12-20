@@ -541,6 +541,21 @@ impl<'a> Builder<'a> {
         for (k, v) in important {
             apply(k, &v);
         }
+        // A page may set the transform outside this SVG or through
+        // variables. Preserve explicit resets inside transformed text.
+        if let Some(style) = self.styles.and_then(|tree| tree.get(n)) {
+            let value = (style.text_transform, style.text_transform_extra);
+            if value != (rabbithole_style::TextTransform::None, 0) || spec.text_transform.is_some()
+                || self.doc.parent(n).and_then(|p| self.styles?.get(p))
+                    .is_some_and(|p| value != (p.text_transform, p.text_transform_extra))
+            {
+                spec.text_transform = Some(value);
+            }
+            spec.lang = Some(style.lang);
+        } else {
+            spec.lang = self.attr(n, "lang").or_else(|| self.attr(n, "xml:lang"))
+                .map(rabbithole_style::cascade::lang_code);
+        }
         spec
     }
 
@@ -1034,6 +1049,9 @@ impl<'a> Builder<'a> {
             return;
         }
         let own = if is_text_root { Specified::default() } else { self.specified(n) };
+        // A hidden span still advances the pen. A removed one has no
+        // characters or positions, even if a descendant is visible.
+        if own.display_none { return; }
         let spec = merge_specified(inherited, &own);
         let first_len = |name: &str, basis: f32| {
             let v = self.attr(n, name)?;
@@ -1092,7 +1110,7 @@ fn merge_specified(base: &Specified, own: &Specified) -> Specified {
     take!(
         fill, fill_opacity, fill_rule, clip_rule, stroke, stroke_width, stroke_opacity, stroke_linecap, stroke_linejoin,
         stroke_miterlimit, stroke_dasharray, stroke_dashoffset, color, opacity, font_size, font_family, font_weight,
-        font_italic, text_anchor, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
+        font_italic, text_anchor, text_transform, lang, dominant_baseline, visibility, paint_order_stroke_first, non_scaling_stroke, clip_path, stop_color,
         stop_opacity, overflow_visible, pointer_events
     );
     s.display_none = base.display_none || own.display_none;

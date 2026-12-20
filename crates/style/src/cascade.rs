@@ -6071,26 +6071,10 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             }
         }
         "text-transform" => {
-            // none | [capitalize | uppercase | lowercase] || full-width ||
-            // full-size-kana
-            if comps.len() == 1 && values::is_ident(c0, "none") {
-                style.text_transform = TextTransform::None;
-                style.text_transform_extra = 0;
-                return;
+            if let Some((case, extra)) = crate::text_transform::parse(&comps) {
+                style.text_transform = case;
+                style.text_transform_extra = extra;
             }
-            let (mut case, mut extra) = (None, 0u8);
-            for c in &comps {
-                match values::ident(c).as_deref() {
-                    Some("uppercase") if case.is_none() => case = Some(TextTransform::Uppercase),
-                    Some("lowercase") if case.is_none() => case = Some(TextTransform::Lowercase),
-                    Some("capitalize") if case.is_none() => case = Some(TextTransform::Capitalize),
-                    Some("full-width") if extra & 1 == 0 => extra |= 1,
-                    Some("full-size-kana") if extra & 2 == 0 => extra |= 2,
-                    _ => return text_transform_math_auto(&comps, style),
-                }
-            }
-            style.text_transform = case.unwrap_or(TextTransform::None);
-            style.text_transform_extra = extra;
         }
         "text-indent" => {
             // <length-percentage> && hanging? && each-line?
@@ -6365,18 +6349,6 @@ fn apply_font_style_rare(comps: &[&[Token]], style: &mut ComputedStyle) {
     let angle = oblique.flatten();
     if angle.is_some() || style.rare.as_ref().is_some_and(|r| r.font_oblique().is_some()) {
         style.rare_mut().set_more(|m| m.font_oblique = angle);
-    }
-}
-
-/// `text-transform: math-auto` (MathML Core §3.2.1), a value of its own.
-#[cold]
-#[inline(never)]
-fn text_transform_math_auto(comps: &[&[Token]], style: &mut ComputedStyle) {
-    if let [c] = comps {
-        if values::is_ident(c, "math-auto") {
-            style.text_transform = TextTransform::None;
-            style.text_transform_extra = 4;
-        }
     }
 }
 

@@ -4,6 +4,7 @@ use crate::parse::{Built, Gradient, Kind, Node, Spread};
 use crate::style::{DominantBaseline, PaintSpec, Props, TextAnchor};
 use crate::units::{is_identity, multiply, scale_factor, transform_point, translate, viewbox_transform, Length, ViewBox};
 use rabbithole_gfx::{Canvas, Color, ColorStop, FontContext, Paint, PathSeg, Point, Rect};
+use std::borrow::Cow;
 
 const MAX_USE_DEPTH: usize = 16;
 // Markers multiply the definition's cost by the vertex count, and can
@@ -168,7 +169,7 @@ impl<'a> Painter<'a> {
             false
         };
 
-        let mask = node.spec.mask.as_ref().and_then(|id| self.tree.ids.get(id)).copied().filter(|&m| matches!(self.tree.nodes[m].kind, Kind::Mask { .. }));
+        let mask = node.spec.mask.as_deref().and_then(|id| self.tree.ids.get(id)).copied().filter(|&m| matches!(self.tree.nodes[m].kind, Kind::Mask { .. }));
         match mask {
             Some(m) if FILTER_DEPTH.with(|d| d.get()) <= 6 => {
                 FILTER_DEPTH.with(|d| d.set(d.get() + 1));
@@ -214,11 +215,9 @@ impl<'a> Painter<'a> {
                     self.paint_shape(path, props, bbox, *markable);
                 }
             }
-            Kind::Text(text) => {
-                if props.visible {
-                    self.paint_text(text, props);
-                }
-            }
+            // Visibility is resolved per span, including overrides in
+            // descendants of a hidden text element.
+            Kind::Text(text) => self.paint_text(text, props),
             Kind::Image { image, rect, par } => {
                 if props.visible && rect.w > 0.0 && rect.h > 0.0 {
                     let dest = fit_image(image.width as f32, image.height as f32, *rect, *par);
@@ -853,12 +852,11 @@ impl<'a> Painter<'a> {
 
     fn paint_text(&mut self, text: &crate::text::TextNode, base: &Props) {
         for run in layout_text(self.fonts, text, base, self.diag()) {
-            let c = &text.chunks[run.chunk];
             let p = &run.props;
-            if !p.visible || c.text.is_empty() { continue; }
+            if !p.visible || run.text.is_empty() { continue; }
             let fill = |painter: &mut Self| {
                 if let Some(color) = painter.text_color(p) {
-                    painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &c.text, run.x, run.y, color, 0.0, false, false);
+                    painter.canvas.draw_text_ext(painter.fonts, run.font, p.font_size, &run.text, run.x, run.y, color, 0.0, false, false);
                 }
             };
             if !p.paint_order_stroke_first { fill(self); }
@@ -866,7 +864,7 @@ impl<'a> Painter<'a> {
                 let bbox = Rect::new(run.x, run.y - p.font_size, run.width, p.font_size);
                 let (spec, space) = self.source(&p.stroke, self.space(p, bbox));
                 if let Some(stroke) = self.make_paint(spec, p.stroke_opacity, space) {
-                    self.stroke_text(&run, &c.text, &stroke, &space.transform);
+                    self.stroke_text(&run, &run.text, &stroke, &space.transform);
                 }
             }
             if p.paint_order_stroke_first { fill(self); }
@@ -974,7 +972,10 @@ pub fn fit_image(iw: f32, ih: f32, rect: Rect, par: crate::units::AspectRatio) -
 }
 
 /// A chunk of `<text>` placed on its baseline.
-pub(crate) struct TextRun {
+pub(crate) struct TextRun<'a> {
+    /// The rendered characters. The source chunk still owns its DOM
+    /// identity and positions when a case mapping expands a character.
+    pub text: Cow<'a, str>,
     /// Index into the text's chunks.
     pub chunk: usize,
     pub x: f32,
@@ -985,12 +986,13 @@ pub(crate) struct TextRun {
 }
 
 /// Where the chunks of `text` go (anchored runs, `x` / `y` / `dx` / `dy`).
-pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun> {
+pub(crate) fn layout_text<'a>(fonts: &FontContext, text: &'a crate::text::TextNode, base: &Props, diag: f32) -> Vec<TextRun<'a>> {
     let mut out = Vec::with_capacity(text.chunks.len());
     let mut cursor_x = 0.0f32;
     let mut cursor_y = 0.0f32;
     let mut i = 0;
     let chunks = &text.chunks;
+    let mut mid_word = false;
     while i < chunks.len() {
         // A positioned run: this chunk and the following ones without an explicit x.
         let mut j = i + 1;
@@ -998,31 +1000,43 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
             j += 1;
         }
         let run = &chunks[i..j];
-        let run_props: Vec<Props> = run.iter().map(|c| base.inherit(&c.spec, diag)).collect();
-        let run_fonts: Vec<_> = run_props.iter().map(|p| p.font_family.select(fonts, p.font_weight, p.font_italic)).collect();
-        let widths: Vec<f32> = run
-            .iter()
-            .zip(run_fonts.iter().zip(run_props.iter()))
-            .map(|(c, (f, p))| fonts.measure(*f, p.font_size, &c.text))
-            .collect();
-        let total: f32 = widths.iter().sum();
+        // Build each run once. Advance, anchoring, outlines and hit cells
+        // must all use the same transformed and shaped text.
+        let mut total = 0.0;
+        for (k, c) in run.iter().enumerate() {
+            let props = base.inherit(&c.spec, diag);
+            let font = props.font_family.select(fonts, props.font_weight, props.font_italic);
+            let (case, extra) = props.text_transform;
+            let text = if case == rabbithole_style::TextTransform::None && extra == 0 {
+                Cow::Borrowed(c.text.as_str())
+            } else {
+                Cow::Owned(rabbithole_style::text_transform::apply(&c.text, case, extra, props.lang, mid_word))
+            };
+            if let Some(last) = c.text.chars().next_back() {
+                mid_word = last.is_alphanumeric();
+            }
+            let width = fonts.measure(font, props.font_size, &text);
+            total += width;
+            out.push(TextRun { chunk: i + k, text, x: 0.0, y: 0.0, width, props, font });
+        }
+        let placed = &mut out[i..j];
         if let Some(x) = run[0].x {
             cursor_x = x;
         }
         if let Some(y) = run[0].y {
             cursor_y = y;
         }
-        let anchor_shift = match run_props[0].text_anchor {
+        let anchor_shift = match placed[0].props.text_anchor {
             TextAnchor::Start => 0.0,
             TextAnchor::Middle => total / 2.0,
             TextAnchor::End => total,
         };
         cursor_x -= anchor_shift;
-        let fm = fonts.metrics(run_fonts[0], run_props[0].font_size);
-        let size = run_props[0].font_size;
+        let fm = fonts.metrics(placed[0].font, placed[0].props.font_size);
+        let size = placed[0].props.font_size;
         // The alignment point of the run: the baseline moves by the distance
         // from it to the chosen baseline.
-        let baseline_shift = match run_props[0].dominant_baseline {
+        let baseline_shift = match placed[0].props.dominant_baseline {
             DominantBaseline::Alphabetic => 0.0,
             DominantBaseline::Central => (fm.ascent - fm.descent) / 2.0,
             DominantBaseline::Middle => size * 0.25,
@@ -1031,7 +1045,7 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
             DominantBaseline::TextTop => fm.ascent,
             DominantBaseline::TextBottom => -fm.descent,
         };
-        for (k, (c, props)) in run.iter().zip(run_props).enumerate() {
+        for (k, (c, item)) in run.iter().zip(placed).enumerate() {
             cursor_x += c.dx;
             cursor_y += c.dy;
             if k > 0 {
@@ -1039,8 +1053,9 @@ pub(crate) fn layout_text(fonts: &FontContext, text: &crate::text::TextNode, bas
                     cursor_y = y;
                 }
             }
-            out.push(TextRun { chunk: i + k, x: cursor_x, y: cursor_y + baseline_shift, width: widths[k], props, font: run_fonts[k] });
-            cursor_x += widths[k];
+            item.x = cursor_x;
+            item.y = cursor_y + baseline_shift;
+            cursor_x += item.width;
         }
         i = j;
     }
