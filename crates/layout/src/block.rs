@@ -2699,10 +2699,13 @@ impl<'a> Layouter<'a> {
             (None, None) if ratio.is_some() && w > 0.0 && h > 0.0 => {
                 // CSS 2.1 §10.4 table: the min/max violations of a replaced
                 // element with an intrinsic ratio (min wins over max).
-                let (min_wv, min_hv) = (min_w.unwrap_or(0.0), min_h.unwrap_or(0.0));
-                let max_wv = max_w.map_or(f32::INFINITY, |m| m.max(min_wv));
-                let max_hv = max_h.map_or(f32::INFINITY, |m| m.max(min_hv));
-                let (w0, h0) = (w, h);
+                // An `aspect-ratio` of a border box relates border-box sizes, so the table is
+                // evaluated on them (the content sizes plus the padding and borders).
+                let (ox, oy) = if css_ratio.is_some() && style.box_sizing == BoxSizing::BorderBox && !style.aspect_ratio_auto { (pb_h, pb_v) } else { (0.0, 0.0) };
+                let (min_wv, min_hv) = (min_w.map_or(0.0, |m| m + ox), min_h.map_or(0.0, |m| m + oy));
+                let max_wv = max_w.map_or(f32::INFINITY, |m| (m + ox).max(min_wv));
+                let max_hv = max_h.map_or(f32::INFINITY, |m| (m + oy).max(min_hv));
+                let (w0, h0) = (w + ox, h + oy);
                 let (wv_hi, wv_lo, hv_hi, hv_lo) = (w0 > max_wv, w0 < min_wv, h0 > max_hv, h0 < min_hv);
                 (w, h) = match (wv_hi, wv_lo, hv_hi, hv_lo) {
                     (false, false, false, false) => (w0, h0),
@@ -2727,6 +2730,7 @@ impl<'a> Layouter<'a> {
                     (_, true, true, _) => (min_wv, max_hv),
                     (true, _, _, true) => (max_wv, min_hv),
                 };
+                (w, h) = ((w - ox).max(0.0), (h - oy).max(0.0));
             }
             (None, None) => {
                 // CSS 2.1 §10.4 (a size of 0 takes the other axis from the ratio).

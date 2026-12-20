@@ -4928,3 +4928,19 @@ fn stretch_limits_of_a_block_formatting_context_root_fill_the_space_beside_float
         assert_eq!((b.rect.x, b.rect.w), (200.0, 100.0), "{limit}");
     }
 }
+
+#[test]
+fn replaced_min_max_table_uses_border_boxes_for_a_border_box_aspect_ratio() {
+    // CSS 2.1 §10.4 table on border-box sizes (CSS Sizing 4 §aspect-ratio with box-sizing).
+    for (attrs, style, w, h) in [
+        ("width=100 height=50", "max-width:50px;max-height:70px;padding-top:50px", 50.0, 50.0),
+        ("width=50 height=100", "max-width:70px;max-height:50px;padding-left:50px", 50.0, 50.0),
+        ("width=50 height=100", "min-width:150px;min-height:175px;padding-left:50px", 175.0, 175.0),
+        ("width=100 height=50", "min-width:175px;min-height:150px;padding-top:50px", 175.0, 175.0),
+    ] {
+        let fx = Fixture::new(&format!("<canvas {attrs} style='{style}'></canvas>"), "body{margin:0} canvas{box-sizing:border-box;aspect-ratio:1;width:auto;height:auto}");
+        let t = fx.layout();
+        let b = fx.find(&t, "canvas")[0];
+        assert_eq!((b.rect.w, b.rect.h), (w, h), "{style}");
+    }
+}
