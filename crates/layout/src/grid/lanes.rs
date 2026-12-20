@@ -271,10 +271,10 @@ impl<'a> Layouter<'a> {
             let a = match start { LineSpec::Line(l) => Some(l), _ => None };
             let e = match end_line {
                 LineSpec::Line(l) => Some(l),
-                LineSpec::Span(k) => a.map(|a| a + k),
+                LineSpec::Span(k) => a.map(|a| a.saturating_add(k)),
                 LineSpec::Auto => None,
             };
-            let a = match (a, start) { (None, LineSpec::Span(k)) => e.map(|e| e - k), (a, _) => a };
+            let a = match (a, start) { (None, LineSpec::Span(k)) => e.map(|e| e.saturating_sub(k)), (a, _) => a };
             let (a, e) = (a.filter(|l| (0..n).contains(l)), e.filter(|l| (0..n).contains(l)));
             let extent = if rows { size.1 } else { size.0 };
             let (g0, g1) = (a.map(line), e.map(line));
@@ -377,11 +377,7 @@ impl<'a> Layouter<'a> {
         }
         // Leading implicit tracks for lines before the explicit grid.
         let min_line = placements.iter().filter_map(|(_, p)| p.ok().map(|(s, _)| s)).min().unwrap_or(0).min(0);
-        for _ in 0..-min_line {
-            tl.tracks.insert(0, Track::new(Sizing::Auto, Sizing::Auto));
-            tl.names.insert(0, Vec::new());
-            std::rc::Rc::make_mut(&mut tl.css_names).insert(0, Vec::new());
-        }
+        tl.prepend(-min_line, |_| Track::new(Sizing::Auto, Sizing::Auto));
         let mut max_end = tl.tracks.len() as i32;
         for (_, p) in placements.iter_mut() {
             match p {

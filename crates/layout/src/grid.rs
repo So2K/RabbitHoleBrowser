@@ -292,6 +292,18 @@ struct NamedTrackArea {
 }
 
 impl TrackList {
+    /// Insert all leading tracks in a single move. The furthest negative
+    /// index comes first, including for a repeating grid-auto-* pattern.
+    fn prepend(&mut self, count: i32, track: impl Fn(i32) -> Track) {
+        if count <= 0 {
+            return;
+        }
+        self.tracks.splice(..0, (-count..0).map(track));
+        self.names.splice(..0, (0..count).map(|_| Vec::new()));
+        std::rc::Rc::make_mut(&mut self.css_names).splice(..0, (0..count).map(|_| Vec::new()));
+        self.shift_named_areas(count as usize);
+    }
+
     /// Whether fixed track sizes are known: own tracks, or shared tracks
     /// whose geometry is definite (not a placeholder while being sized).
     fn sized(&self) -> bool {
@@ -621,7 +633,7 @@ fn line_spec(l: &GridLine, names: &[Vec<String>], n_lines: i32, is_end: bool) ->
                 LineSpec::Auto
             }
         }
-        GridLine::Span(k) => LineSpec::Span((*k).max(1) as i32),
+        GridLine::Span(k) => LineSpec::Span((*k).clamp(1, i32::MAX as u32) as i32),
         GridLine::Named(name, span) => {
             if *span {
                 LineSpec::Span(1)
@@ -659,46 +671,56 @@ fn line_specs(start: &GridLine, end: &GridLine, names: &[Vec<String>], n_lines: 
 /// §8.3.1: resolve a start/end pair to either a definite [start, end) or a
 /// span (auto-placed).
 fn resolve_pair(start: LineSpec, end: LineSpec) -> Result<(i32, i32), i32> {
-    match (start, end) {
-        (LineSpec::Line(s), LineSpec::Line(e)) => {
-            if s == e {
-                Ok((s, s + 1))
-            } else if s < e {
-                Ok((s, e))
-            } else {
-                Ok((e, s))
-            }
-        }
-        (LineSpec::Line(s), LineSpec::Span(k)) => Ok((s, s + k)),
-        (LineSpec::Line(s), LineSpec::Auto) => Ok((s, s + 1)),
-        (LineSpec::Span(k), LineSpec::Line(e)) => Ok((e - k, e)),
-        (LineSpec::Auto, LineSpec::Line(e)) => Ok((e - 1, e)),
-        (LineSpec::Span(k), _) => Err(k),
-        (LineSpec::Auto, LineSpec::Span(k)) => Err(k),
-        (LineSpec::Auto, LineSpec::Auto) => Err(1),
-    }
+    // CSS Grid §5.4. Resolve the entire area first, then clip to the
+    // supported lines. An area wholly outside becomes a single track at
+    // the nearest edge. Do not truncate the specified CSSOM values.
+    const LIMIT: i32 = RepeatBudget::TRACKS as i32;
+    let (a, b) = match (start, end) {
+        (LineSpec::Line(s), LineSpec::Line(e)) if s != e => (s.min(e), s.max(e)),
+        (LineSpec::Line(s), LineSpec::Span(k)) => (s, s.saturating_add(k)),
+        (LineSpec::Line(s), _) => (s, s.saturating_add(1)),
+        (LineSpec::Span(k), LineSpec::Line(e)) => (e.saturating_sub(k), e),
+        (LineSpec::Auto, LineSpec::Line(e)) => (e.saturating_sub(1), e),
+        (LineSpec::Span(k), _) | (LineSpec::Auto, LineSpec::Span(k)) => return Err(k.clamp(1, LIMIT)),
+        (LineSpec::Auto, LineSpec::Auto) => return Err(1),
+    };
+    Ok((a.clamp(-LIMIT, LIMIT - 1), b.clamp(1 - LIMIT, LIMIT)))
 }
 
-/// Occupancy grid for auto-placement.
+/// Ordinary items typically occupy a single cell. Store large spans as
+/// rectangles so one item need not allocate an entry per covered cell.
+#[derive(Default)]
 struct Occupancy {
     cells: HashSet<(i32, i32)>,
+    spans: Vec<Area>,
 }
 
 impl Occupancy {
-    fn fits(&self, r0: i32, r1: i32, c0: i32, c1: i32) -> bool {
-        for r in r0..r1 {
-            for c in c0..c1 {
-                if self.cells.contains(&(r, c)) {
-                    return false;
-                }
+    /// The first position worth trying after a collision, on the axis
+    /// being advanced. Items and occupied rectangles have exclusive ends.
+    fn blocked_until(&self, r0: i32, r1: i32, c0: i32, c1: i32, rows: bool) -> Option<i32> {
+        for a in &self.spans {
+            if a.row.0 < r1 && a.row.1 > r0 && a.col.0 < c1 && a.col.1 > c0 {
+                return Some(if rows { a.row.1 } else { a.col.1 });
             }
         }
-        true
+        let area = (r1 - r0) as usize * (c1 - c0) as usize;
+        let hit = if area > self.cells.len() {
+            self.cells.iter().any(|&(r, c)| (r0..r1).contains(&r) && (c0..c1).contains(&c))
+        } else {
+            (r0..r1).any(|r| (c0..c1).any(|c| self.cells.contains(&(r, c))))
+        };
+        hit.then_some(if rows { r0 + 1 } else { c0 + 1 })
     }
+
     fn mark(&mut self, r0: i32, r1: i32, c0: i32, c1: i32) {
-        for r in r0..r1 {
-            for c in c0..c1 {
-                self.cells.insert((r, c));
+        if (r1 - r0) as usize * (c1 - c0) as usize > 256 {
+            self.spans.push(Area { row: (r0, r1), col: (c0, c1) });
+        } else {
+            for r in r0..r1 {
+                for c in c0..c1 {
+                    self.cells.insert((r, c));
+                }
             }
         }
     }
@@ -1392,13 +1414,16 @@ impl<'a> Layouter<'a> {
             return resolve_pair(start,end);
         }
         let Some(span)=subgrid::automatic_span(child,rows) else {return resolve_pair(start,end);};
-        let edge=match (start,end) {(LineSpec::Line(line),_)|(_,LineSpec::Line(line))=>line.unsigned_abs()as usize,_=>0};
-        self.grid_work.charge(span.saturating_add(edge).saturating_mul(8));
-        let span=span.min(i32::MAX as usize)as i32;
-        match (start,end) {
-            (LineSpec::Line(line),_)=>Ok((line,line.saturating_add(span))),
-            (_,LineSpec::Line(line))=>Ok((line.saturating_sub(span),line)),
-            _=>Err(span),
+        let edge = match (start, end) {
+            (LineSpec::Line(line), _) | (_, LineSpec::Line(line)) => line.unsigned_abs() as usize,
+            _ => 0,
+        };
+        self.grid_work.charge(span.saturating_add(edge.min(RepeatBudget::TRACKS)).saturating_mul(8));
+        let span = LineSpec::Span(span.clamp(1, RepeatBudget::TRACKS) as i32);
+        if matches!(start, LineSpec::Line(_)) {
+            resolve_pair(start, span)
+        } else {
+            resolve_pair(span, end)
         }
     }
 
@@ -1662,11 +1687,11 @@ impl<'a> Layouter<'a> {
                     };
                     let e = match end {
                         LineSpec::Line(l) => Some(l),
-                        LineSpec::Span(k) => a.map(|a| a + k),
+                        LineSpec::Span(k) => a.map(|a| a.saturating_add(k)),
                         LineSpec::Auto => None,
                     };
                     let a = match (a, start) {
-                        (None, LineSpec::Span(k)) => e.map(|e| e - k),
+                        (None, LineSpec::Span(k)) => e.map(|e| e.saturating_sub(k)),
                         (a, _) => a,
                     };
                     // Reversed lines swap; an end line equal to the start
@@ -1847,18 +1872,8 @@ impl<'a> Layouter<'a> {
                 p.col = Ok((s + col_off, e + col_off));
             }
         }
-        for distance in 1..=row_off {
-            rows.tracks.insert(0, auto_track(&style.grid_auto_rows, -distance, avail_h));
-            rows.names.insert(0, Vec::new());
-            std::rc::Rc::make_mut(&mut rows.css_names).insert(0, Vec::new());
-        }
-        for distance in 1..=col_off {
-            cols.tracks.insert(0, auto_track(&style.grid_auto_columns, -distance, avail_w));
-            cols.names.insert(0, Vec::new());
-            std::rc::Rc::make_mut(&mut cols.css_names).insert(0, Vec::new());
-        }
-        rows.shift_named_areas(row_off as usize);
-        cols.shift_named_areas(col_off as usize);
+        rows.prepend(row_off, |index| auto_track(&style.grid_auto_rows, index, avail_h));
+        cols.prepend(col_off, |index| auto_track(&style.grid_auto_columns, index, avail_w));
 
         // §8.5 auto-placement. Work in (major, minor) coordinates: for row
         // flow major = row, minor = column.
@@ -1867,13 +1882,13 @@ impl<'a> Layouter<'a> {
         let explicit_cols = cols.tracks.len() as i32;
         let explicit_rows = rows.tracks.len() as i32;
         let (mut n_minor, _n_major) = if column_flow { (explicit_rows, explicit_cols) } else { (explicit_cols, explicit_rows) };
-        let mut occ = Occupancy { cells: HashSet::new() };
+        let mut occ = Occupancy::default();
         let mut placed: Vec<Option<Area>> = vec![None; pending.len()];
         // Step 1: definite in both axes.
         let mut overlap = false;
         for (k, p) in pending.iter().enumerate() {
             if let (Ok(r), Ok(c)) = (p.row, p.col) {
-                overlap = overlap || !occ.fits(r.0, r.1, c.0, c.1);
+                overlap = overlap || occ.blocked_until(r.0, r.1, c.0, c.1, false).is_some();
                 occ.mark(r.0, r.1, c.0, c.1);
                 placed[k] = Some(Area { row: r, col: c });
                 if column_flow {
@@ -1925,13 +1940,14 @@ impl<'a> Layouter<'a> {
                 }
                 let (r0, c0) = to_rc(major.0, m);
                 let (r1, c1) = to_rc(major.1, m + minor_span);
-                if occ.fits(r0, r1, c0, c1) {
-                    occ.mark(r0, r1, c0, c1);
-                    placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
-                    major_cursor.insert(major.0, m + minor_span);
-                    break;
+                if let Some(next) = occ.blocked_until(r0, r1, c0, c1, column_flow) {
+                    m = next;
+                    continue;
                 }
-                m += 1;
+                occ.mark(r0, r1, c0, c1);
+                placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
+                major_cursor.insert(major.0, m + minor_span);
+                break;
             }
         }
         // Step 3: remaining items with the auto-placement cursor.
@@ -1959,13 +1975,14 @@ impl<'a> Layouter<'a> {
                     loop {
                         let (r0, c0) = to_rc(mj, ms);
                         let (r1, c1) = to_rc(mj + major_span, me);
-                        if occ.fits(r0, r1, c0, c1) {
-                            occ.mark(r0, r1, c0, c1);
-                            placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
-                            cur_major = mj;
-                            break;
+                        if let Some(next) = occ.blocked_until(r0, r1, c0, c1, !column_flow) {
+                            mj = next;
+                            continue;
                         }
-                        mj += 1;
+                        occ.mark(r0, r1, c0, c1);
+                        placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
+                        cur_major = mj;
+                        break;
                     }
                 }
                 Err(minor_span) => {
@@ -1987,14 +2004,15 @@ impl<'a> Layouter<'a> {
                         }
                         let (r0, c0) = to_rc(mj, mn);
                         let (r1, c1) = to_rc(mj + major_span, mn + minor_span);
-                        if occ.fits(r0, r1, c0, c1) {
-                            occ.mark(r0, r1, c0, c1);
-                            placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
-                            cur_major = mj;
-                            cur_minor = mn + minor_span;
-                            break;
+                        if let Some(next) = occ.blocked_until(r0, r1, c0, c1, column_flow) {
+                            mn = next;
+                            continue;
                         }
-                        mn += 1;
+                        occ.mark(r0, r1, c0, c1);
+                        placed[k] = Some(Area { row: (r0, r1), col: (c0, c1) });
+                        cur_major = mj;
+                        cur_minor = mn + minor_span;
+                        break;
                     }
                 }
             }
