@@ -2096,7 +2096,7 @@ impl Loader {
                 fetched: false,
                 failed: false,
             });
-            match el.attr("src").map(str::trim).filter(|s| !s.is_empty()) {
+            match rabbithole_script::script_reference(el).map(str::trim).filter(|s| !s.is_empty()) {
                 Some(src) => match document_base.as_ref().unwrap_or(fallback_base).join(src) {
                     Some(u) => {
                         out[idx].url = Some(u);
@@ -2108,6 +2108,7 @@ impl Loader {
                         out.pop();
                     }
                 },
+                None if el.ns == rabbithole_dom::Namespace::Svg => out[idx].source = doc.child_text_content(n),
                 None => out[idx].source = doc.text_content(n),
             }
         }

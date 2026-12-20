@@ -259,6 +259,33 @@ fn drawing(e: &mut Engine, attrs: &str, body: &str) -> Page {
 }
 
 #[test]
+fn svg_document_loads_parser_scripts_by_href_in_document_order() {
+    let mut e = engine();
+    let mut p = drawing(&mut e, "xmlns:xlink='http://www.w3.org/1999/xlink'", r#"
+        <script>var ran = [];</script>
+        <script href="data:text/javascript,ran.push(1)" xlink:href="data:text/javascript,ran.push(99)"
+                src="data:text/javascript,ran.push(98)" onload="ran.push(2)">ran.push(97)</script>
+        <script xlink:href="data:text/javascript,ran.push(3)"/>
+        <script src="data:text/javascript,ran.push(96)">ran.push(4)</script>
+        <script>ran.push(5)</script>"#);
+    assert_eq!(eval(&mut e, &mut p, "ran.join(',')"), "1,2,3,4,5");
+}
+
+#[test]
+fn svg_parser_scripts_keep_external_csp_checks_and_html_src_semantics() {
+    let mut e = engine();
+    let mut p = load(&mut e, r#"<!doctype html>
+        <script>var ran = [];</script>
+        <script href="data:text/javascript,ran.push(98)" src="data:text/javascript,ran.push(1)"></script>
+        <meta http-equiv=Content-Security-Policy content="script-src 'unsafe-inline'">
+        <svg>
+            <script href="data:text/javascript,ran.push(99)" onerror="ran.push(2)">ran.push(97)</script>
+            <script>ran.push(3)</script>
+        </svg>"#);
+    assert_eq!(eval(&mut e, &mut p, "ran.join(',')"), "1,2,3");
+}
+
+#[test]
 fn svg_document_paints_and_hit_tests_the_root_viewport() {
     let mut e = engine();
     let mut p = drawing(&mut e, "", "<rect id='r' width='90%' height='80%' fill='red'/>");
@@ -377,4 +404,27 @@ fn svg_text_clips_follow_glyphs_and_keep_their_counters_open() {
     let (a, b) = (*spans.first().unwrap(), *spans.last().unwrap());
     assert!(b - a > 20);
     assert_svg_clip(&mut e, &mut p, &[(a + 1, 50, true), ((a + b) / 2, 50, false), (b - 1, 50, true), (b + 3, 50, false)]);
+}
+
+#[test]
+fn path_length_calibrates_dash_lengths_and_offsets_for_paint_and_hits() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=120 height=80>\
+        <path id=p d='M10 15H110' pathLength=10 stroke=red stroke-width=8 stroke-dasharray='2 3' stroke-dashoffset='1'/>\
+        <rect id=r x=10 y=40 width=100 height=20 fill=none pathLength=12 stroke=red stroke-width=8 stroke-dasharray='1 1'/></svg>"));
+    let probe = |e: &mut Engine, p: &mut Page, id, y, cases: &[(u32, bool)]| {
+        for &(x, hit) in cases {
+            assert_eq!(rgb(e, p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+            let js = format!("document.elementFromPoint({x}, {y}).id");
+            assert_eq!(eval(e, p, &js), if hit { id } else { "s" }, "{x},{y}");
+        }
+    };
+    probe(&mut e, &mut p, "p", 15, &[(17, true), (23, false), (47, false), (55, true), (72, false)]);
+    probe(&mut e, &mut p, "r", 40, &[(17, true), (33, false), (47, false), (55, true), (72, false)]);
+    eval(&mut e, &mut p, "document.getElementById('p').setAttribute('pathLength', '0')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, "p", 15, &[(23, true), (47, true)]);
+    eval(&mut e, &mut p, "document.getElementById('p').setAttribute('pathLength', '-1')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, "p", 15, &[(17, false), (19, true), (20, true), (22, false)]);
 }

@@ -1136,7 +1136,16 @@ fn script_block_type_lower(ty: &str) -> ScriptBlockType {
     }
 }
 
-/// Execute a `<script>` element (inline or external) now.
+/// The parser and subsequent DOM insertions must choose the same source.
+/// An SVG href takes precedence over its legacy xlink:href even if empty.
+pub fn script_reference(element: &rabbithole_dom::ElementData) -> Option<&str> {
+    match element.ns {
+        Namespace::Svg => element.attr("href").or_else(|| element.attr("xlink:href")),
+        Namespace::Html => element.attr("src"),
+        _ => None,
+    }
+}
+
 /// A script element's `src` (HTML) or `href` (SVG) attribute was set: a
 /// connected script that has not started yet is prepared now.
 pub(crate) fn script_reference_changed(realm: &mut Realm, n: NodeRef, name: &str) {
@@ -1157,6 +1166,7 @@ pub(crate) fn script_reference_changed(realm: &mut Realm, n: NodeRef, name: &str
     }
 }
 
+/// Execute a `<script>` element (inline or external) now.
 pub(crate) fn run_script_element(realm: &mut Realm, n: NodeRef) {
     run_script_element_with(realm, n, false)
 }
@@ -1196,7 +1206,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     // later prepares it again).
     let unprepared = with_doc(0, |doc| {
         let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
-        let reference = if svg { doc.attr(n.node, "href").or_else(|| doc.attr(n.node, "xlink:href")).is_some() } else { doc.attr(n.node, "src").is_some() };
+        let reference = doc.element(n.node).and_then(script_reference).is_some();
         let text = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
         !reference && text.is_empty()
     });
@@ -1221,8 +1231,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     let (ty, src, inline, nomodule, check_svg_text, script_encoding) = with_doc(0, |doc| {
         let ty = script_block_type(doc.attr(n.node, "type"), doc.attr(n.node, "language"));
         let svg = doc.element(n.node).is_some_and(|e| e.ns == Namespace::Svg);
-        // SVG scripts reference their file with href (or xlink:href).
-        let src = if svg { doc.attr(n.node, "href").or_else(|| doc.attr(n.node, "xlink:href")) } else { doc.attr(n.node, "src") };
+        let src = doc.element(n.node).and_then(script_reference);
         let src = src.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         let inline = if svg { doc.child_text_content(n.node) } else { doc.text_content(n.node) };
         let check_svg_text = svg && !inline.is_empty() && !doc.matches_parsed_svg_script_text(n.node, &inline);
