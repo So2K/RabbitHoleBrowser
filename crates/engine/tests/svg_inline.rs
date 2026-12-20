@@ -468,7 +468,7 @@ fn css_path_length_overrides_the_svg_attribute_and_resolves_lengths() {
     let length = |e: &mut Engine, p: &mut Page| eval(e, p, "getComputedStyle(document.getElementById('p')).getPropertyValue('path-length')");
     assert_eq!(length(&mut e, &mut p), "100px");
     let valid = "['none','0','12px','2em','calc(2px + 3px)','calc(-2px)'].every(v => CSS.supports('path-length',v))";
-    let invalid = "['10','1e2','-1px','10%','calc(1px + 5%)','auto'].some(v => CSS.supports('path-length',v))";
+    let invalid = "['10','1e2','-1px','10%','calc(1px + 5%)','calc(infinity)','calc(0)','auto'].some(v => CSS.supports('path-length',v))";
     assert_eq!(eval(&mut e, &mut p, valid), "true");
     assert_eq!(eval(&mut e, &mut p, invalid), "false");
     assert_eq!(rgb(&e, &p, 17, 15), (255, 255, 255));
@@ -520,4 +520,63 @@ fn css_path_length_resolves_units_and_serializes_specified_values() {
             path.style.getPropertyValue('path-length') + '/' + getComputedStyle(path).getPropertyValue('path-length')");
         assert_eq!(eval(&mut e, &mut p, &js), format!("{specified}/{computed}"), "{input}");
     }
+}
+
+#[test]
+fn svg_stroke_calculations_keep_percentages_and_resolve_font_lengths() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg id=s width=200 height=200>\
+        <path id=p d='M10 60H190' stroke=red style='font-size:20px;stroke-width:calc(10% + 1em);\
+        stroke-dasharray:calc(20% + 1em) 20;stroke-dashoffset:calc(10% - 5px)'/></svg>"));
+    let probe = |e: &mut Engine, p: &mut Page, x, y, hit| {
+        assert_eq!(rgb(e, p, x, y), if hit { (255, 0, 0) } else { (255, 255, 255) }, "{x},{y}");
+        let js = format!("document.elementFromPoint({x}, {y}).id");
+        assert_eq!(eval(e, p, &js), if hit { "p" } else { "s" }, "{x},{y}");
+    };
+    probe(&mut e, &mut p, 30, 43, true);
+    probe(&mut e, &mut p, 30, 38, false);
+    probe(&mut e, &mut p, 60, 60, false);
+    probe(&mut e, &mut p, 80, 60, true);
+    let css = eval(&mut e, &mut p, "var path = document.getElementById('p'), cs = getComputedStyle(path);
+        [cs.strokeWidth,cs.strokeDasharray,cs.strokeDashoffset].join('/')");
+    assert_eq!(css, "calc(10% + 20px)/calc(20% + 20px), 20px/calc(10% - 5px)");
+    let specified = eval(&mut e, &mut p, "path.style.strokeDasharray = '10pt 20% 30pc 40in'; path.style.strokeDasharray");
+    assert_eq!(specified, "10pt, 20%, 30pc, 40in");
+    eval(&mut e, &mut p, "path.style.strokeDasharray='none'; document.getElementById('s').setAttribute('viewBox','0 0 100 100')");
+    e.present(&mut p);
+    probe(&mut e, &mut p, 30, 93, true);
+    probe(&mut e, &mut p, 30, 87, false);
+}
+
+#[test]
+fn svg_paint_order_validates_and_serializes_the_omitted_suffix() {
+    let mut e = engine();
+    let mut p = load(&mut e, &format!("{STYLE}<svg width=120 height=100>
+        <g paint-order='markers stroke fill' fill='blue' stroke='red' stroke-width='16'>
+          <rect id='p' x='20' y='20' width='60' height='60' paint-order='fill fill'/>
+        </g></svg>"));
+    let css = |e: &mut Engine, p: &mut Page| eval(e, p, "[box.style.paintOrder, getComputedStyle(box).paintOrder].join('/')");
+    eval(&mut e, &mut p, "var box = document.getElementById('p')");
+    assert_eq!(css(&mut e, &mut p), "/markers stroke");
+    assert_eq!(rgb(&e, &p, 22, 40), (0, 0, 255));
+    let invalid = "['normal stroke','stroke stroke','fill markers fill','markers, stroke','notstroke'].some(v => CSS.supports('paint-order',v))";
+    assert_eq!(eval(&mut e, &mut p, invalid), "false");
+    eval(&mut e, &mut p, "box.style.paintOrder='FILL stroke markers'; box.style.paintOrder='markers normal'");
+    assert_eq!(css(&mut e, &mut p), "fill/fill");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (255, 0, 0));
+    eval(&mut e, &mut p, "box.style.setProperty('--order','stroke markers fill'); box.style.paintOrder='var(--order)'");
+    assert_eq!(css(&mut e, &mut p), "var(--order)/stroke markers");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (0, 0, 255));
+    let rules = eval(&mut e, &mut p, "var rule = document.styleSheets[0].cssRules[0].style;
+        rule.paintOrder='stroke fill'; rule.paintOrder='fill fill';
+        rule.strokeDasharray='1 2'; rule.strokeDasharray='-1 2';
+        rule.setProperty('path-length','4px'); rule.setProperty('path-length','7');
+        [rule.paintOrder,rule.strokeDasharray,rule.getPropertyValue('path-length')].join('/')");
+    assert_eq!(rules, "stroke/1, 2/4px");
+    eval(&mut e, &mut p, "box.style.paintOrder='initial'");
+    assert_eq!(css(&mut e, &mut p), "initial/normal");
+    e.present(&mut p);
+    assert_eq!(rgb(&e, &p, 22, 40), (255, 0, 0));
 }

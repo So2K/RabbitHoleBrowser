@@ -5173,6 +5173,32 @@ const SVG_PROPS: &[&str] = &[
     "color-interpolation", "path-length",
 ];
 
+/// Canonical CSS and relative fill/stroke order for an SVG paint-order.
+/// Missing operations follow in their default order: fill, stroke, markers.
+pub fn svg_paint_order(value: &[Token]) -> Option<(&'static str, bool)> {
+    let mut order = [""; 3];
+    let mut len = 0;
+    for token in value {
+        if matches!(token, Token::Whitespace) { continue; }
+        let Token::Ident(word) = token else { return None };
+        let name = ["normal", "fill", "stroke", "markers"].into_iter().find(|k| word.eq_ignore_ascii_case(k))?;
+        if order[..len].contains(&name) { return None; }
+        *order.get_mut(len)? = name;
+        len += 1;
+    }
+    Some(match &order[..len] {
+        ["normal"] => ("normal", false),
+        words if words.contains(&"normal") => return None,
+        ["fill", "markers", ..] => ("fill markers", false),
+        ["fill", ..] => ("fill", false),
+        ["stroke", "markers", ..] => ("stroke markers", true),
+        ["stroke", ..] => ("stroke", true),
+        ["markers", "stroke", ..] => ("markers stroke", true),
+        ["markers", ..] => ("markers", false),
+        _ => return None,
+    })
+}
+
 /// Numeric stroke properties shared by CSSOM and SVG presentation.
 pub fn svg_stroke_metric(name: &str) -> bool {
     matches!(name, "stroke-width" | "stroke-dasharray" | "stroke-dashoffset" | "stroke-miterlimit" | "path-length")
@@ -5197,6 +5223,8 @@ fn svg_stroke_terms(
     if name == "path-length" {
         let [c] = parts.as_slice() else { return None };
         if values::negative_literal(c) || c.iter().any(|t| matches!(t, Token::Percentage(_))) { return None; }
+        // Unitless zero is a length only as a literal, never a calculation.
+        if matches!(c.first(), Some(Token::Function(_))) && values::number(c).is_some() { return None; }
         let Length::Px(px) = resolve_len_no_auto(c, ctx)? else { return None };
         emit(c, Length::Px((px / ctx.zoom).max(0.0)), false);
         return Some(());
@@ -5222,7 +5250,8 @@ fn svg_stroke_terms(
             let length = match resolve_len_no_auto(c, ctx)? {
                 Length::Px(px) => Length::Px(bound(px / ctx.zoom)),
                 Length::Percent(p) => Length::Percent(bound(p)),
-                l @ (Length::Calc(..) | Length::Math(_)) if !is_calc_size(l) => l,
+                Length::Calc(px, p) => Length::Calc(px / ctx.zoom, p),
+                l @ Length::Math(_) if !is_calc_size(l) => l,
                 _ => return None,
             };
             emit(c, length, false);
@@ -5247,6 +5276,13 @@ fn svg_stroke_value(name: &str, value: &[Token], ctx: &LengthContext) -> Option<
             Length::Px(px) if unitless => out.push(Token::computed_number(f64::from(px))),
             Length::Px(px) => out.push(Token::Dimension(px, "px".into())),
             Length::Percent(p) => out.push(Token::Percentage(p)),
+            // Resolve font-relative units in their original element, while
+            // keeping percentages relative to the eventual SVG viewport.
+            Length::Calc(px, p) => out.extend([
+                Token::Function("calc".into()), Token::Percentage(p), Token::Whitespace,
+                Token::Delim(if px < 0.0 { '-' } else { '+' }), Token::Whitespace,
+                Token::Dimension(px.abs(), "px".into()), Token::CloseParen,
+            ]),
             _ => out.extend_from_slice(c),
         }
     })?;
@@ -5275,6 +5311,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if name != "clip-path" && name != "filter" {
                 return;
             }
+        }
+        if name == "paint-order" && wide_keyword(value).is_none() && svg_paint_order(value).is_none() {
+            return;
         }
         let v = if name == "path-length" && values::is_ident(value, "inherit") {
             parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone())
@@ -6272,6 +6311,9 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
+    }
+    if name == "paint-order" {
+        return Some(crate::specified_math::pending_substitution(value) || svg_paint_order(value).is_some());
     }
     if svg_stroke_metric(name) {
         return Some(crate::specified_math::pending_substitution(value) ||

@@ -1119,7 +1119,7 @@ fn scroll_edge_property(name: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
-        || name == "object-position"
+        || matches!(name, "object-position" | "paint-order")
         || rabbithole_style::cascade::svg_stroke_metric(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
@@ -1307,6 +1307,9 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let parts = rabbithole_style::values::components(tokens);
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
+        if name == "paint-order" && !wide && !rabbithole_style::specified_math::pending_substitution(tokens) {
+            return rabbithole_style::cascade::svg_paint_order(tokens).map(|(css, _)| css.to_string());
+        }
         if name == "object-position" {
             if wide || rabbithole_style::specified_math::pending_substitution(tokens) { return Some(tokens_to_css(tokens)); }
             return (rabbithole_style::cascade::supports_declaration(name, tokens) == Some(true))
@@ -1316,6 +1319,17 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             && !rabbithole_style::specified_math::pending_substitution(tokens)
             && rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) {
             return None;
+        }
+        if name == "stroke-dasharray" && !rabbithole_style::specified_math::pending_substitution(tokens) {
+            let mut out = Vec::new();
+            for c in &parts {
+                if matches!(*c, [Token::Comma]) { continue; }
+                out.push(match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                    Some(v) => v?,
+                    None => tokens_to_css(c),
+                });
+            }
+            return Some(out.join(", "));
         }
         if name == "path-length" && matches!(parts.as_slice(), [[Token::Number(n, _)]] if *n == 0.0) {
             return Some("0px".into());
@@ -1932,7 +1946,6 @@ pub(crate) fn cssom_typed_valid(realm: &mut Realm, _: Value, args: &[Value]) -> 
         "stroke-linejoin" => &["miter", "miter-clip", "round", "bevel", "arcs"],
         "text-anchor" => &["start", "middle", "end"],
         "vector-effect" => &["none", "non-scaling-stroke", "non-scaling-size", "non-rotation", "fixed-position"],
-        "paint-order" => &["normal", "fill", "stroke", "markers"],
         _ => &[],
     };
     if !keywords.is_empty() {
