@@ -622,18 +622,33 @@
     get style() { return this[S].style; }
   }
   tag(CSSMarginRule, 'CSSMarginRule');
+  // Web IDL names the two accessors after the exposed attribute, including
+  // aliases such as marginTop and margin-top. A different declaration block
+  // may support the same property without implementing this interface.
+  function descriptorReceiver(receiver, C) {
+    if (!(receiver instanceof C) || !receiver[S]) throw new TypeError('Illegal invocation');
+    return receiver;
+  }
+  function defineDescriptor(C, key, get, set) {
+    Object.defineProperty(C.prototype, key, {
+      enumerable: true, configurable: true,
+      get: Object.defineProperty(get, 'name', { value: `get ${key}` }),
+      set: Object.defineProperty(set, 'name', { value: `set ${key}` }),
+    });
+  }
+  function styleDescriptor(C, name) {
+    const idl = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+    for (const key of new Set([name, idl])) {
+      defineDescriptor(C, key,
+        function () { return descriptorReceiver(this, C).getPropertyValue(name); },
+        function (value) { descriptorReceiver(this, C).setProperty(name, value); });
+    }
+  }
   class CSSPositionTryDescriptors extends CSSStyleDeclaration {}
   tag(CSSPositionTryDescriptors, 'CSSPositionTryDescriptors');
   const tryDescriptors = new Set(N.cssomTryDescriptors());
   for (const name of tryDescriptors) {
-    const idl = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    for (const key of new Set([name, idl])) {
-      Object.defineProperty(CSSPositionTryDescriptors.prototype, key, {
-        enumerable: true, configurable: true,
-        get() { return this.getPropertyValue(name); },
-        set(value) { this.setProperty(name, value); }
-      });
-    }
+    styleDescriptor(CSSPositionTryDescriptors, name);
   }
   class CSSPositionTryRule extends CSSRule {
     get name() { return this[S].condition; }
@@ -644,14 +659,7 @@
   class CSSFontFaceDescriptors extends CSSStyleDeclaration {}
   tag(CSSFontFaceDescriptors, 'CSSFontFaceDescriptors');
   for (const name of ['src', 'font-family', 'font-style', 'font-weight', 'font-stretch', 'font-width', 'font-size', 'size-adjust', 'unicode-range', 'font-feature-settings', 'font-variation-settings', 'font-named-instance', 'font-display', 'font-language-override', 'ascent-override', 'descent-override', 'line-gap-override', 'superscript-position-override', 'subscript-position-override', 'superscript-size-override', 'subscript-size-override']) {
-    const idl = name.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
-    for (const key of new Set([name, idl])) {
-      Object.defineProperty(CSSFontFaceDescriptors.prototype, key, {
-        enumerable: true, configurable: true,
-        get: Object.defineProperty(function () { return this.getPropertyValue(name); }, 'name', { value: `get ${key}` }),
-        set: Object.defineProperty(function (value) { this.setProperty(name, value); }, 'name', { value: `set ${key}` }),
-      });
-    }
+    styleDescriptor(CSSFontFaceDescriptors, name);
   }
   class CSSFontFaceRule extends CSSRule {
     get style() { return this[S].style; }
@@ -783,21 +791,20 @@
   }
   for (const [prop, css] of [['system', 'system'], ['symbols', 'symbols'], ['additiveSymbols', 'additive-symbols'], ['negative', 'negative'],
       ['prefix', 'prefix'], ['suffix', 'suffix'], ['range', 'range'], ['pad', 'pad'], ['speakAs', 'speak-as'], ['fallback', 'fallback']]) {
-    Object.defineProperty(CSSCounterStyleRule.prototype, prop, {
-      enumerable: true, configurable: true,
-      get() { return this[S].style.getPropertyValue(css); },
-      set(value) {
+    defineDescriptor(CSSCounterStyleRule, prop,
+      function () { return descriptorReceiver(this, CSSCounterStyleRule)[S].style.getPropertyValue(css); },
+      function (value) {
+        const style = descriptorReceiver(this, CSSCounterStyleRule)[S].style;
         const text = N.cssomCounterDescriptor(css, String(value));
         if (text === null) return;
         if (css === 'system') {
           // The algorithm of a rule cannot change (only its parameters).
           const kind = (t) => (/^\s*([a-z-]+)/i.exec(t) || [])[1];
-          const old = this[S].style.getPropertyValue('system');
+          const old = style.getPropertyValue('system');
           if (old && kind(old) !== kind(text)) return;
         }
-        this[S].style.setProperty(css, text);
-      }
-    });
+        style.setProperty(css, text);
+      });
   }
   tag(CSSCounterStyleRule, 'CSSCounterStyleRule');
   // ---- @font-feature-values

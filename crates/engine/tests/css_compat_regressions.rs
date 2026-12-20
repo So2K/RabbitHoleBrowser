@@ -866,3 +866,31 @@ fn flex_declarations_reject_invalid_factors_without_dropping_the_last_value() {
     "#;
     assert_eq!(eval(&e, &mut page, js), "1 1 0%|1 1 0%|calc(-1) calc(3) 0px|0 3 0px|0px");
 }
+
+#[test]
+fn cssom_descriptors_have_named_accessors_and_check_the_receiver() {
+    let (e, mut page) = load("<style>@position-try --right { margin-top: 4px } @counter-style ticks { system: cyclic; symbols: '*' }</style>");
+    let out = eval(&e, &mut page, r#"(() => {
+        const [pos, counter] = document.styleSheets[0].cssRules;
+        for (const [cls, key, receiver] of [
+            [CSSPositionTryDescriptors, 'marginTop', pos.style],
+            [CSSPositionTryDescriptors, 'margin-top', pos.style],
+            [CSSCounterStyleRule, 'symbols', counter],
+            [CSSCounterStyleRule, 'additiveSymbols', counter],
+            [CSSFontFaceDescriptors, 'fontFamily', null],
+        ]) {
+            const d = Object.getOwnPropertyDescriptor(cls.prototype, key);
+            if (!d || !d.enumerable || !d.configurable) return key + ': descriptor';
+            if (d.get.name !== 'get ' + key || d.get.length !== 0 ||
+                d.set.name !== 'set ' + key || d.set.length !== 1) return key + ': signature';
+            for (const fn of [d.get, d.set]) {
+                try { fn.call(document.body.style, '10px'); return key + ': accepted foreign style'; }
+                catch (e) { if (!(e instanceof TypeError)) return key + ': wrong error'; }
+            }
+            if (receiver && key === 'marginTop') d.set.call(receiver, '6px');
+            if (receiver && key === 'symbols') d.set.call(receiver, '"x"');
+        }
+        return [pos.style.marginTop, pos.style['margin-top'], counter.symbols, pos.style.length].join('|');
+    })()"#);
+    assert_eq!(out, r#"6px|6px|"x"|1"#);
+}
