@@ -231,11 +231,11 @@ fn an_animated_picture_rasters_only_its_own_tiles() {
 }
 
 #[test]
-fn a_page_with_a_backdrop_filter_is_painted_whole() {
+fn a_page_with_a_backdrop_filter_is_tiled_and_matches_untiled() {
     let html = "<!doctype html><html><body style='margin:0;font:16px sans-serif'><div style='height:400px;background:linear-gradient(#f80,#08f)'>behind</div>\
         <div style='position:relative;top:-200px;height:120px;backdrop-filter:blur(5px);background:rgba(255,255,255,.3)'>glass</div><div style='height:3000px'></div></body></html>";
     let on = both(1150, "backdrop", html, DEV1, &[Step::Scroll(100.0), Step::Scroll(900.0)]);
-    assert_eq!(on.iter().map(|s| s.tiled).sum::<u64>(), 0, "a page with a backdrop filter was tiled");
+    assert!(on.iter().map(|s| s.tiled).sum::<u64>() > 0, "a page with an in-flow backdrop filter was not tiled");
 }
 
 #[test]

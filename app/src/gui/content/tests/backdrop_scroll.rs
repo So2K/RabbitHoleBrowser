@@ -59,7 +59,7 @@ fn a_scroll_that_speeds_up_keeps_the_base_of_a_page_with_a_blurred_header() {
     let frame = settle(&rx, tab, Duration::from_secs(5), Duration::from_millis(600)).or(last).expect("frames");
     let after = stats(tab);
     eprintln!("blurred header, speeding scroll: full {} partial {} tiled {}", after.full - before.full, after.partial - before.partial, after.tiled_paints - before.tiled_paints);
-    assert_eq!(after.tiled_paints, before.tiled_paints, "the base is painted as one canvas on this page");
+    assert!(after.tiled_paints > before.tiled_paints, "the base of a page with a blurred header comes as tiles");
     assert!(after.partial > before.partial, "scrolling painted partially");
     assert!(after.full - before.full <= 2, "{} full paints of the base while only the speed of the scroll changed", after.full - before.full);
     rabbithole_engine::tiles::set_test_override(None);
@@ -102,7 +102,9 @@ fn a_bar_that_gains_and_loses_items_does_not_repaint_the_page_under_it() {
 #[test]
 fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    rabbithole_engine::tiles::set_test_override(Some(true));
+    // The canvas path: with a tiled base a change that moves the split between the page and the bar
+    // starts the tile store over ("tiles-incompatible"), which this test is not about.
+    rabbithole_engine::tiles::set_test_override(Some(false));
     let tab = 32_005;
     // Every tick both the bar and a box in the page change their number of items, so the split between
     // the page and the bar moves and the bar's size changes at once.
