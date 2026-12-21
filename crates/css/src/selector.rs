@@ -185,7 +185,7 @@ impl PartialEq for ClassMask {
     }
 }
 
-std::thread_local! {
+rabbithole_tls::thread_local! {
     static INTERN: std::cell::RefCell<Option<std::collections::HashSet<Arc<str>>>> = const { std::cell::RefCell::new(None) };
 }
 

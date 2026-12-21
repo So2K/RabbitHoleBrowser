@@ -639,7 +639,7 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
-    thread_local! {
+    rabbithole_tls::thread_local! {
         /// Make new buffers lazy on this thread, as with the GPU on.
         pub(super) static LAZY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
