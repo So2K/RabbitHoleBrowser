@@ -463,7 +463,19 @@ fn border_specified(name: &str, tokens: &[Token]) -> Option<Option<String>> {
     if wide || substituted { return None; }
     if sides {
         let text = tokens_to_css(tokens);
-        return Some(border_parts(&text).map(|_| text));
+        if border_parts(&text).is_none() { return Some(None); }
+        // A math function in the width is serialized canonically (`calc(calc(10px))` is `calc(10px)`).
+        if parts.iter().any(|c| line_width_length(c) && matches!(c.first(), Some(Token::Function(_)))) {
+            let canonical: Vec<String> = parts.iter().map(|c| {
+                if line_width_length(c) && matches!(c.first(), Some(Token::Function(_))) {
+                    rabbithole_style::specified_math::specified("border-top-width", c, &tokens_to_css).flatten().unwrap_or_else(|| tokens_to_css(c))
+                } else {
+                    tokens_to_css(c)
+                }
+            }).collect();
+            return Some(Some(canonical.join(" ")));
+        }
+        return Some(Some(text));
     }
     if parts.is_empty() || parts.len() > 4 { return Some(None); }
     let mut out = Vec::new();

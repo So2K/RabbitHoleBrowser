@@ -2954,3 +2954,10 @@ fn a_container_below_a_display_none_ancestor_has_no_box_to_query() {
     let js = "getComputedStyle(document.getElementById('inner')).getPropertyValue('--x'); '[' + getComputedStyle(document.getElementById('t')).getPropertyValue('--x') + ']'";
     assert_eq!(eval(&e, &mut page, js), "[]");
 }
+
+#[test]
+fn a_nested_calc_in_a_border_shorthand_serializes_canonically() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.border = 'calc(calc(10px)) solid pink'; t.style.border";
+    assert_eq!(eval(&e, &mut page, js), "calc(10px) solid pink");
+}
