@@ -174,12 +174,16 @@ mod tests {
         let exact = Arc::new(PageLayer::from_bands(LayerMotion::Fixed,
             vec![(Rect::new(0., 0., 2048., 1024.), raster)]).unwrap());
         assert!(read(&encode(false, &[exact.clone()])).is_ok());
-        let full = encode(false, &[exact.clone(), Arc::new(layer())]);
+        // A layer over what is left takes the one snapshot allowance of the frame; a second one is refused.
+        assert!(read(&encode(false, &[exact.clone(), Arc::new(layer())])).is_ok());
+        let full = encode(false, &[exact.clone(), Arc::new(layer()), Arc::new(layer())]);
         // (Rejected whichever way: as too long for what is left, or as over the budget once decoded.)
         assert!(read(&full).is_err());
         let solid = Arc::new(PageLayer::from_bands(LayerMotion::Fixed, vec![]).unwrap()
             .with_solids(vec![SolidBand::new(0, 1, 100, 0xff00_0000).unwrap()]).unwrap());
-        assert!(read(&encode(false, &[exact, solid])).is_err());
+        // Solid storage is charged too: past the budget it takes the allowance, and with the allowance spent it is refused.
+        assert!(read(&encode(false, &[exact.clone(), solid.clone()])).is_ok());
+        assert!(read(&encode(false, &[exact, Arc::new(layer()), solid])).is_err());
     }
 
     #[test]
