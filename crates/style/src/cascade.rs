@@ -1288,7 +1288,8 @@ pub(crate) fn compute_element<'a>(
 /// css-ui-4 appearance-disabling properties: author backgrounds and borders
 /// (longhands and shorthands) devolve a native widget.
 fn disables_native_appearance(name: &str) -> bool {
-    (name.starts_with("background") && name != "background-blend-mode")
+    // (CSS UI 4 lists the properties that do: `background-repeat` and `background-blend-mode` are not among them.)
+    (name.starts_with("background") && !matches!(name, "background-blend-mode" | "background-repeat"))
         || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing"))
 }
 

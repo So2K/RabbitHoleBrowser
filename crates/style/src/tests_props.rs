@@ -2645,3 +2645,11 @@ fn background_value_lists_keep_their_own_length_and_the_clip_of_a_color() {
     let fixed: Vec<bool> = s.background_layers.iter().map(|l| l.fixed).collect();
     assert_eq!(fixed, [false, true, false]);
 }
+
+#[test]
+fn background_repeat_does_not_disable_the_native_appearance_of_a_widget() {
+    let (doc, t) = styled("<button>x</button>", "button { background-repeat: repeat; background-blend-mode: multiply }");
+    assert!(!style_of(&doc, &t, "button").author_widget_style);
+    let (doc, t) = styled("<button>x</button>", "button { background-position: 1px 1px }");
+    assert!(style_of(&doc, &t, "button").author_widget_style);
+}
