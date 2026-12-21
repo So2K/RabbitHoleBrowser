@@ -321,6 +321,8 @@
       N.workerTerminate(st.id);
     }
   }
+  // (The options are optional: the interface object's length is 1.)
+  Object.defineProperty(Worker, 'length', { value: 1, configurable: true });
   tag(Worker, 'Worker');
   N.installHandlers(Worker.prototype, ['message', 'messageerror', 'error']);
   define('Worker', Worker);
@@ -346,6 +348,7 @@
     }
     get port() { return this[S].port; }
   }
+  Object.defineProperty(SharedWorker, 'length', { value: 1, configurable: true });
   tag(SharedWorker, 'SharedWorker');
   N.installHandlers(SharedWorker.prototype, ['error']);
   define('SharedWorker', SharedWorker);

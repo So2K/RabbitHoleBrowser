@@ -198,3 +198,10 @@ fn blocked_static_import_of_a_module_worker_reports_the_violation_and_fails_the_
     let observed = until_log(&mut env, &mut host, "r ");
     assert!(observed.iter().any(|l| l == "r error worker-src https://other.test/dep.js"), "{observed:?}");
 }
+
+#[test]
+fn worker_and_shared_worker_interface_objects_have_length_one() {
+    let (mut env, mut host) = setup("");
+    let out = run(&mut env, &mut host, "console.log(Worker.length, SharedWorker.length);");
+    assert_eq!(out, vec!["1 1".to_string()]);
+}
