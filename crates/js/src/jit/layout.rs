@@ -167,25 +167,60 @@ fn probe() -> Result<Layout, u32> {
     let (k1, k2) = (bytes(&s1), bytes(&s2));
     let word = |k: &[u8], i: usize| usize::from_ne_bytes(k[i..i + w].try_into().unwrap());
     let box_off = (0..=ksize - w).step_by(w).find(|&i| word(&k1, i) == b1 && word(&k2, i) == b2).ok_or(9u32)?;
+    // Every other kind that can be built without a host: the discriminating
+    // word or byte must tell all of them from scopes and arrays. The
+    // padding of a probe is whatever the stack held, so a padding byte can
+    // look like a tag in one process and not in another.
+    let extra = [
+        Some(Object::new(None, ObjectKind::Error)),
+        Some(Object::new(None, ObjectKind::Arguments)),
+        Some(Object::new(None, ObjectKind::Boolean(true))),
+        Some(Object::new(None, ObjectKind::Boolean(false))),
+        Some(Object::new(None, ObjectKind::Number(1.5))),
+        Some(Object::new(None, ObjectKind::Date(2.5))),
+        Some(Object::new(None, ObjectKind::Proxy { target: ObjectId(0x3d03), handler: ObjectId(0x3d06), revoked: false })),
+        Some(Object::new(None, ObjectKind::Proxy { target: ObjectId(0x3d03), handler: ObjectId(0x3d06), revoked: true })),
+        Some(Object::new(None, ObjectKind::ArrayIterator { target: crate::value::Value::Undefined, index: 1, kind: 2 })),
+        Some(Object::new(None, ObjectKind::MapIterator { target: ObjectId(5), index: 1, kind: 2 })),
+        Some(Object::new(None, ObjectKind::ModuleNamespace(None))),
+    ];
     let ob: Vec<Vec<u8>> = others.iter().map(bytes).collect();
+    let xb: Vec<Vec<u8>> = extra.iter().map(bytes).collect();
     let a1 = &others[1];
     let ka = bytes(a1);
     let (ka2, k0) = (bytes(&others[2]), &ob[0]);
     let top = 1usize << (usize::BITS - 1);
-    // An explicit tag byte (equal in both scopes and both arrays, different
-    // between kinds), else a niche in the arrays' capacity word.
-    let byte_tag = (0..ksize).filter(|i| !(box_off..box_off + w).contains(i)).find(|&i| k1[i] == k2[i] && ob.iter().all(|o| o[i] != k1[i]) && ka[i] == ka2[i] && ka[i] != k0[i]);
-    let (tag, tag_niche) = match byte_tag {
-        Some(t) => (t, false),
-        None => {
-            let t = (0..=ksize - w)
-                .step_by(w)
-                .filter(|i| !(box_off..box_off + w).contains(i))
-                .find(|&i| word(&k1, i) == word(&k2, i) && word(&k1, i) & top != 0 && word(k0, i) & top != 0 && word(k0, i) != word(&k1, i) && word(&ka, i) & top == 0 && word(&ka2, i) & top == 0 && word(&ka, i) != word(&ka2, i))
-                .ok_or(10u32)?;
-            (t, true)
-        }
+    // A niche in the arrays' capacity word (real data, never padding) is
+    // preferred; an explicit tag byte (equal in both scopes and both
+    // arrays, different between kinds) is the fallback.
+    let niche_tag = (0..=ksize - w)
+        .step_by(w)
+        .filter(|i| !(box_off..box_off + w).contains(i))
+        .find(|&i| {
+            word(&k1, i) == word(&k2, i) && word(&k1, i) & top != 0 && word(k0, i) & top != 0 && word(k0, i) != word(&k1, i)
+                && word(&ka, i) & top == 0 && word(&ka2, i) & top == 0 && word(&ka, i) != word(&ka2, i)
+                && xb.iter().all(|x| word(x, i) & top != 0 && word(x, i) != word(&k1, i))
+        });
+    let byte_tag = (0..ksize).filter(|i| !(box_off..box_off + w).contains(i)).find(|&i| {
+        k1[i] == k2[i] && ob.iter().chain(xb.iter()).all(|o| o[i] != k1[i]) && ka[i] == ka2[i] && ka[i] != k0[i] && xb.iter().all(|x| x[i] != ka[i])
+    });
+    let (tag, tag_niche) = match (niche_tag, byte_tag) {
+        (Some(t), _) => (t, true),
+        (None, Some(t)) => (t, false),
+        (None, None) => return Err(10u32),
     };
+    // The guard as native code evaluates it must accept exactly scopes and
+    // arrays, each only as its own kind.
+    {
+        let is_scope = |k: &[u8]| if tag_niche { word(k, tag) == word(&k1, tag) } else { k[tag] == k1[tag] };
+        let is_array = |k: &[u8]| if tag_niche { word(k, tag) & top == 0 } else { k[tag] == ka[tag] };
+        let ok = is_scope(&k1) && is_scope(&k2) && !is_array(&k1) && !is_array(&k2)
+            && is_array(&ka) && is_array(&ka2) && !is_scope(&ka) && !is_scope(&ka2)
+            && std::iter::once(&ob[0]).chain(xb.iter()).all(|k| !is_scope(k) && !is_array(k));
+        if !ok {
+            return Err(1000 + line!());
+        }
+    }
     // Arrays: their elements vector is found by its pointer and length.
     let (eptr, elen) = match &a1.as_ref().ok_or(11u32)?.kind {
         ObjectKind::Array { elements, .. } => (elements.as_ptr() as usize, elements.len()),
@@ -315,6 +350,36 @@ mod tests {
         e.as_mut().unwrap().set_htmldda(false);
         // SAFETY: as above.
         assert_eq!(unsafe { std::ptr::read((base + c.htmldda as usize) as *const u8) }, 0);
+    }
+
+
+    /// Fill the stack below the caller with pseudo-random bytes, so the
+    /// padding of the next probe objects holds different garbage.
+    #[inline(never)]
+    fn dirty_stack(seed: u64) {
+        let mut a = [0u8; 8192];
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        for b in a.iter_mut() {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *b = (x >> 24) as u8;
+        }
+        std::hint::black_box(&a);
+    }
+
+    /// The probe must find the same discriminating word or byte whatever
+    /// the padding of its sample objects holds (a padding byte once passed
+    /// for a tag in some processes: a proxy was then taken for an array).
+    #[test]
+    fn probe_does_not_depend_on_stack_garbage() {
+        let first = super::probe().expect("layout probe");
+        for seed in 0..2000u64 {
+            dirty_stack(seed);
+            let l = super::probe().expect("layout probe");
+            assert_eq!((l.tag_niche, l.scope_tag, l.scope_tag_value, l.array_tag_value, l.scope_box, l.array_elems_ptr, l.array_elems_len),
+                (first.tag_niche, first.scope_tag, first.scope_tag_value, first.array_tag_value, first.scope_box, first.array_elems_ptr, first.array_elems_len), "seed {seed}");
+        }
     }
 
     #[test]
