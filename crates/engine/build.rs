@@ -41,6 +41,34 @@ fn grouped(value: u64) -> String {
     result
 }
 
+/// The data lines of a tab-separated record file, each with `columns` fields.
+fn records(text: &str, columns: usize) -> Vec<Vec<&str>> {
+    text.lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .map(|line| {
+            let fields: Vec<_> = line.split('\t').collect();
+            assert_eq!(
+                fields.len(),
+                columns,
+                "measurement records need {columns} tab-separated fields: {line}"
+            );
+            assert!(fields.iter().all(|f| !f.is_empty()), "empty field in measurement record: {line}");
+            fields
+        })
+        .collect()
+}
+
+/// The record's source document, linked to its copy in the repository.
+fn source_link(source: &str) -> String {
+    assert!(
+        source.starts_with("docs/") && !source.contains(['"', '<', '>', ' ']),
+        "measurement source must be a repository document: {source}"
+    );
+    format!(
+        "<span class=\"source\">Source: <a href=\"https://github.com/i234dev/RabbitHoleBrowser/blob/main/{source}\">{source}</a></span>"
+    )
+}
+
 fn main() {
     // Explicit rerun-if lines below replace the default "any file changed"
     // rule, so the script must name itself.
@@ -101,16 +129,7 @@ fn main() {
     let wpt = wpt.expect("WPT summary has no TOTAL");
     let measurements = read(&root, "tools/metrics/measurements.tsv");
     let mut html = String::from("<table class=\"measurements\"><thead><tr><th>Suite</th><th>Latest result</th><th>Measured</th><th>Scope</th></tr></thead><tbody>\n");
-    for line in measurements
-        .lines()
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-    {
-        let fields: Vec<_> = line.split('\t').collect();
-        assert_eq!(
-            fields.len(),
-            7,
-            "measurement records need seven tab-separated fields"
-        );
+    for fields in records(&measurements, 7) {
         let (id, label, recorded, date, scope, source, precision) = (
             fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6],
         );
@@ -122,6 +141,7 @@ fn main() {
             _ => None,
         };
         let (result, measured, scope) = if let Some(counts) = computed {
+            assert_eq!(precision, "computed", "metric {id} comes from a baseline file");
             assert!(
                 counts.total > 0 && counts.passed <= counts.total,
                 "invalid counts for {id}"
@@ -153,12 +173,27 @@ fn main() {
             assert_eq!(precision, "recorded", "unknown metric source {id}");
             (recorded.to_string(), date, scope.to_string())
         };
-        writeln!(html, "<tr id=\"metric-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}</td><td>{}</td><td>{}<span class=\"source\">Source: {}</span></td></tr>", escaped(id), escaped(label), escaped(&result), escaped(measured), escaped(&scope), escaped(source)).unwrap();
+        writeln!(html, "<tr id=\"metric-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}</td><td>{}</td><td>{}{}</td></tr>", escaped(id), escaped(label), escaped(&result), escaped(measured), escaped(&scope), source_link(source)).unwrap();
     }
     html.push_str("</tbody></table>\n");
     let output = env::var_os("OUT_DIR").unwrap();
     fs::write(Path::new(&output).join("home-metrics.html"), html)
         .expect("cannot write home metrics");
+
+    // Speedometer: one paired comparison with the previous release per
+    // desktop platform, each measured on one machine.
+    let speedometer = read(&root, "tools/metrics/speedometer.tsv");
+    let mut html = String::from("<table class=\"measurements speedometer\"><thead><tr><th>Platform</th><th>Median ratio</th><th>Pairs</th><th>Measured</th><th>Machine and conditions</th></tr></thead><tbody>\n");
+    for fields in records(&speedometer, 8) {
+        let (id, platform, versions, ratio, pairs, date, scope, source) = (
+            fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
+        );
+        assert!(number(pairs) > 0, "Speedometer record {id} needs a pair count");
+        writeln!(html, "<tr id=\"speedometer-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}<span class=\"versions\">{}</span></td><td>{}</td><td>{}</td><td>{}{}</td></tr>", escaped(id), escaped(platform), escaped(ratio), escaped(versions), escaped(pairs), escaped(date), escaped(scope), source_link(source)).unwrap();
+    }
+    html.push_str("</tbody></table>\n");
+    fs::write(Path::new(&output).join("home-speedometer.html"), html)
+        .expect("cannot write home Speedometer table");
     // The badge: the Cargo version, and the git revision when the build
     // names one (`RABBITHOLE_GIT_REV`), e.g. "0.2.65 (4635a20d)".
     println!("cargo:rerun-if-env-changed=RABBITHOLE_GIT_REV");

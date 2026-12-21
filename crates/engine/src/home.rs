@@ -33,6 +33,10 @@ pub const HOME_HTML: &str = concat!(
   .measurements tbody th { width: 19%; background: #0f1824; }
   .measurements .result { font-weight: bold; width: 23%; }
   .measurements .source { display: block; color: #9baebd; font-size: 11px; margin-top: 4px; overflow-wrap: anywhere; }
+  .measurements .source a { color: #9baebd; text-decoration: underline; }
+  .speedometer tbody th { width: 16%; }
+  .speedometer .result { width: 20%; }
+  .speedometer .versions { display: block; color: #9baebd; font-size: 12px; font-weight: normal; margin-top: 2px; }
   .measurement-note { color: #9baebd; font-size: 14px; line-height: 1.5; }
   @media (max-width: 640px) {
     .hero { padding: 36px 16px 24px 16px; }
@@ -59,12 +63,17 @@ pub const HOME_HTML: &str = concat!(
 <main>
   <p class="lede">A web browser written from scratch. No Chromium, no WebKit, no Gecko, no webview.</p>
   <p class="lede"><a href="https://rabbitholebrowser.org/">RabbitHole website</a> &middot; <a href="https://rhengine.com/">RHEngine website</a></p>
-  <h2>Compatibility and performance</h2>
+  <h2>Compatibility</h2>
   <p class="measurement-note">The latest recorded results included in this build. Percentages apply to the listed test corpora; they do not guarantee that every site works. Dates identify measurements, not the browser build date.</p>
 "#,
     include_str!(concat!(env!("OUT_DIR"), "/home-metrics.html")),
     r#"
   <p class="measurement-note">The JavaScript JIT is on by default in the Windows and Linux x86-64, macOS Apple silicon, and Android arm64 builds. Experimental WebGL and Service Worker features have focused tests.</p>
+  <h2>Speedometer 3.1</h2>
+  <p class="measurement-note">Each row compares this release with the previous one on the same machine, in alternating pairs of runs. The ratio is the median of the per-pair score ratios, newer over older: above 1 means faster. Ratios are not comparable between platforms or with other browsers.</p>
+"#,
+    include_str!(concat!(env!("OUT_DIR"), "/home-speedometer.html")),
+    r#"
   <h2>Try a few pages</h2>
   <ul class="links">
     <li><a href="https://example.com/">example.com</a> &ndash; the classic</li>

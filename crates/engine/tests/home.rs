@@ -96,28 +96,52 @@ fn home_renders_real_version_and_current_baseline_results() {
     assert!(dom.contains(&format!("{} / {}", grouped(passed), grouped(total))));
     // Recorded results must follow the supplied value, date and conditions
     // when a new measurement replaces a historical one.
-    for line in include_str!("../../../tools/metrics/measurements.tsv").lines() {
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
-            continue;
-        }
-        let fields: Vec<_> = line.split('\t').collect();
-        assert_eq!(fields.len(), 7, "invalid measurement record: {line}");
-        if fields[6] != "recorded" {
-            continue;
-        }
+    let records = |text: &'static str, columns: usize| {
+        text.lines()
+            .filter(|line| !line.trim().is_empty() && !line.trim_start().starts_with('#'))
+            .map(move |line| {
+                let fields: Vec<_> = line.split('\t').collect();
+                assert_eq!(fields.len(), columns, "invalid measurement record: {line}");
+                assert!(fields.iter().all(|f| !f.is_empty()), "empty field in measurement record: {line}");
+                fields
+            })
+            .collect::<Vec<_>>()
+    };
+    let measurements = records(include_str!("../../../tools/metrics/measurements.tsv"), 7);
+    for fields in &measurements {
         let shown = row(&page, &format!("metric-{}", fields[0]));
-        for field in &fields[1..6] {
-            assert!(!field.is_empty(), "empty field in measurement {}", fields[0]);
+        let checked = if fields[6] == "recorded" { 1..6 } else { 1..2 };
+        for field in &fields[checked] {
             assert!(shown.contains(field), "measurement {} is missing {field:?}: {shown}", fields[0]);
         }
+        assert!(shown.contains(&format!("Source: {}", fields[5])), "measurement {} has no source: {shown}", fields[0]);
     }
+    // One row per platform, each against the release before it.
+    let speedometer = records(include_str!("../../../tools/metrics/speedometer.tsv"), 8);
+    let platforms: Vec<_> = speedometer.iter().map(|f| f[1]).collect();
+    assert_eq!(platforms.len(), 3, "Speedometer rows: {platforms:?}");
+    for platform in ["macOS", "Linux", "Windows"] {
+        assert!(platforms.iter().any(|p| p.starts_with(platform)), "no Speedometer row for {platform}");
+    }
+    for fields in &speedometer {
+        let shown = row(&page, &format!("speedometer-{}", fields[0]));
+        for field in &fields[1..7] {
+            assert!(shown.contains(field), "Speedometer {} is missing {field:?}: {shown}", fields[0]);
+        }
+        assert!(shown.contains(&format!("Source: {}", fields[7])));
+    }
+    // Every shown row comes from a current record: nothing else is listed.
+    let text = page.doc.text_content(Document::ROOT);
+    assert_eq!(text.matches("Source: ").count(), measurements.len() + speedometer.len());
+    assert!(!measurements.iter().any(|f| f[1].contains("Speedometer")), "Speedometer belongs in its own section");
     let frame = engine.snapshot(&page);
     assert_eq!((frame.width, frame.height), (1200, 1100));
     assert!(!frame.rgba.is_empty());
     assert!(page
         .doc
         .text_content(Document::ROOT)
-        .contains("Compatibility and performance"));
+        .contains("Compatibility"));
+    assert!(page.doc.text_content(Document::ROOT).contains("Speedometer 3.1"));
     if let Ok(path) = std::env::var("RH_HOME_METRICS_SCREENSHOT") {
         frame.save_png(std::path::Path::new(&path)).unwrap();
     }
