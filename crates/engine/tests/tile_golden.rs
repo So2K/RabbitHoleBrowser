@@ -138,9 +138,10 @@ fn page_straddling_every_tile_edge_is_a_grid_of_tiles() {
 }
 
 #[test]
-fn backdrop_and_3d_filter_pages_fall_back_to_whole_paint_like_the_app() {
-    // The app paints these whole (a tile cannot see its backdrop nor a 3D
-    // plane's neighbours); the golden check must make the same decision,
+fn backdrop_and_3d_filter_pages_are_tiled_exactly_like_the_app() {
+    // The app tiles these (a tile that meets a backdrop or a 3D plane is
+    // rastered as a window holding it entirely, then cropped); the golden
+    // check must make the same decision and match the whole paint exactly,
     // at fractional scales too.
     let pages = [
         "<body style='margin:0;background:linear-gradient(90deg,#f00,#00f)'><div style='position:absolute;left:21px;top:21px;width:200px;height:300px;backdrop-filter:blur(8px) grayscale(1)'></div>",
@@ -151,8 +152,21 @@ fn backdrop_and_3d_filter_pages_fall_back_to_whole_paint_like_the_app() {
         let page = engine.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
         for scale in [1.0, 2.625] {
             let r = compare_page_default(&engine, &page, scale, 600.0);
-            assert!(r.whole_fallback, "{html} at {scale}");
-            assert!(r.identical(), "{}", row("fallback", &r));
+            assert!(!r.whole_fallback, "{html} at {scale}");
+            assert!(r.identical(), "{}", row("tiled backdrop/3d", &r));
         }
+    }
+}
+
+#[test]
+fn a_page_sized_backdrop_still_falls_back_to_whole_paint_like_the_app() {
+    // Too large to repeat per tile: painted whole, as the app does.
+    let html = "<body style='margin:0;background:linear-gradient(90deg,#f00,#00f)'><div style='position:absolute;left:0;top:0;width:800px;height:600px;backdrop-filter:blur(8px)'></div>";
+    let mut engine = engine();
+    let page = engine.load_html(html, Url::parse("https://example.test/").unwrap(), Viewport { width: 800.0, height: 600.0 });
+    for scale in [1.0, 2.625] {
+        let r = compare_page_default(&engine, &page, scale, 600.0);
+        assert!(r.whole_fallback, "page-sized backdrop at {scale}");
+        assert!(r.identical(), "{}", row("fallback", &r));
     }
 }

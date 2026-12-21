@@ -635,7 +635,7 @@ fn balanced(items: &[DisplayItem], from: usize, to: usize) -> Option<(usize, usi
     Some((f, t))
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static WINDOW: std::cell::Cell<Option<Rect>> = const { std::cell::Cell::new(None) };
 }
 
