@@ -2809,7 +2809,7 @@ impl Worker {
                 // Tiles that travel as tiles keep their pixels when the window changes its height (the
                 // margins change with the speed of the scroll); a canvas must keep its size to be reused.
                 let same_size = if transport { c.canvas.tiled_size().is_some_and(|(cw, ch)| cw == w && (ch == h || self.ahead_on)) } else { c.canvas.width() == w && c.canvas.height() == h };
-                let same = same_split(&c) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
+                let same = same_kinds(&c) && c.fixed_scroll == fixed_scroll && (c.scale - s).abs() < 1e-4
                     && same_size && c.origin.0 == origin.0
                     && self.tiles.canvas_origin().is_some_and(|o| o == ((c.origin.0 * s).round() as i32, (c.origin.1 * s).round() as i32));
                 if same {

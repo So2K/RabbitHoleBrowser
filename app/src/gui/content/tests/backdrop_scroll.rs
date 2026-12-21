@@ -99,14 +99,10 @@ fn a_bar_that_gains_and_loses_items_does_not_repaint_the_page_under_it() {
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
 }
 
-#[test]
-fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
+fn page_and_bar_change_together(tiles: bool, tab: u64) {
     let _g = SWITCH.lock().unwrap_or_else(|e| e.into_inner());
-    // The canvas path: with a tiled base a change that moves the split between the page and the bar
-    // starts the tile store over ("tiles-incompatible"), which this test is not about.
-    rabbithole_engine::tiles::set_test_override(Some(false));
-    let tab = 32_005;
-    // Every tick both the bar and a box in the page change their number of items, so the split between
+    rabbithole_engine::tiles::set_test_override(Some(tiles));
+        // Every tick both the bar and a box in the page change their number of items, so the split between
     // the page and the bar moves and the bar's size changes at once.
     let script = "function go(k){var b=document.getElementById('bar'),d=document.getElementById('dots'),t=setInterval(function(){k++;\
         var s='',e='';for(var i=0;i<1+k%6;i++)s+='<i style=\"margin:0 8px\">item '+i+'</i>';\
@@ -131,4 +127,14 @@ fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
     let want = settle(&rx2, tab + 1000, Duration::from_secs(5), Duration::from_millis(500)).expect("fresh frame");
     let bad = mismatches(&present(&frame, (0.0, 300.0), DEV1), &present(&want, (0.0, 300.0), DEV1));
     assert_eq!(bad, 0, "{bad} pixels differ from a fresh paint");
+}
+
+#[test]
+fn a_page_and_a_bar_that_change_items_together_do_not_repaint_the_page() {
+    page_and_bar_change_together(false, 32_005);
+}
+
+#[test]
+fn a_page_and_a_bar_that_change_items_together_do_not_reraster_the_tiles() {
+    page_and_bar_change_together(true, 32_007);
 }
