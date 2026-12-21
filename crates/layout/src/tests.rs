@@ -4969,3 +4969,15 @@ fn a_color_only_background_follows_its_clip_box_and_local_attachment() {
     assert_eq!(rects.len(), 1, "{rects:?}");
     assert!(rects[0].h >= 400.0, "{rects:?}");
 }
+
+#[test]
+fn a_frame_without_a_declared_size_has_the_default_size_whatever_its_attributes_say() {
+    let fx = Fixture::new("<iframe width=44 height=33></iframe>", "body{margin:0} iframe{border:0;width:auto;height:auto}");
+    let t = fx.layout();
+    let b = fx.find(&t, "iframe")[0];
+    assert_eq!((b.rect.w, b.rect.h), (300.0, 150.0));
+    let fx = Fixture::new("<iframe width=44 height=33></iframe>", "body{margin:0} iframe{border:0}");
+    let t = fx.layout();
+    let b = fx.find(&t, "iframe")[0];
+    assert_eq!((b.rect.w, b.rect.h), (44.0, 33.0));
+}
