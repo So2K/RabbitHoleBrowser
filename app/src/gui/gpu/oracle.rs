@@ -657,6 +657,38 @@ fn the_cpu_fallback_composes_the_page_from_the_plan() {
     assert!(got == cpu.data);
 }
 
+#[test]
+fn the_cpu_fallback_does_not_read_the_page_area_of_the_canvas() {
+    // With the GPU the UI leaves the page area of its canvas untouched (zero,
+    // not white): the fallback must not show it, covered page or not.
+    for size in [(700, 1300), (300, 200)] {
+        let origin_dev = (0, 600);
+        let o = origin_for(origin_dev);
+        let t = tiled(&[base_spec(origin_dev, size)], DPR, &plain);
+        let f = frame(Some(t), page_layers(), o, DPR, (0.0, o.1));
+        let scroll = (0.0, o.1 + 41.3);
+        let area = page_area();
+        let (w, h) = (TARGET.0 as usize, TARGET.1 as usize);
+        let mut win = chrome(TARGET.0, TARGET.1);
+        let (y0, y1) = (area.y.floor() as usize, area.bottom().ceil() as usize);
+        win.data[y0 * w..y1.min(h) * w].fill(0);
+        let mut cpu = Canvas::new(TARGET.0, TARGET.1);
+        cpu.data.copy_from_slice(&win.data);
+        f.present(&mut cpu, area, scroll, DPR);
+        let p = plan(&input(&f, area, scroll, DPR, TARGET), &SceneConfig::default());
+        let got = compose(&p, &win.data, w, h).unwrap();
+        // Only a covering frame is the CPU `present` bit for bit: where tiles are missing it blends the
+        // page background along the fractional edges of the area over the canvas, the plan paints whole pixels.
+        if size == (700, 1300) {
+            assert!(got == cpu.data, "size {size:?}");
+        }
+        // And the same as the CPU painting over a white canvas: no zero pixel survives in the page area.
+        let mut white = win.data.clone();
+        white[y0 * w..y1.min(h) * w].fill(0x00ff_ffff);
+        assert!(compose(&p, &white, w, h).unwrap() == got, "size {size:?}: the canvas page area leaks");
+    }
+}
+
 fn animated_frame(props: LayerProps, offset: (i32, i32)) -> Frame {
     let origin_dev = (0, 600);
     let o = origin_for(origin_dev);

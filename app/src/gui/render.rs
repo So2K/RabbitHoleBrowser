@@ -76,7 +76,7 @@ impl App {
         #[cfg(target_os = "android")]
         if threaded {
             if let Some(window) = self.window.clone() {
-                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let bg = self.window_bg(on_gpu);
                 let size = (full.width as usize, full.height as usize);
                 self.presenter.set_scene(scene);
                 if self.presenter.finish(&window, &mut self.canvas, size, origin, bg, redraw_soon) {
@@ -91,7 +91,7 @@ impl App {
         #[cfg(not(target_os = "android"))]
         if self.gpu_desktop.wanted() {
             if let Some(window) = self.window.clone() {
-                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let bg = self.window_bg(on_gpu);
                 let size = (w as usize, h as usize);
                 let key = [size.0, size.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &v| (acc ^ v as u64).wrapping_mul(0x100_0000_01b3));
                 let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref());
@@ -121,7 +121,7 @@ impl App {
         #[cfg(target_os = "android")]
         if perf::fast_path() {
             if let Some(window) = self.window.clone() {
-                let bg = self.canvas.data.first().copied().unwrap_or(0);
+                let bg = self.window_bg(false);
                 let t = perf::timer(Counter::PresentNs);
                 let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
                 drop(t);
@@ -219,6 +219,12 @@ impl App {
         true
     }
 
+    /// See [`window_bg`].
+    fn window_bg(&self, on_gpu: bool) -> u32 {
+        let area = self.chrome().page_area();
+        window_bg(self.canvas.data.first().copied(), on_gpu, area.x <= 0.0 && area.y <= 0.0)
+    }
+
     /// The ten-second video pipeline line (logcat tag RabbitHole).
     fn log_video_summary(&self) {
         if let Some(line) = rabbithole_engine::script::perf::summary(std::time::Duration::from_secs(10)) {
@@ -239,7 +245,10 @@ impl App {
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         if self.canvas.width != w || self.canvas.height != h {
             // With the GPU the page area is never painted: do not make it resident.
+            #[cfg(any(test, target_os = "android"))]
             super::android_present::resize_canvas(&mut self.canvas, w, h, gpu.is_some());
+            #[cfg(not(any(test, target_os = "android")))]
+            self.canvas.resize(w, h);
         }
         let idx = self.active;
         // Only the tab on show keeps the window's copy of its page.
@@ -1150,6 +1159,17 @@ fn redraw_soon() {
     super::android::wake(super::UserEvent::PresentDone);
 }
 
+/// The colour around the canvas in the window: the canvas' first pixel. With
+/// the GPU the page area is not painted, so where it reaches the corner (a
+/// fullscreen page) that pixel is an untouched one: use the page white.
+fn window_bg(first: Option<u32>, on_gpu: bool, page_at_corner: bool) -> u32 {
+    match first {
+        Some(_) if on_gpu && page_at_corner => 0x00ff_ffff,
+        Some(v) => v,
+        None => 0,
+    }
+}
+
 /// Clear the canvas to `bg` except the pixels `area` reaches when the page
 /// paint is about to overwrite all of them (`covered`); otherwise clear
 /// everything.
@@ -1194,6 +1214,17 @@ mod tests {
         // Not covered: everything is cleared.
         clear_outside_page(&mut c, Rect::new(1.0, 2.0, 3.0, 3.0), bg, false);
         assert!(c.data.iter().all(|p| *p == bg.to_u32()));
+    }
+
+    #[test]
+    fn the_window_colour_is_not_taken_from_an_unpainted_page_corner() {
+        // Chrome in the corner: its colour, with or without the GPU.
+        assert_eq!(window_bg(Some(0x0012_3456), true, false), 0x0012_3456);
+        assert_eq!(window_bg(Some(0x0012_3456), false, false), 0x0012_3456);
+        // A fullscreen page in the corner: painted by the CPU it is read, left to the GPU it is white.
+        assert_eq!(window_bg(Some(0x0012_3456), false, true), 0x0012_3456);
+        assert_eq!(window_bg(Some(0), true, true), 0x00ff_ffff);
+        assert_eq!(window_bg(None, true, true), 0);
     }
 
     #[test]
