@@ -3615,17 +3615,18 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     // that interleave style writes and reads don't force full layouts.
     let style = with_env(|env| env.computed_style(n.node))?;
     if prop == "content" { return Some(generated::computed(&style, Some(n))); }
-    // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
-    // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
-    // else (and without a box) it resolves to 0px.
-    if stage == ValueStage::Resolved && ((prop == "min-width" && style.min_width.is_auto()) || (prop == "min-height" && style.min_height.is_auto()))
-        && !preserves_auto_min_size(n, &style)
-    {
-        return Some("0px".into());
-    }
     // Anchor queries and the winning @position-try rule affect computed
     // values too. Ordinary percentages stay unresolved in Typed OM.
     let s = anchor_style(n, prop, None, style);
+    // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
+    // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
+    // else (and without a box) it resolves to 0px. (After the anchor functions
+    // and the winning @position-try rule: they can set or reset the keyword.)
+    if stage == ValueStage::Resolved && ((prop == "min-width" && s.min_width.is_auto()) || (prop == "min-height" && s.min_height.is_auto()))
+        && !preserves_auto_min_size(n, &s)
+    {
+        return Some("0px".into());
+    }
     if stage == ValueStage::Computed {
         if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
     }

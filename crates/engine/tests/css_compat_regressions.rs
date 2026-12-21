@@ -2975,3 +2975,22 @@ fn a_calc_size_minimum_size_resolves_like_the_other_sizes() {
     let js = "const s = getComputedStyle(document.getElementById('t')); s.minWidth + ' ' + s.maxHeight";
     assert_eq!(eval(&e, &mut page, js), "0px 20px");
 }
+
+#[test]
+fn an_invalid_anchor_size_minimum_resolves_like_unset() {
+    let (e, mut page) = load("<!doctype html><div style='position:relative'><div id=t style='position:absolute;min-width:anchor-size(width);min-height:anchor-size(height)'>X</div></div>");
+    assert_eq!(eval(&e, &mut page, "const s = getComputedStyle(document.getElementById('t')); s.minWidth + ' ' + s.minHeight"), "0px 0px");
+}
+
+#[test]
+fn the_winning_position_try_rule_sets_the_minimum_size_that_reads_back() {
+    let (e, mut page) = load(
+        "<!doctype html><style>
+        @position-try --pf { left: 50px; top: 50px; min-width: 1px; min-height: 2px; }
+        #cb { position: absolute; width: 400px; height: 400px; }
+        #target { position: absolute; left: 99999px; width: 30px; height: 40px; }
+        </style><div id=cb><div id=target></div></div>",
+    );
+    let js = "target.style.positionTryFallbacks = '--pf'; const s = getComputedStyle(target); s.minWidth + ' ' + s.minHeight";
+    assert_eq!(eval(&e, &mut page, js), "1px 2px");
+}
