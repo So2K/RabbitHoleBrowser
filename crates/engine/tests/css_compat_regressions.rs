@@ -2994,3 +2994,9 @@ fn the_winning_position_try_rule_sets_the_minimum_size_that_reads_back() {
     let js = "target.style.positionTryFallbacks = '--pf'; const s = getComputedStyle(target); s.minWidth + ' ' + s.minHeight";
     assert_eq!(eval(&e, &mut page, js), "1px 2px");
 }
+
+#[test]
+fn client_size_of_an_inline_list_item_is_zero_like_a_plain_inline() {
+    let (e, mut page) = load("<!doctype html><div style='position:absolute'><span id=a>Foo</span></div><div style='position:absolute'><span id=b style='display:inline list-item'>Foo</span></div>");
+    assert_eq!(eval(&e, &mut page, "[a, b].map(e => e.clientWidth + 'x' + e.clientHeight).join(' ')"), "0x0 0x0");
+}

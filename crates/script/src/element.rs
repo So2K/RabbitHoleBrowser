@@ -1665,7 +1665,10 @@ fn is_viewport_client(n: NodeRef) -> bool {
 /// View).
 fn is_plain_inline_box(n: NodeRef) -> bool {
     n.doc == 0
-        && with_env(|env| env.computed_style(n.node)).is_some_and(|s| matches!(s.display, rabbithole_style::Display::Inline))
+        && with_env(|env| env.computed_style(n.node)).is_some_and(|s| {
+            matches!(s.display, rabbithole_style::Display::Inline)
+                || s.display_text().is_some_and(|(_, text)| text == "inline list-item")
+        })
         && with_doc(0, |doc| {
             !["img", "video", "canvas", "iframe", "embed", "object", "svg", "audio", "input", "textarea", "select", "button", "meter", "progress", "br", "wbr", "image"]
                 .iter()
