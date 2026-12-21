@@ -4685,11 +4685,7 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
     let mut budget = super::MobileLayerBudget::new();
     let mut staged = Vec::new();
     for (kind, range) in &plan.layers {
-        if *kind == LayerKind::FixedBackdrop {
-            // Painted from the page below at every scroll, as one viewport snapshot: bounded by the viewport.
-            if (view.width.max(1) as usize) * (view.height as usize) * 4 > super::MOBILE_BACKDROP_BYTES { return Err("large-backdrop"); }
-            continue;
-        }
+        if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
         if *kind != LayerKind::Fixed { continue; }
         let items = &list.items[range.clone()];
         let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
@@ -4697,7 +4693,7 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
             Some(c) => c.layer.clone(),
             None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
         };
-        budget.charge_strict(&layer).ok_or("large-overlay")?;
+        budget.charge(&layer).ok_or("large-overlay")?;
         staged.push(layer);
     }
     staged.reverse();
@@ -4866,44 +4862,6 @@ fn leading_scroll_runs_of_a_backdrop_plan_join_the_base() {
     // Without a backdrop layer the plan is untouched (they are tiles of their own).
     let plain = plan(vec![LayerKind::Animated(0), LayerKind::Fixed]);
     assert_eq!(fold_leading_scroll_layers(plain.clone()), plain);
-}
-
-#[test]
-fn a_full_viewport_backdrop_overlay_is_staged_and_fits_the_mobile_budget_once() {
-    use rabbithole_engine::layout::paint::RasterForeground;
-    let fonts = rabbithole_engine::gfx::FontContext::new();
-    let (vw, vh) = (1080u32, 2340u32);
-    let view = ViewSize::new(vw, vh, 1.0);
-    let full = Rect::new(0.0, 0.0, vw as f32, vh as f32);
-    let list = DisplayList {
-        items: vec![
-            DisplayItem::PushFixed,
-            DisplayItem::Rect { rect: full, color: Color::rgba(0, 0, 0, 128), radius: 0.0 },
-            DisplayItem::PopFixed,
-        ],
-        fixed_bounds: vec![full],
-        ..Default::default()
-    };
-    let plan = LayerPlan { base: 0, layers: vec![(LayerKind::FixedBackdrop, 0..3)] };
-    // The snapshot is painted from the page below at each scroll: nothing to stage, and not a decline.
-    assert_eq!(stage_mobile_layers(&list, &plan, view, &fonts, &[]).unwrap().len(), 0);
-    // A viewport larger than the allowance still declines.
-    let huge = ViewSize::new(2160, 4680, 1.0);
-    let big = Rect::new(0.0, 0.0, 2160.0, 4680.0);
-    let list_big = DisplayList { fixed_bounds: vec![big], ..DisplayList { items: list.items.clone(), ..Default::default() } };
-    assert_eq!(stage_mobile_layers(&list_big, &plan, huge, &fonts, &[]).unwrap_err(), "large-backdrop");
-    // One opaque viewport snapshot fits the frame's budget, the second layer of that size does not.
-    let pixels = (vw * vh) as usize;
-    let snap = Arc::new(PageLayer::from_bands(LayerMotion::Fixed, vec![(full, RasterForeground::from_parts(vw as usize, vec![0xff10_2030; pixels]).unwrap())]).unwrap());
-    assert!(snap.approx_bytes() > crate::gui::content::MOBILE_LAYER_BYTES);
-    assert!(mobile_layers_fit(&[snap.clone()]));
-    assert!(!mobile_layers_fit(&[snap.clone(), snap.clone()]));
-    let small = Arc::new(PageLayer::from_bands(LayerMotion::Fixed, vec![(Rect::new(0.0, 0.0, vw as f32, 64.0), RasterForeground::from_parts(vw as usize, vec![0xff10_2030; vw as usize * 64]).unwrap())]).unwrap());
-    assert!(mobile_layers_fit(&[small.clone(), snap.clone()]));
-    // A snapshot under the whole budget that still does not fit what is left of it (a phone's shorter viewport).
-    let rows = |n: usize| Arc::new(PageLayer::from_bands(LayerMotion::Fixed, vec![(Rect::new(0.0, 0.0, vw as f32, n as f32), RasterForeground::from_parts(vw as usize, vec![0xff10_2030; vw as usize * n]).unwrap())]).unwrap());
-    assert!(mobile_layers_fit(&[rows(1213), rows(1800)]));
-    assert!(!mobile_layers_fit(&[rows(1213), rows(1800), rows(1800)]));
 }
 
 /// A document layer is independent of the canvas beneath it. Even if that

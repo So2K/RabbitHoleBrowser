@@ -42,8 +42,6 @@ pub use frame::{Frame, PictureSource, PixelData, PixelSource, Pixels, RemoteVide
 pub(super) use frame::MobileLayerBudget;
 #[cfg(test)]
 pub(crate) use frame::MOBILE_LAYER_BYTES;
-#[cfg(any(test, target_os = "android"))]
-pub(crate) use frame::MOBILE_BACKDROP_BYTES;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
