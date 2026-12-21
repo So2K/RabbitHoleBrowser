@@ -135,8 +135,10 @@ pub(crate) fn segment_tabs(text: &str, ws: WhiteSpace, st: &mut Collapser, out: 
             }
             '\r' => {}
             // The other characters of the BK and NL line break classes
-            // always end the line (UAX #14 LB4, LB5).
-            '\u{b}' | '\u{c}' | '\u{2028}' | '\u{2029}' => {
+            // always end the line (UAX #14 LB4, LB5). U+000B is a control
+            // character (Cc) that CSS Text 3 keeps visible, like U+0085, so
+            // it stays in the text.
+            '\u{c}' | '\u{2028}' | '\u{2029}' => {
                 flush(&mut word, out);
                 out.push(Seg::Break);
                 st.prev_space = true;
@@ -289,9 +291,19 @@ mod tests {
     fn bk_and_nl_class_characters_break_the_line() {
         let mut st = Collapser::new();
         let mut out = Vec::new();
-        segment("a\u{b}b\u{2028}c\u{2029}d", WhiteSpace::Normal, &mut st, &mut out);
+        segment("a\u{c}b\u{2028}c\u{2029}d", WhiteSpace::Normal, &mut st, &mut out);
         let breaks = out.iter().filter(|s| **s == Seg::Break).count();
         assert_eq!(breaks, 3);
+    }
+
+    #[test]
+    fn vertical_tab_stays_a_visible_control_character() {
+        let mut st = Collapser::new();
+        let mut out = Vec::new();
+        segment("a\u{b}b", WhiteSpace::Normal, &mut st, &mut out);
+        assert!(out.iter().all(|s| *s != Seg::Break), "{out:?}");
+        let text: String = out.iter().filter_map(|s| if let Seg::Word(w) = s { Some(w.as_str()) } else { None }).collect();
+        assert_eq!(text, "a\u{b}b");
     }
 
     #[test]
