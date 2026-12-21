@@ -3141,6 +3141,12 @@ fn length_css(l: &Length, base: f32) -> String {
     }
 }
 
+/// A minimum or maximum size: computed (percentages, `calc()` and
+/// `fit-content()` keep their form), except for `calc-size()`.
+fn min_max_css(l: &Length, base: f32) -> String {
+    if rabbithole_style::is_calc_size(*l) { length_css(l, base) } else { computed_length_css(l) }
+}
+
 /// A length as computed (percentages stay percentages).
 fn computed_length_css(l: &Length) -> String {
     match l {
@@ -4209,10 +4215,12 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "background-image" => images::layers(&s.background_layers),
         "mask-image" => images::layers(&s.mask_layers),
         "mask-repeat" | "mask-size" | "mask-position" | "mask-origin" | "mask-clip" | "mask-composite" | "mask-mode" => mask_layers_css(&s.mask_layers, prop),
-        "min-width" => computed_length_css(&s.min_width),
-        "max-width" => if s.max_width.is_auto() { "none".into() } else { computed_length_css(&s.max_width) },
-        "min-height" => computed_length_css(&s.min_height),
-        "max-height" => if s.max_height.is_auto() { "none".into() } else { computed_length_css(&s.max_height) },
+        // (A `calc-size()` resolves like the other sizes: its animated form
+        // does not serialize like the parsed one, and keeps the used size.)
+        "min-width" => min_max_css(&s.min_width, cb.w),
+        "max-width" => if s.max_width.is_auto() { "none".into() } else { min_max_css(&s.max_width, cb.w) },
+        "min-height" => min_max_css(&s.min_height, cb.h),
+        "max-height" => if s.max_height.is_auto() { "none".into() } else { min_max_css(&s.max_height, cb.h) },
         "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
         "text-indent" => {
             // (A mix of a percentage and no length is the percentage.)

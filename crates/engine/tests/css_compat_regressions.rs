@@ -2968,3 +2968,10 @@ fn background_position_longhands_with_random_keep_their_draw() {
     let js = "const t = document.getElementById('t'); t.style.setProperty('background-position-x', 'random(10%, 30%)'); t.style.setProperty('background-position-y', 'random(10%, 30%)'); getComputedStyle(t).getPropertyValue('background-position-y').startsWith('random(fixed ') + ' ' + t.style.cssText.includes('background-position-x')";
     assert_eq!(eval(&e, &mut page, js), "true true");
 }
+
+#[test]
+fn a_calc_size_minimum_size_resolves_like_the_other_sizes() {
+    let (e, mut page) = load("<!doctype html><div id=t style='min-width: calc-size(auto, 0px + size); max-height: calc-size(auto, 20px + size * 0)'></div>");
+    let js = "const s = getComputedStyle(document.getElementById('t')); s.minWidth + ' ' + s.maxHeight";
+    assert_eq!(eval(&e, &mut page, js), "0px 20px");
+}
