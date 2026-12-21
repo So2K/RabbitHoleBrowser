@@ -42,8 +42,18 @@ pub const HOME_HTML: &str = concat!(
     .hero { padding: 36px 16px 24px 16px; }
     .hero svg { width: 136px; height: 136px; }
     main { padding: 8px 16px 16px 16px; }
-    .measurements { font-size: 12px; }
-    .measurements th, .measurements td { padding: 6px; }
+    .measurements thead { display: none; }
+    .measurements, .measurements tbody, .measurements tr, .measurements th, .measurements td { display: block; width: auto; }
+    .measurements { font-size: 13px; margin: 8px 0; }
+    .measurements tr { background: #111d2a; border: 1px solid #243746; border-radius: 8px; margin: 0 0 10px 0; padding: 10px 12px; }
+    .measurements th, .measurements td, .measurements tbody th { border: none; background: none; padding: 0; width: auto; }
+    .measurements tbody th { font-size: 15px; margin-bottom: 4px; }
+    .measurements .result, .speedometer .result { font-size: 15px; margin-bottom: 4px; width: auto; }
+    .speedometer tbody th { width: auto; }
+    .measurements .measured, .measurements .pairs { color: #9baebd; margin-top: 2px; }
+    .measurements .scope { margin-top: 6px; }
+    .measurements .measured::before { content: "Measured "; }
+    .measurements .pairs::before { content: "Pairs: "; }
     .cards { display: block; }
     .card { width: auto; }
   }

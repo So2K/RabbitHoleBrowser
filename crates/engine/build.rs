@@ -173,7 +173,7 @@ fn main() {
             assert_eq!(precision, "recorded", "unknown metric source {id}");
             (recorded.to_string(), date, scope.to_string())
         };
-        writeln!(html, "<tr id=\"metric-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}</td><td>{}</td><td>{}{}</td></tr>", escaped(id), escaped(label), escaped(&result), escaped(measured), escaped(&scope), source_link(source)).unwrap();
+        writeln!(html, "<tr id=\"metric-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}</td><td class=\"measured\">{}</td><td class=\"scope\">{}{}</td></tr>", escaped(id), escaped(label), escaped(&result), escaped(measured), escaped(&scope), source_link(source)).unwrap();
     }
     html.push_str("</tbody></table>\n");
     let output = env::var_os("OUT_DIR").unwrap();
@@ -189,7 +189,7 @@ fn main() {
             fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6], fields[7],
         );
         assert!(number(pairs) > 0, "Speedometer record {id} needs a pair count");
-        writeln!(html, "<tr id=\"speedometer-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}<span class=\"versions\">{}</span></td><td>{}</td><td>{}</td><td>{}{}</td></tr>", escaped(id), escaped(platform), escaped(ratio), escaped(versions), escaped(pairs), escaped(date), escaped(scope), source_link(source)).unwrap();
+        writeln!(html, "<tr id=\"speedometer-{}\"><th scope=\"row\">{}</th><td class=\"result\">{}<span class=\"versions\">{}</span></td><td class=\"pairs\">{}</td><td class=\"measured\">{}</td><td class=\"scope\">{}{}</td></tr>", escaped(id), escaped(platform), escaped(ratio), escaped(versions), escaped(pairs), escaped(date), escaped(scope), source_link(source)).unwrap();
     }
     html.push_str("</tbody></table>\n");
     fs::write(Path::new(&output).join("home-speedometer.html"), html)
