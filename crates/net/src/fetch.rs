@@ -2482,7 +2482,15 @@ impl Fetcher {
             }
             let (commands, reads) = mpsc::channel::<BodyReply>();
             let source = ApiBodySource::Demand { commands, abort: body_abort };
-            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() || !has_body {
+            if heads.send(Ok(ApiStreamResponse { head, body: has_body.then_some(ApiBodyStream { source }), opaque_transport: None })).is_err() {
+                return;
+            }
+            if !has_body {
+                // Reading a bodiless response to its end lets the HTTP cache
+                // store it (a 204 or 205 has nothing to deliver).
+                if matches!(status, 204 | 205) {
+                    let _ = body.read(&mut [0u8; 1]);
+                }
                 return;
             }
             let mut remaining = fetcher.max_body;
@@ -3281,6 +3289,44 @@ mod tests {
         assert!(requests[2].0.starts_with("get /after "));
         assert!(!requests[2].0.contains("content-type:"));
         assert!(!requests[2].0.contains("content-language:"));
+    }
+
+    #[test]
+    fn api_fetch_stream_stores_a_bodiless_204_in_the_http_cache() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse_absolute(&format!("http://{}/no-content", listener.local_addr().unwrap())).unwrap();
+        let server = std::thread::spawn(move || {
+            // One connection only: a second request would find the port closed.
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut reader = BufReader::new(&mut socket);
+            loop {
+                let mut line = Vec::new();
+                assert_ne!(reader.read_until(b'\n', &mut line).unwrap(), 0);
+                if line.as_slice() == b"\r\n" {
+                    break;
+                }
+            }
+            socket.write_all(b"HTTP/1.1 204 No Content\r\nCache-Control: max-age=600\r\nConnection: close\r\n\r\n").unwrap();
+        });
+        let fetcher = Fetcher::isolated();
+        let first = fetcher.fetch_api_stream_async(Request::get(url.clone())).recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert_eq!(first.head.response.status, 204);
+        server.join().unwrap();
+        // The fetch thread stores the response once it has read it to its
+        // end; the server is gone, so only the HTTP cache can answer.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let second = loop {
+            match fetcher.fetch_api_stream_async(Request::get(url.clone())).recv_timeout(Duration::from_secs(2)) {
+                Ok(Ok(r)) => break r,
+                _ if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+                other => panic!("not served from the HTTP cache: {:?}", other.map(|r| r.map(|r| r.head.response.status))),
+            }
+        };
+        assert_eq!(second.head.response.status, 204);
     }
 
     #[test]
