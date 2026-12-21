@@ -569,19 +569,11 @@ pub fn run_one(exe: &std::path::Path, base: &str, test: &TestId, opts: &RunOptio
     let timeout = if test.long { opts.long_timeout } else { opts.timeout };
     let url = if opts.wptserve { crate::wptserve::test_url(&test.url) } else { format!("{base}{}", test.url) };
     // Each page runs under an address-space limit (the machines running
-    // this are small and shared): `sh -c 'ulimit -v N; exec rh-wpt child ...'`.
-    let mut cmd = if cfg!(unix) && opts.memory_kb > 0 {
-        let mut c = Command::new("sh");
-        c.arg("-c").arg(format!("ulimit -v {} 2>/dev/null; exec \"$0\" \"$@\"", opts.memory_kb)).arg(exe);
-        // The limit counts address space, and glibc reserves a 64 MiB
-        // arena per thread that allocates: a page with a few hundred
-        // concurrent requests (a thread each) would exhaust it without
-        // using the memory. A few arenas keep the limit about real use.
-        c.env("MALLOC_ARENA_MAX", "4");
-        c
-    } else {
-        Command::new(exe)
-    };
+    // this are small and shared).
+    let mut cmd = Command::new(exe);
+    if opts.memory_kb > 0 {
+        limit_address_space(&mut cmd, opts.memory_kb);
+    }
     cmd.arg("child").arg(&url).arg(timeout.as_millis().to_string()).args(&opts.child_args);
     if opts.verbose {
         cmd.arg("--verbose");
@@ -621,6 +613,33 @@ pub fn run_one(exe: &std::path::Path, base: &str, test: &TestId, opts: &RunOptio
     }
 }
 
+/// Limit the child's address space to `kb` KiB, set between fork and exec
+/// (what `ulimit -v` does in a shell). If the system refuses the limit the
+/// child runs without it, as `ulimit -v N 2>/dev/null` did.
+#[cfg(unix)]
+fn limit_address_space(cmd: &mut Command, kb: u64) {
+    use std::os::unix::process::CommandExt;
+    let bytes = kb.saturating_mul(1024) as libc::rlim_t;
+    // SAFETY: the closure runs in the forked child before exec; it only
+    // calls setrlimit, which is async-signal-safe, and does not allocate.
+    unsafe {
+        cmd.pre_exec(move || {
+            let lim = libc::rlimit { rlim_cur: bytes, rlim_max: bytes };
+            let _ = libc::setrlimit(libc::RLIMIT_AS, &lim);
+            Ok(())
+        });
+    }
+    // The limit counts address space, and glibc reserves a 64 MiB
+    // arena per thread that allocates: a page with a few hundred
+    // concurrent requests (a thread each) would exhaust it without
+    // using the memory. A few arenas keep the limit about real use.
+    cmd.env("MALLOC_ARENA_MAX", "4");
+}
+
+/// No address-space limit outside Unix.
+#[cfg(not(unix))]
+fn limit_address_space(_cmd: &mut Command, _kb: u64) {}
+
 fn crash(test: &TestId, msg: &str, ms: u64) -> TestResult {
     TestResult { url: test.url.clone(), harness: "CRASH".into(), message: Some(msg.to_string()), subtests: Vec::new(), ms }
 }
@@ -653,6 +672,30 @@ pub fn run_all(base: &str, tests: &[TestId], opts: &RunOptions, progress: &(dyn 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn child_runs_under_the_address_space_limit() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("ulimit -v; ulimit -H -v; printf %s \"$MALLOC_ARENA_MAX\"");
+        limit_address_space(&mut cmd, 1_234_567);
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, ["1234567", "1234567", "4"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn limited_child_still_starts_and_reports() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg("echo ok");
+        limit_address_space(&mut cmd, 2_500_000);
+        let out = cmd.output().expect("spawn sh");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+    }
     use rabbithole_engine::net::Url;
     use serde_json::json;
 

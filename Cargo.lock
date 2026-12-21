@@ -2668,6 +2668,7 @@ version = "0.2.78"
 name = "rabbithole-wpt"
 version = "0.2.78"
 dependencies = [
+ "libc",
  "rabbithole-engine",
  "serde_json",
 ]
