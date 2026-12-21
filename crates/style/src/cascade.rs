@@ -6883,6 +6883,13 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if crate::props::flex::alignment_property(name) {
         return Some(crate::props::flex::specified_alignment(name, &values::components(value)).is_some());
     }
+    if name == "background-image" && !crate::specified_math::pending_substitution(value) {
+        // (Image functions the probe cannot resolve without an element.)
+        let parts = values::components(value);
+        if values::split_commas(&parts).iter().all(|l| matches!(l.as_slice(), [c] if props::background::is_image(c) || props::background::deferred_image_function(c))) {
+            return Some(true);
+        }
+    }
     let initial = ComputedStyle::initial();
     UNKNOWN_PROPERTY.with(|u| u.set(false));
     let a = probe_apply(&initial, name, value);

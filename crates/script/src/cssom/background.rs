@@ -240,7 +240,8 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
     match name {
         // Images keep the serialization of the images module.
         "background-image" => {
-            let valid = split_commas(&parts).iter().all(|l| matches!(l.as_slice(), [c] if is_image(c)));
+            let image_function = rabbithole_style::props::background::deferred_image_function;
+        let valid = split_commas(&parts).iter().all(|l| matches!(l.as_slice(), [c] if is_image(c) || image_function(c)));
             if valid { None } else { Some(None) }
         }
         "box-shadow" => Some(box_shadow(&parts)),

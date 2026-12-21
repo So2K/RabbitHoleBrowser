@@ -135,7 +135,7 @@ fn specified_cross_fade(c: &[Token]) -> Option<String> {
         let (mut image, mut percentage) = (None, None);
         for comp in arg {
             let is_percentage = matches!(comp, [Token::Percentage(_)])
-                || matches!(comp.first(), Some(Token::Function(f)) if rabbithole_style::color_calc::is_math_function(f));
+                || matches!(comp.first(), Some(Token::Function(f)) if rabbithole_style::color_calc::is_math_function(f) && !f.eq_ignore_ascii_case("color-mix"));
             if is_percentage {
                 percentage = Some(tokens_to_css(comp));
             } else {

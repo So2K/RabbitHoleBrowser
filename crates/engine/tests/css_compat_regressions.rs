@@ -3000,3 +3000,15 @@ fn client_size_of_an_inline_list_item_is_zero_like_a_plain_inline() {
     let (e, mut page) = load("<!doctype html><div style='position:absolute'><span id=a>Foo</span></div><div style='position:absolute'><span id=b style='display:inline list-item'>Foo</span></div>");
     assert_eq!(eval(&e, &mut page, "[a, b].map(e => e.clientWidth + 'x' + e.clientHeight).join(' ')"), "0x0 0x0");
 }
+
+#[test]
+fn image_functions_the_style_crate_does_not_render_stay_valid_background_images() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); ['paint(mypaint)', 'paint(mypaint, blue)', 'cross-fade(30% color-mix(in srgb, currentcolor, blue), white)', 'image-set(url(a.png) calc(1dppx * sign(10px)))', '-webkit-image-set(url(a.png) calc(1dppx * sign(10px)))'].map(v => { t.style.backgroundImage = ''; t.style.backgroundImage = v; return t.style.backgroundImage !== ''; }).join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "true true true true true");
+    let js = "const t2 = document.getElementById('t'); t2.style.backgroundImage = ''; t2.style.backgroundImage = 'cross-fade(30% color-mix(in srgb, currentcolor, blue), white)'; t2.style.backgroundImage + ' ' + CSS.supports('background-image', 'cross-fade(30% color-mix(in srgb, currentcolor, blue), white)')";
+    assert_eq!(eval(&e, &mut page, js), "cross-fade(color-mix(in srgb, currentcolor, blue) 30%, white) true");
+    assert_eq!(eval(&e, &mut page, "['paint(mypaint)', 'image-set(url(a.png) calc(1dppx * sign(10px)))', 'cross-fade(101% red, green)'].map(v => CSS.supports('background-image', v)).join(' ')"), "true true false");
+    let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = 'foo(bar)'; u.style.backgroundImage === ''";
+    assert_eq!(eval(&e, &mut page, js), "true");
+}

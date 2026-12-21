@@ -368,6 +368,19 @@ pub fn is_image(c: &[Token]) -> bool {
     parse_image(c, Color::BLACK, &ctx).is_some()
 }
 
+/// An image function that cannot be resolved without an element but is valid:
+/// `paint()`, `image-set()` (its resolutions may be math) and a `cross-fade()`
+/// with a color function. Other invalid ones, as `cross-fade(101% red, green)`, are not.
+pub fn deferred_image_function(c: &[Token]) -> bool {
+    match c.first() {
+        Some(Token::Function(f)) if f.eq_ignore_ascii_case("paint") || f.eq_ignore_ascii_case("image-set") || f.eq_ignore_ascii_case("-webkit-image-set") => true,
+        Some(Token::Function(f)) if f.eq_ignore_ascii_case("cross-fade") || f.eq_ignore_ascii_case("-webkit-cross-fade") => {
+            c.iter().any(|t| matches!(t, Token::Function(g) if g.eq_ignore_ascii_case("color-mix")))
+        }
+        _ => false,
+    }
+}
+
 // The outer image has already passed the depth check.
 fn parse_image_value(c: &[Token], current: Color, ctx: &ApplyCtx) -> Option<BackgroundImage> {
     if values::is_ident(c, "none") {
