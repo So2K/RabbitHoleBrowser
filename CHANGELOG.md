@@ -6,6 +6,67 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.79
+
+Frames: cross-origin iframes under translucent page layers (dimmers,
+dialogs, blurred headers) are composed under those layers instead of
+showing blank, including frames that are rotated, scaled or skewed and
+remote frames inside a same-origin child. Pointer input follows the
+visible frame in these cases, matching Chrome 159 in 31 of 32 checked
+cases; a visible iframe with `pointer-events: none` still keeps its input
+on purpose.
+
+Scrolling on Android: pages with blurred sticky or fixed headers, in-flow
+`backdrop-filter` boxes and 3D transforms keep the tile pipeline instead
+of repainting the whole page, and animated content no longer widens the
+repaint to the whole page.
+
+CSS: more of sizing, backgrounds, flexbox (including automatic minimum
+sizes with `aspect-ratio`) and container queries. On the official CSS
+tests, measured against the 0.2.78 code on the same laptop, the named
+assertions passing rose from 94.26 % to 94.82 % and the CSS visual
+reftests from 82.20 % to 82.35 %
+([record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md)).
+
+Windows: an access violation that crashed forced-JIT test runs on some
+processes is fixed. The JIT's layout probe could take a padding byte of
+its sample objects for the object kind tag, so the native array fast path
+could treat a proxy as an array; the probe now uses real data only and
+checks its result.
+
+### Memory
+
+Bundled fonts are shared from the binary instead of being copied for each
+font context. Parsed style sheets are about a fifth smaller. Hidden
+Android tabs release their tile pool and layer tiles. GPU-mode canvas
+buffers are created only where something paints, and an animated picture
+showing the same frame no longer forces raster work while a CSS animation
+runs on the compositor.
+
+### Other changes
+
+- WebGL buffers may hold up to 512 MiB in total.
+- `about:home` shows current measurements and a separate Speedometer 3.1
+  table, laid out as cards on narrow screens.
+- Android shows the brand colour, not white, before a tab's first frame.
+- Content-Security-Policy violations of a refused module worker import
+  are reported even when the worker fails to load; `Worker.length` and
+  `SharedWorker.length` are 1; a streamed `204` or `205` response is stored
+  in the HTTP cache.
+- U+000B stays a visible control character instead of breaking the line.
+- The WPT runner limits each test's address space with `setrlimit` instead
+  of a shell.
+
+### Known limits
+
+- The serialization of an animated `calc-size()` minimum or maximum size
+  still differs from the parsed form; CSSOM reports the used size.
+- Counter scope still follows the newer CSS Lists rule, so four CSS 2
+  counter tests fail.
+- Some service worker variants of IndexedDB and fetch tests time out.
+- On the Galaxy S8 a whole repaint of a tall page under a full-screen
+  blurred overlay can take more than a second (also in 0.2.78).
+
 ## 0.2.78
 
 Brand: the Möbius symbol and wordmark appear in the app, on `about:home`,

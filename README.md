@@ -151,19 +151,17 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.78)
+## Status (v0.2.79)
 
-This release adds `postMessage` and message ports between isolated cross-site frames,
-animation of registered custom properties, `box-decoration-break: clone`,
-SVG `textPath`, and the new Möbius brand in the app, the launcher icon and
-`about:home`. It also reduces work in hidden tabs, shares more JavaScript data
-and releases unused image memory. Android starts with a smaller graphics
-allocation for tiles. Pages and embedded frames use the display pixel ratio
-when choosing images and evaluating media queries. The player displays
-reordered MP4 pictures at their intended times, including after a loop. On the
-official CSS tests the named assertions passing rose from 89.59 % to 94.26 %
-(see the table below). See the [release notes](CHANGELOG.md#0278) and
-[0.2.77](CHANGELOG.md#0277) for the touch, CSS, worker and networking changes.
+This release composes cross-origin iframes under translucent page layers,
+including rotated and scaled frames, keeps Android scrolling on tiles for
+pages with blurred headers and `backdrop-filter`, and adds more of CSS
+sizing, backgrounds, flexbox and container queries. It also uses less
+memory for fonts, style sheets, canvas buffers and hidden Android tabs, and
+fixes an access violation in forced-JIT runs on Windows. On the official
+CSS tests the named assertions passing rose from 94.26 % to 94.82 % against
+the 0.2.78 code on the same laptop (see the table below). See the
+[release notes](CHANGELOG.md#0279) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -186,6 +184,8 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 | WPT CSS reftests | 90.2 % (17,713 / 19,627) | 2026-12-20, 0.2.78 engine code `123783b42` | WPT `831baf28`, 6 workers, 20 s timeout, automatic mouse actions, i7-12700H under WSL2. [Record](docs/benchmarks/wpt-reftests-2026-12-20-v0.2.78.md) |
 | Official CSS testharness | 94.26 % of named assertions (184,563 / 195,795; 8,211 pages); 5,441 pages with every assertion passing. 0.2.77 on the same corpus: 89.59 % (175,384 / 195,757); 4,619 pages | 2026-12-20, 0.2.78, `eb845574` | WPT `831baf28`, Mac M3 Pro, JIT on. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | CSS visual reftests | 82.13 % (21,425 / 26,087); all visual reftests 23,006 / 29,390. 0.2.77: 77.72 % (20,275 / 26,087); 21,825 / 29,390 | 2026-12-20, 0.2.78, `eb845574` | Same corpus, machine and conditions as the row above; +1,254 passes, 73 losses. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
+| Official CSS testharness, 0.2.79 | 94.82 % of named assertions (185,664 / 195,795); 5,586 pages with every assertion passing. 0.2.78 code on the same laptop: 94.26 % (184,559); 5,440 pages | 2026-12-21, `d43b6c1b` vs `eb845574` | WPT `831baf28`, i7-12700H laptop under WSL2, JIT on. A different machine from the rows above. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
+| CSS visual reftests, 0.2.79 | 82.35 % (21,482 / 26,087); all visual reftests 23,063 / 29,390. 0.2.78 code on the same laptop: 82.20 % (21,443); 23,024 | 2026-12-21, `d43b6c1b` vs `eb845574` | Same corpus, machine and conditions as the row above; +39 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
 | WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
 | Speedometer 3.1 | 0.2.78 against 0.2.77, median paired score ratio: macOS 0.979 (2.1 % slower), Linux 1.013 (1.3 % faster), Windows 1.000 | 2026-12-20/21, CI build of `123783b42` (0.2.78 engine code) vs the 0.2.77 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Air M5 (macOS 27.2.1), i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-21-v0.2.78.md) |
