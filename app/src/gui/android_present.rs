@@ -773,6 +773,24 @@ mod tests {
         assert!(p.begin(&mut canvas, true, redraw));
     }
 
+    /// A GPU scene whose only window quads are `regions`.
+    #[cfg(target_os = "linux")]
+    fn window_scene(w: usize, h: usize, regions: &[super::present_damage::DRect]) -> super::super::gpu::ui::SceneJob {
+        use super::super::gpu::scene::{cpu_plan, Blend, CpuReason, IRect, Quad, Source};
+        let full = IRect { x: 0, y: 0, w: w as i32, h: h as i32 };
+        let mut plan = cpu_plan((w as u32, h as u32), full, CpuReason::NoFrame);
+        plan.cpu = None;
+        plan.quads = regions.iter().map(|r| Quad {
+            source: Source::Window,
+            dest: IRect { x: r.x as i32, y: r.y as i32, w: r.w as i32, h: r.h as i32 },
+            src: (r.x as i32, r.y as i32),
+            blend: Blend::Opaque,
+            opacity: 1.0,
+            xf: None,
+        }).collect();
+        super::super::gpu::ui::SceneJob { plan, epoch: 0, patches: Vec::new() }
+    }
+
     /// The UI process holds two canvas buffers and a damage tracker for the
     /// window. With the GPU drawing the page, only the rows the UI paints
     /// (chrome bars, patches) may be resident, not three windows of pixels.
@@ -802,15 +820,18 @@ mod tests {
             paint_regions(&mut canvas, i + 1);
             resident = resident_bytes(&canvas.data);
             assert!(resident <= painted + 8 * 4096, "ui canvas {resident} of {window}");
-            let job_regions = regions.iter().copied();
-            p.tracker.diff_regions(&canvas.data, w, h, 1, job_regions);
+            // As the GPU frame does: a scene whose window quads are the painted
+            // regions, so `queue` compares only those (without a scene it
+            // would diff, and so read, the whole canvas).
+            p.set_scene(Some(window_scene(w, h, &regions)));
             assert!(p.queue(None, &mut canvas, (w, h), (0, 0), 0, redraw));
         }
         p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
         let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(b)).sum();
         let total = resident + spare + p.tracker.retained_bytes();
-        // Three window-sized buffers used to be resident (30 MB); now only the painted rows.
+        // Three window-sized buffers used to be resident (30 MB); now only the
+        // painted rows of each (about 3 x 29 % of one window here).
         assert!(total <= 3 * painted + 24 * 4096, "{total} bytes resident, window is {window}");
-        assert!(total < window / 2, "{total} of {window}");
+        assert!(total < window, "{total} of {window}");
     }
 }
