@@ -1,1 +1,2 @@
 *.pdf binary
+tools/wpt/baseline.txt -whitespace
