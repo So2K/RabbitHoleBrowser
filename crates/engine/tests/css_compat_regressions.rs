@@ -2961,3 +2961,10 @@ fn a_nested_calc_in_a_border_shorthand_serializes_canonically() {
     let js = "const t = document.getElementById('t'); t.style.border = 'calc(calc(10px)) solid pink'; t.style.border";
     assert_eq!(eval(&e, &mut page, js), "calc(10px) solid pink");
 }
+
+#[test]
+fn background_position_longhands_with_random_keep_their_draw() {
+    let (e, mut page) = load("<!doctype html><div id=t></div>");
+    let js = "const t = document.getElementById('t'); t.style.setProperty('background-position-x', 'random(10%, 30%)'); t.style.setProperty('background-position-y', 'random(10%, 30%)'); getComputedStyle(t).getPropertyValue('background-position-y').startsWith('random(fixed ') + ' ' + t.style.cssText.includes('background-position-x')";
+    assert_eq!(eval(&e, &mut page, js), "true true");
+}

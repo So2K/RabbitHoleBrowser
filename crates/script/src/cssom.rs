@@ -1005,6 +1005,11 @@ impl DeclList {
         if values.iter().any(|(v, _)| css_wide(v)) {
             return values.iter().all(|(v, _)| *v == values[0].0).then(|| (values[0].0.to_string(), important));
         }
+        // A `random()` is drawn per declaration: a shorthand written from the
+        // longhands would draw again, so they stay apart.
+        if values.iter().any(|(v, _)| v.to_ascii_lowercase().contains("random(")) {
+            return None;
+        }
         let text = if prop == "background" {
             background::combine(&|k| self.direct(k).map(|(v, _)| v.to_string()))
         } else {
