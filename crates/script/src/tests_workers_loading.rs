@@ -181,3 +181,20 @@ fn worker_messages_keep_error_causes_bigint_objects_and_array_properties() {
     let observed = until_log(&mut env, &mut host, "r ");
     assert!(observed.iter().any(|l| l == "r my cause object true false bar 2"), "{observed:?}");
 }
+
+#[test]
+fn blocked_static_import_of_a_module_worker_reports_the_violation_and_fails_the_load() {
+    let html = "<!doctype html><head><meta http-equiv=Content-Security-Policy content=\"script-src 'self' 'unsafe-inline'\"></head>";
+    let (mut env, mut host) = setup(html);
+    script(&mut env, "m.js", "text/javascript", "import 'https://other.test/dep.js'; postMessage('ran');");
+    env.fetches.insert("https://other.test/dep.js".into(), (200, "text/javascript".into(), "".into()));
+    run(&mut env, &mut host, r#"
+      const seen = [];
+      document.addEventListener('securitypolicyviolation', e => seen.push(e.effectiveDirective + ' ' + e.blockedURI));
+      const w = new Worker('m.js', { type: 'module' });
+      w.onmessage = () => console.log('r message');
+      w.onerror = () => setTimeout(() => console.log('r error ' + seen.join(',')), 50);
+    "#);
+    let observed = until_log(&mut env, &mut host, "r ");
+    assert!(observed.iter().any(|l| l == "r error worker-src https://other.test/dep.js"), "{observed:?}");
+}

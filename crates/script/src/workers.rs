@@ -727,6 +727,16 @@ impl ScriptHost {
             (host, graph_violations)
         };
         let (host, graph_violations) = host;
+        // The creator's policy refused part of the module graph: its
+        // violations are reported to the creator whether or not the worker
+        // went on to load.
+        if !graph_violations.is_empty() {
+            self.enter(env, |realm| {
+                for (violation, blocked) in &graph_violations {
+                    crate::csp::report_violation(realm, violation, blocked);
+                }
+            });
+        }
         if !loaded {
             // The script did not compile or its module graph did not load:
             // the worker never starts and its creator gets a plain event.
@@ -737,13 +747,6 @@ impl ScriptHost {
                 }
             });
             return;
-        }
-        if !graph_violations.is_empty() {
-            self.enter(env, |realm| {
-                for (violation, blocked) in &graph_violations {
-                    crate::csp::report_violation(realm, violation, blocked);
-                }
-            });
         }
         self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
     }
