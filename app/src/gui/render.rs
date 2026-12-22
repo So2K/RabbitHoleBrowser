@@ -70,6 +70,8 @@ impl App {
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
         let patches = scene.as_ref().map(|s| s.patches.clone());
+        #[cfg(windows)]
+        self.leave_start_page();
         let mut picture = self.paint_scene(w, h, patches.as_deref());
         #[cfg(target_os = "android")]
         super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
@@ -203,7 +205,48 @@ impl App {
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
+        #[cfg(windows)]
+        self.cover_start_page();
         self.log_video_summary();
+    }
+
+    /// Does the tab on show have the start page (or nothing painted yet)?
+    #[cfg(windows)]
+    fn on_start_page(&self) -> bool {
+        !self.gpu_desktop.wanted()
+            && self.tab().is_some_and(|t| t.isolation_notice.is_none() && t.current_url.as_ref().is_some_and(|u| u.scheme == "about" && matches!(u.path.as_str(), "home" | "newtab"))
+                // Not an error page in its place, nor the page before it.
+                && t.title == super::pages::START_TITLE && t.frame.is_some())
+    }
+
+    /// Before another page is painted the moving background goes away.
+    #[cfg(windows)]
+    fn leave_start_page(&mut self) {
+        if self.layer.visible() && (!self.on_start_page() || super::themes::scene(1.0).is_none()) {
+            self.layer.hide();
+        }
+    }
+
+    /// Tell the moving background where the painted start page is bare.
+    #[cfg(windows)]
+    fn cover_start_page(&mut self) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        if self.layer.failed() || !self.on_start_page() {
+            return;
+        }
+        let chrome = self.chrome();
+        let Some(scene) = super::themes::scene(chrome.s) else { return };
+        let Some(RawWindowHandle::Win32(h)) = self.window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw()) else { return };
+        let a = chrome.page_area();
+        let (w, h_px) = (self.canvas.width as usize, self.canvas.height as usize);
+        let y = (a.y.ceil() as usize).min(h_px);
+        let area = (0, y, w, (a.bottom().floor() as usize).min(h_px) - y);
+        if w == 0 || area.3 == 0 {
+            self.layer.hide();
+            return;
+        }
+        let cover = super::layer::cover(&self.canvas.data, w, area, scene.ground);
+        self.layer.show(h.hwnd.get(), scene, cover);
     }
 
     /// Android: whether a redraw can paint now. False while both canvas
@@ -472,9 +515,6 @@ impl App {
         let bar = chrome.tab_bar();
         let s = chrome.s;
         self.canvas.fill_rect(bar, if self.options.private { p.private_bg } else { p.tab_bar_bg });
-        if !self.options.private {
-            super::themes::draw_strip_pattern(&mut self.canvas, bar, s);
-        }
         let (rects, plus) = chrome.tab_rects(&self.pinned_flags());
         let fonts = self.engine.fonts.clone();
         let drag = self.tab_drag.filter(|d| d.dragging);
@@ -493,20 +533,19 @@ impl App {
             }
             let active = i == self.active;
             let hovered = self.hover_tab == Some(i) && drag.is_none();
+            let pill = Rect::new(r.x, r.y, r.w, r.h - 4.0 * s);
             if active {
-                self.canvas.push_clip(bar);
-                self.canvas.fill_path(&chrome::tab_shape(r, s), FillRule::NonZero, &Paint::Solid(p.chrome_bg));
-                self.canvas.pop_clip();
+                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, p.tab_bg);
+                self.canvas.stroke_rect(pill, [1.0; 4], [p.separator; 4], [0; 4], chrome::RADIUS * s);
             } else if hovered || drag.is_some_and(|d| d.index == i) {
                 let bg = if self.options.private { p.private_fg.with_alpha(30) } else { p.tab_hover_bg };
-                self.canvas.fill_rounded_rect(Rect::new(r.x, r.y, r.w, r.h - 6.0 * s), 9.0 * s, bg);
+                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, bg);
             }
             let next_plain = i + 1 != self.active && self.hover_tab != Some(i + 1);
             if !active && !hovered && next_plain && i + 1 < rects.len() && drag.is_none() {
                 let line = private_text.map(|c| c.with_alpha(70)).unwrap_or(p.text_muted.with_alpha(90));
                 self.canvas.fill_rect(Rect::new(r.right().round(), r.y + 7.0 * s, 1.0, r.h - 20.0 * s), line);
             }
-            // The content sits in the middle of the part above the feet.
             let body = Rect::new(r.x, r.y, r.w, r.h - 4.0 * s);
             let tab = &self.tabs[i];
             let close = chrome.tab_close_rect(r);
@@ -543,9 +582,9 @@ impl App {
             }
         }
         if self.hover_plus {
-            self.canvas.fill_rounded_rect(plus, plus.w / 2.0, private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg));
+            self.canvas.fill_rounded_rect(plus, 9.0 * s, private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg));
         }
-        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(p.text));
+        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(p.text_muted));
         if chrome.title_bar {
             let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
             let icons = [Icon::Minimize, if maximized { Icon::Restore } else { Icon::Maximize }, Icon::Close];
@@ -577,7 +616,10 @@ impl App {
     fn draw_toolbar_background(&mut self, t: Rect, bottom_bar: Option<Rect>) {
         let p = *pal();
         self.canvas.fill_rect(t, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
+        // The bookmarks bar continues this surface.
+        if self.chrome().bookmarks_bar().h <= 0.0 {
+            self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
+        }
         if let Some(bb) = bottom_bar {
             self.canvas.fill_rect(bb, p.chrome_bg);
             self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
@@ -856,13 +898,13 @@ impl App {
         for (i, r) in items {
             let b = &self.bookmarks.items[i];
             if self.hover_bookmark == Some(i) {
-                self.canvas.fill_rounded_rect(r, r.h / 2.0, p.hover_bg);
+                self.canvas.fill_rounded_rect(r, 9.0 * s, p.hover_bg);
             }
             let icon = Rect::new(r.x + 9.0 * s, r.y + (r.h - 15.0 * s) / 2.0, 15.0 * s, 15.0 * s);
             draw_icon(&mut self.canvas, Icon::Globe, icon, 15.0 * s, p.text_muted);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, b.label(), r.w - 40.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, p.text);
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, if self.hover_bookmark == Some(i) { p.text } else { p.text_muted });
         }
         if let Some(m) = more {
             draw_icon(&mut self.canvas, Icon::ChevronsRight, m, 16.0 * s, p.text_muted);

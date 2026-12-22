@@ -11,9 +11,9 @@ fn main() {
     if windows && msvc {
         // The renderer starts with Win32k disabled. GUI DLL initialization
         // must wait until the browser actually calls a windowing function
-        // (OpenGL too: the GPU presenter links it through WGL).
+        // (OpenGL and Direct3D too: the GPU presenter and the start page use them).
         println!("cargo:rustc-link-lib=delayimp");
-        for dll in ["user32", "gdi32", "opengl32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi"] {
+        for dll in ["user32", "gdi32", "opengl32", "shell32", "ole32", "oleaut32", "uxtheme", "imm32", "dwmapi", "d3d11", "dcomp"] {
             println!("cargo:rustc-link-arg-bin=rabbithole=/DELAYLOAD:{dll}.dll");
         }
         let res = res.canonicalize().expect("assets/icon/rabbithole.res is missing");

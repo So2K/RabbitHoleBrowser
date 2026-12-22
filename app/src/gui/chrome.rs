@@ -20,13 +20,13 @@ pub const PROMPT_H: f32 = 46.0;
 pub const STATUS_H: f32 = 24.0;
 /// Width of each of the three window buttons in the tab strip.
 pub const CAPTION_W: f32 = 46.0;
-pub const POPUP_RADIUS: f32 = 8.0;
+pub const POPUP_RADIUS: f32 = 12.0;
 pub const DEVTOOLS_H: f32 = 260.0;
 pub const TOAST_H: f32 = 30.0;
 pub const PROGRESS_H: f32 = 2.0;
 pub const BUTTON: f32 = 34.0;
 pub const GAP: f32 = 2.0;
-pub const RADIUS: f32 = 8.0;
+pub const RADIUS: f32 = 10.0;
 pub const SCROLLBAR_W: f32 = 8.0;
 pub const UI_FONT: f32 = 13.0;
 
@@ -43,6 +43,8 @@ pub const STAR: Color = Color::rgb(0xf9, 0xab, 0x00);
 pub struct Palette {
     pub chrome_bg: Color,
     pub tab_bar_bg: Color,
+    /// The active tab.
+    pub tab_bg: Color,
     pub tab_hover_bg: Color,
     pub separator: Color,
     pub text: Color,
@@ -81,9 +83,10 @@ pub struct Palette {
 /// the way of the page. Text and strokes in the accent are legible on every
 /// surface of their theme (WCAG AA).
 pub const LIGHT: Palette = Palette {
-    chrome_bg: Color::rgb(0xff, 0xff, 0xff),
-    tab_bar_bg: Color::rgb(0xdf, 0xe3, 0xe8),
-    tab_hover_bg: Color::rgb(0xcf, 0xd4, 0xda),
+    chrome_bg: Color::rgb(0xef, 0xf0, 0xf3),
+    tab_bar_bg: Color::rgb(0xef, 0xf0, 0xf3),
+    tab_bg: Color::WHITE,
+    tab_hover_bg: Color::rgb(0xe5, 0xe7, 0xea),
     separator: Color::rgb(0xe1, 0xe3, 0xe6),
     text: Color::rgb(0x1f, 0x1f, 0x1f),
     text_muted: Color::rgb(0x5a, 0x5e, 0x63),
@@ -91,18 +94,18 @@ pub const LIGHT: Palette = Palette {
     hover_bg: Color::rgba(0x1f, 0x1f, 0x1f, 20),
     accent: Color::rgb(0x0b, 0x57, 0xd0),
     on_accent: Color::WHITE,
-    field_bg: Color::rgb(0xee, 0xf1, 0xf5),
+    field_bg: Color::WHITE,
     field_border: Color::rgb(0xc4, 0xc7, 0xcc),
     selection: Color::rgba(0x0b, 0x57, 0xd0, 70),
     scroll_thumb: Color::rgba(0x1f, 0x1f, 0x1f, 90),
     menu_bg: Color::WHITE,
     shadow: Color::rgba(0, 0, 0, 70),
-    page_bg: Color::WHITE,
+    page_bg: Color::rgb(0xf6, 0xf7, 0xf9),
     secure: Color::rgb(0x14, 0x6c, 0x2e),
     insecure: Color::rgb(0xb3, 0x26, 0x1e),
     private_bg: Color::rgb(0x28, 0x29, 0x2c),
     private_fg: Color::rgb(0xe8, 0xea, 0xed),
-    panel_bg: Color::rgb(0xf8, 0xf9, 0xfa),
+    panel_bg: Color::WHITE,
     row_alt: Color::rgb(0xf1, 0xf3, 0xf4),
     error_bg: Color::rgb(0xfd, 0xec, 0xec),
     error_fg: Color::rgb(0xa4, 0x16, 0x1a),
@@ -116,28 +119,29 @@ pub const LIGHT: Palette = Palette {
 };
 
 pub const DARK: Palette = Palette {
-    chrome_bg: Color::rgb(0x3c, 0x3c, 0x3c),
-    tab_bar_bg: Color::rgb(0x1f, 0x1f, 0x1f),
-    tab_hover_bg: Color::rgb(0x36, 0x36, 0x36),
-    separator: Color::rgb(0x4a, 0x4a, 0x4a),
+    chrome_bg: Color::rgb(0x20, 0x21, 0x24),
+    tab_bar_bg: Color::rgb(0x20, 0x21, 0x24),
+    tab_bg: Color::rgb(0x36, 0x37, 0x3b),
+    tab_hover_bg: Color::rgb(0x2b, 0x2c, 0x30),
+    separator: Color::rgb(0x36, 0x38, 0x3c),
     text: Color::rgb(0xe3, 0xe3, 0xe3),
     text_muted: Color::rgb(0xb4, 0xb7, 0xba),
     text_disabled: Color::rgb(0x75, 0x78, 0x7b),
     hover_bg: Color::rgba(0xff, 0xff, 0xff, 26),
     accent: Color::rgb(0xa8, 0xc7, 0xfa),
     on_accent: Color::rgb(0x06, 0x2e, 0x6f),
-    field_bg: Color::rgb(0x28, 0x28, 0x28),
+    field_bg: Color::rgb(0x18, 0x19, 0x1b),
     field_border: Color::rgb(0x5f, 0x63, 0x68),
     selection: Color::rgba(0xa8, 0xc7, 0xfa, 90),
     scroll_thumb: Color::rgba(0xe3, 0xe3, 0xe3, 110),
     menu_bg: Color::rgb(0x2b, 0x2b, 0x2b),
     shadow: Color::rgba(0, 0, 0, 150),
-    page_bg: Color::rgb(0x1f, 0x1f, 0x1f),
+    page_bg: Color::rgb(0x18, 0x19, 0x1b),
     secure: Color::rgb(0x6d, 0xd5, 0x8c),
     insecure: Color::rgb(0xf2, 0xb8, 0xb5),
     private_bg: Color::rgb(0x17, 0x18, 0x1a),
     private_fg: Color::rgb(0xe8, 0xea, 0xed),
-    panel_bg: Color::rgb(0x26, 0x26, 0x26),
+    panel_bg: Color::rgb(0x23, 0x24, 0x27),
     row_alt: Color::rgb(0x2e, 0x2e, 0x2e),
     error_bg: Color::rgb(0x3b, 0x20, 0x20),
     error_fg: Color::rgb(0xff, 0xb4, 0xab),
@@ -543,7 +547,7 @@ impl Menu {
                 canvas.fill_rect(Rect::new(r.x + 8.0 * s, row.y - self.sep_h / 2.0, r.w - 16.0 * s, 1.0), p.separator);
             }
             if self.hover == Some(i) && it.enabled {
-                canvas.fill_rounded_rect(row.inset(0.0, right, 0.0, 4.0 * s), 4.0 * s, p.hover_bg);
+                canvas.fill_rounded_rect(row.inset(0.0, right, 0.0, 4.0 * s), 8.0 * s, p.hover_bg);
             }
             let baseline = row.y + (row.h + m.ascent - m.descent) / 2.0;
             let prominent = it.prominent && it.enabled;
@@ -983,11 +987,10 @@ pub fn field_shift(fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> 
 pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> (f32, f32) {
     let p = pal();
     let r = v.rect;
-    let radius = r.h / 2.0;
-    canvas.fill_rounded_rect(r, radius, if v.focused { p.page_bg } else { p.field_bg });
-    if v.focused {
-        canvas.stroke_rect(r, [2.0 * s; 4], [p.accent; 4], [0; 4], radius);
-    }
+    let radius = 11.0 * s;
+    canvas.fill_rounded_rect(r, radius, p.field_bg);
+    let (width, line) = if v.focused { ((1.25 * s).max(1.0), p.accent) } else { (1.0, p.separator) };
+    canvas.stroke_rect(r, [width; 4], [line; 4], [0; 4], radius);
     let inner = field_inner(v, s);
     let size = UI_FONT * s;
     let baseline = baseline_in(fonts, font, size, r);
@@ -1019,36 +1022,14 @@ pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32
     (inner.x, shift)
 }
 
-/// Draw a round toolbar button.
+/// Draw a toolbar button.
 pub fn draw_button(canvas: &mut Canvas, s: f32, rect: Rect, icon: Icon, enabled: bool, hovered: bool, color: Option<Color>) {
     let p = pal();
     if hovered && enabled {
-        canvas.fill_rounded_rect(rect, rect.w.min(rect.h) / 2.0, p.hover_bg);
+        canvas.fill_rounded_rect(rect, (RADIUS * s).min(rect.h / 2.0), p.hover_bg);
     }
-    let c = color.unwrap_or(if enabled { p.text } else { p.text_disabled });
+    let c = color.unwrap_or(if !enabled { p.text_disabled } else if hovered { p.text } else { p.text_muted });
     draw_icon(canvas, icon, rect, 18.0 * s, c);
-}
-
-/// The outline of the active tab: round shoulders, and feet that flow into
-/// the toolbar below.
-pub fn tab_shape(r: Rect, s: f32) -> Vec<PathSeg> {
-    use PathSeg::*;
-    let (top, foot) = (10.0 * s, 9.0 * s);
-    let (l, t, rt, b) = (r.x, r.y, r.right(), r.bottom());
-    // A quarter circle as a curve: how far the handles sit from the corner.
-    let (kt, kf) = (top * 0.4477, foot * 0.4477);
-    let p = Point::new;
-    vec![
-        MoveTo(p(l - foot, b)),
-        CubicTo(p(l - kf, b), p(l, b - kf), p(l, b - foot)),
-        LineTo(p(l, t + top)),
-        CubicTo(p(l, t + kt), p(l + kt, t), p(l + top, t)),
-        LineTo(p(rt - top, t)),
-        CubicTo(p(rt - kt, t), p(rt, t + kt), p(rt, t + top)),
-        LineTo(p(rt, b - foot)),
-        CubicTo(p(rt, b - kf), p(rt + kf, b), p(rt + foot, b)),
-        Close,
-    ]
 }
 
 /// Indeterminate progress animation.

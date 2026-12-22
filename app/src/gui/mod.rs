@@ -23,6 +23,8 @@ pub mod bench;
 pub mod session;
 pub mod chrome;
 pub mod icons;
+#[cfg(windows)]
+mod layer;
 pub mod themes;
 pub mod console;
 pub mod content;
@@ -309,6 +311,9 @@ pub struct App {
     #[cfg(not(target_os = "android"))]
     pub(crate) gpu_desktop: gpu::desktop::Desktop,
     /// Android: window buffer size last set on `surface`.
+    /// The moving background of the start page.
+    #[cfg(windows)]
+    pub(crate) layer: layer::Layer,
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
     /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
@@ -510,6 +515,8 @@ impl App {
             gpu_desktop: Default::default(),
             #[cfg(target_os = "android")]
             surface_geometry: None,
+            #[cfg(windows)]
+            layer: layer::Layer::default(),
             toolbar_cache: Default::default(),
             notice_cache: Default::default(),
             ui_focus: UiFocus::Page,
@@ -3436,6 +3443,10 @@ impl App {
 
     pub(crate) fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
         crash::mark_running(false);
+        #[cfg(windows)]
+        {
+            self.layer = layer::Layer::default();
+        }
         self.save_session();
         self.save_downloads();
         if !self.options.private {
@@ -3855,9 +3866,13 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.handle_text_input(&text),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
+                #[cfg(windows)]
+                self.layer.pointer(Some((position.x as f32, position.y as f32)));
                 self.handle_cursor_moved();
             }
             WindowEvent::CursorLeft { .. } => {
+                #[cfg(windows)]
+                self.layer.pointer(None);
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if let Some(tab) = self.tab() {
                     tab.send(ToContent::PointerLeave { mods: self.pointer_modifiers() });
@@ -3884,9 +3899,13 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Touch(touch) => self.handle_touch(touch, event_loop),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             WindowEvent::Focused(true) => {
+                #[cfg(windows)]
+                self.layer.active(true);
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
+                #[cfg(windows)]
+                self.layer.active(false);
                 #[cfg(target_os = "android")]
                 self.cancel_touch();
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

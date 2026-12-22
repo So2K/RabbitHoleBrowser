@@ -109,10 +109,14 @@ pub(crate) const SERIF_BOLD: usize = 6;
 pub(crate) const UI_SANS: usize = 7;
 pub(crate) const UI_SANS_BOLD: usize = 8;
 pub(crate) const UI_DISPLAY_BOLD: usize = 9;
-pub(crate) const BUNDLED_COUNT: usize = 10;
+pub(crate) const UI_SERIF: usize = 10;
+pub(crate) const UI_MONO: usize = 11;
+pub(crate) const BUNDLED_COUNT: usize = 12;
 /// Private family names of the brand faces.
 pub const UI_FAMILY: &str = "RabbitHole UI";
 pub const DISPLAY_FAMILY: &str = "RabbitHole Display";
+pub const TITLE_FAMILY: &str = "RabbitHole Serif";
+pub const LABEL_FAMILY: &str = "RabbitHole Mono";
 
 /// Fallback search order among the bundled faces when a face lacks a glyph.
 const FALLBACK_ORDER: [usize; 7] = [SANS, SERIF, MONO, SANS_BOLD, SANS_ITALIC, SANS_BOLD_ITALIC, SERIF_BOLD];
@@ -664,6 +668,8 @@ impl FontContext {
             ("Inter Regular", UI_FAMILY, 400, false, None, include_bytes!("../../../assets/fonts/Inter-Regular.subset.ttf")),
             ("Inter Bold", UI_FAMILY, 700, false, None, include_bytes!("../../../assets/fonts/Inter-Bold.subset.ttf")),
             ("Space Grotesk Bold", DISPLAY_FAMILY, 700, false, None, include_bytes!("../../../assets/fonts/SpaceGrotesk-Bold.subset.ttf")),
+            ("EB Garamond Medium", TITLE_FAMILY, 500, false, None, include_bytes!("../../../assets/fonts/EBGaramond-Medium.subset.ttf")),
+            ("JetBrains Mono Subset", LABEL_FAMILY, 400, false, None, include_bytes!("../../../assets/fonts/JetBrainsMono-Regular.subset.ttf")),
         ];
         let base_families = Rc::new(RefCell::new(HashMap::new()));
         let ctx = FontContext {
@@ -1668,7 +1674,7 @@ mod tests {
         assert_eq!(fc.select_family(&["Inter".to_string(), "serif".to_string()], Family::Sans, 400, false), FontId(SERIF));
         // (b) glyph fallback from any bundled or web face never lands on them.
         let web = fc.add_font_data("Page Face", 400, false, include_bytes!("../../../assets/fonts/DejaVuSansMono.ttf")).unwrap();
-        let brand = [UI_SANS, UI_SANS_BOLD, UI_DISPLAY_BOLD];
+        let brand = [UI_SANS, UI_SANS_BOLD, UI_DISPLAY_BOLD, UI_SERIF, UI_MONO];
         for ch in ['A', 'é', 'Ж', 'α', '€', '→', '…', '\u{2603}', '東'] {
             for prefer in [FontId(SANS), FontId(SERIF), FontId(MONO), web] {
                 if let Some(f) = fc.fallback_for_char(ch, prefer) {
@@ -1691,6 +1697,10 @@ mod tests {
             for &ch in chars {
                 assert!(fc.has_glyph(FontId(idx), ch), "{idx} lacks {ch:?}");
             }
+        }
+        for (family, idx) in [(TITLE_FAMILY, UI_SERIF), (LABEL_FAMILY, UI_MONO)] {
+            assert_eq!(fc.select_family(&[family.to_string()], Family::Sans, 400, false), FontId(idx));
+            assert!(['R', 'é', 'Ж'].iter().all(|c| fc.has_glyph(FontId(idx), *c)), "{family}");
         }
         assert!(fc.fallback_for_char('Ж', FontId(UI_DISPLAY_BOLD)).is_some_and(|f| f.0 < 7));
         // The extra heap per context is the bundled bytes (none: they are shared from the binary).

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use crate::autocookies::ConsentMode;
-use crate::gui::themes::{self, Pattern, Theme};
+use crate::gui::themes::{self, Backdrop, Theme};
 
 /// Search engines offered in the omnibox / settings page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +111,7 @@ pub struct Settings {
     pub theme: ThemeChoice,
     /// Accent colour by id (empty: the theme's own).
     pub accent: String,
-    /// Background pattern of the internal pages by id (empty: the theme's own).
+    /// Moving background of the start page by id (empty: the theme's own).
     pub pattern: String,
     /// Font family of the interface (empty: the built-in Inter).
     pub ui_font: String,
@@ -233,7 +233,7 @@ impl Settings {
                 None => return false,
             },
             "accent" if v.is_empty() || themes::ACCENTS.iter().any(|a| a.0 == v) => self.accent = v.to_string(),
-            "pattern" if v.is_empty() || Pattern::ALL.iter().any(|p| p.0 == v) => self.pattern = v.to_string(),
+            "pattern" if v.is_empty() || Backdrop::ALL.iter().any(|p| p.0 == v) => self.pattern = v.to_string(),
             // The name goes into style sheets: nothing that could end a string there.
             "ui_font" if v.chars().count() <= 64 && v.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) => self.ui_font = v.to_string(),
             "accept_language" => {
@@ -282,9 +282,9 @@ mod tests {
             default_zoom: 1.2,
             download_dir: "/tmp/dl".into(),
             ask_download: true,
-            theme: ThemeChoice::from_id("ember").unwrap(),
+            theme: ThemeChoice::from_id("fluxtube").unwrap(),
             accent: "teal".into(),
-            pattern: "waves".into(),
+            pattern: "flower".into(),
             ui_font: "JetBrains Mono".into(),
             accept_language: "en-US,en;q=0.9".into(),
             show_bookmarks_bar: true,

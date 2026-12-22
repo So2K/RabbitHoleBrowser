@@ -46,26 +46,26 @@ body{font-family:var(--font);margin:0;background-color:var(--page);color:var(--f
 header{padding:28px 32px 4px 32px;max-width:760px;margin:0 auto;display:flex;align-items:center}
 header svg,.start svg{color:var(--accent)}
 header svg{width:28px;height:28px;margin-right:12px;flex:none}
-header h1{margin:0;font-size:24px;font-weight:normal}
+header h1{margin:0;font:500 32px/36px 'RabbitHole Serif',serif}
 main{max-width:760px;margin:0 auto;padding:12px 32px 64px 32px}
 .with-nav{display:flex;max-width:1080px;margin:0 auto}
 .with-nav main{flex:1;min-width:0;margin:0}
 .with-nav nav{width:220px;flex:none;padding:16px 0 0 16px}
-nav a{display:block;padding:9px 16px;margin-bottom:2px;border-radius:18px;color:var(--fg)}
-nav a:hover{background:var(--soft)}
-h2{font-size:15px;font-weight:bold;color:var(--fg);margin:28px 0 10px 4px}
-h3{font-size:14px;margin:18px 0 6px 0}
-ul{list-style:none;padding:4px 0;margin:0;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+nav a{display:block;padding:9px 14px;margin-bottom:2px;border-radius:10px;color:var(--muted)}
+nav a:hover{background:var(--soft);color:var(--fg)}
+h2{font:500 21px/26px 'RabbitHole Serif',serif;color:var(--fg);margin:30px 0 10px 4px}
+h3{font:11px/16px 'RabbitHole Mono',monospace;letter-spacing:1.1px;text-transform:uppercase;color:var(--muted);margin:20px 0 10px 0}
+ul{list-style:none;padding:4px 0;margin:0;background:var(--surface);border:1px solid var(--line);border-radius:14px}
 li{padding:10px 18px;border-bottom:1px solid var(--line)}
 li:last-child{border-bottom:none}
 a{color:var(--accent);text-decoration:none}
 li .u{color:var(--muted);font-size:12px;margin-left:8px}
 .muted{color:var(--muted)}
 .help{display:block;color:var(--muted);font-size:12px;margin-top:2px}
-.empty{padding:28px;text-align:center;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.empty{padding:28px;text-align:center;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:14px}
 .bar{height:4px;background:var(--soft);border-radius:2px;overflow:hidden;margin-top:8px}
 .bar div{height:100%;background:var(--accent)}
-pre{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 .actions{float:right}
 .actions a{color:var(--danger);font-size:12px;margin-left:12px}
 .actions a.n{color:var(--accent)}
@@ -73,13 +73,13 @@ table{border-collapse:collapse;width:100%}
 td{padding:12px 18px;border-bottom:1px solid var(--line);vertical-align:middle}
 tr:last-child td{border-bottom:none}
 td.c{text-align:right}
-.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;margin-bottom:12px;overflow:hidden}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:14px;margin-bottom:12px;overflow:hidden}
 .note{padding:12px 18px}
 form{margin:0}
 input[type=text],input[type=search],select{height:34px;box-sizing:border-box;padding:0 12px;border:1px solid var(--line);border-radius:8px;font-family:var(--font);font-size:13px;background:var(--page);color:var(--fg)}
 input[type=text]{width:280px}
 input[type=text]:focus,input[type=search]:focus,select:focus{border-color:var(--accent);outline:1px solid var(--accent)}
-button,input[type=submit],.toggle{display:inline-block;box-sizing:border-box;height:34px;line-height:32px;padding:0 16px;margin:0 0 0 8px;border:1px solid var(--line);border-radius:17px;font-family:var(--font);font-size:13px;background:var(--page);color:var(--accent)}
+button,input[type=submit],.toggle{display:inline-block;box-sizing:border-box;height:34px;line-height:32px;padding:0 16px;margin:0 0 0 8px;border:1px solid var(--line);border-radius:10px;font-family:var(--font);font-size:13px;background:var(--page);color:var(--accent)}
 .toggle:hover,button:hover,input[type=submit]:hover{background:var(--soft)}
 .toggle.sel{background:var(--tint);color:var(--on-tint);border-color:var(--tint)}
 .sw{display:inline-block;position:relative;width:40px;height:22px;box-sizing:border-box;border-radius:11px;border:2px solid var(--off);background:var(--soft);vertical-align:middle}
@@ -94,26 +94,32 @@ button,input[type=submit],.toggle{display:inline-block;box-sizing:border-box;hei
 .err .btn2{display:inline-block;padding:9px 8px}
 .err details,.err .details{margin-top:24px;color:var(--muted);font-size:13px}
 code{background:var(--soft);padding:1px 6px;border-radius:4px}
-.start{max-width:640px;margin:0 auto;padding:16vh 24px 0 24px;text-align:center}
-.start svg{width:72px;height:72px;margin:0 auto 26px auto;display:block}
-.start input[type=text]{width:100%;height:48px;border-radius:24px;padding:0 24px;font-size:15px;background:var(--soft);border-color:var(--soft)}
-.tiles{display:flex;flex-wrap:wrap;justify-content:center;max-width:520px;margin:36px auto 0 auto;position:relative}
-#glow{position:absolute;left:0;top:0;pointer-events:none}
-.start form{position:relative}
-.tile{display:block;width:112px;padding:14px 6px;border-radius:12px;color:var(--fg);font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
-.tile:hover{background:var(--soft)}
-.tile b{display:block;width:48px;height:48px;line-height:48px;margin:0 auto 10px auto;border-radius:24px;background:var(--soft);font-size:18px;font-weight:normal;color:var(--accent)}
-.tile:hover b{background:var(--accent);color:var(--on-accent)}
+.start{box-sizing:border-box;width:560px;max-width:100%;min-height:calc(100vh - 2px);margin:0 auto;padding:20px;display:flex;flex-direction:column;justify-content:center}
+.brand{display:flex;align-items:center;margin:0 0 22px 4px}
+.start svg{width:44px;height:44px;flex:none;margin-right:16px}
+.brand h1{font:500 44px/44px 'RabbitHole Serif',serif;margin:0;color:var(--fg)}
+.brand p{font:10px/14px 'RabbitHole Mono',monospace;letter-spacing:1.4px;margin:5px 0 0 2px;color:var(--muted);text-transform:uppercase}
+.start input[type=text]{display:block;width:100%;height:52px;border-radius:16px;padding:0 19px;font-size:15px;background:var(--surface);border-color:var(--line)}
+.start input[type=text]:focus{outline:none;border-color:var(--accent)}
+.tiles{display:grid;grid-template-columns:1fr 1fr 1fr 1fr;gap:10px;margin-top:14px}
+.tile{display:block;padding:12px 12px 11px 12px;border-radius:14px;background:var(--surface);border:1px solid var(--line);color:var(--muted);font-size:12px;overflow:hidden}
+.tile:hover{background:var(--soft);color:var(--fg);border-color:var(--accent)}
+.tile b{display:block;font:500 25px/27px 'RabbitHole Serif',serif;margin-bottom:5px;color:var(--accent)}
+.tile span{display:block;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.start .muted{margin:12px 4px 0 4px;font-size:12px}
+@media (max-width:700px){.tiles{grid-template-columns:1fr 1fr}}
 .pick{padding:4px 18px 18px 18px}
 .themes{display:flex;flex-wrap:wrap;margin:0 -6px}
-.theme{display:block;width:calc(20% - 12px);margin:0 6px 12px 6px;color:var(--fg);font-size:12px;text-align:center}
-.pv{display:block;position:relative;height:68px;margin-bottom:6px;border-radius:10px;border:2px solid var(--line);overflow:hidden}
-.theme:hover .pv{border-color:var(--muted)}
-.theme.sel .pv{border-color:var(--accent)}
-.theme.sel{color:var(--accent);font-weight:bold}
-.pv i{position:absolute;left:0;top:0;right:0;height:16px}
-.pv b{position:absolute;left:10px;bottom:10px;width:30px;height:12px;border-radius:6px}
-.pv u{position:absolute;right:10px;bottom:14px;width:42px;height:4px;border-radius:2px}
+.theme{display:block;width:calc(33.33% - 14px);margin:0 7px 14px 7px;color:var(--muted);font-size:13px;text-align:center}
+.pv{display:block;position:relative;height:112px;margin-bottom:7px;border-radius:14px;border:1px solid var(--line);overflow:hidden}
+.pv svg{position:absolute;left:0;top:0;width:100%;height:112px}
+.theme:hover{color:var(--fg)}.theme:hover .pv{border-color:var(--muted)}
+.theme.sel .pv{border-color:var(--accent);outline:1px solid var(--accent)}
+.theme.sel{color:var(--fg)}
+.pv i{position:absolute;left:0;top:0;right:0;height:22px}
+.pv s{position:absolute;left:7px;top:5px;width:52px;height:12px;border-radius:5px}
+.pv b{position:absolute;left:28%;top:52px;width:44%;height:22px;box-sizing:border-box;border:1px solid;border-radius:7px}
+.pv u{position:absolute;left:calc(28% + 7px);top:61px;width:24px;height:4px;border-radius:2px}
 .chips{display:flex;flex-wrap:wrap;align-items:center;margin:0 -4px}
 .chips .toggle{margin:4px}
 .allfonts{margin-top:8px}
@@ -121,7 +127,7 @@ code{background:var(--soft);padding:1px 6px;border-radius:4px}
 .dot i{display:block;width:24px;height:24px;border-radius:50%}
 .dot:hover{border-color:var(--muted)}
 .dot.sel{border-color:var(--accent)}
-@media (max-width:900px){.with-nav nav{display:none}.theme{width:calc(33.3% - 12px)}}
+@media (max-width:900px){.with-nav nav{display:none}.theme{width:calc(50% - 14px)}}
 ";
 
 /// The stylesheet for the current theme.
@@ -149,6 +155,9 @@ fn shell(title: &str, body: &str) -> String {
     document(title, &format!("<header>{}<h1>{}</h1></header><main>{body}</main>", symbol(), escape(title)))
 }
 
+/// Title of the start page.
+pub const START_TITLE: &str = "New tab";
+
 /// The start page (`about:home`): a search box and the sites visited most.
 pub fn start_page(history: &History, engine: SearchEngine, private: bool) -> String {
     let url = engine.url("");
@@ -157,12 +166,12 @@ pub fn start_page(history: &History, engine: SearchEngine, private: bool) -> Str
     for (host, origin) in history.top_sites(8) {
         let name = host.trim_start_matches("www.");
         let letter = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-        tiles.push_str(&format!("<a class=\"tile\" href=\"{}\" title=\"{}\"><b>{}</b>{}</a>", escape(&origin), escape(name), escape(&letter), escape(name)));
+        tiles.push_str(&format!("<a class=\"tile\" href=\"{}\" title=\"{}\"><b>{}</b><span>{}</span></a>", escape(&origin), escape(name), escape(&letter), escape(name)));
     }
     let note = if private { "<p class=\"muted\">Private window: history, cookies and site data are forgotten when it closes.</p>" } else { "" };
-    document("New tab", &format!(
-        "<div class=\"start\">{}<form action=\"{}\" method=\"get\"><input type=\"text\" name=\"q\" autocomplete=\"off\" placeholder=\"Search {}\"></form>{note}<div class=\"tiles\">{tiles}</div></div>{}",
-        symbol(), escape(action), escape(engine.name()), themes::glow()
+    document(START_TITLE, &format!(
+        "<div class=\"start\"><div class=\"brand\">{}<div><h1>RabbitHole</h1><p>{}</p></div></div><form action=\"{}\" method=\"get\"><input type=\"text\" name=\"q\" autocomplete=\"off\" placeholder=\"Search {}\"></form>{note}<div class=\"tiles\">{tiles}</div></div>",
+        symbol(), if private { "Private window" } else { "Your own browser" }, escape(action), escape(engine.name())
     ))
 }
 
@@ -577,7 +586,7 @@ pub fn settings_page(s: &Settings, os_dark: bool, fonts: &[String], sites: &[Sit
     }
     body.push_str("<p class=\"muted\">Settings are stored in <code>settings.txt</code> in the profile folder.</p>");
     document("Settings", &format!(
-        "<div class=\"with-nav\"><nav><a href=\"#appearance\">Appearance</a><a href=\"#on-startup\">On startup</a><a href=\"#search\">Search</a><a href=\"#content\">Content</a><a href=\"#privacy\">Privacy</a><a href=\"#downloads\">Downloads</a><a href=\"#site-data\">Site data</a></nav><main><h1 style=\"font-size:24px;font-weight:normal;margin:14px 0 4px 4px\">Settings</h1>{body}</main></div>{KEEP_SCROLL}"
+        "<div class=\"with-nav\"><nav><a href=\"#appearance\">Appearance</a><a href=\"#on-startup\">On startup</a><a href=\"#search\">Search</a><a href=\"#content\">Content</a><a href=\"#privacy\">Privacy</a><a href=\"#downloads\">Downloads</a><a href=\"#site-data\">Site data</a></nav><main><h1 style=\"font:500 34px/40px 'RabbitHole Serif',serif;margin:14px 0 4px 4px\">Settings</h1>{body}</main></div>{KEEP_SCROLL}"
     ))
 }
 

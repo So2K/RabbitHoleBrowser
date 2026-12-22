@@ -9,6 +9,11 @@
   (Space Grotesk), never as generic families and never as glyph fallback for web
   content, and `font-family: Inter` in a page does not resolve to them.
 
+- `EBGaramond-Medium.subset.ttf` and `JetBrainsMono-Regular.subset.ttf` (SIL OFL 1.1,
+  LICENSE-EBGaramond.txt, LICENSE-JetBrainsMono.txt): titles and small labels of
+  the internal pages, under the private families "RabbitHole Serif" and
+  "RabbitHole Mono". Instanced at weights 500 and 400, Latin and Cyrillic.
+
 Subsets were made from the upstream 2020 releases with fontTools (pyftsubset):
 
     --unicodes=U+0020-007E,U+00A0-024F,U+02B0-02FF,U+0300-036F,U+0370-03FF,U+0400-04FF,
