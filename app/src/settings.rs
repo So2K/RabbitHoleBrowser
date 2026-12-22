@@ -5,6 +5,7 @@
 use std::path::Path;
 
 use crate::autocookies::ConsentMode;
+use crate::gui::themes::{self, Pattern, Theme};
 
 /// Search engines offered in the omnibox / settings page.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,12 +58,13 @@ impl SearchEngine {
 }
 
 /// Chrome colour theme.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ThemeChoice {
     /// Follow the operating system.
     System,
     Light,
     Dark,
+    Named(&'static Theme),
 }
 
 impl ThemeChoice {
@@ -71,6 +73,7 @@ impl ThemeChoice {
             ThemeChoice::System => "system",
             ThemeChoice::Light => "light",
             ThemeChoice::Dark => "dark",
+            ThemeChoice::Named(t) => t.id,
         }
     }
 
@@ -79,7 +82,7 @@ impl ThemeChoice {
             "system" => Some(ThemeChoice::System),
             "light" => Some(ThemeChoice::Light),
             "dark" => Some(ThemeChoice::Dark),
-            _ => None,
+            other => themes::find(other).map(ThemeChoice::Named),
         }
     }
 }
@@ -106,6 +109,12 @@ pub struct Settings {
     /// Ask where to save each download.
     pub ask_download: bool,
     pub theme: ThemeChoice,
+    /// Accent colour by id (empty: the theme's own).
+    pub accent: String,
+    /// Background pattern of the internal pages by id (empty: the theme's own).
+    pub pattern: String,
+    /// Font family of the interface (empty: the built-in Inter).
+    pub ui_font: String,
     /// `Accept-Language` request header.
     pub accept_language: String,
     pub show_bookmarks_bar: bool,
@@ -138,7 +147,10 @@ impl Default for Settings {
             download_dir: String::new(),
             ask_download: false,
             theme: ThemeChoice::System,
-            accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
+            accent: String::new(),
+            pattern: String::new(),
+            ui_font: String::new(),
+            accept_language: rabbithole_net::locale::default_accept_language(),
             show_bookmarks_bar: false,
             smooth_scrolling: true,
             cookie_consent: ConsentMode::Off,
@@ -157,7 +169,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -169,6 +181,9 @@ impl Settings {
             clean(&self.download_dir),
             b(self.ask_download),
             self.theme.id(),
+            self.accent,
+            self.pattern,
+            self.ui_font,
             clean(&self.accept_language),
             b(self.show_bookmarks_bar),
             b(self.smooth_scrolling),
@@ -217,6 +232,10 @@ impl Settings {
                 Some(t) => self.theme = t,
                 None => return false,
             },
+            "accent" if v.is_empty() || themes::ACCENTS.iter().any(|a| a.0 == v) => self.accent = v.to_string(),
+            "pattern" if v.is_empty() || Pattern::ALL.iter().any(|p| p.0 == v) => self.pattern = v.to_string(),
+            // The name goes into style sheets: nothing that could end a string there.
+            "ui_font" if v.chars().count() <= 64 && v.chars().all(|c| c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')) => self.ui_font = v.to_string(),
             "accept_language" => {
                 if v.is_empty() || !v.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | ',' | ';' | '=' | '.' | ' ' | '*')) {
                     return false;
@@ -263,7 +282,10 @@ mod tests {
             default_zoom: 1.2,
             download_dir: "/tmp/dl".into(),
             ask_download: true,
-            theme: ThemeChoice::Dark,
+            theme: ThemeChoice::from_id("ember").unwrap(),
+            accent: "teal".into(),
+            pattern: "waves".into(),
+            ui_font: "JetBrains Mono".into(),
             accept_language: "en-US,en;q=0.9".into(),
             show_bookmarks_bar: true,
             smooth_scrolling: false,
@@ -273,6 +295,7 @@ mod tests {
             gpu_compositing: true,
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
+        assert!(!Settings::default().set("ui_font", "a\";}</style>"));
         assert_eq!(Settings::parse(""), Settings::default());
         assert!(Settings::default().tiled_rendering, "tiled rendering is on by default");
         assert!(Settings::default().serialize().contains("tiled_rendering=1\n"));

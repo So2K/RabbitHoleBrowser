@@ -7,6 +7,7 @@ mod autocookies;
 mod bookmarks;
 mod cli;
 mod gui;
+mod idle;
 mod history;
 mod mcp;
 mod profile;

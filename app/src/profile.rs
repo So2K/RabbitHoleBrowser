@@ -19,6 +19,12 @@ pub enum PreviousRun {
 }
 
 /// Locations of the profile files.
+/// The `profile` directory next to `exe`, when it is one of ours: an empty
+/// `portable.txt` in it says so, and an unrelated directory is left alone.
+fn portable_dir(exe: &Path) -> Option<PathBuf> {
+    Some(exe.parent()?.join("profile")).filter(|d| d.join("portable.txt").is_file())
+}
+
 #[derive(Debug, Clone)]
 pub struct Profile {
     pub dir: PathBuf,
@@ -26,10 +32,15 @@ pub struct Profile {
 
 impl Profile {
     /// `$XDG_CONFIG_HOME/rabbithole` (or the platform equivalent), falling
-    /// back to `~/.rabbithole`. `RABBITHOLE_PROFILE` overrides.
+    /// back to `~/.rabbithole`. `RABBITHOLE_PROFILE` overrides, then on
+    /// Windows a `profile` directory with a `portable.txt` next to the program.
     pub fn locate() -> Profile {
         let dir = std::env::var_os("RABBITHOLE_PROFILE")
             .map(PathBuf::from)
+            .or_else(|| {
+                let exe = std::env::current_exe().ok().filter(|_| cfg!(windows))?;
+                portable_dir(&exe)
+            })
             .or_else(|| dirs::config_dir().map(|d| d.join("rabbithole")))
             .or_else(|| dirs::home_dir().map(|h| h.join(".rabbithole")))
             .unwrap_or_else(|| PathBuf::from(".rabbithole"));
@@ -437,6 +448,19 @@ pub fn now_secs() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_profile_directory_next_to_the_program_is_used() {
+        let dir = std::env::temp_dir().join(format!("rh-portable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("rabbithole.exe");
+        assert_eq!(portable_dir(&exe), None);
+        std::fs::create_dir_all(dir.join("profile")).unwrap();
+        assert_eq!(portable_dir(&exe), None);
+        std::fs::write(dir.join("profile").join("portable.txt"), "").unwrap();
+        assert_eq!(portable_dir(&exe), Some(dir.join("profile")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn private_profiles_reserve_their_own_directory_before_cleanup() {

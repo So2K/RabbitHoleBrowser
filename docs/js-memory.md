@@ -82,7 +82,8 @@ Now:
 - When the teardown ends, a background thread (`rh-reclaim`) gives whole
   chunks back and decommits fully free pages
   (`alloc::reclaim_quarantine_in_background`). The post-load settle uses
-  `alloc::reclaim_in_background`. Windows keeps no reclaim (as before).
+  `alloc::reclaim_in_background`. On Windows a released chunk is
+  decommitted and its addresses are kept for the next chunk.
 
 Phones, heavy-app.html?loop (heavy and light page alternate in one tab,
 5 heavy-to-light navigations per phone, release APKs built on the Mac):

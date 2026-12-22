@@ -160,16 +160,15 @@ impl App {
     pub(crate) fn chrome_cursor(&self) -> CursorIcon {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let chrome = self.chrome();
-        let over_button = ToolButton::ALL.into_iter().any(|b| chrome.button_rect(b).contains(x, y)) || (chrome.consent_icon && chrome.consent_icon_rect().contains(x, y));
-        let (tab_rects, plus) = chrome.tab_rects(&self.pinned_flags());
-        let over_tab = tab_rects.iter().any(|r| r.contains(x, y)) || plus.contains(x, y);
+        if let Some(edge) = self.resize_edge() {
+            return edge.into();
+        }
         let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
             || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false);
-        let over_bookmark = self.bookmark_at(x, y).is_some();
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
             CursorIcon::Text
-        } else if over_button || over_tab || over_hang_button || over_bookmark {
+        } else if over_hang_button {
             CursorIcon::Pointer
         } else {
             CursorIcon::Default
@@ -208,26 +207,40 @@ impl App {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let chrome = self.chrome();
         let mut redraw = false;
-        let button = ToolButton::ALL.into_iter().find(|b| chrome.button_rect(*b).contains(x, y));
+        // In fullscreen there is no toolbar to point at.
+        let shown = !chrome.fullscreen;
+        let button = ToolButton::ALL.into_iter().find(|b| shown && chrome.button_rect(*b).contains(x, y));
         if button != self.hover_button {
             self.hover_button = button;
+            self.hover_since = Instant::now();
             redraw = true;
         }
-        let over_consent = chrome.consent_icon && chrome.consent_icon_rect().contains(x, y);
+        let caption = chrome.caption_buttons().iter().position(|r| r.contains(x, y)).filter(|_| self.resize_edge().is_none());
+        if caption != self.hover_caption {
+            self.hover_caption = caption;
+            redraw = true;
+        }
+        let over_consent = shown && chrome.consent_icon && chrome.consent_icon_rect().contains(x, y);
         if over_consent != self.hover_consent {
             self.hover_consent = over_consent;
+            self.hover_since = Instant::now();
             redraw = true;
         }
         let (tab_rects, plus) = chrome.tab_rects(&self.pinned_flags());
-        let hover_tab = tab_rects.iter().position(|r| r.contains(x, y));
+        let y = self.strip_y(y);
+        let hover_tab = tab_rects.iter().position(|r| shown && r.contains(x, y));
         let hover_close = hover_tab.filter(|i| !self.tabs[*i].pinned).map(|i| chrome.tab_close_rect(tab_rects[i]).contains(x, y)).unwrap_or(false);
-        let hover_plus = plus.contains(x, y);
+        let hover_plus = shown && plus.contains(x, y);
         if hover_tab != self.hover_tab || hover_close != self.hover_tab_close || hover_plus != self.hover_plus {
+            if hover_tab != self.hover_tab {
+                self.hover_since = Instant::now();
+            }
             self.hover_tab = hover_tab;
             self.hover_tab_close = hover_close;
             self.hover_plus = hover_plus;
             redraw = true;
         }
+        let y = self.cursor.y as f32;
         let hb = self.bookmark_at(x, y).flatten();
         if hb != self.hover_bookmark {
             self.hover_bookmark = hb;
@@ -259,6 +272,18 @@ impl App {
     pub(crate) fn handle_mouse_down(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let chrome = self.chrome();
+        // A click dismisses the tooltip until the pointer goes elsewhere.
+        if self.tooltip().is_some() {
+            self.request_redraw();
+        }
+        self.hover_since = Instant::now() + Duration::from_secs(3600);
+        self.caption_down = None;
+
+        // The edges of a window without a system frame.
+        if let (MouseButton::Left, Some(edge), Some(w)) = (button, self.resize_edge(), &self.window) {
+            let _ = w.drag_resize_window(edge);
+            return;
+        }
 
         // Popups take precedence.
         if let Some(menu) = self.dropdown.take() {
@@ -321,6 +346,11 @@ impl App {
 
         // Tab bar.
         if chrome.tab_bar().contains(x, y) {
+            if let Some(i) = chrome.caption_buttons().iter().position(|r| r.contains(x, y)) {
+                self.caption_down = (button == MouseButton::Left).then_some(i);
+                return;
+            }
+            let y = self.strip_y(y);
             let pinned = self.pinned_flags();
             let (rects, plus) = chrome.tab_rects(&pinned);
             if plus.contains(x, y) {
@@ -348,8 +378,18 @@ impl App {
                 let now = Instant::now();
                 let double = self.last_click.map(|(t, p)| now.duration_since(t) < Duration::from_millis(400) && (p.x - self.cursor.x).abs() < 5.0).unwrap_or(false);
                 self.last_click = Some((now, self.cursor));
-                if double {
-                    self.new_tab(None, false);
+                match &self.window {
+                    Some(w) if chrome.title_bar && double => {
+                        w.set_maximized(!w.is_maximized());
+                        self.last_click = None;
+                    }
+                    Some(w) if chrome.title_bar => {
+                        let _ = w.drag_window();
+                    }
+                    _ if double => {
+                        self.new_tab(None, false);
+                    }
+                    _ => {}
                 }
             }
             return;
@@ -367,7 +407,8 @@ impl App {
                 self.toggle_bookmark();
                 return;
             }
-            if chrome.url_field().contains(x, y) {
+            let on_star = !chrome.mobile && chrome.button_rect(ToolButton::Star).contains(x, y);
+            if chrome.url_field().contains(x, y) && !on_star {
                 if button == MouseButton::Right {
                     self.open_url_menu(x, y);
                     return;
@@ -633,7 +674,58 @@ impl App {
         Modifiers { ctrl: m.control_key(), shift: m.shift_key(), alt: m.alt_key(), meta: m.super_key() }
     }
 
-    pub(crate) fn handle_mouse_up(&mut self, button: MouseButton, _event_loop: &ActiveEventLoop) {
+    /// The edge or corner a press at the pointer resizes the window by.
+    pub(crate) fn resize_edge(&self) -> Option<winit::window::ResizeDirection> {
+        use winit::window::ResizeDirection::*;
+        let chrome = self.chrome();
+        let window = self.window.as_ref()?;
+        let popup = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
+        if !chrome.title_bar || chrome.fullscreen || popup || window.is_maximized() {
+            return None;
+        }
+        let (x, y, s) = (self.cursor.x as f32, self.cursor.y as f32, chrome.s);
+        let (edge, corner) = (4.0 * s, 12.0 * s);
+        let near = |d: f32| (x < d, x >= chrome.width - d, y < d, y >= chrome.height - d);
+        let (l, mut r, t, b) = near(edge);
+        // The page's scroll bar keeps most of its width.
+        if self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) {
+            r = x >= chrome.width - 1.5 * s;
+        }
+        if !(l || r || t || b) {
+            return None;
+        }
+        let (cl, cr, ct, cb) = near(corner);
+        Some(match (cl, cr, ct, cb) {
+            (true, _, true, _) => NorthWest,
+            (_, true, true, _) => NorthEast,
+            (true, _, _, true) => SouthWest,
+            (_, true, _, true) => SouthEast,
+            _ if l => West,
+            _ if r => East,
+            _ if t => North,
+            _ => South,
+        })
+    }
+
+    /// In a maximized window a tab is also hit at the very top of the screen.
+    fn strip_y(&self, y: f32) -> f32 {
+        let chrome = self.chrome();
+        let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
+        if chrome.title_bar && maximized && chrome.tab_bar().contains(1.0, y) { y.max(8.0 * chrome.s) } else { y }
+    }
+
+    pub(crate) fn handle_mouse_up(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if let Some(i) = self.caption_down.filter(|_| button == MouseButton::Left) {
+            self.caption_down = None;
+            let hit = self.chrome().caption_buttons()[i].contains(self.cursor.x as f32, self.cursor.y as f32);
+            match (hit, i, self.window.clone()) {
+                (true, 0, Some(w)) => w.set_minimized(true),
+                (true, 1, Some(w)) => w.set_maximized(!w.is_maximized()),
+                (true, 2, _) => self.shutdown(event_loop),
+                _ => {}
+            }
+            return;
+        }
         if self.release_page_scrollbar(button) { return; }
         if button == MouseButton::Left {
             if let Some(d) = self.tab_drag.take() {
@@ -754,7 +846,7 @@ impl App {
     pub(crate) fn suggestion_rects(&self) -> Vec<Rect> {
         let chrome = self.chrome();
         let field = chrome.url_field();
-        let h = (if chrome.mobile { 48.0 } else { 30.0 }) * chrome.s;
+        let h = (if chrome.mobile { 48.0 } else { 34.0 }) * chrome.s;
         (0..self.suggestions.len()).map(|i| Rect::new(field.x, field.bottom() + 8.0 * chrome.s + i as f32 * h, field.w, h)).collect()
     }
 
@@ -821,6 +913,12 @@ impl App {
                 items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
             }
         }
+        if !chrome.mobile {
+            // Everyday commands here, the rest under "More tools".
+            items.retain(|i| !Self::is_more_tool(&i.action));
+            let at = items.iter().position(|i| i.action == Action::Settings).unwrap_or(items.len());
+            items.insert(at, MenuItem::new("More tools…", Action::MoreTools).sep());
+        }
         let m = if chrome.mobile {
             let mut m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.y);
             m.rect.y = (chrome.bottom_bar().y - m.rect.h).max(0.0);
@@ -828,6 +926,31 @@ impl App {
         } else {
             self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.bottom() + 4.0 * chrome.s)
         };
+        self.menu = Some(m);
+        self.request_redraw();
+    }
+
+    /// Main menu entries that desktop shows under "More tools".
+    fn is_more_tool(a: &Action) -> bool {
+        matches!(a, Action::ToggleBookmarksBar | Action::ReaderView | Action::ViewText | Action::OpenInDefaultBrowser | Action::ToggleDevtools | Action::ToggleJavaScript | Action::CycleCookieConsent | Action::AutoCookies | Action::About)
+    }
+
+    pub(crate) fn open_more_tools(&mut self) {
+        let chrome = self.chrome();
+        let r = chrome.button_rect(ToolButton::Menu);
+        let external = self.tab().and_then(|t| t.current_url.as_ref()).and_then(|u| external::external_url(&u.to_string())).is_some();
+        let items = vec![
+            MenuItem::new(if self.settings.show_bookmarks_bar { "Hide bookmarks bar" } else { "Show bookmarks bar" }, Action::ToggleBookmarksBar).key("Ctrl+Shift+B"),
+            MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()),
+            MenuItem::new("Page text", Action::ViewText),
+            MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).key("Ctrl+Shift+X").disabled(!external),
+            MenuItem::new("Developer tools", Action::ToggleDevtools).key("F12"),
+            MenuItem::new(if self.settings.javascript { "Disable JavaScript" } else { "Enable JavaScript" }, Action::ToggleJavaScript).sep(),
+            MenuItem::new(&format!("Cookie dialogs: {}", self.settings.cookie_consent.label()), Action::CycleCookieConsent).key("click to change"),
+            MenuItem::new("Handled cookie dialogs", Action::AutoCookies),
+            MenuItem::new("About RabbitHole", Action::About).sep(),
+        ];
+        let m = self.show_menu_at(items, r.right() - 280.0 * chrome.s, r.bottom() + 4.0 * chrome.s);
         self.menu = Some(m);
         self.request_redraw();
     }
@@ -983,13 +1106,29 @@ impl App {
         if first_nav > 0 {
             items[first_nav] = items[first_nav].clone().sep();
         }
-        items.push(MenuItem::new("Bookmark this page", Action::ToggleBookmark).key("Ctrl+D").sep());
-        items.push(MenuItem::new("Save page as PDF…", Action::PrintPdf).key("Ctrl+P"));
-        items.push(MenuItem::new("Copy page address", Action::CopyPageUrl));
-        items.push(MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()));
-        items.push(MenuItem::new("View page text", Action::ViewText));
+        let web = self.web_page_address().is_some();
+        items.push(MenuItem::new("Translate page", Action::TranslatePage).disabled(!web).sep());
+        items.push(MenuItem::new("Ask ChatGPT", Action::AskChatGpt(has_sel)).disabled(!web && !has_sel));
         items.push(MenuItem::new("Inspect", Action::Inspect(x, y)).key("Ctrl+Shift+C").sep());
+        items.push(MenuItem::new("More…", Action::MorePageCommands(x, y)));
         self.show_context_menu(items, x, y);
+    }
+
+    /// The page commands the context menu keeps out of the way.
+    pub(crate) fn open_more_menu(&mut self, x: f32, y: f32) {
+        let items = vec![
+            MenuItem::new("Bookmark this page", Action::ToggleBookmark).key("Ctrl+D"),
+            MenuItem::new("Copy page address", Action::CopyPageUrl),
+            MenuItem::new("Save page as PDF…", Action::PrintPdf).key("Ctrl+P").sep(),
+            MenuItem::new("Reader view", Action::ReaderView).key("F9").disabled(!self.reader_available()),
+            MenuItem::new("View page text", Action::ViewText),
+        ];
+        self.show_context_menu(items, x, y);
+    }
+
+    /// The current page's address when it is an http(s) page.
+    fn web_page_address(&self) -> Option<String> {
+        self.tab()?.current_url.as_ref().map(|u| u.to_string()).filter(|u| u.starts_with("https://") || u.starts_with("http://"))
     }
 
     /// Show a `<select>` popup for the page (`rect` in document px).
@@ -1030,6 +1169,13 @@ impl App {
     }
 
     /// Execute a menu action.
+    /// Open ChatGPT in a new tab with `text` in its message box.
+    pub(crate) fn ask_chatgpt(&mut self, text: &str) {
+        // Longer addresses are refused by servers.
+        let q: String = text.chars().take(1500).collect();
+        self.new_tab(Some(&format!("https://chatgpt.com/?q={}", omnibox::encode_query(&q))), false);
+    }
+
     pub(crate) fn perform(&mut self, action: Action, event_loop: &ActiveEventLoop) {
         let idx = self.active;
         match action {
@@ -1074,6 +1220,22 @@ impl App {
                 self.pending_search = true;
                 self.send_active(ToContent::CopySelection);
             }
+            Action::TranslatePage => {
+                if let Some(u) = self.web_page_address() {
+                    let to = rabbithole_net::locale::translation_language().map(|l| format!("&tl={l}")).unwrap_or_default();
+                    self.new_tab(Some(&format!("https://translate.google.com/translate?sl=auto{to}&u={}", omnibox::encode_query(&u))), false);
+                }
+            }
+            Action::AskChatGpt(true) => {
+                self.pending_ask = self.tab().map(|t| (t.id, Instant::now()));
+                self.send_active(ToContent::SelectionText);
+            }
+            Action::AskChatGpt(false) => {
+                if let Some(u) = self.web_page_address() {
+                    self.ask_chatgpt(&u);
+                }
+            }
+            Action::MorePageCommands(x, y) => self.open_more_menu(x, y),
             Action::ViewText => self.navigate_tab(idx, "about:text", true),
             Action::ReaderView => self.open_reader(idx),
             Action::CopyPageUrl => {
@@ -1102,6 +1264,7 @@ impl App {
             Action::CycleCookieConsent => self.cycle_cookie_consent(),
             Action::AutoCookies => self.navigate_tab(idx, "about:autocookies", true),
             Action::ToggleDevtools => self.toggle_devtools(),
+            Action::MoreTools => self.open_more_tools(),
             Action::Inspect(x, y) => self.inspect_at(x, y),
             Action::UrlCut => {
                 if let Some(t) = self.url_field.selected_text().map(|s| s.to_string()) {

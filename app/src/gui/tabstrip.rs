@@ -4,9 +4,12 @@
 use rabbithole_engine::gfx::Rect;
 
 /// Width of a pinned (icon-only) tab, logical px.
-pub const PINNED_W: f32 = 40.0;
-pub const MAX_TAB_W: f32 = 220.0;
+pub const PINNED_W: f32 = 44.0;
+pub const MAX_TAB_W: f32 = 240.0;
+/// Tabs squeezed below this have no close button.
 pub const MIN_TAB_W: f32 = 48.0;
+/// The narrowest a tab gets, so that a great many still fit in the strip.
+const SQUEEZED_W: f32 = 12.0;
 /// Pointer travel (logical px) before a press on a tab becomes a drag.
 pub const DRAG_START: f32 = 6.0;
 /// Closed tabs remembered for Ctrl+Shift+T.
@@ -16,30 +19,36 @@ pub const MAX_CLOSED: usize = 25;
 /// flags (pinned tabs come first), plus the "+" button rect.
 pub fn layout(bar: Rect, s: f32, pinned: &[bool]) -> (Vec<Rect>, Rect) {
     let plus_w = 30.0 * s;
-    let left = 4.0 * s;
+    // The foot of the first tab needs room.
+    let left = 9.0 * s;
     let n_pinned = pinned.iter().filter(|p| **p).count();
     let n_normal = pinned.len() - n_pinned;
     let pinned_total = n_pinned as f32 * PINNED_W * s;
-    let avail = (bar.w - left - plus_w - 12.0 * s - pinned_total).max(MIN_TAB_W * s);
-    let w = if n_normal == 0 { MAX_TAB_W * s } else { (avail / n_normal as f32).clamp(MIN_TAB_W * s, MAX_TAB_W * s) };
-    let y = bar.y + 4.0 * s;
-    let h = (bar.h - 4.0 * s).max(1.0);
+    let avail = (bar.w - left - plus_w - 16.0 * s - pinned_total).max(SQUEEZED_W * s);
+    let w = if n_normal == 0 { MAX_TAB_W * s } else { (avail / n_normal as f32).clamp(SQUEEZED_W * s, MAX_TAB_W * s) };
+    let y = bar.y + 7.0 * s;
+    let h = (bar.h - 7.0 * s).max(1.0);
     let mut x = left;
     let mut rects = Vec::with_capacity(pinned.len());
     for p in pinned {
         let tw = if *p { PINNED_W * s } else { w };
-        rects.push(Rect::new(x, y, tw - 2.0 * s, h));
+        // Past the end of the strip nothing is drawn or clicked.
+        let end = bar.right() - plus_w;
+        let x0 = x.min(end);
+        rects.push(Rect::new(x0, y, (tw - 2.0 * s).min(end - x0).max(0.0), h));
         x += tw;
     }
-    let plus_x = rects.last().map(|r| r.right() + 4.0 * s).unwrap_or(left);
+    let plus_x = rects.last().map(|r| r.right() + 8.0 * s).unwrap_or(left);
     // Too many tabs: the "+" stays visible at the right edge.
     let plus_x = plus_x.min(bar.right() - plus_w);
-    (rects, Rect::new(plus_x, y + 2.0 * s, plus_w - 4.0 * s, h - 4.0 * s))
+    (rects, Rect::new(plus_x, y + (h - 28.0 * s) / 2.0 - 2.0 * s, 28.0 * s, 28.0 * s))
 }
 
 /// The close button of a (normal) tab.
 pub fn close_rect(tab: Rect, s: f32) -> Rect {
-    Rect::new(tab.right() - 24.0 * s, tab.y + (tab.h - 18.0 * s) / 2.0, 18.0 * s, 18.0 * s)
+    let d = if tab.w < (MIN_TAB_W - 4.0) * s { 0.0 } else { 18.0 * s };
+    // Centred above the feet of the tab.
+    Rect::new(tab.right() - 26.0 * s, tab.y + (tab.h - 4.0 * s - d) / 2.0, d, d)
 }
 
 /// Where a tab dragged from `from` with its centre at `center_x` drops.
@@ -167,12 +176,15 @@ mod tests {
         let (r, plus) = layout(bar, 1.0, &[true, true, false, false]);
         assert_eq!(r.len(), 4);
         assert_eq!(r[0].w, PINNED_W - 2.0);
-        assert_eq!(r[1].x, 4.0 + PINNED_W);
+        assert_eq!(r[1].x, 9.0 + PINNED_W);
         assert_eq!(r[2].w, MAX_TAB_W - 2.0);
         assert!(plus.x > r[3].right());
         // Many tabs shrink down to the minimum width; "+" stays visible.
         let (r, plus) = layout(bar, 1.0, &[false; 40]);
-        assert_eq!(r[0].w, MIN_TAB_W - 2.0);
+        assert!(r.last().unwrap().right() <= plus.x && r[0].w >= SQUEEZED_W - 2.0);
+        assert_eq!(close_rect(r[0], 1.0).w, 0.0, "no room for a close button");
+        let (many, plus) = layout(bar, 1.0, &[false; 300]);
+        assert!(many.iter().all(|t| t.right() <= bar.right() && t.w >= 0.0));
         assert!(plus.right() <= bar.right());
         // HiDPI scales everything.
         let (r2, _) = layout(Rect::new(0.0, 0.0, 2000.0, 68.0), 2.0, &[true, false]);

@@ -1,7 +1,7 @@
 //! The pool-return policy of the size-class allocator, in a process of its own:
 //! these tests leave scattered free blocks in the shared pool, which the unit
 //! tests of the reclaim (they expect freshly carved chunks) must not inherit.
-#![cfg(any(target_os = "linux", target_os = "android"))]
+#![cfg(any(target_os = "linux", target_os = "android", windows))]
 
 use rabbithole_js::alloc::{self, RhAlloc};
 use std::alloc::{GlobalAlloc, Layout};

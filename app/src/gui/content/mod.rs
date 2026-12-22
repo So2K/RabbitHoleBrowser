@@ -125,7 +125,7 @@ impl ContentSettings {
             block_trackers,
             adblock_allowed: Default::default(),
             autoplay_allowed: Default::default(),
-            accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
+            accept_language: rabbithole_net::locale::default_accept_language(),
             download_dir: std::env::temp_dir(),
             ask_download: false,
             consent: crate::autocookies::ConsentPolicy::default(),
@@ -255,6 +255,8 @@ pub enum ToContent {
     FindClose,
     SelectOption { node: NodeId, index: usize },
     CopySelection,
+    /// Send the selected text back without touching the clipboard.
+    SelectionText,
     /// Evaluate a console line.
     Eval(String),
     JavascriptUrl(Url),
@@ -447,6 +449,8 @@ pub enum FromContent {
     /// `rect` in document coordinates.
     SelectDropdown { node: NodeId, options: Vec<(String, bool, bool)>, rect: Rect },
     Clipboard(String),
+    /// Answer to [`ToContent::SelectionText`] (empty: nothing selected).
+    SelectionText(String),
     Status(String),
     FindResult { count: usize, current: usize },
     Download(DownloadEvent),

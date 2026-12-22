@@ -22,6 +22,8 @@ mod appicon;
 pub mod bench;
 pub mod session;
 pub mod chrome;
+pub mod icons;
+pub mod themes;
 pub mod console;
 pub mod content;
 pub mod crash;
@@ -340,6 +342,12 @@ pub struct App {
     pub(crate) hover_tab: Option<usize>,
     pub(crate) hover_tab_close: bool,
     pub(crate) hover_plus: bool,
+    /// The window button under the pointer: minimize, maximize, close.
+    pub(crate) hover_caption: Option<usize>,
+    /// The window button the left mouse button went down on.
+    pub(crate) caption_down: Option<usize>,
+    /// When the pointer moved to another control (tooltips wait for it to rest).
+    pub(crate) hover_since: Instant,
     /// The pointer is over the cookie-dialog indicator.
     pub(crate) hover_consent: bool,
     pub(crate) hover_bookmark: Option<usize>,
@@ -397,6 +405,8 @@ pub struct App {
     pub(crate) restore_after_background: bool,
     /// The next selection text from the page starts a search.
     pub(crate) pending_search: bool,
+    /// "Ask ChatGPT" asked for the selected text.
+    pub(crate) pending_ask: Option<(u64, Instant)>,
     /// Cookie dialogs handled automatically and per-site rules.
     pub(crate) autocookies: AutoCookies,
     /// UI thread frame/stall measurements.
@@ -439,17 +449,7 @@ impl App {
         if !options.private {
             profile.configure_web_storage(&mut engine);
         }
-        // The brand interface face (Inter); the DejaVu sans if it cannot load.
-        let brand = |weight: u16| {
-            let f = engine.fonts.select_ui(weight);
-            if engine.fonts.is_face_available(f) {
-                f
-            } else {
-                engine.fonts.select(Family::Sans, weight, false)
-            }
-        };
-        let ui_font = brand(400);
-        let ui_font_bold = brand(700);
+        let (ui_font, ui_font_bold) = themes::use_font(&engine.fonts, &settings.ui_font);
         let mono_font = engine.fonts.select(Family::Mono, 400, false);
         let history = if options.private { History::default() } else { History::load(&profile.history_path()) };
         let bookmarks = Bookmarks::load(&profile.bookmarks_path());
@@ -530,6 +530,9 @@ impl App {
             hover_tab: None,
             hover_tab_close: false,
             hover_plus: false,
+            hover_caption: None,
+            caption_down: None,
+            hover_since: Instant::now(),
             hover_consent: false,
             hover_bookmark: None,
             status: None,
@@ -567,6 +570,7 @@ impl App {
             recovered_crash,
             restore_after_background,
             pending_search: false,
+            pending_ask: None,
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
@@ -642,6 +646,7 @@ impl App {
             fullscreen: self.fullscreen || self.page_fullscreen,
             devtools_open: self.devtools_open,
             bookmarks_bar: self.settings.show_bookmarks_bar,
+            title_bar: cfg!(windows),
             prompt_open: self.save_prompt.is_some(),
             consent_icon: self.tabs.get(self.active).map(|t| t.consent.is_some()).unwrap_or(false),
             mobile: cfg!(target_os = "android") || self.force_mobile,
@@ -852,10 +857,11 @@ impl App {
             ThemeChoice::System => self.os_dark,
             ThemeChoice::Light => false,
             ThemeChoice::Dark => true,
+            ThemeChoice::Named(t) => !t.light,
         };
         self.dark = dark;
-        chrome::set_dark(dark);
-        pages::set_dark(dark);
+        let named = if let ThemeChoice::Named(t) = self.settings.theme { Some(t) } else { None };
+        themes::apply(named, dark, &self.settings.accent, &self.settings.pattern);
         #[cfg(target_os = "android")]
         android::set_light_system_bars(!dark, chrome::pal().chrome_bg);
         if let Some(w) = &self.window {
@@ -876,11 +882,13 @@ impl App {
         gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
-            "theme" => {
+            "theme" | "accent" | "pattern" | "ui_font" => {
+                (self.ui_font, self.ui_font_bold) = themes::use_font(&self.engine.fonts, &self.settings.ui_font);
+                self.toolbar_cache.invalidate();
                 self.apply_theme();
                 // Re-render open internal pages in the new colours.
                 for i in 0..self.tabs.len() {
-                    let about = self.tabs[i].current_url.clone().filter(|u| u.scheme == "about" && u.path != "home" && u.path != "text");
+                    let about = self.tabs[i].current_url.clone().filter(|u| u.scheme == "about" && u.path != "text" && (u.path != "home" || !cfg!(target_os = "android")));
                     if let Some(u) = about {
                         self.show_about_page(i, &u, false);
                     }
@@ -998,6 +1006,7 @@ impl App {
             }
             self.last_click = None;
             self.pending_search = false;
+            self.pending_ask = None;
             self.context_menu = None;
             self.dropdown = None;
             self.scroll_anim = None;
@@ -1669,7 +1678,8 @@ impl App {
         if url.scheme == "about" && url.path == "newtab" {
             return self.navigate_tab(idx, "about:home", push_history);
         }
-        if url.scheme == "about" && url.path != "home" {
+        // Phones keep the engine's own start page.
+        if url.scheme == "about" && (url.path != "home" || !cfg!(target_os = "android")) {
             self.show_about_page(idx, &url, push_history);
             return;
         }
@@ -1750,10 +1760,11 @@ impl App {
             "bookmarks" => pages::bookmarks_page(&self.bookmarks, pages::query_value(q, "edit").as_deref(), self.settings.show_bookmarks_bar, notice),
             "downloads" => pages::downloads_page(&self.downloads.rows(), &(if cfg!(target_os = "android") { "the public Downloads folder".to_string() } else { self.download_dir().display().to_string() }), self.settings.ask_download),
             "autocookies" => pages::autocookies_page(&self.autocookies, self.settings.cookie_consent, &pages::query_value(q, "q").unwrap_or_default(), notice, self.options.private),
-            "settings" | "preferences" => pages::settings_page(&self.settings, &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private, &self.adblock_section()),
+            "settings" | "preferences" => pages::settings_page(&self.settings, self.os_dark, &themes::installed_fonts(&self.engine.fonts), &self.site_data(), &self.profile.downloads_dir().display().to_string(), notice, self.options.private, &self.adblock_section()),
             "crashes" => pages::crashes_page(&self.crash_reports(), self.options.private),
             "media" => pages::media_page(&rabbithole_engine::script::perf::about_text()),
             "version" | "about" => pages::version_page(self.engine.fonts.face_count(), &self.profile, self.cookies.lock().map(|j| j.len()).unwrap_or(0)),
+            "home" => pages::start_page(&self.history, self.settings.search_engine, self.options.private),
             "blank" | "" => pages::blank_page(),
             other => pages::error_page(&format!("about:{other}"), "Unknown internal page."),
         }
@@ -2550,6 +2561,8 @@ impl App {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
+                // The answer of the page before must not count for this one.
+                self.pending_ask = None;
                 if self.commit_needs_swap(idx, &url, push_history) {
                     return;
                 }
@@ -2730,6 +2743,16 @@ impl App {
                     #[cfg(target_os = "android")]
                     if !self.accepts_page_popup() { return; }
                     self.open_select_dropdown(node, options, rect);
+                }
+            }
+            FromContent::SelectionText(text) => {
+                // Only the answer to a click on "Ask ChatGPT" leaves the page.
+                if active && self.pending_ask.take().is_some_and(|(id, t)| id == tab_id && t.elapsed() < Duration::from_secs(3)) {
+                    if text.trim().is_empty() {
+                        self.set_status("Nothing is selected");
+                    } else {
+                        self.ask_chatgpt(text.trim());
+                    }
                 }
             }
             FromContent::Clipboard(text) => {
@@ -3034,7 +3057,7 @@ impl App {
     /// The window cursor for the pointer position.
     pub(crate) fn apply_cursor(&mut self) {
         let over_scrollbar = self.scrollbar_drag.is_some() || self.page_scrollbar().is_some_and(|bar| bar.track.contains(self.cursor.x as f32, self.cursor.y as f32));
-        let over_page = !over_scrollbar && self.to_css(self.cursor).is_some() && self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none();
+        let over_page = !over_scrollbar && self.resize_edge().is_none() && self.to_css(self.cursor).is_some() && self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none();
         let chrome_icon = self.chrome_cursor();
         let icon = if over_page && self.hang_bar().map(|(b, _, _)| !b.contains(self.cursor.x as f32, self.cursor.y as f32)).unwrap_or(true) {
             match self.tab().map(|t| t.cursor).unwrap_or("default") {
@@ -3522,11 +3545,16 @@ impl App {
             Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })
         } else if transient || self.session_dirty {
             Some(Instant::now() + Duration::from_millis(500))
+        } else if (self.hover_button.is_some() || self.hover_tab.is_some() || self.hover_consent) && self.hover_since.elapsed() < TOOLTIP_DELAY {
+            Some(self.hover_since + TOOLTIP_DELAY + Duration::from_millis(5))
         } else {
             None
         }
     }
 }
+
+/// How long the pointer rests on a control before its name shows.
+pub(crate) const TOOLTIP_DELAY: Duration = Duration::from_millis(600);
 
 /// How long a toast stays on screen.
 pub(crate) const TOAST_LIFE: Duration = Duration::from_secs(5);
@@ -3573,6 +3601,13 @@ impl ApplicationHandler<UserEvent> for App {
             .with_title(title)
             .with_inner_size(LogicalSize::new(1200.0, 800.0))
             .with_min_inner_size(LogicalSize::new(400.0, 300.0));
+        // The tabs sit in the title bar; the window keeps its shadow, round
+        // corners and snapping.
+        #[cfg(windows)]
+        let attrs = {
+            use winit::platform::windows::{CornerPreference, WindowAttributesExtWindows};
+            attrs.with_decorations(false).with_undecorated_shadow(true).with_corner_preference(CornerPreference::Round)
+        };
         #[cfg(not(target_os = "android"))]
         let attrs = appicon::with_icon(attrs);
         let window = match event_loop.create_window(attrs) {
@@ -3743,6 +3778,11 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(target_os = "android")]
         self.tick_touch(event_loop);
+        // The message bubble goes away once its time is over.
+        if self.status.as_ref().is_some_and(|(_, t)| t.elapsed() >= Duration::from_secs(4)) {
+            self.status = None;
+            self.request_redraw();
+        }
         let wakeup = self.next_wakeup();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
@@ -3823,6 +3863,9 @@ impl ApplicationHandler<UserEvent> for App {
                     tab.send(ToContent::PointerLeave { mods: self.pointer_modifiers() });
                 }
                 self.hover_button = None;
+                self.hover_caption = None;
+                self.hover_consent = false;
+                self.request_redraw();
                 self.hover_tab = None;
                 self.hover_plus = false;
                 self.hover_bookmark = None;
@@ -3855,6 +3898,7 @@ impl ApplicationHandler<UserEvent> for App {
                     if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
                 }
                 self.mouse_down = None;
+                self.caption_down = None;
                 self.tab_drag = None;
                 self.scrollbar_drag = None;
             }

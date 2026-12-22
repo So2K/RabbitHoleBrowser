@@ -107,6 +107,28 @@ impl History {
             .collect()
     }
 
+    /// The sites visited most: (host, address of its front page).
+    pub fn top_sites(&self, limit: usize) -> Vec<(String, String)> {
+        let mut m: std::collections::HashMap<&str, (u32, u64)> = std::collections::HashMap::new();
+        for e in &self.entries {
+            let Some((scheme, rest)) = e.url.split_once("://") else { continue };
+            if scheme != "https" && scheme != "http" {
+                continue;
+            }
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            // An address with a user name in it is no front page.
+            if end == 0 || rest[..end].contains('@') {
+                continue;
+            }
+            let v = m.entry(&e.url[..scheme.len() + 3 + end]).or_default();
+            v.0 += 1;
+            v.1 = v.1.max(e.timestamp);
+        }
+        let mut sites: Vec<_> = m.into_iter().collect();
+        sites.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        sites.into_iter().take(limit).map(|(o, _)| (o.split("://").nth(1).unwrap_or(o).to_string(), format!("{o}/"))).collect()
+    }
+
     /// Number of visits per URL (for omnibox ranking).
     pub fn visit_counts(&self) -> std::collections::HashMap<&str, u32> {
         let mut m = std::collections::HashMap::new();
@@ -150,6 +172,13 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn top_sites_count_visits_per_site() {
+        let h = History::parse("1\thttps://a.test/x\tA\n2\thttps://b.test\tB\n3\thttps://a.test/y?q\tA\n4\tfile:///c\tC\n5\thttps://me@d.test/\tD\n");
+        assert_eq!(h.top_sites(8), vec![("a.test".into(), "https://a.test/".into()), ("b.test".into(), "https://b.test/".into())]);
+        assert_eq!(h.top_sites(1).len(), 1);
+    }
 
     #[test]
     fn round_trip_and_search() {

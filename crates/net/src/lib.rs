@@ -8,6 +8,7 @@
 //! redirect semantics for scripts (`cors`), plus WebSocket (`websocket`)
 //! and EventSource (`eventsource`) clients.
 
+pub mod locale;
 pub mod url;
 mod idna_table;
 pub mod psl;

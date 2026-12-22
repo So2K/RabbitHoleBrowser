@@ -1438,6 +1438,10 @@ impl Worker {
                     self.send(FromContent::Clipboard(text));
                 }
             }
+            ToContent::SelectionText => {
+                let text = self.selection_text().unwrap_or_default();
+                self.send(FromContent::SelectionText(text));
+            }
             ToContent::Eval(src) => {
                 let (result, out) = match self.page.as_mut() {
                     Some(page) => self.engine.eval_with_outcome(page, &src),

@@ -1448,6 +1448,7 @@ impl Encode for ToContent {
             ToContent::FindClose => w.tag(22),
             ToContent::SelectOption { node, index } => { w.tag(23); node.encode(w); index.encode(w); }
             ToContent::CopySelection => w.tag(24),
+            ToContent::SelectionText => w.tag(47),
             ToContent::Eval(text) => { w.tag(25); text.encode(w); }
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText => w.tag(27),
@@ -1555,6 +1556,7 @@ impl Decode for ToContent {
             22 => ToContent::FindClose,
             23 => ToContent::SelectOption { node: usize::decode(r)?, index: usize::decode(r)? },
             24 => ToContent::CopySelection,
+            47 => ToContent::SelectionText,
             25 => ToContent::Eval(String::decode(r)?),
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText,
@@ -1638,6 +1640,7 @@ impl Encode for FromContent {
             FromContent::ContextMenu { link, image, has_selection } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); }
             FromContent::SelectDropdown { node, options, rect } => { w.tag(23); node.encode(w); options.encode(w); rect.encode(w); }
             FromContent::Clipboard(text) => { w.tag(24); text.encode(w); }
+            FromContent::SelectionText(text) => { w.tag(40); text.encode(w); }
             FromContent::Status(text) => { w.tag(25); text.encode(w); }
             FromContent::FindResult { count, current } => { w.tag(26); count.encode(w); current.encode(w); }
             FromContent::Download(_) => w.tag(27),
@@ -1704,6 +1707,7 @@ impl FromContent {
             22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
             23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
             24 => FromContent::Clipboard(String::decode(r)?),
+            40 => FromContent::SelectionText(String::decode(r)?),
             25 => FromContent::Status(String::decode(r)?),
             26 => FromContent::FindResult { count: usize::decode(r)?, current: usize::decode(r)? },
             27 => return Err(WireError::Invalid("download event")),
@@ -1796,13 +1800,14 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
+            T::SelectionText => TO_COUNT - 1,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 47 } else { 43 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 48 } else { 44 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1821,10 +1826,11 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
+            F::SelectionText(_) => FROM_COUNT - 1,
             F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 40 } else { 38 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 41 } else { 39 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1889,6 +1895,7 @@ mod tests {
                     rabbithole_engine::RemoteSibling { token: 23, name: "other".into() },
                 ],
             },
+            T::SelectionText,
         ]
     }
 
@@ -2008,6 +2015,7 @@ mod tests {
             F::PressRejected,
             F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
+            F::SelectionText("s".into()),
         ]
     }
 

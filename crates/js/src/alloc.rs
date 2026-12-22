@@ -16,7 +16,8 @@
 //!   interchangeable). Threads that did not opt in hand freed blocks to a
 //!   global pool, which opted-in threads drain before carving new memory.
 //! * Free blocks are reused. The reclaim passes below can also release
-//!   whole chunks and, on Linux and Android, decommit individual pages.
+//!   whole chunks and, on Linux, Android and Windows, decommit individual
+//!   pages.
 //!
 //! Install it in a binary with
 //! `#[global_allocator] static A: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;`.
@@ -149,38 +150,114 @@ struct Pool {
 
 /// Windows' system heap overallocates to satisfy a 256 KiB alignment.
 /// Reserve addresses in groups, then commit only each registered chunk.
+/// A released chunk is decommitted but its addresses stay reserved: they
+/// wait in [`RECYCLED`] and are committed again before new ones are reserved.
 /// The pool lock serializes reservation, commitment and registration.
 #[cfg(windows)]
 struct Arena {
     next: usize,
     end: usize,
+    /// Entries of [`RECYCLED`] in use.
+    recycled: usize,
 }
+
+/// Addresses of decommitted chunks (a stack; only touched under the pool
+/// lock). At most half the chunk table is registered at a time. An address
+/// that does not fit stays reserved and unused, without memory.
+#[cfg(windows)]
+static RECYCLED: [AtomicUsize; 1 << (TABLE_BITS - 1)] = [const { AtomicUsize::new(0) }; 1 << (TABLE_BITS - 1)];
 
 #[cfg(windows)]
 impl Arena {
     unsafe fn chunk(&mut self) -> *mut u8 {
-        use std::ffi::c_void;
-        #[link(name = "kernel32")]
-        unsafe extern "system" {
-            fn VirtualAlloc(address: *mut c_void, size: usize, flags: u32, protection: u32) -> *mut c_void;
-        }
-        const MEM_COMMIT: u32 = 0x1000;
-        const MEM_RESERVE: u32 = 0x2000;
-        const PAGE_NOACCESS: u32 = 1;
-        const PAGE_READWRITE: u32 = 4;
         const ARENA_BYTES: usize = 32 * CHUNK;
+        if self.recycled > 0 {
+            let base = RECYCLED[self.recycled - 1].load(Ordering::Relaxed);
+            if !os_commit(base, CHUNK) { return null_mut(); }
+            self.recycled -= 1;
+            return base as *mut u8;
+        }
         if self.next == self.end {
-            let base = VirtualAlloc(null_mut(), ARENA_BYTES, MEM_RESERVE, PAGE_NOACCESS) as usize;
+            let base = winmem::VirtualAlloc(null_mut(), ARENA_BYTES, winmem::MEM_RESERVE, winmem::PAGE_NOACCESS) as usize;
             if base == 0 { return null_mut(); }
             // VirtualAlloc guarantees allocation-granularity alignment
             // (normally 64 KiB), which can be smaller than our chunk.
             self.next = (base + CHUNK - 1) & !(CHUNK - 1);
             self.end = (base + ARENA_BYTES) & !(CHUNK - 1);
         }
-        let p = VirtualAlloc(self.next as *mut c_void, CHUNK, MEM_COMMIT, PAGE_READWRITE);
-        if !p.is_null() { self.next += CHUNK; }
-        p.cast()
+        if !os_commit(self.next, CHUNK) { return null_mut(); }
+        let p = self.next as *mut u8;
+        self.next += CHUNK;
+        p
     }
+
+    /// Keep the addresses of a chunk [`release_chunk`] decommitted.
+    fn recycle(&mut self, base: usize) {
+        if let Some(e) = RECYCLED.get(self.recycled) {
+            e.store(base, Ordering::Relaxed);
+            self.recycled += 1;
+        }
+    }
+}
+
+#[cfg(windows)]
+mod winmem {
+    use std::ffi::c_void;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        pub fn VirtualAlloc(address: *mut c_void, size: usize, flags: u32, protection: u32) -> *mut c_void;
+        pub fn VirtualFree(address: *mut c_void, size: usize, flags: u32) -> i32;
+    }
+    pub const MEM_COMMIT: u32 = 0x1000;
+    pub const MEM_RESERVE: u32 = 0x2000;
+    pub const MEM_DECOMMIT: u32 = 0x4000;
+    pub const PAGE_NOACCESS: u32 = 1;
+    pub const PAGE_READWRITE: u32 = 4;
+}
+
+/// Return whole pages inside one chunk to the OS; their contents are lost.
+/// On Windows they fault until [`os_commit`] brings them back.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+unsafe fn os_decommit(addr: usize, len: usize) -> bool {
+    #[cfg(windows)]
+    return winmem::VirtualFree(addr as *mut _, len, winmem::MEM_DECOMMIT) != 0;
+    #[cfg(not(windows))]
+    {
+        extern "C" {
+            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
+        }
+        const MADV_DONTNEED: i32 = 4;
+        madvise(addr as *mut std::ffi::c_void, len, MADV_DONTNEED) == 0
+    }
+}
+
+/// Make decommitted pages usable again (only Windows needs a call for it).
+unsafe fn os_commit(addr: usize, len: usize) -> bool {
+    #[cfg(windows)]
+    return !winmem::VirtualAlloc(addr as *mut _, len, winmem::MEM_COMMIT, winmem::PAGE_READWRITE).is_null();
+    #[cfg(not(windows))]
+    {
+        let _ = (addr, len);
+        true
+    }
+}
+
+/// [`os_decommit`] for the pages of a chunk set in `mask`, one call per run
+/// of neighbours. Returns the pages that went.
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
+unsafe fn decommit_mask(base: usize, mask: u64, page: usize) -> u64 {
+    let mut left = mask;
+    let mut done = 0u64;
+    while left != 0 {
+        let first = left.trailing_zeros();
+        let run = (left >> first).trailing_ones();
+        let bits = (u64::MAX >> (64 - run)) << first;
+        if os_decommit(base + first as usize * page, run as usize * page) {
+            done |= bits;
+        }
+        left &= !bits;
+    }
+    done
 }
 
 /// A spin lock that never allocates. `std::sync::Mutex` must not be used
@@ -216,7 +293,7 @@ static POOL: PoolLock = PoolLock {
     pool: UnsafeCell::new(Pool {
         lists: [0; NCLASS], carve: 0, carve_end: 0, carve_slot: 0, dec_cursor: 0,
         #[cfg(windows)]
-        arena: Arena { next: 0, end: 0 },
+        arena: Arena { next: 0, end: 0, recycled: 0 },
     }),
 };
 
@@ -344,10 +421,6 @@ static DISABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// [`reclaim_in_background`] and [`reclaim_stats`] take the quarantined
 /// blocks too (they are otherwise unused until then).
 pub fn quarantine_frees(on: bool) {
-    // (Windows has no reclaim to take the quarantined blocks back.)
-    #[cfg(windows)]
-    let _ = on;
-    #[cfg(not(windows))]
     let _ = CACHE.try_with(|c| {
         // SAFETY: the cache is only touched by its own thread.
         unsafe { (*c.get()).q = if on { NCLASS } else { 0 } };
@@ -501,10 +574,10 @@ unsafe fn refill_locked(pool: &mut Pool, c: &mut Cache, k: usize, size: usize) -
     let mut n = 0usize;
     for _ in 0..want {
         if pool.carve + size > pool.carve_end {
-            if let Some((slot, start)) = take_decommitted(pool) {
+            if let Some((slot, start, len)) = take_decommitted(pool) {
                 pool.carve_slot = slot;
                 pool.carve = start;
-                pool.carve_end = start + page_size();
+                pool.carve_end = start + len;
             } else {
             // Registration is insert-only, serialized here by the pool lock.
             // Check capacity before committing memory that cannot be released.
@@ -596,7 +669,9 @@ fn page_size() -> usize {
         // SAFETY: plain libc query.
         unsafe { sysconf(SC_PAGESIZE) }
     };
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(windows)]
+    let size = 4096isize;
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     let size = 16384isize;
     let size = if size >= 4096 && (size as usize).is_power_of_two() && size as usize <= CHUNK / 4 { size as usize } else { 16384 };
     CACHED.store(size, Ordering::Relaxed);
@@ -620,8 +695,12 @@ pub fn decommitted_bytes() -> usize {
     DECOMMITTED_BYTES.load(Ordering::Relaxed)
 }
 
-/// Take a decommitted page to carve from again: (slot, start address).
-fn take_decommitted(pool: &mut Pool) -> Option<(usize, usize)> {
+/// Most neighbouring decommitted pages taken at once: on Windows each take
+/// is a system call, elsewhere the pages come back by themselves.
+const RECOMMIT_PAGES: usize = if cfg!(windows) { 4 } else { 1 };
+
+/// Take decommitted memory to carve from again: (slot, start address, bytes).
+fn take_decommitted(pool: &mut Pool) -> Option<(usize, usize, usize)> {
     if !DEC_PENDING.load(Ordering::Relaxed) {
         return None;
     }
@@ -638,9 +717,16 @@ fn take_decommitted(pool: &mut Pool) -> Option<(usize, usize)> {
             continue;
         }
         let bit = mask.trailing_zeros() as usize;
-        DECOMMITTED[slot].store(mask & !(1u64 << bit), Ordering::Relaxed);
+        let run = ((mask >> bit).trailing_ones() as usize).min(RECOMMIT_PAGES);
+        let (start, len) = (base + bit * page_size(), run * page_size());
+        // SAFETY: decommitted pages of a registered chunk; no block is there.
+        if !unsafe { os_commit(start, len) } {
+            // Out of memory: the pages stay decommitted, for a later try.
+            return None;
+        }
+        DECOMMITTED[slot].store(mask & !(((1u64 << run) - 1) << bit), Ordering::Relaxed);
         pool.dec_cursor = slot;
-        return Some((slot, base + bit * page_size()));
+        return Some((slot, start, len));
     }
     DEC_PENDING.store(false, Ordering::Relaxed);
     None
@@ -681,24 +767,19 @@ pub fn reclaim() -> usize {
 }
 
 pub fn reclaim_stats() -> ReclaimStats {
-    #[cfg(windows)]
-    return ReclaimStats::default();
-    #[cfg(not(windows))]
-    {
-        let mut stats = ReclaimStats::default();
-        // One reclaim at a time (a background one may be running).
-        if !bg::acquire(std::time::Duration::from_secs(3)) {
-            return stats;
-        }
-        let _ = CACHE.try_with(|c| unsafe {
-            // SAFETY: the cache is only touched by its own thread.
-            let c = &mut *c.get();
-            merge_quarantine(c);
-            POOL.with(|pool| stats = reclaim_locked(pool, c));
-        });
-        bg::release();
-        stats
+    let mut stats = ReclaimStats::default();
+    // One reclaim at a time (a background one may be running).
+    if !bg::acquire(std::time::Duration::from_secs(3)) {
+        return stats;
     }
+    let _ = CACHE.try_with(|c| unsafe {
+        // SAFETY: the cache is only touched by its own thread.
+        let c = &mut *c.get();
+        merge_quarantine(c);
+        POOL.with(|pool| stats = reclaim_locked(pool, c));
+    });
+    bg::release();
+    stats
 }
 
 /// Like [`reclaim_stats`], but the work is done by another thread: this
@@ -706,33 +787,17 @@ pub fn reclaim_stats() -> ReclaimStats {
 /// O(size classes), and goes on allocating (from the pool and new chunks,
 /// until the survivors are given back). `done` runs on the reclaiming
 /// thread with what it saw and did, and how long it took. Returns false
-/// (and does nothing) when a reclaim is already running, the thread cannot
-/// be started, or on Windows.
+/// (and does nothing) when a reclaim is already running or the thread cannot
+/// be started.
 pub fn reclaim_in_background(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
-    #[cfg(windows)]
-    {
-        let _ = done;
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        bg::start(Box::new(done), true)
-    }
+    bg::start(Box::new(done), true)
 }
 
 /// [`reclaim_in_background`] limited to the quarantined blocks and the
 /// shared pool: the blocks this thread caches stay where they are, so it
 /// keeps allocating from them instead of carving new chunks meanwhile.
 pub fn reclaim_quarantine_in_background(done: impl FnOnce(ReclaimStats, std::time::Duration) + Send + 'static) -> bool {
-    #[cfg(windows)]
-    {
-        let _ = done;
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        bg::start(Box::new(done), false)
-    }
+    bg::start(Box::new(done), false)
 }
 
 /// Move the blocks this thread caches to its quarantine lists (see
@@ -741,9 +806,6 @@ pub fn reclaim_quarantine_in_background(done: impl FnOnce(ReclaimStats, std::tim
 /// page's objects before the reclaim can give them back. Costs a walk of
 /// the quarantine lists only (normally empty here).
 pub fn quarantine_cache() {
-    #[cfg(windows)]
-    {}
-    #[cfg(not(windows))]
     let _ = CACHE.try_with(|c| unsafe {
         // SAFETY: the cache is only touched by its own thread.
         let c = &mut *c.get();
@@ -838,17 +900,9 @@ pub fn pool_return_tick(done: impl FnOnce(ReclaimStats, std::time::Duration) + S
 
 /// Is a background reclaim running?
 pub fn background_reclaim_running() -> bool {
-    #[cfg(windows)]
-    {
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        bg::BUSY.load(Ordering::Acquire)
-    }
+    bg::BUSY.load(Ordering::Acquire)
 }
 
-#[cfg(not(windows))]
 unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
     let n = 1usize << TABLE_BITS;
     let mut st = ReclaimStats::default();
@@ -938,18 +992,20 @@ unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
                 DECOMMITTED[slot].store(0, Ordering::Relaxed);
                 CAND[slot].store(0, Ordering::Relaxed);
                 release_chunk(base);
+                #[cfg(windows)]
+                pool.arena.recycle(base);
                 st.released_chunks += 1;
             }
         }
         RECLAIMED.fetch_add(st.released_chunks, Ordering::Relaxed);
     }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     {
         if ncand > 0 {
             decommit_pages(pool, c, ncand, &filter, &mut st);
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    #[cfg(not(any(target_os = "linux", target_os = "android", windows)))]
     let _ = ncand;
     for slot in 0..n {
         FREE_SCRATCH[slot].store(0, Ordering::Relaxed);
@@ -959,7 +1015,7 @@ unsafe fn reclaim_locked(pool: &mut Pool, c: &mut Cache) -> ReclaimStats {
 }
 
 /// Decommit pages of the candidate chunks that free blocks cover entirely.
-#[cfg(all(not(windows), any(target_os = "linux", target_os = "android")))]
+#[cfg(any(target_os = "linux", target_os = "android", windows))]
 unsafe fn decommit_pages(
     pool: &mut Pool,
     c: &mut Cache,
@@ -967,10 +1023,6 @@ unsafe fn decommit_pages(
     filter: &dyn Fn(*mut u8, usize, &dyn Fn(usize, usize) -> bool, &mut dyn FnMut(usize, usize)) -> *mut u8,
     st: &mut ReclaimStats,
 ) {
-    extern "C" {
-        fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-    }
-    const MADV_DONTNEED: i32 = 4;
     let page = page_size();
     let npages = CHUNK / page;
     let n = 1usize << TABLE_BITS;
@@ -1048,18 +1100,12 @@ unsafe fn decommit_pages(
             if cand == 0 {
                 continue;
             }
-            let m = *masks.add(cand - 1);
-            let base = CHUNKS[slot].load(Ordering::Relaxed);
-            for pi in 0..npages {
-                if m & (1u64 << pi) == 0 {
-                    continue;
-                }
-                if madvise((base + pi * page) as *mut std::ffi::c_void, page, MADV_DONTNEED) == 0 {
-                    DECOMMITTED[slot].fetch_or(1u64 << pi, Ordering::Relaxed);
-                    DEC_PENDING.store(true, Ordering::Relaxed);
-                    st.decommitted_pages += 1;
-                    DECOMMITTED_BYTES.fetch_add(page, Ordering::Relaxed);
-                }
+            let done = decommit_mask(CHUNKS[slot].load(Ordering::Relaxed), *masks.add(cand - 1), page);
+            if done != 0 {
+                DECOMMITTED[slot].fetch_or(done, Ordering::Relaxed);
+                DEC_PENDING.store(true, Ordering::Relaxed);
+                st.decommitted_pages += done.count_ones() as usize;
+                DECOMMITTED_BYTES.fetch_add(done.count_ones() as usize * page, Ordering::Relaxed);
             }
         }
     }
@@ -1067,19 +1113,14 @@ unsafe fn decommit_pages(
     System.dealloc(masks as *mut u8, masks_layout);
 }
 
-/// Give a chunk back to the system allocator. The system allocator may keep
-/// the block (glibc serves 256 KiB aligned blocks from its heap and does not
-/// trim them), so the pages are returned to the kernel first.
-#[cfg(not(windows))]
+/// Give a chunk back to the system. The system allocator may keep the block
+/// (glibc serves 256 KiB aligned blocks from its heap and does not trim
+/// them), so the pages are returned to the kernel first. On Windows the
+/// addresses stay reserved: hand them to [`Arena::recycle`] afterwards.
 unsafe fn release_chunk(base: usize) {
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        extern "C" {
-            fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-        }
-        const MADV_DONTNEED: i32 = 4;
-        madvise(base as *mut std::ffi::c_void, CHUNK, MADV_DONTNEED);
-    }
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    os_decommit(base, CHUNK);
+    #[cfg(not(windows))]
     System.dealloc(base as *mut u8, Layout::from_size_align_unchecked(CHUNK, CHUNK));
 }
 
@@ -1093,7 +1134,6 @@ unsafe fn release_chunk(base: usize) {
 /// step, to record the decommitted pages, and to give the surviving blocks
 /// back. Its bookkeeping is made of system memory (this allocator must
 /// not be entered while the lock is held, nor while sizing its own tables).
-#[cfg(not(windows))]
 mod bg {
     use super::*;
     use std::sync::mpsc::{channel, Receiver, Sender};
@@ -1265,7 +1305,7 @@ mod bg {
 
     impl PageCoverage {
         fn new() -> Option<Self> {
-            if !cfg!(any(target_os = "linux", target_os = "android")) {
+            if !cfg!(any(target_os = "linux", target_os = "android", windows)) {
                 return None;
             }
             let row = Arr::zeroed(CHUNKS.len())?;
@@ -1299,7 +1339,7 @@ mod bg {
             }
         }
 
-        /// Reuse the whole-chunk work list for slots needing madvise.
+        /// Reuse the whole-chunk work list for slots needing a decommit.
         fn mark(&self, current: Option<usize>, whole: &Arr<u8>, free: &Arr<usize>, slots: &Arr<u32>) -> usize {
             let mut count = 0;
             for slot in 0..CHUNKS.len() {
@@ -1333,27 +1373,16 @@ mod bg {
             (off / self.page..=(off + size - 1) / self.page).any(|pi| mask & (1u64 << pi) != 0)
         }
 
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         unsafe fn decommit(&self, slots: &Arr<u32>, count: usize, st: &mut ReclaimStats) {
             // The pages go back to the OS outside the lock. Only after
-            // successful madvise may the pool carve from them again.
-            extern "C" {
-                fn madvise(addr: *mut std::ffi::c_void, len: usize, advice: i32) -> i32;
-            }
-            const MADV_DONTNEED: i32 = 4;
+            // successful decommit may the pool carve from them again.
             for i in 0..count {
                 let slot = slots.get(i) as usize;
                 let row = self.row.get(slot) as usize - 1;
-                let mask = self.masks.get(row);
-                let base = CHUNKS[slot].load(Ordering::Relaxed);
-                let mut done = 0u64;
-                for pi in 0..self.npages {
-                    if mask & (1u64 << pi) != 0 && madvise((base + pi * self.page) as *mut std::ffi::c_void, self.page, MADV_DONTNEED) == 0 {
-                        done |= 1u64 << pi;
-                        st.decommitted_pages += 1;
-                        DECOMMITTED_BYTES.fetch_add(self.page, Ordering::Relaxed);
-                    }
-                }
+                let done = decommit_mask(CHUNKS[slot].load(Ordering::Relaxed), self.masks.get(row), self.page);
+                st.decommitted_pages += done.count_ones() as usize;
+                DECOMMITTED_BYTES.fetch_add(done.count_ones() as usize * self.page, Ordering::Relaxed);
                 self.masks.set(row, done);
             }
             POOL.with(|_pool| {
@@ -1586,12 +1615,16 @@ mod bg {
         if nwhole > 0 {
             RECLAIMED.fetch_add(nwhole, Ordering::Relaxed);
         }
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(any(target_os = "linux", target_os = "android", windows))]
         if let Some(pages) = pages.as_ref().filter(|_| marked != 0) {
             pages.decommit(&maybe, marked, &mut st);
         }
         // Give the surviving blocks back.
         POOL.with(|pool| {
+            #[cfg(windows)]
+            for i in 0..nwhole {
+                pool.arena.recycle(bases.get(i));
+            }
             for g in 0..3 {
                 for k in 0..NCLASS {
                     if !heads[g][k].is_null() {
@@ -1773,7 +1806,6 @@ mod tests {
         assert!((after - before).abs() < 2 * LIVE_FLUSH, "process live bytes {before} -> {after}");
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn reclaim_returns_free_chunks() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1804,7 +1836,7 @@ mod tests {
         assert!(reclaimed_chunks() - before >= released);
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[test]
     fn reclaim_decommits_pages_around_long_lived_blocks() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1854,7 +1886,6 @@ mod tests {
     }
 
     /// Allocate, fill and check blocks on this thread until `stop` says so.
-    #[cfg(not(windows))]
     unsafe fn churn(layout: Layout, rounds: usize, stop: &dyn Fn() -> bool) -> usize {
         let a = RhAlloc;
         let mut done = 0;
@@ -1880,7 +1911,6 @@ mod tests {
         done
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn background_reclaim_returns_chunks_while_threads_allocate() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1930,7 +1960,7 @@ mod tests {
         assert!(!background_reclaim_running());
     }
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
     #[test]
     fn background_reclaim_decommits_pages_around_long_lived_blocks() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -1981,7 +2011,6 @@ mod tests {
         assert!(decommitted_bytes() - before >= pages * page_size());
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn quarantined_frees_are_not_reused_until_the_reclaim_takes_them() {
         let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
@@ -2028,6 +2057,70 @@ mod tests {
             quarantine_frees(false);
             let st = reclaim_stats();
             assert!(st.thread_free >= 1000 * 80, "{st:?}");
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android", windows))]
+    #[test]
+    fn decommit_mask_covers_exactly_the_marked_pages() {
+        let page = page_size();
+        // SAFETY: a chunk of our own, aligned like the allocator's.
+        unsafe {
+            let base = POOL.with(|pool| {
+                #[cfg(windows)]
+                return pool.arena.chunk() as usize;
+                #[cfg(not(windows))]
+                {
+                    let _ = pool;
+                    System.alloc(Layout::from_size_align_unchecked(CHUNK, CHUNK)) as usize
+                }
+            });
+            assert!(base != 0);
+            let all = u64::MAX >> (64 - CHUNK / page);
+            for mask in [0, 1, all, all ^ 1, 0b1011_0110 & all, 1u64 << (CHUNK / page - 1)] {
+                std::ptr::write_bytes(base as *mut u8, 0xA5, CHUNK);
+                assert_eq!(decommit_mask(base, mask, page), mask);
+                assert!(os_commit(base, CHUNK));
+                for pi in 0..CHUNK / page {
+                    let want = if mask & (1 << pi) != 0 { 0 } else { 0xA5 };
+                    let bytes = std::slice::from_raw_parts((base + pi * page) as *const u8, page);
+                    assert!(bytes.iter().all(|b| *b == want), "page {pi} of mask {mask:#x}");
+                }
+            }
+            release_chunk(base);
+            #[cfg(windows)]
+            POOL.with(|pool| pool.arena.recycle(base));
+        }
+    }
+
+    /// Released chunks are taken again instead of reserving new addresses.
+    #[test]
+    fn repeated_growth_and_reclaim_reuses_memory() {
+        let _serial = RECLAIM_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        std::thread::spawn(|| unsafe {
+            let a = RhAlloc;
+            enable_for_this_thread();
+            let layout = Layout::from_size_align(200, 8).unwrap();
+            let slots = NCHUNKS.load(Ordering::Relaxed);
+            for round in 0..40u8 {
+                let blocks: Vec<usize> = (0..20_000).map(|_| a.alloc(layout) as usize).collect();
+                for p in &blocks {
+                    std::ptr::write_bytes(*p as *mut u8, round + 1, 200);
+                }
+                for p in &blocks {
+                    assert_eq!(*((*p + 199) as *const u8), round + 1);
+                }
+                for p in blocks {
+                    a.dealloc(p as *mut u8, layout);
+                }
+                assert!(reclaim() >= 8, "round {round}");
+            }
+            #[cfg(windows)]
+            // One round is about 16 chunks; other tests may add a few.
+            assert!(NCHUNKS.load(Ordering::Relaxed) - slots < 100, "address space grows");
+            let _ = slots;
         })
         .join()
         .unwrap();

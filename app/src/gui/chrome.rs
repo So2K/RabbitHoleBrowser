@@ -3,26 +3,30 @@
 //! dropdowns. Everything is drawn on the canvas with the engine's own
 //! rasterizer.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use rabbithole_engine::dom::NodeId;
-use rabbithole_engine::gfx::{Canvas, Color, FontContext, FontId, Rect};
+use rabbithole_engine::gfx::{Canvas, Color, FontContext, FontId, PathSeg, Point, Rect};
 use rabbithole_engine::net::Url;
 
+use super::icons::{draw_icon, Icon};
 use super::tabstrip;
 
-pub const TAB_H: f32 = 34.0;
-pub const TOOLBAR_H: f32 = 44.0;
-pub const BOOKMARKS_H: f32 = 28.0;
-pub const FIND_H: f32 = 36.0;
-pub const PROMPT_H: f32 = 40.0;
-pub const STATUS_H: f32 = 22.0;
+pub const TAB_H: f32 = 41.0;
+pub const TOOLBAR_H: f32 = 48.0;
+pub const BOOKMARKS_H: f32 = 34.0;
+pub const FIND_H: f32 = 44.0;
+pub const PROMPT_H: f32 = 46.0;
+/// Height of the link and message bubble over the bottom of the page.
+pub const STATUS_H: f32 = 24.0;
+/// Width of each of the three window buttons in the tab strip.
+pub const CAPTION_W: f32 = 46.0;
+pub const POPUP_RADIUS: f32 = 8.0;
 pub const DEVTOOLS_H: f32 = 260.0;
 pub const TOAST_H: f32 = 30.0;
-pub const PROGRESS_H: f32 = 3.0;
-pub const BUTTON: f32 = 32.0;
-pub const GAP: f32 = 4.0;
-pub const RADIUS: f32 = 6.0;
+pub const PROGRESS_H: f32 = 2.0;
+pub const BUTTON: f32 = 34.0;
+pub const GAP: f32 = 2.0;
+pub const RADIUS: f32 = 8.0;
 pub const SCROLLBAR_W: f32 = 8.0;
 pub const UI_FONT: f32 = 13.0;
 
@@ -73,78 +77,77 @@ pub struct Palette {
     pub toast_fg: Color,
 }
 
-/// The brand palette (docs: Void, Deep, Lumen, Ice, Slate, Fold). Colour is
-/// kept for identity, states and relevant actions: the accent is Lumen in the
-/// dark theme and a darker green of the same hue in the light one, so that
-/// text and strokes drawn in it stay legible on every surface (WCAG AA).
+/// Neutral greys with one blue accent, so that the interface stays out of
+/// the way of the page. Text and strokes in the accent are legible on every
+/// surface of their theme (WCAG AA).
 pub const LIGHT: Palette = Palette {
-    chrome_bg: Color::rgb(0xf0, 0xf7, 0xf9),
-    tab_bar_bg: Color::rgb(0xdc, 0xe8, 0xec),
-    tab_hover_bg: Color::rgb(0xe6, 0xf0, 0xf3),
-    separator: Color::rgb(0xc9, 0xd8, 0xde),
-    text: Color::rgb(0x14, 0x27, 0x33),
-    text_muted: Color::rgb(0x45, 0x60, 0x72),
-    text_disabled: Color::rgb(0x8d, 0xa0, 0xad),
-    hover_bg: Color::rgba(0x14, 0x27, 0x33, 20),
-    accent: Color::rgb(0x0a, 0x71, 0x49),
+    chrome_bg: Color::rgb(0xff, 0xff, 0xff),
+    tab_bar_bg: Color::rgb(0xdf, 0xe3, 0xe8),
+    tab_hover_bg: Color::rgb(0xcf, 0xd4, 0xda),
+    separator: Color::rgb(0xe1, 0xe3, 0xe6),
+    text: Color::rgb(0x1f, 0x1f, 0x1f),
+    text_muted: Color::rgb(0x5a, 0x5e, 0x63),
+    text_disabled: Color::rgb(0xa9, 0xad, 0xb2),
+    hover_bg: Color::rgba(0x1f, 0x1f, 0x1f, 20),
+    accent: Color::rgb(0x0b, 0x57, 0xd0),
     on_accent: Color::WHITE,
-    field_bg: Color::WHITE,
-    field_border: Color::rgb(0x73, 0x8b, 0x9a),
-    selection: Color::rgba(0x0a, 0x71, 0x49, 61),
-    scroll_thumb: Color::rgba(0x14, 0x27, 0x33, 90),
+    field_bg: Color::rgb(0xee, 0xf1, 0xf5),
+    field_border: Color::rgb(0xc4, 0xc7, 0xcc),
+    selection: Color::rgba(0x0b, 0x57, 0xd0, 70),
+    scroll_thumb: Color::rgba(0x1f, 0x1f, 0x1f, 90),
     menu_bg: Color::WHITE,
-    shadow: Color::rgba(0x09, 0x0f, 0x19, 45),
+    shadow: Color::rgba(0, 0, 0, 70),
     page_bg: Color::WHITE,
-    secure: Color::rgb(0x0a, 0x71, 0x49),
+    secure: Color::rgb(0x14, 0x6c, 0x2e),
     insecure: Color::rgb(0xb3, 0x26, 0x1e),
-    private_bg: Color::rgb(0x2e, 0x28, 0x62),
-    private_fg: Color::rgb(0xec, 0xea, 0xff),
-    panel_bg: Color::rgb(0xf7, 0xfb, 0xfc),
-    row_alt: Color::rgb(0xeb, 0xf3, 0xf6),
+    private_bg: Color::rgb(0x28, 0x29, 0x2c),
+    private_fg: Color::rgb(0xe8, 0xea, 0xed),
+    panel_bg: Color::rgb(0xf8, 0xf9, 0xfa),
+    row_alt: Color::rgb(0xf1, 0xf3, 0xf4),
     error_bg: Color::rgb(0xfd, 0xec, 0xec),
     error_fg: Color::rgb(0xa4, 0x16, 0x1a),
     warn_bg: Color::rgb(0xff, 0xf4, 0xd6),
     warn_fg: Color::rgb(0x6b, 0x45, 0x00),
-    input_fg: Color::rgb(0x0a, 0x71, 0x49),
-    result_fg: Color::rgb(0x0a, 0x71, 0x49),
-    notice_bg: Color::rgb(0xe4, 0xf2, 0xec),
-    toast_bg: Color::rgb(0x14, 0x27, 0x33),
-    toast_fg: Color::rgb(0xf0, 0xf7, 0xf9),
+    input_fg: Color::rgb(0x0b, 0x57, 0xd0),
+    result_fg: Color::rgb(0x0b, 0x57, 0xd0),
+    notice_bg: Color::rgb(0xe8, 0xf0, 0xfe),
+    toast_bg: Color::rgb(0x30, 0x30, 0x30),
+    toast_fg: Color::rgb(0xf2, 0xf2, 0xf2),
 };
 
 pub const DARK: Palette = Palette {
-    chrome_bg: Color::rgb(0x11, 0x1d, 0x2a),
-    tab_bar_bg: Color::rgb(0x09, 0x0f, 0x19),
-    tab_hover_bg: Color::rgb(0x17, 0x26, 0x34),
-    separator: Color::rgb(0x24, 0x37, 0x46),
-    text: Color::rgb(0xf0, 0xf7, 0xf9),
-    text_muted: Color::rgb(0x9b, 0xae, 0xbd),
-    text_disabled: Color::rgb(0x5b, 0x6d, 0x7b),
-    hover_bg: Color::rgba(0xf0, 0xf7, 0xf9, 22),
-    accent: Color::rgb(0x70, 0xed, 0xb0),
-    on_accent: Color::rgb(0x09, 0x0f, 0x19),
-    field_bg: Color::rgb(0x09, 0x0f, 0x19),
-    field_border: Color::rgb(0x58, 0x70, 0x8a),
-    selection: Color::rgba(0x70, 0xed, 0xb0, 77),
-    scroll_thumb: Color::rgba(0x9b, 0xae, 0xbd, 120),
-    menu_bg: Color::rgb(0x15, 0x21, 0x2f),
-    shadow: Color::rgba(0, 0, 0, 120),
-    page_bg: Color::rgb(0x09, 0x0f, 0x19),
-    secure: Color::rgb(0x70, 0xed, 0xb0),
-    insecure: Color::rgb(0xf2, 0x8b, 0x82),
-    private_bg: Color::rgb(0x1e, 0x1a, 0x3a),
-    private_fg: Color::rgb(0xe6, 0xe3, 0xfe),
-    panel_bg: Color::rgb(0x0f, 0x18, 0x24),
-    row_alt: Color::rgb(0x14, 0x21, 0x30),
-    error_bg: Color::rgb(0x3a, 0x1f, 0x28),
-    error_fg: Color::rgb(0xff, 0x9b, 0x9b),
-    warn_bg: Color::rgb(0x2e, 0x2a, 0x18),
+    chrome_bg: Color::rgb(0x3c, 0x3c, 0x3c),
+    tab_bar_bg: Color::rgb(0x1f, 0x1f, 0x1f),
+    tab_hover_bg: Color::rgb(0x36, 0x36, 0x36),
+    separator: Color::rgb(0x4a, 0x4a, 0x4a),
+    text: Color::rgb(0xe3, 0xe3, 0xe3),
+    text_muted: Color::rgb(0xb4, 0xb7, 0xba),
+    text_disabled: Color::rgb(0x75, 0x78, 0x7b),
+    hover_bg: Color::rgba(0xff, 0xff, 0xff, 26),
+    accent: Color::rgb(0xa8, 0xc7, 0xfa),
+    on_accent: Color::rgb(0x06, 0x2e, 0x6f),
+    field_bg: Color::rgb(0x28, 0x28, 0x28),
+    field_border: Color::rgb(0x5f, 0x63, 0x68),
+    selection: Color::rgba(0xa8, 0xc7, 0xfa, 90),
+    scroll_thumb: Color::rgba(0xe3, 0xe3, 0xe3, 110),
+    menu_bg: Color::rgb(0x2b, 0x2b, 0x2b),
+    shadow: Color::rgba(0, 0, 0, 150),
+    page_bg: Color::rgb(0x1f, 0x1f, 0x1f),
+    secure: Color::rgb(0x6d, 0xd5, 0x8c),
+    insecure: Color::rgb(0xf2, 0xb8, 0xb5),
+    private_bg: Color::rgb(0x17, 0x18, 0x1a),
+    private_fg: Color::rgb(0xe8, 0xea, 0xed),
+    panel_bg: Color::rgb(0x26, 0x26, 0x26),
+    row_alt: Color::rgb(0x2e, 0x2e, 0x2e),
+    error_bg: Color::rgb(0x3b, 0x20, 0x20),
+    error_fg: Color::rgb(0xff, 0xb4, 0xab),
+    warn_bg: Color::rgb(0x33, 0x2b, 0x14),
     warn_fg: Color::rgb(0xf5, 0xd2, 0x6b),
-    input_fg: Color::rgb(0x70, 0xed, 0xb0),
-    result_fg: Color::rgb(0x70, 0xed, 0xb0),
-    notice_bg: Color::rgb(0x18, 0x2b, 0x3a),
-    toast_bg: Color::rgb(0x1b, 0x2b, 0x3b),
-    toast_fg: Color::rgb(0xf0, 0xf7, 0xf9),
+    input_fg: Color::rgb(0xa8, 0xc7, 0xfa),
+    result_fg: Color::rgb(0xa8, 0xc7, 0xfa),
+    notice_bg: Color::rgb(0x2f, 0x35, 0x40),
+    toast_bg: Color::rgb(0xe3, 0xe3, 0xe3),
+    toast_fg: Color::rgb(0x1f, 0x1f, 0x1f),
 };
 
 /// The brand Void colour (`rh_void` in the Android resources): the launch
@@ -162,20 +165,9 @@ pub fn unpainted_page_bg(p: &Palette, android: bool) -> Color {
     }
 }
 
-static DARK_THEME: AtomicBool = AtomicBool::new(false);
-
-/// Use the dark chrome palette.
-pub fn set_dark(dark: bool) {
-    DARK_THEME.store(dark, Ordering::Relaxed);
-}
-
-/// The current chrome palette.
+/// The palette of the current theme.
 pub fn pal() -> &'static Palette {
-    if DARK_THEME.load(Ordering::Relaxed) {
-        &DARK
-    } else {
-        &LIGHT
-    }
+    super::themes::look().palette
 }
 
 /// Toolbar buttons.
@@ -198,28 +190,18 @@ impl ToolButton {
     /// Bottom bar order on mobile.
     pub const BOTTOM: [ToolButton; 6] = [ToolButton::Back, ToolButton::Forward, ToolButton::Home, ToolButton::Reload, ToolButton::Tabs, ToolButton::Menu];
 
-    pub fn glyph(self, loading: bool, bookmarked: bool) -> &'static str {
+    pub fn icon(self, loading: bool, bookmarked: bool) -> Icon {
         match self {
-            ToolButton::Back => "◀",
-            ToolButton::Forward => "▶",
-            ToolButton::Reload => {
-                if loading {
-                    "×"
-                } else {
-                    "↻"
-                }
-            }
-            ToolButton::Home => "⌂",
-            ToolButton::Star => {
-                if bookmarked {
-                    "★"
-                } else {
-                    "☆"
-                }
-            }
-            ToolButton::Downloads => "↓",
-            ToolButton::Menu => "≡",
-            ToolButton::Tabs => "▢",
+            ToolButton::Back => Icon::Back,
+            ToolButton::Forward => Icon::Forward,
+            ToolButton::Reload if loading => Icon::Close,
+            ToolButton::Reload => Icon::Reload,
+            ToolButton::Home => Icon::Home,
+            ToolButton::Star if bookmarked => Icon::StarFilled,
+            ToolButton::Star => Icon::Star,
+            ToolButton::Downloads => Icon::Download,
+            // The tab count is drawn in its place on phones.
+            ToolButton::Menu | ToolButton::Tabs => Icon::Menu,
         }
     }
 
@@ -271,6 +253,12 @@ pub enum Action {
     SaveUrl(Url),
     CopySelection,
     SearchSelection,
+    /// Open the current page in Google Translate.
+    TranslatePage,
+    /// Open ChatGPT with the selection (true) or the page address filled in.
+    AskChatGpt(bool),
+    /// Replace the page context menu with the less used page commands.
+    MorePageCommands(f32, f32),
     ViewText,
     /// Open the page's reader view (about:reader).
     ReaderView,
@@ -303,6 +291,8 @@ pub enum Action {
     CycleCookieConsent,
     AutoCookies,
     ToggleDevtools,
+    /// The less used part of the main menu.
+    MoreTools,
     Inspect(f32, f32),
     // Address bar menu.
     UrlCut,
@@ -380,10 +370,10 @@ impl Menu {
     #[allow(clippy::too_many_arguments)]
     pub fn new(x: f32, y: f32, items: Vec<MenuItem>, s: f32, fonts: &FontContext, font: FontId, win_w: f32, win_h: f32, mobile: bool) -> Menu {
         // Touch targets on phones: 48 dp rows, and no keyboard shortcuts.
-        let item_h = if mobile { 48.0 * s } else { 28.0 * s };
+        let item_h = if mobile { 48.0 * s } else { 32.0 * s };
         let sep_h = 9.0 * s;
         let pad = 16.0 * s;
-        let mut w = 140.0 * s;
+        let mut w = 200.0 * s;
         let mut items = items;
         if mobile {
             for it in &mut items {
@@ -539,9 +529,7 @@ impl Menu {
     pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
         let p = pal();
         let r = self.rect;
-        canvas.fill_rounded_rect(popup_shadow(r, s), 6.0 * s, p.shadow);
-        canvas.fill_rounded_rect(r, 6.0 * s, p.menu_bg);
-        canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+        draw_popup_box(canvas, r, s);
         let size = UI_FONT * s;
         let m = fonts.metrics(font, size);
         let view = self.viewport();
@@ -585,9 +573,19 @@ impl Menu {
     }
 }
 
-/// The shadow of a popup box (menus, the suggestion list): the box moved down and right.
+/// Every pixel the soft shadow of a popup box (menus, the suggestion list) can touch.
 pub fn popup_shadow(r: Rect, s: f32) -> Rect {
-    Rect::new(r.x + 2.0 * s, r.y + 3.0 * s, r.w, r.h)
+    let d = 24.0 * s;
+    Rect::new(r.x - d, r.y - d, r.w + 2.0 * d, r.h + 2.0 * d + 4.0 * s)
+}
+
+/// The box of a popup with its shadow and hairline.
+pub fn draw_popup_box(canvas: &mut Canvas, r: Rect, s: f32) {
+    let p = pal();
+    let radius = POPUP_RADIUS * s;
+    canvas.draw_box_shadow(r, [(radius, radius); 4], (0.0, 3.0 * s), 12.0 * s, 0.0, p.shadow, false);
+    canvas.fill_rounded_rect(r, radius, p.menu_bg);
+    canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], radius);
 }
 
 /// Window geometry in physical pixels for a UI scale `s`.
@@ -601,6 +599,8 @@ pub struct Chrome {
     /// The devtools pane is shown below the page.
     pub devtools_open: bool,
     pub bookmarks_bar: bool,
+    /// The tab strip is the title bar: it holds the window buttons.
+    pub title_bar: bool,
     /// A prompt bar (save download as…) is shown above the page.
     pub prompt_open: bool,
     /// The cookie-dialog indicator is shown at the right of the URL field.
@@ -662,17 +662,26 @@ impl Chrome {
         Rect::new(0.0, self.find_bar().bottom(), self.width, h)
     }
 
-    pub fn status_bar(&self) -> Rect {
-        if self.fullscreen || self.mobile {
-            return Rect::new(0.0, self.height, self.width, 0.0);
-        }
-        Rect::new(0.0, self.height - STATUS_H * self.s, self.width, STATUS_H * self.s)
+    /// The minimize, maximize and close buttons (empty without a title bar of our own).
+    pub fn caption_buttons(&self) -> [Rect; 3] {
+        let bar = self.tab_bar();
+        let w = if self.title_bar { CAPTION_W * self.s } else { 0.0 };
+        let h = if self.title_bar { bar.h } else { 0.0 };
+        [3.0, 2.0, 1.0].map(|i| Rect::new(bar.right() - i * w, bar.y, w, h))
     }
 
-    /// The devtools pane (zero height when closed), above the status bar.
+    /// The part of the tab strip the tabs may take.
+    pub fn tab_strip(&self) -> Rect {
+        let bar = self.tab_bar();
+        // Next to the window buttons some room stays free to drag the window by.
+        let end = if self.title_bar { self.caption_buttons()[0].x - 40.0 * self.s } else { bar.right() };
+        Rect::new(bar.x, bar.y, (end - bar.x).max(1.0), bar.h)
+    }
+
+    /// The devtools pane (zero height when closed) at the bottom.
     pub fn devtools_pane(&self) -> Rect {
         let h = if self.devtools_open { (DEVTOOLS_H * self.s).min(self.height * 0.6) } else { 0.0 };
-        let bottom = if self.mobile { self.bottom_bar().y } else { self.status_bar().y };
+        let bottom = if self.mobile { self.bottom_bar().y } else { self.height };
         Rect::new(0.0, bottom - h, self.width, h)
     }
 
@@ -758,7 +767,12 @@ impl Chrome {
         match b {
             ToolButton::Menu => right(0.0),
             ToolButton::Downloads => right(1.0),
-            ToolButton::Star => right(2.0),
+            ToolButton::Star => {
+                // Inside the right end of the address field.
+                let f = self.url_field();
+                let d = f.h - 6.0 * s;
+                Rect::new(f.right() - d - 5.0 * s, f.y + 3.0 * s, d, d)
+            }
             _ => {
                 let i = ToolButton::LEFT.iter().position(|x| *x == b).unwrap_or(0) as f32;
                 Rect::new((8.0 + i * (BUTTON + GAP)) * s, y, BUTTON * s, BUTTON * s)
@@ -773,8 +787,8 @@ impl Chrome {
             let h = 40.0 * s;
             return Rect::new(8.0 * s, t.y + (MOBILE_TOP_H * s - h) / 2.0, (self.width - 16.0 * s).max(60.0 * s), h);
         }
-        let x = self.button_rect(ToolButton::Home).right() + 12.0 * s;
-        let right = self.button_rect(ToolButton::Star).x - 8.0 * s;
+        let x = self.button_rect(ToolButton::Home).right() + 8.0 * s;
+        let right = self.button_rect(ToolButton::Downloads).x - 10.0 * s;
         let t = self.toolbar();
         Rect::new(x, t.y + (TOOLBAR_H - BUTTON) / 2.0 * s, (right - x).max(60.0 * s), BUTTON * s)
     }
@@ -782,14 +796,14 @@ impl Chrome {
     /// The security indicator inside the URL field.
     pub fn security_icon(&self) -> Rect {
         let f = self.url_field();
-        Rect::new(f.x + 4.0 * self.s, f.y, 24.0 * self.s, f.h)
+        Rect::new(f.x + 8.0 * self.s, f.y, 24.0 * self.s, f.h)
     }
 
     /// The cookie-dialog indicator inside the URL field (right end).
     pub fn consent_icon_rect(&self) -> Rect {
         let f = self.url_field();
-        // On mobile the bookmark star takes the right end of the field.
-        let end = if self.mobile { self.star_rect().x } else { f.right() };
+        // The bookmark star takes the right end of the field.
+        let end = if self.mobile { self.star_rect().x } else { self.button_rect(ToolButton::Star).x };
         Rect::new(end - 30.0 * self.s, f.y, 26.0 * self.s, f.h)
     }
 
@@ -813,14 +827,14 @@ impl Chrome {
         } else if self.mobile {
             self.star_rect().x - 2.0 * self.s
         } else {
-            f.right() - 10.0 * self.s
+            self.button_rect(ToolButton::Star).x - 4.0 * self.s
         };
         Rect::new(x, f.y, (right - x).max(10.0), f.h)
     }
 
     /// Tab rects for tabs with the given pinned flags, plus the "+" rect.
     pub fn tab_rects(&self, pinned: &[bool]) -> (Vec<Rect>, Rect) {
-        tabstrip::layout(self.tab_bar(), self.s, pinned)
+        tabstrip::layout(self.tab_strip(), self.s, pinned)
     }
 
     pub fn tab_close_rect(&self, tab: Rect) -> Rect {
@@ -946,7 +960,7 @@ pub fn field_inner(v: &FieldView, s: f32) -> Rect {
     match v.text_rect {
         Some(r) => r,
         None => {
-            let pad = 10.0 * s;
+            let pad = 14.0 * s;
             Rect::new(v.rect.x + pad, v.rect.y, (v.rect.w - 2.0 * pad).max(0.0), v.rect.h)
         }
     }
@@ -969,11 +983,11 @@ pub fn field_shift(fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> 
 pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> (f32, f32) {
     let p = pal();
     let r = v.rect;
-    let radius = RADIUS * s;
-    canvas.fill_rounded_rect(r, radius, p.field_bg);
-    let border = if v.focused { p.accent } else { p.field_border };
-    let bw = if v.focused { 2.0 } else { 1.0 };
-    canvas.stroke_rect(r, [bw; 4], [border; 4], [0; 4], radius);
+    let radius = r.h / 2.0;
+    canvas.fill_rounded_rect(r, radius, if v.focused { p.page_bg } else { p.field_bg });
+    if v.focused {
+        canvas.stroke_rect(r, [2.0 * s; 4], [p.accent; 4], [0; 4], radius);
+    }
     let inner = field_inner(v, s);
     let size = UI_FONT * s;
     let baseline = baseline_in(fonts, font, size, r);
@@ -1005,15 +1019,36 @@ pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32
     (inner.x, shift)
 }
 
-/// Draw a toolbar button.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_button(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32, rect: Rect, glyph: &str, enabled: bool, hovered: bool, color: Option<Color>) {
+/// Draw a round toolbar button.
+pub fn draw_button(canvas: &mut Canvas, s: f32, rect: Rect, icon: Icon, enabled: bool, hovered: bool, color: Option<Color>) {
     let p = pal();
     if hovered && enabled {
-        canvas.fill_rounded_rect(rect, RADIUS * s, p.hover_bg);
+        canvas.fill_rounded_rect(rect, rect.w.min(rect.h) / 2.0, p.hover_bg);
     }
     let c = color.unwrap_or(if enabled { p.text } else { p.text_disabled });
-    draw_centered(canvas, fonts, font, 16.0 * s, glyph, rect, c);
+    draw_icon(canvas, icon, rect, 18.0 * s, c);
+}
+
+/// The outline of the active tab: round shoulders, and feet that flow into
+/// the toolbar below.
+pub fn tab_shape(r: Rect, s: f32) -> Vec<PathSeg> {
+    use PathSeg::*;
+    let (top, foot) = (10.0 * s, 9.0 * s);
+    let (l, t, rt, b) = (r.x, r.y, r.right(), r.bottom());
+    // A quarter circle as a curve: how far the handles sit from the corner.
+    let (kt, kf) = (top * 0.4477, foot * 0.4477);
+    let p = Point::new;
+    vec![
+        MoveTo(p(l - foot, b)),
+        CubicTo(p(l - kf, b), p(l, b - kf), p(l, b - foot)),
+        LineTo(p(l, t + top)),
+        CubicTo(p(l, t + kt), p(l + kt, t), p(l + top, t)),
+        LineTo(p(rt - top, t)),
+        CubicTo(p(rt - kt, t), p(rt, t + kt), p(rt, t + top)),
+        LineTo(p(rt, b - foot)),
+        CubicTo(p(rt, b - kf), p(rt + kf, b), p(rt + foot, b)),
+        Close,
+    ]
 }
 
 /// Indeterminate progress animation.
@@ -1069,9 +1104,9 @@ impl PageScrollbar {
         if !content_h.is_finite() || !viewport_h.is_finite() || content_h <= viewport_h || viewport_h <= 0.0 || area.h <= 0.0 {
             return None;
         }
-        let thumb_h = (area.h * viewport_h / content_h).max(20.0 * s).min(area.h);
+        let thumb_h = (area.h * viewport_h / content_h).round().max(20.0 * s).min(area.h); // Whole pixels: a sharp end.
         let max_scroll = content_h - viewport_h;
-        let thumb_y = area.y + (scroll_y / max_scroll).clamp(0.0, 1.0) * (area.h - thumb_h);
+        let thumb_y = (area.y + (scroll_y / max_scroll).clamp(0.0, 1.0) * (area.h - thumb_h)).round();
         let w = SCROLLBAR_W * s;
         let track = Rect::new(area.right() - w - 4.0 * s, area.y, w + 4.0 * s, area.h);
         let thumb = Rect::new(track.x + 2.0 * s, thumb_y, w, thumb_h);
@@ -1108,12 +1143,11 @@ mod tests {
     use super::*;
 
     fn chrome() -> Chrome {
-        Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, prompt_open: false, consent_icon: false, mobile: false }
+        Chrome { s: 2.0, width: 1600.0, height: 1000.0, find_open: true, fullscreen: false, devtools_open: false, bookmarks_bar: false, title_bar: false, prompt_open: false, consent_icon: false, mobile: false }
     }
 
     #[test]
     fn empty_page_uses_void_on_android_in_both_themes() {
-        assert_eq!(VOID, DARK.tab_bar_bg);
         assert_eq!(unpainted_page_bg(&LIGHT, true), VOID);
         assert_eq!(unpainted_page_bg(&DARK, true), VOID);
         assert_eq!(unpainted_page_bg(&LIGHT, false), LIGHT.page_bg);
@@ -1126,7 +1160,6 @@ mod tests {
         let c = Chrome { s, width: 1080.0, height: 2000.0, mobile: true, find_open: false, ..chrome() };
         assert_eq!(c.tab_bar().h, 0.0);
         assert_eq!(c.toolbar().y, 0.0);
-        assert_eq!(c.status_bar().h, 0.0);
         let f = c.url_field();
         assert!(f.y >= c.toolbar().y && f.bottom() <= c.toolbar().bottom() && f.w > 0.8 * c.width);
         let bb = c.bottom_bar();
@@ -1192,37 +1225,44 @@ mod tests {
         }
         // Desktop geometry is unchanged.
         let d = chrome();
-        assert_eq!(d.find_bar().h, 72.0);
+        assert_eq!(d.find_bar().h, 2.0 * FIND_H);
         assert_eq!(d.find_field().w, 520.0);
     }
 
     #[test]
     fn geometry() {
         let c = chrome();
-        assert_eq!(c.tab_bar().h, 68.0);
-        assert_eq!(c.toolbar().y, 68.0);
-        assert_eq!(c.find_bar().h, 72.0);
+        assert_eq!(c.tab_bar().h, 2.0 * TAB_H);
+        assert_eq!(c.toolbar().y, 2.0 * TAB_H);
+        assert_eq!(c.find_bar().h, 2.0 * FIND_H);
         let area = c.page_area();
-        assert_eq!(area.y, 68.0 + 88.0 + 72.0);
-        assert_eq!(area.bottom(), 1000.0 - 44.0);
+        assert_eq!(area.y, 2.0 * (TAB_H + TOOLBAR_H + FIND_H));
+        assert_eq!(area.bottom(), 1000.0);
+        // Our own title bar: the tabs and "+" stay clear of the window buttons.
+        let own = Chrome { title_bar: true, ..c };
+        let [min, max, close] = own.caption_buttons();
+        assert!(min.right() == max.x && max.right() == close.x && close.right() == own.width);
+        assert!(own.tab_rects(&[false; 40]).1.right() < min.x);
+        assert_eq!(c.caption_buttons()[0].w, 0.0);
         let (tabs, plus) = c.tab_rects(&[false, false, false]);
         assert_eq!(tabs.len(), 3);
         assert!(plus.x > tabs[2].x);
         assert!(c.url_field().w > 100.0);
         assert!(c.url_text().x > c.security_icon().right() - 1.0);
         assert!(c.button_rect(ToolButton::Star).right() < c.button_rect(ToolButton::Downloads).x);
-        assert!(c.url_field().right() < c.button_rect(ToolButton::Star).x);
+        let (field, star) = (c.url_field(), c.button_rect(ToolButton::Star));
+        assert!(star.x > field.x && star.right() < field.right() && c.url_text().right() < star.x);
         let fs = Chrome { fullscreen: true, ..c };
-        assert_eq!(fs.page_area().y, 72.0);
+        assert_eq!(fs.page_area().y, 2.0 * FIND_H);
         assert_eq!(fs.page_area().bottom(), 1000.0);
         let co = Chrome { devtools_open: true, ..c };
         assert_eq!(co.devtools_pane().h, 520.0);
-        assert_eq!(co.page_area().bottom(), 1000.0 - 44.0 - 520.0);
+        assert_eq!(co.page_area().bottom(), 1000.0 - 520.0);
         assert!(co.console_input().y > co.devtools_pane().y);
         assert!(co.devtools_body().y >= co.devtools_header().bottom());
         let bb = Chrome { bookmarks_bar: true, prompt_open: true, find_open: false, ..c };
-        assert_eq!(bb.bookmarks_bar().h, 56.0);
-        assert_eq!(bb.page_area().y, 68.0 + 88.0 + 56.0 + 80.0);
+        assert_eq!(bb.bookmarks_bar().h, 2.0 * BOOKMARKS_H);
+        assert_eq!(bb.page_area().y, 2.0 * (TAB_H + TOOLBAR_H + BOOKMARKS_H + PROMPT_H));
         let (f, ok, cancel) = bb.prompt_controls();
         assert!(f.right() < ok.x && ok.right() < cancel.x);
     }
@@ -1254,7 +1294,7 @@ mod tests {
         let font = fonts.select(rabbithole_engine::gfx::Family::Sans, 400, false);
         let mk = || vec![MenuItem::new("a", Action::Back).key("Ctrl+A"), MenuItem::new("b", Action::Forward), MenuItem::new("c", Action::Reload)];
         let d = Menu::new(10.0, 10.0, mk(), 2.0, &fonts, font, 800.0, 600.0, false);
-        assert_eq!(d.item_h, 56.0);
+        assert_eq!(d.item_h, 64.0);
         assert!(d.items[0].shortcut == "Ctrl+A");
         let m = Menu::new(10.0, 10.0, mk(), 2.0, &fonts, font, 800.0, 1200.0, true);
         assert!(m.item_h >= 96.0);

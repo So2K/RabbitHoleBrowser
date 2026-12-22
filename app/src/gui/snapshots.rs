@@ -109,7 +109,7 @@ fn populate(app: &mut App) {
     }
     app.settings.show_bookmarks_bar = true;
     let area = app.chrome().page_area();
-    let mut page = render_html(&pages::settings_page(&Settings::default(), &[], "/home/user/Downloads", None, false, &pages::AdblockSection::default()), "about:settings", area.w as u32, area.h as u32);
+    let mut page = render_html(&pages::settings_page(&Settings::default(), false, &[], &[], "/home/user/Downloads", None, false, &pages::AdblockSection::default()), "about:settings", area.w as u32, area.h as u32);
     app.tabs[2].frame = Some(frame_from(&mut page, area.h * 2.0));
 }
 
@@ -186,6 +186,16 @@ fn omnibox_suggestions_and_menus() {
     let m = app.context_menu.as_ref().unwrap();
     assert!(m.items.iter().any(|i| i.label == "Save image as…"));
     assert!(m.items.iter().any(|i| i.label == "Inspect"));
+    // Without a link or selection only the everyday commands show.
+    app.open_context_menu(None, None, false, 400.0, 300.0);
+    app.paint(1200, 800);
+    save_png(&app.canvas, "context-menu-page.png");
+    let labels = |app: &App| app.context_menu.as_ref().unwrap().items.iter().map(|i| i.label.clone()).collect::<Vec<_>>();
+    assert_eq!(labels(&app), ["Back", "Forward", "Reload", "Translate page", "Ask ChatGPT", "Inspect", "More…"]);
+    app.open_more_menu(400.0, 300.0);
+    app.paint(1200, 800);
+    save_png(&app.canvas, "context-menu-more.png");
+    assert_eq!(labels(&app), ["Bookmark this page", "Copy page address", "Save page as PDF…", "Reader view", "View page text"]);
 }
 
 #[test]
@@ -274,13 +284,29 @@ fn cookie_menu_and_indicator() {
         }
     }
     assert!(found, "cookie icon not painted: {}", p.display());
-    // The main menu shows the current mode and the log entry.
+    // The name of a button shows once the pointer has rested on it.
+    app.cursor = Default::default();
+    app.hover_button = Some(super::chrome::ToolButton::Downloads);
+    app.hover_since = std::time::Instant::now();
+    assert!(app.tooltip().is_none());
+    app.hover_since -= super::TOOLTIP_DELAY;
+    let (tip, label) = app.tooltip().expect("tooltip");
+    assert!(label.starts_with("Downloads") && tip.x >= 0.0 && tip.right() <= 1200.0, "{label} {tip:?}");
+    app.paint(1200, 800);
+    save_png(&app.canvas, "tooltip.png");
+    app.hover_button = None;
     app.open_main_menu();
+    app.paint(1200, 800);
+    save_png(&app.canvas, "menu-main.png");
+    let m = app.menu.as_ref().unwrap();
+    assert!(m.items.len() <= 18 && m.items.iter().any(|i| i.label == "More tools…"));
+    // "More tools" shows the current mode and the log entry.
+    app.open_more_tools();
     app.paint(1200, 800);
     save_png(&app.canvas, "menu-cookies.png");
     let m = app.menu.as_ref().unwrap();
     assert!(m.items.iter().any(|i| i.label == "Cookie dialogs: Auto-reject"));
-    assert!(m.items.iter().any(|i| i.label == "Handled cookie dialogs…"));
+    assert!(m.items.iter().any(|i| i.label == "Handled cookie dialogs"));
     assert!(m.items.len() <= m.max_visible, "menu fits without scrolling");
     app.menu = None;
 }
@@ -314,7 +340,7 @@ fn about_pages_render() {
     let cases: Vec<(&str, String)> = vec![
         ("about-autocookies.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "", None, false)),
         ("about-autocookies-search.png", pages::autocookies_page(&ac, crate::autocookies::ConsentMode::Reject, "rechazar", Some("elpais.example: Always reject"), false)),
-        ("about-settings.png", pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default())),
+        ("about-settings.png", pages::settings_page(&Settings::default(), false, &[], &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default())),
         ("about-history.png", pages::history_page(&h, "")),
         ("about-bookmarks.png", pages::bookmarks_page(&b, None, true, None)),
         ("about-downloads.png", pages::downloads_page(&rows, "/home/user/Downloads", false)),
@@ -336,7 +362,7 @@ fn about_pages_render() {
     }
     // Dark variant of the settings page.
     pages::set_dark(true);
-    let html = pages::settings_page(&Settings::default(), &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default());
+    let html = pages::settings_page(&Settings::default(), false, &[], &sites, "/home/user/Downloads", None, false, &pages::AdblockSection::default());
     pages::set_dark(false);
     let c = render_html(&html, "about:blank", 1000, 760);
     save_png(&c, "about-settings-dark.png");

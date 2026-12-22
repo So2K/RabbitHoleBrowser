@@ -236,6 +236,23 @@ pub fn short_url(u: &str) -> String {
 }
 
 impl Agent {
+    /// Give memory back to the OS while no command runs. `caches` also
+    /// drops what can be rebuilt: images no page shows, compiled scripts,
+    /// unused style sheets and fonts, and script garbage. The HTTP cache and
+    /// open connections stay.
+    pub fn release_memory(&mut self, caches: bool) {
+        if caches {
+            for page in self.tabs.iter_mut().filter_map(|t| t.frames.root_mut()) {
+                page.collect_garbage();
+            }
+            self.engine.loader.trim_image_cache(true);
+            self.engine.loader.trim_caches(false);
+            self.engine.fonts.trim_memory();
+            rabbithole_js::trim_thread_caches();
+        }
+        rabbithole_js::alloc::reclaim_in_background(|_, _| {});
+    }
+
     pub fn new(cfg: Config) -> Agent {
         let mut engine = if cfg.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.scripting = cfg.javascript;

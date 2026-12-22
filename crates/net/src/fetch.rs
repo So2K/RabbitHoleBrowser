@@ -1177,7 +1177,7 @@ impl Default for Fetcher {
             cookies: None,
             cookie_broker: None,
             network_broker: None,
-            accept_language: "es-ES,es;q=0.9,en;q=0.8".into(),
+            accept_language: crate::locale::default_accept_language(),
             block_trackers: true,
             blocked_requests: Arc::new(AtomicU64::new(0)),
             orb: crate::orb::enabled_by_env(),

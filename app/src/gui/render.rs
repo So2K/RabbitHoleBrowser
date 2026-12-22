@@ -3,9 +3,10 @@
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use rabbithole_engine::gfx::{Color, Rect};
+use rabbithole_engine::gfx::{Color, FillRule, Paint, Rect};
 
 use super::chrome::{self, baseline_in, draw_button, draw_centered, draw_field, draw_progress, draw_ring, draw_scrollbar, draw_spinner, ellipsize, pal, FieldView, ToolButton, UI_FONT};
+use super::icons::{draw_icon, Icon};
 use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
@@ -350,10 +351,13 @@ impl App {
         self.draw_prompt_bar();
         self.draw_devtools();
         self.draw_toasts(area);
-        self.draw_status_bar();
+        self.draw_status_bubble();
         self.draw_stats(area);
         self.draw_perf_overlay(area);
         self.draw_popups();
+        if let Some((r, label)) = self.tooltip() {
+            self.draw_label_box(r, &label);
+        }
         scrollstats::end(Stat::UiChromeUs, st);
         picture
     }
@@ -468,6 +472,9 @@ impl App {
         let bar = chrome.tab_bar();
         let s = chrome.s;
         self.canvas.fill_rect(bar, if self.options.private { p.private_bg } else { p.tab_bar_bg });
+        if !self.options.private {
+            super::themes::draw_strip_pattern(&mut self.canvas, bar, s);
+        }
         let (rects, plus) = chrome.tab_rects(&self.pinned_flags());
         let fonts = self.engine.fonts.clone();
         let drag = self.tab_drag.filter(|d| d.dragging);
@@ -478,68 +485,87 @@ impl App {
             order.push(d.index);
         }
         let private_text = if self.options.private { Some(pal().private_fg) } else { None };
+        let strip = chrome.tab_strip();
         for i in order {
             let mut r = rects[i];
             if let Some(d) = drag.filter(|d| d.index == i) {
-                r = d.ghost(r, bar);
+                r = d.ghost(r, strip);
             }
             let active = i == self.active;
             let hovered = self.hover_tab == Some(i) && drag.is_none();
-            let bg = if active { p.chrome_bg } else if hovered { p.tab_hover_bg } else if self.options.private { p.private_bg } else { p.tab_bar_bg };
-            let shape = Rect::new(r.x, r.y, r.w, r.h + 8.0 * s);
-            self.canvas.push_clip(bar);
-            self.canvas.fill_rounded_rect(shape, 8.0 * s, bg);
-            self.canvas.pop_clip();
-            if !active && i + 1 != self.active && i + 1 < rects.len() && drag.is_none() {
-                self.canvas.fill_rect(Rect::new(r.right(), r.y + 8.0 * s, 1.0, r.h - 16.0 * s), p.separator);
+            if active {
+                self.canvas.push_clip(bar);
+                self.canvas.fill_path(&chrome::tab_shape(r, s), FillRule::NonZero, &Paint::Solid(p.chrome_bg));
+                self.canvas.pop_clip();
+            } else if hovered || drag.is_some_and(|d| d.index == i) {
+                let bg = if self.options.private { p.private_fg.with_alpha(30) } else { p.tab_hover_bg };
+                self.canvas.fill_rounded_rect(Rect::new(r.x, r.y, r.w, r.h - 6.0 * s), 9.0 * s, bg);
             }
+            let next_plain = i + 1 != self.active && self.hover_tab != Some(i + 1);
+            if !active && !hovered && next_plain && i + 1 < rects.len() && drag.is_none() {
+                let line = private_text.map(|c| c.with_alpha(70)).unwrap_or(p.text_muted.with_alpha(90));
+                self.canvas.fill_rect(Rect::new(r.right().round(), r.y + 7.0 * s, 1.0, r.h - 20.0 * s), line);
+            }
+            // The content sits in the middle of the part above the feet.
+            let body = Rect::new(r.x, r.y, r.w, r.h - 4.0 * s);
             let tab = &self.tabs[i];
             let close = chrome.tab_close_rect(r);
             let icon_d = 16.0 * s;
-            let icon_x = if tab.pinned { r.x + (r.w - icon_d) / 2.0 } else { r.x + 10.0 * s };
-            let icon = Rect::new(icon_x, r.y + (r.h - icon_d) / 2.0, icon_d, icon_d);
-            let mut text_x = r.x + 10.0 * s;
+            let icon_x = if tab.pinned { r.x + (r.w - icon_d) / 2.0 } else { r.x + 12.0 * s };
+            let icon = Rect::new(icon_x, body.y + (body.h - icon_d) / 2.0, icon_d, icon_d);
+            let color = private_text.filter(|_| !active).unwrap_or(if active { p.text } else { p.text_muted });
+            let mut text_x = r.x + 12.0 * s;
             if tab.is_loading() {
                 let t = tab.load_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
                 draw_spinner(&mut self.canvas, (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0), icon.w / 2.0, t * 1.2, p.accent);
-                text_x = icon.right() + 6.0 * s;
+                text_x = icon.right() + 8.0 * s;
             } else if let Some(img) = tab.favicon.clone() {
                 self.canvas.draw_image(&img, icon, 1.0);
-                text_x = icon.right() + 6.0 * s;
-            } else if tab.pinned || tab.current_url.is_some() {
-                // A neutral globe-ish placeholder.
-                self.canvas.fill_rounded_rect(icon, icon.w / 2.0, p.text_muted.with_alpha(70));
-                let letter = tab.current_url.as_ref().and_then(|u| u.host.trim_start_matches("www.").chars().next()).unwrap_or('•').to_ascii_uppercase().to_string();
-                draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 10.0 * s, &letter, icon, p.text);
-                text_x = icon.right() + 6.0 * s;
+                text_x = icon.right() + 8.0 * s;
+            } else if tab.pinned || tab.current_url.as_ref().is_some_and(|u| !u.host.is_empty()) {
+                draw_icon(&mut self.canvas, Icon::Globe, icon, icon_d, color);
+                text_x = icon.right() + 8.0 * s;
             }
             if tab.pinned {
                 continue;
             }
-            let show_close = active || hovered || rects.len() == 1;
-            let max_w = (if show_close { close.x } else { r.right() - 4.0 * s } - text_x - 6.0 * s).max(10.0);
+            let show_close = close.w > 0.0 && (active || hovered || rects.len() == 1);
+            let max_w = (if show_close { close.x } else { r.right() - 6.0 * s } - text_x - 6.0 * s).max(10.0);
             let size = UI_FONT * s;
-            let baseline = baseline_in(&fonts, self.ui_font, size, r);
-            let color = private_text.filter(|_| !active).unwrap_or(if active { p.text } else { p.text_muted });
-            let font = if active { self.ui_font_bold } else { self.ui_font };
-            let label = ellipsize(&fonts, font, size, tab.display_title(), max_w);
-            self.canvas.draw_text(&fonts, font, size, &label, text_x, baseline, color);
+            let baseline = baseline_in(&fonts, self.ui_font, size, body);
+            let label = ellipsize(&fonts, self.ui_font, size, tab.display_title(), max_w);
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, text_x, baseline, color);
             if show_close {
                 if hovered && self.hover_tab_close {
                     self.canvas.fill_rounded_rect(close, close.w / 2.0, p.hover_bg);
                 }
-                draw_centered(&mut self.canvas, &fonts, self.ui_font, 13.0 * s, "×", close, p.text_muted);
+                draw_icon(&mut self.canvas, Icon::Close, close, 14.0 * s, color);
             }
         }
         if self.hover_plus {
-            self.canvas.fill_rounded_rect(plus, 6.0 * s, p.hover_bg);
+            self.canvas.fill_rounded_rect(plus, plus.w / 2.0, private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg));
         }
-        draw_centered(&mut self.canvas, &fonts, self.ui_font, 18.0 * s, "+", plus, private_text.unwrap_or(p.text_muted));
+        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(p.text));
+        if chrome.title_bar {
+            let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
+            let icons = [Icon::Minimize, if maximized { Icon::Restore } else { Icon::Maximize }, Icon::Close];
+            for (i, (r, icon)) in chrome.caption_buttons().into_iter().zip(icons).enumerate() {
+                let hovered = self.hover_caption == Some(i);
+                let mut color = private_text.unwrap_or(p.text);
+                if hovered && i == 2 {
+                    self.canvas.fill_rect(r, Color::rgb(0xc4, 0x2b, 0x1c));
+                    color = Color::WHITE;
+                } else if hovered {
+                    self.canvas.fill_rect(r, color.with_alpha(28));
+                }
+                draw_icon(&mut self.canvas, icon, r, 16.0 * s, color);
+            }
+        }
         if self.options.private {
             let label = "Private";
             let size = 12.0 * s;
             let w = fonts.measure(self.ui_font_bold, size, label);
-            let x = bar.right() - w - 12.0 * s;
+            let x = strip.right() - w - 4.0 * s;
             if x > plus.right() + 8.0 * s {
                 let baseline = baseline_in(&fonts, self.ui_font_bold, size, bar);
                 self.canvas.draw_text(&fonts, self.ui_font_bold, size, label, x, baseline, pal().private_fg);
@@ -620,18 +646,19 @@ impl App {
                     }
                     let c = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
                     draw_ring(&mut self.canvas, c, 10.0 * s, f, 2.0 * s, p.accent, p.separator);
-                    draw_centered(&mut self.canvas, &fonts, self.ui_font, 11.0 * s, "↓", rect, p.accent);
+                    draw_icon(&mut self.canvas, Icon::Download, rect, 12.0 * s, p.accent);
                     continue;
                 }
             }
-            let color = if b == ToolButton::Star && bookmarked {
-                Some(chrome::STAR)
-            } else if b == ToolButton::Downloads && self.downloads.active().next().is_some() {
+            if b == ToolButton::Star {
+                continue; // Drawn over the address field.
+            }
+            let color = if b == ToolButton::Downloads && self.downloads.active().next().is_some() {
                 Some(p.accent)
             } else {
                 None
             };
-            draw_button(&mut self.canvas, &fonts, self.ui_font, s, rect, b.glyph(loading, bookmarked), enabled, self.hover_button == Some(b), color);
+            draw_button(&mut self.canvas, s, rect, b.icon(loading, bookmarked), enabled, self.hover_button == Some(b), color);
         }
         let focused = self.ui_focus == UiFocus::Url;
         let host = if focused { None } else { chrome::host_range(&self.url_field.text) };
@@ -648,12 +675,11 @@ impl App {
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         self.draw_security_icon();
         self.draw_consent_icon();
-        if chrome.mobile {
-            // The bookmark star inside the right end of the URL field.
-            let star = chrome.star_rect();
-            let color = if bookmarked { Some(chrome::STAR) } else { Some(p.text_muted) };
-            draw_button(&mut self.canvas, &fonts, self.ui_font, s, star, ToolButton::Star.glyph(false, bookmarked), true, false, color);
-        }
+        // The bookmark star inside the right end of the URL field.
+        let star = if chrome.mobile { chrome.star_rect() } else { chrome.button_rect(ToolButton::Star) };
+        let color = if bookmarked { p.accent } else { p.text_muted };
+        let hovered = !chrome.mobile && self.hover_button == Some(ToolButton::Star);
+        draw_button(&mut self.canvas, s, star, ToolButton::Star.icon(false, bookmarked), true, hovered, Some(color));
         // The saved rows never hold the moving progress bar.
         if let Some(key) = key {
             self.toolbar_cache.store(&self.canvas, key, &[chrome.toolbar(), chrome.bottom_bar()]);
@@ -726,30 +752,13 @@ impl App {
         } else {
             security_of(self.tab().and_then(|t| t.current_url.as_ref()))
         };
-        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
-        match sec {
-            Security::Secure => {
-                // Shackle + body.
-                let body = Rect::new(cx - 5.0 * s, cy - 1.0 * s, 10.0 * s, 8.0 * s);
-                let shackle = Rect::new(cx - 3.5 * s, cy - 7.0 * s, 7.0 * s, 9.0 * s);
-                self.canvas.stroke_rect(shackle, [1.6 * s; 4], [p.secure; 4], [0; 4], 3.5 * s);
-                self.canvas.fill_rounded_rect(body, 1.5 * s, p.secure);
-            }
-            Security::Insecure => {
-                let fonts = self.engine.fonts.clone();
-                draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 13.0 * s, "⚠", r, p.insecure);
-            }
-            Security::Local => {
-                let fonts = self.engine.fonts.clone();
-                let c = Rect::new(cx - 6.0 * s, cy - 6.0 * s, 12.0 * s, 12.0 * s);
-                self.canvas.stroke_rect(c, [1.4 * s; 4], [p.text_muted; 4], [0; 4], 6.0 * s);
-                draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 9.0 * s, "i", c, p.text_muted);
-            }
-            Security::None => {
-                let fonts = self.engine.fonts.clone();
-                draw_centered(&mut self.canvas, &fonts, self.ui_font, 13.0 * s, "⌕", r, p.text_muted);
-            }
-        }
+        let (icon, color) = match sec {
+            Security::Secure => (Icon::Lock, p.text_muted),
+            Security::Insecure => (Icon::Warning, p.insecure),
+            Security::Local => (Icon::Info, p.text_muted),
+            Security::None => (Icon::Search, p.text_muted),
+        };
+        draw_icon(&mut self.canvas, icon, r, 16.0 * s, color);
     }
 
     /// The cookie indicator at the right of the address bar: a cookie
@@ -816,7 +825,7 @@ impl App {
         let mut out = Vec::new();
         for (i, b) in self.bookmarks.items.iter().enumerate() {
             let label: String = b.label().chars().take(28).collect();
-            let w = (fonts.measure(self.ui_font, size, &label) + 34.0 * s).min(200.0 * s);
+            let w = (fonts.measure(self.ui_font, size, &label) + 42.0 * s).min(210.0 * s);
             if x + w > bar.right() - more_w - 8.0 * s {
                 return (out, Some(Rect::new(bar.right() - more_w - 6.0 * s, bar.y + 3.0 * s, more_w, bar.h - 6.0 * s)));
             }
@@ -847,19 +856,16 @@ impl App {
         for (i, r) in items {
             let b = &self.bookmarks.items[i];
             if self.hover_bookmark == Some(i) {
-                self.canvas.fill_rounded_rect(r, 4.0 * s, p.hover_bg);
+                self.canvas.fill_rounded_rect(r, r.h / 2.0, p.hover_bg);
             }
-            let icon = Rect::new(r.x + 6.0 * s, r.y + (r.h - 14.0 * s) / 2.0, 14.0 * s, 14.0 * s);
-            self.canvas.fill_rounded_rect(icon, 7.0 * s, p.text_muted.with_alpha(60));
-            let host = rabbithole_engine::net::Url::parse(&b.url).map(|u| u.host).unwrap_or_default();
-            let letter = host.trim_start_matches("www.").chars().next().unwrap_or('★').to_ascii_uppercase().to_string();
-            draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 8.5 * s, &letter, icon, p.text);
+            let icon = Rect::new(r.x + 9.0 * s, r.y + (r.h - 15.0 * s) / 2.0, 15.0 * s, 15.0 * s);
+            draw_icon(&mut self.canvas, Icon::Globe, icon, 15.0 * s, p.text_muted);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
-            let label = ellipsize(&fonts, self.ui_font, size, b.label(), r.w - 30.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 6.0 * s, baseline, p.text);
+            let label = ellipsize(&fonts, self.ui_font, size, b.label(), r.w - 40.0 * s);
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, p.text);
         }
         if let Some(m) = more {
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, 14.0 * s, "»", m, p.text_muted);
+            draw_icon(&mut self.canvas, Icon::ChevronsRight, m, 16.0 * s, p.text_muted);
         }
     }
 
@@ -883,10 +889,11 @@ impl App {
         draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         if !text.is_empty() && n == 0 {
             // No match: a red border makes it obvious.
-            self.canvas.stroke_rect(chrome.find_field(), [2.0; 4], [p.insecure; 4], [0; 4], chrome::RADIUS * s);
+            let field = chrome.find_field();
+            self.canvas.stroke_rect(field, [2.0 * s; 4], [p.insecure; 4], [0; 4], field.h / 2.0);
         }
-        draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_button(0), "▲", n > 0, false, None);
-        draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_button(1), "▼", n > 0, false, None);
+        draw_button(&mut self.canvas, s, chrome.find_button(0), Icon::Up, n > 0, false, None);
+        draw_button(&mut self.canvas, s, chrome.find_button(1), Icon::Down, n > 0, false, None);
         let (count, color) = if text.is_empty() {
             (if chrome.mobile { String::new() } else { "Enter: next   Shift+Enter: previous   Esc: close".to_string() }, p.text_muted)
         } else if n == 0 {
@@ -898,7 +905,7 @@ impl App {
         let bx = chrome.find_count_x();
         let baseline = baseline_in(&fonts, self.ui_font, size, chrome.find_field());
         self.canvas.draw_text(&fonts, self.ui_font, size, &count, bx, baseline, color);
-        draw_button(&mut self.canvas, &fonts, self.ui_font, s, chrome.find_close(), "×", true, false, None);
+        draw_button(&mut self.canvas, s, chrome.find_close(), Icon::Close, true, false, None);
     }
 
     /// "Save as" prompt for a download.
@@ -926,8 +933,8 @@ impl App {
             draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
         }
         for (r, label, primary) in [(ok, "Save", true), (cancel, "Cancel", false)] {
-            self.canvas.fill_rounded_rect(r, 4.0 * s, if primary { p.accent } else { p.field_bg });
-            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
+            self.canvas.fill_rounded_rect(r, r.h / 2.0, if primary { p.accent } else { p.field_bg });
+            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], r.h / 2.0);
             draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if primary { p.on_accent } else { p.text });
         }
     }
@@ -960,53 +967,60 @@ impl App {
         }
     }
 
-    fn draw_status_bar(&mut self) {
+    /// The bubble over the bottom left of the page: where a link goes, or a
+    /// message for a few seconds.
+    pub(crate) fn status_bubble(&self) -> Option<(Rect, String)> {
         let chrome = self.chrome();
-        if chrome.fullscreen || chrome.status_bar().h <= 0.0 {
-            return;
+        if chrome.mobile {
+            return None;
         }
-        let p = *pal();
-        let bar = chrome.status_bar();
         let s = chrome.s;
-        self.canvas.fill_rect(bar, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(0.0, bar.y, bar.w, 1.0), p.separator);
         let transient = self.status.as_ref().filter(|(_, t)| t.elapsed() < Duration::from_secs(4)).map(|(m, _)| m.clone());
-        let loading = self.tab().and_then(|t| match (&t.loading, t.load_phase) {
-            (Some(u), _) => Some(format!("Loading {u}…")),
-            (None, Some(phase)) => Some(format!("{phase}…")),
-            _ => None,
-        });
         let hover_link = self.tab().and_then(|t| t.hover_link.as_ref()).map(|u| u.to_string());
-        let tooltip = self.consent_tooltip().or_else(|| self.hover_button.map(|b| b.tooltip().to_string()));
-        let hover_tab = self.hover_tab.and_then(|i| self.tabs.get(i)).filter(|_| self.tab_drag.is_none()).map(|t| match &t.current_url {
-            Some(u) => format!("{} — {}", t.display_title(), u),
-            None => t.display_title().to_string(),
-        });
-        let text = transient
-            .or(hover_link)
-            .or(tooltip)
-            .or(hover_tab)
-            .or_else(|| self.downloads.status_text())
-            .or(loading)
-            .or_else(|| (!self.settings.javascript).then(|| "JavaScript disabled".to_string()))
-            .unwrap_or_default();
-        let size = 12.0 * s;
+        let text = transient.or(hover_link).filter(|t| !t.is_empty())?;
+        let area = chrome.page_area();
+        let (size, pad) = (12.0 * s, 10.0 * s);
+        let fonts = &self.engine.fonts;
+        let label = ellipsize(fonts, self.ui_font, size, &text, area.w * 0.6 - 2.0 * pad);
+        let (w, h) = (fonts.measure(self.ui_font, size, &label) + 2.0 * pad, chrome::STATUS_H * s);
+        Some((Rect::new(area.x + 6.0 * s, area.bottom() - h - 6.0 * s, w, h), label))
+    }
+
+    fn draw_status_bubble(&mut self) {
+        let Some((r, label)) = self.status_bubble() else { return };
+        self.draw_label_box(r, &label);
+    }
+
+    /// The name of a toolbar button under the resting pointer.
+    pub(crate) fn tooltip(&self) -> Option<(Rect, String)> {
+        let chrome = self.chrome();
+        if chrome.mobile || chrome.fullscreen || self.menu.is_some() || self.context_menu.is_some() || self.hover_since.elapsed() < super::TOOLTIP_DELAY {
+            return None;
+        }
+        let (text, at) = match (self.consent_tooltip(), self.hover_button, self.hover_tab.filter(|_| self.tab_drag.is_none())) {
+            (Some(t), ..) => (t, chrome.consent_icon_rect()),
+            (_, Some(b), _) => (b.tooltip().to_string(), chrome.button_rect(b)),
+            (_, _, Some(i)) => (self.tabs.get(i)?.display_title().to_string(), *chrome.tab_rects(&self.pinned_flags()).0.get(i)?),
+            _ => return None,
+        };
+        let s = chrome.s;
+        let (size, pad) = (12.0 * s, 10.0 * s);
+        let fonts = &self.engine.fonts;
+        let label = ellipsize(fonts, self.ui_font, size, &text, (chrome.width - 24.0 * s).min(420.0 * s));
+        let w = fonts.measure(self.ui_font, size, &label) + 2.0 * pad;
+        let x = at.x.min(chrome.width - w - 6.0 * s).max(4.0 * s);
+        Some((Rect::new(x, at.bottom() + 6.0 * s, w, chrome::STATUS_H * s), label))
+    }
+
+    fn draw_label_box(&mut self, r: Rect, label: &str) {
+        let s = self.chrome().s;
+        let p = *pal();
         let fonts = self.engine.fonts.clone();
-        let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-        // Right side: zoom level.
-        let mut right = bar.right() - 8.0 * s;
-        if let Some(z) = self.tab().map(|t| t.zoom).filter(|z| (z - 1.0).abs() > 0.01) {
-            let label = format!("{}%", (z * 100.0).round());
-            let w = fonts.measure(self.ui_font, size, &label);
-            right -= w;
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, right, baseline, p.text_muted);
-            right -= 12.0 * s;
-        }
-        if text.is_empty() {
-            return;
-        }
-        let label = ellipsize(&fonts, self.ui_font, size, &text, right - 16.0 * s);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, 8.0 * s, baseline, p.text);
+        let size = 12.0 * s;
+        self.canvas.fill_rounded_rect(r, 6.0 * s, p.menu_bg);
+        self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+        let baseline = baseline_in(&fonts, self.ui_font, size, r);
+        self.canvas.draw_text(&fonts, self.ui_font, size, label, r.x + 10.0 * s, baseline, p.text);
     }
 
     /// The suggestion list's box (without its shadow).
@@ -1049,9 +1063,7 @@ impl App {
         if self.ui_focus == UiFocus::Url && !self.suggestions.is_empty() {
             let rects = self.suggestion_rects();
             if let Some(bg) = self.suggestions_box() {
-                self.canvas.fill_rounded_rect(chrome::popup_shadow(bg, s), 6.0 * s, p.shadow);
-                self.canvas.fill_rounded_rect(bg, 6.0 * s, p.menu_bg);
-                self.canvas.stroke_rect(bg, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+                chrome::draw_popup_box(&mut self.canvas, bg, s);
             }
             let size = UI_FONT * s;
             for (i, r) in rects.iter().enumerate() {
@@ -1061,14 +1073,13 @@ impl App {
                 let sug = &self.suggestions[i];
                 let baseline = baseline_in(&fonts, self.ui_font, size, *r);
                 let icon = match sug.kind {
-                    SuggestionKind::Search => "⌕",
-                    SuggestionKind::Url => "→",
-                    SuggestionKind::Bookmark => "★",
-                    SuggestionKind::History => "◷",
+                    SuggestionKind::Search => Icon::Search,
+                    SuggestionKind::Url => Icon::Globe,
+                    SuggestionKind::Bookmark => Icon::Star,
+                    SuggestionKind::History => Icon::Clock,
                 };
-                let icon_color = if sug.kind == SuggestionKind::Bookmark { chrome::STAR } else { p.text_muted };
-                let icon_rect = Rect::new(r.x + 8.0 * s, r.y, 22.0 * s, r.h);
-                draw_centered(&mut self.canvas, &fonts, self.ui_font, 14.0 * s, icon, icon_rect, icon_color);
+                let icon_rect = Rect::new(r.x + 9.0 * s, r.y, 22.0 * s, r.h);
+                draw_icon(&mut self.canvas, icon, icon_rect, 16.0 * s, p.text_muted);
                 let x0 = icon_rect.right() + 6.0 * s;
                 self.canvas.push_clip(*r);
                 match sug.kind {

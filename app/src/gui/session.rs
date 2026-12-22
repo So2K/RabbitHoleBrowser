@@ -1,4 +1,4 @@
-//! `rabbithole ui-session <SCRIPT-FILE> [--shots DIR]`: drive the real `App`
+//! `rabbithole ui-session <SCRIPT-FILE> [--shots DIR] [--seed PROFILE-DIR]`: drive the real `App`
 //! (tabs, omnibox navigation, process swaps, popups, the frame path) from a
 //! script, without a window. A diagnostic tool like `ui-bench`, which only
 //! drives one content handle and never goes through `App`.
@@ -23,6 +23,9 @@
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
 //! ```
+//!
+//! `--seed` starts the temporary profile with a copy of the settings,
+//! bookmarks and history in PROFILE-DIR, which is only read.
 //!
 //! The summary at the end counts commands, renderer processes, swaps,
 //! crashes and browser refusal / protocol diagnostics. The exit
@@ -95,22 +98,24 @@ struct Stats {
 pub fn run(args: &[String]) -> Result<(), String> {
     let mut script = None;
     let mut shots = None;
+    let mut seed = None;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--shots" => shots = Some(PathBuf::from(it.next().ok_or("--shots needs a directory")?)),
+            "--seed" => seed = Some(crate::profile::Profile { dir: PathBuf::from(it.next().ok_or("--seed needs a directory")?) }),
             s if !s.starts_with('-') => script = Some(s.to_string()),
             other => return Err(format!("unknown option `{other}`")),
         }
     }
-    let script = script.ok_or("usage: rabbithole ui-session <SCRIPT-FILE> [--shots DIR]")?;
+    let script = script.ok_or("usage: rabbithole ui-session <SCRIPT-FILE> [--shots DIR] [--seed PROFILE-DIR]")?;
     let text = std::fs::read_to_string(&script).map_err(|e| format!("could not read {script}: {e}"))?;
     if let Some(dir) = &shots {
         std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
     }
     #[cfg(unix)]
     tee_stderr();
-    let mut session = Session::new(shots, true)?;
+    let mut session = Session::seeded(shots, true, seed)?;
     session.run_script(&text);
     // Let the log thread catch up with the renderers' last lines.
     #[cfg(unix)]
@@ -142,9 +147,26 @@ pub(crate) struct Session {
 impl Session {
     /// `real`: the binary's own run (loads the filter lists and tells the
     /// renderer host about the profile); tests leave both out.
+    #[cfg(test)]
     pub(crate) fn new(shots: Option<PathBuf>, real: bool) -> Result<Session, String> {
+        Session::seeded(shots, real, None)
+    }
+
+    fn seeded(shots: Option<PathBuf>, real: bool, seed: Option<crate::profile::Profile>) -> Result<Session, String> {
         let owner = PrivateProfile::new().map_err(|e| format!("session profile: {:?}", e.kind()))?;
         let profile = owner.profile();
+        if let Some(from) = seed {
+            for (a, b) in [
+                (from.settings_path(), profile.settings_path()),
+                (from.bookmarks_path(), profile.bookmarks_path()),
+                (from.history_path(), profile.history_path()),
+            ] {
+                if !a.exists() {
+                    continue;
+                }
+                std::fs::copy(&a, &b).map_err(|e| format!("could not copy {}: {e}", a.display()))?;
+            }
+        }
         let dir = profile.dir.clone();
         if real {
             rabbithole_engine::net::blocker::configure_profile(&dir);

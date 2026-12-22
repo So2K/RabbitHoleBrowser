@@ -2,25 +2,22 @@
 //! like any other page). Their buttons are `rabbithole://` links and
 //! forms, handled by the UI (see `App::handle_internal_action`).
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use crate::autocookies::{AutoCookies, ConsentMode, SiteRule};
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
 use crate::profile::Profile;
 use crate::settings::{SearchEngine, Settings};
 
-static DARK: AtomicBool = AtomicBool::new(false);
+use super::themes;
 
-/// Generate internal pages in dark colours.
+/// Generate internal pages in plain dark or light colours.
 pub fn set_dark(dark: bool) {
-    DARK.store(dark, Ordering::Relaxed);
+    themes::apply(None, dark, "", "");
 }
 
 pub fn is_dark() -> bool {
-    DARK.load(Ordering::Relaxed)
+    themes::look().dark
 }
-
 
 /// Phone-width layout shared by both themes: no fixed widths, stacked
 /// rows and touch-sized (about 44 px) links and buttons.
@@ -44,85 +41,92 @@ td.k{width:auto}
 .err .btn,.err .btn2{padding:14px 18px}
 }";
 
-const STYLE_LIGHT: &str = "<style>
-body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#f7fbfc;color:#142733}
-header{background:#f0f7f9;color:#142733;padding:14px 32px;border-bottom:1px solid #c9d8de;display:flex;align-items:center}
-header svg{width:32px;height:32px;margin-right:14px;flex:none}
-header h1{margin:0;font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:22px;font-weight:bold;letter-spacing:0}
-main{max-width:920px;margin:0 auto;padding:20px 32px}
-h2{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:16px;color:#456072;margin:24px 0 8px 0;border-bottom:1px solid #c9d8de;padding-bottom:4px}
+const STYLE: &str = "
+body{font-family:var(--font);margin:0;background-color:var(--page);color:var(--fg);font-size:14px;line-height:1.45}
+header{padding:28px 32px 4px 32px;max-width:760px;margin:0 auto;display:flex;align-items:center}
+header svg,.start svg{color:var(--accent)}
+header svg{width:28px;height:28px;margin-right:12px;flex:none}
+header h1{margin:0;font-size:24px;font-weight:normal}
+main{max-width:760px;margin:0 auto;padding:12px 32px 64px 32px}
+.with-nav{display:flex;max-width:1080px;margin:0 auto}
+.with-nav main{flex:1;min-width:0;margin:0}
+.with-nav nav{width:220px;flex:none;padding:16px 0 0 16px}
+nav a{display:block;padding:9px 16px;margin-bottom:2px;border-radius:18px;color:var(--fg)}
+nav a:hover{background:var(--soft)}
+h2{font-size:15px;font-weight:bold;color:var(--fg);margin:28px 0 10px 4px}
 h3{font-size:14px;margin:18px 0 6px 0}
-ul{list-style:none;padding:0;margin:0}
-li{padding:7px 10px;border-bottom:1px solid #c9d8de;background:#ffffff}
-a{color:#0a7149;text-decoration:none}
-li .u{color:#456072;font-size:12px;margin-left:8px}
-.muted{color:#456072}
-.empty{padding:24px;text-align:center;color:#456072;background:#ffffff;border:1px dashed #738b9a}
-.bar{height:6px;background:#c9d8de;border-radius:3px;overflow:hidden;margin-top:4px}
-.bar div{height:100%;background:#0a7149}
-pre{background:#ffffff;border:1px solid #c9d8de;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:#142733}
+ul{list-style:none;padding:4px 0;margin:0;background:var(--surface);border:1px solid var(--line);border-radius:12px}
+li{padding:10px 18px;border-bottom:1px solid var(--line)}
+li:last-child{border-bottom:none}
+a{color:var(--accent);text-decoration:none}
+li .u{color:var(--muted);font-size:12px;margin-left:8px}
+.muted{color:var(--muted)}
+.help{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.empty{padding:28px;text-align:center;color:var(--muted);background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.bar{height:4px;background:var(--soft);border-radius:2px;overflow:hidden;margin-top:8px}
+.bar div{height:100%;background:var(--accent)}
+pre{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 .actions{float:right}
-.actions a{color:#b3261e;font-size:12px;margin-left:10px}
-.actions a.n{color:#0a7149}
-table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #c9d8de;vertical-align:middle}
-td.k{width:38%;color:#456072}
-.card{background:#ffffff;border:1px solid #c9d8de;border-radius:8px;padding:6px 14px;margin-bottom:14px}
-input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #738b9a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;font-size:13px;background:#ffffff;color:#142733}
+.actions a{color:var(--danger);font-size:12px;margin-left:12px}
+.actions a.n{color:var(--accent)}
+table{border-collapse:collapse;width:100%}
+td{padding:12px 18px;border-bottom:1px solid var(--line);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+td.c{text-align:right}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:12px;margin-bottom:12px;overflow:hidden}
+.note{padding:12px 18px}
+form{margin:0}
+input[type=text],input[type=search],select{height:34px;box-sizing:border-box;padding:0 12px;border:1px solid var(--line);border-radius:8px;font-family:var(--font);font-size:13px;background:var(--page);color:var(--fg)}
 input[type=text]{width:280px}
-button,input[type=submit]{padding:5px 12px;border:1px solid #738b9a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;background:#f0f7f9;color:#142733;font-size:13px}
-.on{color:#0a7149;font-weight:bold}.off{color:#b3261e;font-weight:bold}
-.toggle{padding:3px 10px;border:1px solid #738b9a;border-radius:12px;font-size:12px;margin-left:8px;color:#142733;background:#f0f7f9}
-.toggle.sel{background:#0a7149;color:#ffffff;border-color:#0a7149}
-.err{max-width:640px;margin:60px auto;padding:0 24px}
-.err .icon{font-size:48px;color:#456072}
-.err h1{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:24px;font-weight:normal;margin:12px 0}
-.err .btn{display:inline-block;background:#0a7149;color:#ffffff;padding:8px 18px;border-radius:4px;margin-right:10px}
-.err .btn2{display:inline-block;color:#0a7149;padding:8px 6px}
-.err details,.err .details{margin-top:24px;color:#456072;font-size:13px}
-.err code{background:#c9d8de;padding:1px 4px;border-radius:3px}
-";
-
-const STYLE_DARK: &str = "<style>
-body{font-family:\"RabbitHole UI\",sans-serif;margin:0;background:#090f19;color:#f0f7f9}
-header{background:#090f19;color:#f0f7f9;padding:14px 32px;border-bottom:1px solid #243746;display:flex;align-items:center}
-header svg{width:32px;height:32px;margin-right:14px;flex:none}
-header h1{margin:0;font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:22px;font-weight:bold;letter-spacing:0}
-main{max-width:920px;margin:0 auto;padding:20px 32px}
-h2{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:16px;color:#9baebd;margin:24px 0 8px 0;border-bottom:1px solid #243746;padding-bottom:4px}
-h3{font-size:14px;margin:18px 0 6px 0}
-ul{list-style:none;padding:0;margin:0}
-li{padding:7px 10px;border-bottom:1px solid #243746;background:#111d2a}
-a{color:#70edb0;text-decoration:none}
-li .u{color:#9baebd;font-size:12px;margin-left:8px}
-.muted{color:#9baebd}
-.empty{padding:24px;text-align:center;color:#9baebd;background:#111d2a;border:1px dashed #58708a}
-.bar{height:6px;background:#243746;border-radius:3px;overflow:hidden;margin-top:4px}
-.bar div{height:100%;background:#70edb0}
-pre{background:#111d2a;border:1px solid #243746;padding:12px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;color:#f0f7f9}
-.actions{float:right}
-.actions a{color:#f28b82;font-size:12px;margin-left:10px}
-.actions a.n{color:#70edb0}
-table{border-collapse:collapse;width:100%}td{padding:6px 8px;border-bottom:1px solid #243746;vertical-align:middle}
-td.k{width:38%;color:#9baebd}
-.card{background:#111d2a;border:1px solid #243746;border-radius:8px;padding:6px 14px;margin-bottom:14px}
-input[type=text],input[type=search],select{padding:5px 8px;border:1px solid #58708a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;font-size:13px;background:#090f19;color:#f0f7f9}
-input[type=text]{width:280px}
-button,input[type=submit]{padding:5px 12px;border:1px solid #58708a;border-radius:4px;font-family:\"RabbitHole UI\",sans-serif;background:#1b2b3b;color:#f0f7f9;font-size:13px}
-.on{color:#70edb0;font-weight:bold}.off{color:#f28b82;font-weight:bold}
-.toggle{padding:3px 10px;border:1px solid #58708a;border-radius:12px;font-size:12px;margin-left:8px;color:#f0f7f9;background:#1b2b3b}
-.toggle.sel{background:#70edb0;color:#090f19;border-color:#70edb0}
-.err{max-width:640px;margin:60px auto;padding:0 24px}
-.err .icon{font-size:48px;color:#9baebd}
-.err h1{font-family:\"RabbitHole Display\",\"RabbitHole UI\",sans-serif;font-size:24px;font-weight:normal;margin:12px 0}
-.err .btn{display:inline-block;background:#70edb0;color:#090f19;padding:8px 18px;border-radius:4px;margin-right:10px}
-.err .btn2{display:inline-block;color:#70edb0;padding:8px 6px}
-.err details,.err .details{margin-top:24px;color:#9baebd;font-size:13px}
-.err code{background:#243746;padding:1px 4px;border-radius:3px}
+input[type=text]:focus,input[type=search]:focus,select:focus{border-color:var(--accent);outline:1px solid var(--accent)}
+button,input[type=submit],.toggle{display:inline-block;box-sizing:border-box;height:34px;line-height:32px;padding:0 16px;margin:0 0 0 8px;border:1px solid var(--line);border-radius:17px;font-family:var(--font);font-size:13px;background:var(--page);color:var(--accent)}
+.toggle:hover,button:hover,input[type=submit]:hover{background:var(--soft)}
+.toggle.sel{background:var(--tint);color:var(--on-tint);border-color:var(--tint)}
+.sw{display:inline-block;position:relative;width:40px;height:22px;box-sizing:border-box;border-radius:11px;border:2px solid var(--off);background:var(--soft);vertical-align:middle}
+.sw i{position:absolute;left:4px;top:4px;width:10px;height:10px;border-radius:50%;background:var(--off)}
+.sw.on{background:var(--accent);border-color:var(--accent)}
+.sw.on i{left:20px;top:2px;width:14px;height:14px;background:var(--on-accent)}
+.on{color:var(--accent);font-weight:bold}.off{color:var(--danger);font-weight:bold}
+.err{max-width:560px;margin:90px auto;padding:0 24px}
+.err .icon{font-size:44px;color:var(--muted)}
+.err h1{font-size:24px;font-weight:normal;margin:12px 0}
+.err .btn{display:inline-block;background:var(--accent);color:var(--on-accent);padding:9px 22px;border-radius:19px;margin-right:10px}
+.err .btn2{display:inline-block;padding:9px 8px}
+.err details,.err .details{margin-top:24px;color:var(--muted);font-size:13px}
+code{background:var(--soft);padding:1px 6px;border-radius:4px}
+.start{max-width:640px;margin:0 auto;padding:16vh 24px 0 24px;text-align:center}
+.start svg{width:72px;height:72px;margin:0 auto 26px auto;display:block}
+.start input[type=text]{width:100%;height:48px;border-radius:24px;padding:0 24px;font-size:15px;background:var(--soft);border-color:var(--soft)}
+.tiles{display:flex;flex-wrap:wrap;justify-content:center;max-width:520px;margin:36px auto 0 auto;position:relative}
+#glow{position:absolute;left:0;top:0;pointer-events:none}
+.start form{position:relative}
+.tile{display:block;width:112px;padding:14px 6px;border-radius:12px;color:var(--fg);font-size:12px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.tile:hover{background:var(--soft)}
+.tile b{display:block;width:48px;height:48px;line-height:48px;margin:0 auto 10px auto;border-radius:24px;background:var(--soft);font-size:18px;font-weight:normal;color:var(--accent)}
+.tile:hover b{background:var(--accent);color:var(--on-accent)}
+.pick{padding:4px 18px 18px 18px}
+.themes{display:flex;flex-wrap:wrap;margin:0 -6px}
+.theme{display:block;width:calc(20% - 12px);margin:0 6px 12px 6px;color:var(--fg);font-size:12px;text-align:center}
+.pv{display:block;position:relative;height:68px;margin-bottom:6px;border-radius:10px;border:2px solid var(--line);overflow:hidden}
+.theme:hover .pv{border-color:var(--muted)}
+.theme.sel .pv{border-color:var(--accent)}
+.theme.sel{color:var(--accent);font-weight:bold}
+.pv i{position:absolute;left:0;top:0;right:0;height:16px}
+.pv b{position:absolute;left:10px;bottom:10px;width:30px;height:12px;border-radius:6px}
+.pv u{position:absolute;right:10px;bottom:14px;width:42px;height:4px;border-radius:2px}
+.chips{display:flex;flex-wrap:wrap;align-items:center;margin:0 -4px}
+.chips .toggle{margin:4px}
+.allfonts{margin-top:8px}
+.dot{display:block;margin:4px;padding:3px;border:2px solid transparent;border-radius:50%}
+.dot i{display:block;width:24px;height:24px;border-radius:50%}
+.dot:hover{border-color:var(--muted)}
+.dot.sel{border-color:var(--accent)}
+@media (max-width:900px){.with-nav nav{display:none}.theme{width:calc(33.3% - 12px)}}
 ";
 
 /// The stylesheet for the current theme.
 pub fn style() -> String {
-    format!("{}{}</style>", if is_dark() { STYLE_DARK } else { STYLE_LIGHT }, STYLE_MOBILE)
+    format!("<style>{}{STYLE}{STYLE_MOBILE}</style>", themes::page_css())
 }
 
 pub fn escape(s: &str) -> String {
@@ -132,10 +136,34 @@ pub fn escape(s: &str) -> String {
 /// The small brand symbol shown in the header of every internal page.
 const BRAND_SYMBOL: &str = include_str!("brand-symbol-small.svg");
 
+/// The brand symbol in a colour that reads on the current theme.
+fn symbol() -> String {
+    BRAND_SYMBOL.replace("#70EDB0", "currentColor")
+}
+
+fn document(title: &str, body: &str) -> String {
+    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body>{body}</body></html>", escape(title), style())
+}
+
 fn shell(title: &str, body: &str) -> String {
-    // The mint symbol is for dark surfaces; the light theme uses the ink one.
-    let symbol = if is_dark() { BRAND_SYMBOL.to_string() } else { BRAND_SYMBOL.replace("#70EDB0", "#142733") };
-    format!("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>{}</title>{}</head><body><header>{}<h1>{}</h1></header><main>{body}</main></body></html>", escape(title), style(), symbol, escape(title))
+    document(title, &format!("<header>{}<h1>{}</h1></header><main>{body}</main>", symbol(), escape(title)))
+}
+
+/// The start page (`about:home`): a search box and the sites visited most.
+pub fn start_page(history: &History, engine: SearchEngine, private: bool) -> String {
+    let url = engine.url("");
+    let action = url.split('?').next().unwrap_or(&url);
+    let mut tiles = String::new();
+    for (host, origin) in history.top_sites(8) {
+        let name = host.trim_start_matches("www.");
+        let letter = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+        tiles.push_str(&format!("<a class=\"tile\" href=\"{}\" title=\"{}\"><b>{}</b>{}</a>", escape(&origin), escape(name), escape(&letter), escape(name)));
+    }
+    let note = if private { "<p class=\"muted\">Private window: history, cookies and site data are forgotten when it closes.</p>" } else { "" };
+    document("New tab", &format!(
+        "<div class=\"start\">{}<form action=\"{}\" method=\"get\"><input type=\"text\" name=\"q\" autocomplete=\"off\" placeholder=\"Search {}\"></form>{note}<div class=\"tiles\">{tiles}</div></div>{}",
+        symbol(), escape(action), escape(engine.name()), themes::glow()
+    ))
 }
 
 /// Parse `a=1&b=2` (form encoding: `+` is a space).
@@ -211,7 +239,7 @@ fn shorten(s: &str, max: usize) -> String {
 pub fn bookmarks_page(bookmarks: &Bookmarks, edit: Option<&str>, bar_shown: bool, notice: Option<&str>) -> String {
     let mut body = String::new();
     if let Some(n) = notice {
-        body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
+        body.push_str(&format!("<div class=\"card note\">{}</div>", escape(n)));
     }
     body.push_str(&format!(
         "<p class=\"muted\">{} bookmarks. {} <a class=\"toggle\" href=\"rabbithole://settings/set?key=show_bookmarks_bar&amp;value={}&amp;back=bookmarks\">{} bookmarks bar</a> <a class=\"toggle\" href=\"rabbithole://bookmark/export\">Export to HTML</a></p>",
@@ -357,26 +385,30 @@ pub struct SiteData {
 }
 
 fn toggle_row(label: &str, help: &str, key: &str, on: bool) -> String {
+    let help = if help.is_empty() { String::new() } else { format!("<span class=\"help\">{help}</span>") };
     format!(
-        "<tr><td class=\"k\">{label}<br><span class=\"muted\" style=\"font-size:12px\">{help}</span></td><td><span class=\"{}\">{}</span> <a class=\"toggle\" href=\"rabbithole://settings/set?key={key}&amp;value={}\">{}</a></td></tr>",
-        if on { "on" } else { "off" },
-        if on { "On" } else { "Off" },
+        "<tr><td>{label}{help}</td><td class=\"c\"><a class=\"sw{}\" role=\"switch\" aria-checked=\"{on}\" title=\"{}\" href=\"rabbithole://settings/set?key={key}&amp;value={}\"><i></i></a></td></tr>",
+        if on { " on" } else { "" },
+        if on { "Turn off" } else { "Turn on" },
         if on { 0 } else { 1 },
-        if on { "Turn off" } else { "Turn on" }
     )
 }
 
 fn text_row(label: &str, help: &str, key: &str, value: &str, width: u32) -> String {
     format!(
-        "<tr><td class=\"k\">{label}<br><span class=\"muted\" style=\"font-size:12px\">{help}</span></td><td><form action=\"rabbithole://settings/set\" method=\"get\"><input type=\"hidden\" name=\"key\" value=\"{key}\"><input type=\"text\" name=\"value\" value=\"{}\" style=\"width:{width}px\"> <input type=\"submit\" value=\"Save\"></form></td></tr>",
-        escape(value)
+        "<tr><td>{label}<span class=\"help\">{help}</span></td><td class=\"c\"><form action=\"rabbithole://settings/set\" method=\"get\"><input type=\"hidden\" name=\"key\" value=\"{key}\"><input type=\"text\" name=\"value\" value=\"{}\" style=\"width:{}px\"><input type=\"submit\" value=\"Save\"></form></td></tr>",
+        escape(value), width.min(240)
     )
 }
 
+/// A changed setting loads the page again: stay where the reader was.
+const KEEP_SCROLL: &str = "<script>if(/^y\\d/.test(name)){scrollTo(0,+name.slice(1));setTimeout(()=>name='',400)}addEventListener('click',e=>{if(e.target.closest('a[href*=\"settings/set\"]'))name='y'+Math.round(scrollY)})</script>";
+
 fn select_row(label: &str, key: &str, options: &[(&str, &str)], current: &str) -> String {
     let opts: String = options.iter().map(|(v, l)| format!("<option value=\"{v}\"{}>{}</option>", if *v == current { " selected" } else { "" }, escape(l))).collect();
+    // Without scripts the button still sends the choice.
     format!(
-        "<tr><td class=\"k\">{label}</td><td><form action=\"rabbithole://settings/set\" method=\"get\"><input type=\"hidden\" name=\"key\" value=\"{key}\"><select name=\"value\">{opts}</select> <input type=\"submit\" value=\"Save\"></form></td></tr>"
+        "<tr><td>{label}</td><td class=\"c\"><form action=\"rabbithole://settings/set\" method=\"get\"><input type=\"hidden\" name=\"key\" value=\"{key}\"><select name=\"value\" onchange=\"this.form.submit()\">{opts}</select><noscript><input type=\"submit\" value=\"Save\"></noscript></form></td></tr>"
     )
 }
 
@@ -399,7 +431,7 @@ fn adblock_section_html(a: &AdblockSection, blocking: bool) -> String {
             (true, None) => " &middot; rules loading…".into(),
         };
         out.push_str(&format!(
-            "<tr><td class=\"k\">{}</td><td>version {} &middot; {}{rules}</td></tr>",
+            "<tr><td>{}</td><td class=\"c muted\">version {} &middot; {}{rules}</td></tr>",
             escape(l.name),
             escape(&l.version),
             escape(&l.source)
@@ -412,7 +444,7 @@ fn adblock_section_html(a: &AdblockSection, blocking: bool) -> String {
     } else {
         "<a class=\"toggle\" href=\"rabbithole://adblock/update\">Update lists now</a>".to_string()
     };
-    out.push_str(&format!("<tr><td class=\"k\">Update<br><span class=\"muted\" style=\"font-size:12px\">Downloads EasyList and EasyPrivacy from easylist.to</span></td><td>{button}</td></tr>"));
+    out.push_str(&format!("<tr><td>Update<span class=\"help\">Downloads EasyList and EasyPrivacy from easylist.to</span></td><td class=\"c\">{button}</td></tr>"));
     out.push_str("</table></div>");
     out.push_str("<h2>Sites where ads and trackers are allowed</h2>");
     if a.sites.is_empty() {
@@ -460,30 +492,21 @@ fn isolation_card(on: bool) -> String {
 }
 
 /// `about:settings`
-pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
+pub fn settings_page(s: &Settings, os_dark: bool, fonts: &[String], sites: &[SiteData], default_download_dir: &str, notice: Option<&str>, private: bool, adblock: &AdblockSection) -> String {
     let mut body = String::new();
     if let Some(n) = notice {
-        body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
+        body.push_str(&format!("<div class=\"card note\">{}</div>", escape(n)));
     }
     if private {
-        body.push_str("<div class=\"card\">This is a private window: changes here apply to this window only and are forgotten when it closes.</div>");
+        body.push_str("<div class=\"card note\">This is a private window: changes here apply to this window only and are forgotten when it closes.</div>");
     }
     #[cfg(target_os = "android")]
     if crate::lab::regular() && !private {
         body.push_str(&isolation_card(crate::lab::isolated()));
     }
-    body.push_str("<h2>On startup</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
-    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
-    body.push_str("</table></div>");
-
-    body.push_str("<h2>Search</h2><div class=\"card\"><table>");
-    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
-    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
-    body.push_str("</table></div>");
-
-    body.push_str("<h2>Appearance</h2><div class=\"card\"><table>");
-    body.push_str(&select_row("Theme", "theme", &[("system", "Follow the system"), ("light", "Light"), ("dark", "Dark")], s.theme.id()));
+    body.push_str("<h2 id=\"appearance\">Appearance</h2>");
+    body.push_str(&themes::picker(s.theme.id(), &s.accent, &s.pattern, os_dark, &themes::font_picker(&s.ui_font, fonts)));
+    body.push_str("<div class=\"card\"><table>");
     let zooms: Vec<(String, String)> = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200].iter().map(|z| (format!("{:.2}", *z as f32 / 100.0), format!("{z}%"))).collect();
     let zref: Vec<(&str, &str)> = zooms.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let cur = format!("{:.2}", s.default_zoom);
@@ -498,29 +521,39 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
     }
     body.push_str("</table></div>");
 
-    body.push_str("<h2>Content</h2><div class=\"card\"><table>");
+    body.push_str("<h2 id=\"on-startup\">On startup</h2><div class=\"card\"><table>");
+    body.push_str(&toggle_row("Restore previous session", "Reopen the tabs that were open (also after a crash)", "restore_session", s.restore_session));
+    body.push_str(&text_row("Home page", "about:home is the built-in start page", "homepage", &s.homepage, 320));
+    body.push_str("</table></div>");
+
+    body.push_str("<h2 id=\"search\">Search</h2><div class=\"card\"><table>");
+    let engines: Vec<(&str, &str)> = SearchEngine::ALL.iter().map(|e| (e.id(), e.name())).collect();
+    body.push_str(&select_row("Search engine used in the address bar", "search_engine", &engines, s.search_engine.id()));
+    body.push_str("</table></div>");
+
+    body.push_str("<h2 id=\"content\">Content</h2><div class=\"card\"><table>");
     body.push_str(&toggle_row("JavaScript", "Applies when a page is (re)loaded", "javascript", s.javascript));
     body.push_str(&toggle_row("Images", "", "images", s.images));
     body.push_str(&text_row("Preferred languages", "Sent to sites as Accept-Language", "accept_language", &s.accept_language, 260));
     body.push_str("</table></div>");
 
-    body.push_str("<h2>Privacy</h2><div class=\"card\"><table>");
+    body.push_str("<h2 id=\"privacy\">Privacy</h2><div class=\"card\"><table>");
     body.push_str(&toggle_row("Block ads and trackers", "Off by default. Reload open web pages to apply a change.", "block_trackers", s.block_trackers));
     body.push_str(&toggle_row("Block third-party cookies", "Cross-site subresources get no cookies and cannot set any", "block_third_party_cookies", s.block_third_party_cookies));
-    body.push_str(&select_row("Cookie dialogs<br><span class=\"muted\" style=\"font-size:12px\">Answer European cookie-consent banners automatically</span>", "cookie_consent", &[("off", "Off (ask me)"), ("reject", "Auto-reject"), ("accept", "Auto-accept")], s.cookie_consent.id()));
-    body.push_str("<tr><td class=\"k\">Handled cookie dialogs</td><td><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");
-    body.push_str("<tr><td class=\"k\">Clear browsing data</td><td><a class=\"toggle\" href=\"rabbithole://data/clear-history\">History</a><a class=\"toggle\" href=\"rabbithole://data/clear-cookies\">All cookies and site data</a><a class=\"toggle\" href=\"rabbithole://data/clear-cache\">Cache</a></td></tr>");
+    body.push_str(&select_row("Cookie dialogs<span class=\"help\">Answer European cookie-consent banners automatically</span>", "cookie_consent", &[("off", "Off (ask me)"), ("reject", "Auto-reject"), ("accept", "Auto-accept")], s.cookie_consent.id()));
+    body.push_str("<tr><td>Handled cookie dialogs</td><td class=\"c\"><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");
+    body.push_str("<tr><td>Clear browsing data</td><td class=\"c\"><a class=\"toggle\" href=\"rabbithole://data/clear-history\">History</a><a class=\"toggle\" href=\"rabbithole://data/clear-cookies\">All cookies and site data</a><a class=\"toggle\" href=\"rabbithole://data/clear-cache\">Cache</a></td></tr>");
     body.push_str("</table></div>");
 
     body.push_str(&adblock_section_html(adblock, s.block_trackers));
 
-    body.push_str("<h2>Downloads</h2><div class=\"card\"><table>");
+    body.push_str("<h2 id=\"downloads\">Downloads</h2><div class=\"card\"><table>");
     let dir_help = format!("Empty: {}", escape(default_download_dir));
     body.push_str(&text_row("Download folder", &dir_help, "download_dir", &s.download_dir, 320));
     body.push_str(&toggle_row("Ask where to save each file", "", "ask_download", s.ask_download));
     body.push_str("</table></div>");
 
-    body.push_str("<h2>Site data</h2>");
+    body.push_str("<h2 id=\"site-data\">Site data</h2>");
     if sites.is_empty() {
         body.push_str("<div class=\"empty\">No site stores cookies or settings.</div>");
     } else {
@@ -543,8 +576,11 @@ pub fn settings_page(s: &Settings, sites: &[SiteData], default_download_dir: &st
         body.push_str("</ul>");
     }
     body.push_str("<p class=\"muted\">Settings are stored in <code>settings.txt</code> in the profile folder.</p>");
-    shell("Settings", &body)
+    document("Settings", &format!(
+        "<div class=\"with-nav\"><nav><a href=\"#appearance\">Appearance</a><a href=\"#on-startup\">On startup</a><a href=\"#search\">Search</a><a href=\"#content\">Content</a><a href=\"#privacy\">Privacy</a><a href=\"#downloads\">Downloads</a><a href=\"#site-data\">Site data</a></nav><main><h1 style=\"font-size:24px;font-weight:normal;margin:14px 0 4px 4px\">Settings</h1>{body}</main></div>{KEEP_SCROLL}"
+    ))
 }
+
 
 // ------------------------------------------------------------- autocookies
 
@@ -554,10 +590,10 @@ pub fn autocookies_page(a: &AutoCookies, mode: ConsentMode, query: &str, notice:
     let query = query.trim();
     let mut body = String::new();
     if let Some(n) = notice.filter(|n| !n.is_empty()) {
-        body.push_str(&format!("<div class=\"card\">{}</div>", escape(n)));
+        body.push_str(&format!("<div class=\"card note\">{}</div>", escape(n)));
     }
     if private {
-        body.push_str("<div class=\"card\">Private window: dialogs handled here are not saved to the log.</div>");
+        body.push_str("<div class=\"card note\">Private window: dialogs handled here are not saved to the log.</div>");
     }
     // Global mode.
     body.push_str("<h2>Cookie dialogs</h2><div class=\"card\"><table><tr><td class=\"k\">When a site shows a cookie-consent dialog<br><span class=\"muted\" style=\"font-size:12px\">Only buttons inside the consent dialog are ever clicked</span></td><td>");
@@ -696,7 +732,7 @@ pub fn media_page(text: &str) -> String {
 /// `about:version`
 pub fn version_page(font_faces: usize, profile: &Profile, cookies: usize) -> String {
     let body = format!(
-        r#"<table>
+        r#"<div class="card"><table>
 <tr><td>RabbitHole</td><td>{}</td></tr>
 <tr><td>Engine</td><td>rabbithole-engine {}</td></tr>
 <tr><td>Platform</td><td>{} {}</td></tr>
@@ -705,7 +741,7 @@ pub fn version_page(font_faces: usize, profile: &Profile, cookies: usize) -> Str
 <tr><td>Cookies</td><td>{}</td></tr>
 <tr><td>Profile</td><td>{}</td></tr>
 <tr><td>License</td><td><a href="https://www.apache.org/licenses/LICENSE-2.0">Apache License 2.0</a></td></tr>
-</table>
+</table></div>
 <p class="muted">A web browser written from scratch with its own HTML, CSS, layout, rasterizer and JavaScript engine.</p>
 <p><a href="https://rabbitholebrowser.org/">RabbitHole website</a> &middot; <a href="https://rhengine.com/">RHEngine website</a></p>
 <h2>Internal pages</h2>
@@ -994,7 +1030,7 @@ mod tests {
             updating: false,
             private: false,
         };
-        let page = settings_page(&s, &sites, "/home/u/Downloads", None, false, &ad);
+        let page = settings_page(&s, false, &[], &sites, "/home/u/Downloads", None, false, &ad);
         assert!(page.contains("rabbithole://adblock/update"));
         assert!(page.contains("rabbithole://adblock/remove?example.com"));
         assert!(page.contains("202612090942") && page.contains("bundled"));
@@ -1002,7 +1038,7 @@ mod tests {
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
         assert!(page.contains("rabbithole://settings/set?key=block_trackers&amp;value=1"));
         let enabled = Settings { block_trackers: true, ..s };
-        let enabled_page = settings_page(&enabled, &[], "/home/u/Downloads", None, false, &ad);
+        let enabled_page = settings_page(&enabled, false, &[], &[], "/home/u/Downloads", None, false, &ad);
         assert!(enabled_page.contains("rabbithole://settings/set?key=block_trackers&amp;value=0"));
         assert!(enabled_page.contains("1234 rules"));
         assert!(page.contains("<option value=\"duckduckgo\" selected>"));

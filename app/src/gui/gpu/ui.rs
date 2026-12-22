@@ -185,7 +185,7 @@ impl App {
             no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none()),
             no_button_press: overlays_patched || !press,
             no_notice_bars: overlays_patched || (self.hang_bar().is_none() && self.crash_bar().is_none()),
-            no_toasts: overlays_patched || self.toasts.is_empty(),
+            no_toasts: overlays_patched || (self.toasts.is_empty() && self.status_bubble().is_none() && self.tooltip().is_none()),
             no_popups: overlays_patched || (self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none() && !(self.ui_focus == crate::gui::UiFocus::Url && !self.suggestions.is_empty())),
             no_debug_overlays: overlays_patched || (!self.show_stats && !self.settings.performance_overlay),
         }
@@ -223,6 +223,8 @@ impl App {
             out.push((r, "perf"));
             self.overlay_layouts.perf = Some((r, text, size));
         }
+        out.extend(self.status_bubble().map(|b| (b.0, "status")));
+        out.extend(self.tooltip().map(|b| (b.0, "tooltip")));
         out.extend(self.popup_rects().into_iter().map(|r| (r, "popup")));
         out
     }

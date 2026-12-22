@@ -2139,9 +2139,11 @@ impl Loader {
         )
     }
 
-    /// Drop shared text and font caches nothing uses (all with `force`,
-    /// including the HTTP cache's memory; the disk cache stays).
+    /// Drop shared text and font caches nothing uses and this thread's parsed
+    /// style sheets (with `force` also the HTTP cache's memory; the disk
+    /// cache stays).
     pub fn trim_caches(&self, force: bool) {
+        clear_parsed_sheets();
         let mut c = self.caches.lock().unwrap();
         c.css.retain(|_, v| Arc::strong_count(v) > 1);
         c.fonts.retain(|_, v| v.as_ref().is_some_and(|f| Arc::strong_count(f) > 1));
@@ -4737,21 +4739,30 @@ impl Page {
     }
 }
 
+type SheetKey = (Box<str>, Option<Box<str>>, Box<str>);
+
+rabbithole_tls::thread_local! {
+    /// Bytes of source text and the sheets of [`parsed_sheet_cached`].
+    static PARSED_SHEETS: std::cell::RefCell<(usize, HashMap<SheetKey, Stylesheet>)> = std::cell::RefCell::new((0, HashMap::new()));
+}
+
+/// Empty this thread's cache of parsed style sheets (a page keeps its own).
+fn clear_parsed_sheets() {
+    let sheets = PARSED_SHEETS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    drop(sheets);
+}
+
 /// A parsed style sheet (with its imports resolved and media applied) for
 /// this source text, media and base URL: re-collecting the sheets after a
 /// script inserts or removes one (style-in-JS, Polymer / Shady CSS) parses
 /// only the new ones.
 fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl FnOnce() -> Stylesheet) -> Stylesheet {
-    type Key = (Box<str>, Option<Box<str>>, Box<str>);
-    rabbithole_tls::thread_local! {
-        static CACHE: std::cell::RefCell<(usize, HashMap<Key, Stylesheet>)> = std::cell::RefCell::new((0, HashMap::new()));
-    }
-    let key: Key = (text.into(), media.map(Into::into), base.into());
-    if let Some(s) = CACHE.with(|c| c.borrow().1.get(&key).cloned()) {
+    let key: SheetKey = (text.into(), media.map(Into::into), base.into());
+    if let Some(s) = PARSED_SHEETS.with(|c| c.borrow().1.get(&key).cloned()) {
         return s;
     }
     let sheet = parse();
-    CACHE.with(|c| {
+    PARSED_SHEETS.with(|c| {
         let mut c = c.borrow_mut();
         // Bounded by source size; dropped wholesale when full.
         if c.0 + text.len() > 32 << 20 {
@@ -4768,6 +4779,20 @@ fn parsed_sheet_cached(text: &str, media: Option<&str>, base: &str, parse: impl 
 /// [`rabbithole_layout::scrolling_area`].
 pub(crate) fn scrolling_area(b: &rabbithole_layout::LayoutBox) -> (f32, f32) {
     rabbithole_layout::scrolling_area(b)
+}
+
+#[cfg(test)]
+mod parsed_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn trimmed_sheets_are_parsed_again() {
+        let mut parses = 0;
+        let mut get = |n: &mut i32| parsed_sheet_cached("p{color:red}", None, "trim-test", || { *n += 1; rabbithole_css::parse_stylesheet("p{color:red}") }).rules.len();
+        assert_eq!((get(&mut parses), get(&mut parses), parses), (1, 1, 1));
+        clear_parsed_sheets();
+        assert_eq!((get(&mut parses), parses), (1, 2));
+    }
 }
 
 /// Could these mutations add, remove or retarget an `<a>` / `<area>` link?

@@ -4,7 +4,7 @@
 //! auto-wait and return what changed, forms, network, tabs, screenshots.
 //! See `docs/AI_INTERFACE.md`.
 
-use std::io::{BufRead, Write};
+use std::io::Write;
 
 use rabbithole_agent::{Agent, Config};
 use serde_json::{json, Value};
@@ -124,10 +124,15 @@ pub fn serve(args: &[String]) -> Result<(), String> {
     if no_robots {
         state.agent().set_robots(false);
     }
-    let stdin = std::io::stdin();
+    let input = crate::idle::Input::stdin();
     let stdout = std::io::stdout();
     eprintln!("rabbithole mcp: ready (protocol {PROTOCOL_VERSION})");
-    for line in stdin.lock().lines() {
+    while let Some(line) = input.next(|p| {
+        // (No agent yet: nothing to release, and starting one costs memory.)
+        if let Some(agent) = &mut state.agent {
+            agent.release_memory(p == crate::idle::Pause::Trim);
+        }
+    }) {
         let line = line.map_err(|e| format!("stdin error: {e}"))?;
         if line.trim().is_empty() {
             continue;
