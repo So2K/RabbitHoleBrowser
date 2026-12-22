@@ -46,6 +46,8 @@ pub(super) fn next_use_stamp() -> u64 {
 
 pub struct Tab {
     pub id: u64,
+    /// The document has not sent its first picture yet.
+    pub unseen: bool,
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
     /// other tabs".
     pub pinned: bool,
@@ -157,6 +159,7 @@ impl Tab {
             tile_damage: Default::default(),
             compositor_sent: false,
             title: String::from("New tab"),
+            unseen: false,
             current_url: None,
             history: Vec::new(),
             index: 0,
@@ -285,6 +288,7 @@ impl Tab {
     /// A new document was committed.
     pub fn new_document(&mut self) {
         self.document += 1;
+        self.unseen = true;
     }
 
     /// Whether history entry `target` belongs to the document shown, so

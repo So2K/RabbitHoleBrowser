@@ -823,6 +823,9 @@ impl Worker {
             self.consent_tick();
             self.send_session_changes();
             let t3 = Instant::now();
+            if self.page.as_mut().is_some_and(|p| p.look_for_new_ads()) {
+                self.dirty = true;
+            }
             self.flush();
             if self.teardown_more {
                 // A teardown older than this takes bigger slices.
@@ -1050,6 +1053,10 @@ impl Worker {
             let now = self.engine.start.elapsed().as_secs_f64() * 1000.0;
             let left = (due - now).max(0.0);
             wait = Some(wait.map(|w| w.min(left)).unwrap_or(left));
+        }
+        if let Some(d) = self.page.as_ref().filter(|_| self.active).and_then(|p| p.next_ad_search()) {
+            let left = d.as_secs_f64() * 1000.0;
+            wait = Some(wait.map_or(left, |w| w.min(left)));
         }
         if self.load_phase.is_some() && !self.awaiting_scripts {
             // Watch for the end of image or embedded document loading.

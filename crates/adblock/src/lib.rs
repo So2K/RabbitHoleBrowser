@@ -384,6 +384,8 @@ impl Engine {
 // Bundled lists
 
 static EASYLIST_GZ: &[u8] = include_bytes!("../lists/easylist.txt.gz");
+/// Rules of our own, always used.
+static OWN: &str = include_str!("../lists/own.txt");
 static EASYPRIVACY_GZ: &[u8] = include_bytes!("../lists/easyprivacy.txt.gz");
 
 /// The bundled lists: (file stem, download URL).
@@ -507,6 +509,7 @@ fn build_default() -> Arc<Engine> {
         let text = default_text(name, dir.as_deref());
         b.add_list(&text);
     }
+    b.add_list(OWN);
     Arc::new(b.finish())
 }
 

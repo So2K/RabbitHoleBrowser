@@ -1023,13 +1023,24 @@ pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32
 }
 
 /// Draw a toolbar button.
-pub fn draw_button(canvas: &mut Canvas, s: f32, rect: Rect, icon: Icon, enabled: bool, hovered: bool, color: Option<Color>) {
+pub fn draw_button(canvas: &mut Canvas, s: f32, rect: Rect, icon: Icon, enabled: bool, hover: f32, color: Option<Color>) {
     let p = pal();
-    if hovered && enabled {
-        canvas.fill_rounded_rect(rect, (RADIUS * s).min(rect.h / 2.0), p.hover_bg);
+    if hover > 0.0 && enabled {
+        canvas.fill_rounded_rect(rect, (RADIUS * s).min(rect.h / 2.0), faded(p.hover_bg, hover));
     }
-    let c = color.unwrap_or(if !enabled { p.text_disabled } else if hovered { p.text } else { p.text_muted });
+    let c = color.unwrap_or(if !enabled { p.text_disabled } else { blend(p.text_muted, p.text, hover) });
     draw_icon(canvas, icon, rect, 18.0 * s, c);
+}
+
+/// `c` with `t` (0..1) of its opacity.
+pub fn faded(c: Color, t: f32) -> Color {
+    c.with_alpha((c.a as f32 * t.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// From `a` to `b` by `t` (0..1).
+pub fn blend(a: Color, b: Color, t: f32) -> Color {
+    let l = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t.clamp(0.0, 1.0)).round() as u8;
+    Color { r: l(a.r, b.r), g: l(a.g, b.g), b: l(a.b, b.b), a: l(a.a, b.a) }
 }
 
 /// Indeterminate progress animation.

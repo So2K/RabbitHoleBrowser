@@ -120,6 +120,10 @@ pub struct Settings {
     pub show_bookmarks_bar: bool,
     /// Animate wheel and keyboard scrolling.
     pub smooth_scrolling: bool,
+    /// Blur the page along a fast scroll.
+    pub motion_blur: bool,
+    /// Fades and glides of the interface.
+    pub animations: bool,
     /// Automatic handling of cookie-consent dialogs.
     pub cookie_consent: ConsentMode,
     /// Show memory, CPU and frame rate over the page (off by default).
@@ -138,7 +142,7 @@ impl Default for Settings {
         Settings {
             javascript: true,
             images: true,
-            block_trackers: false,
+            block_trackers: true,
             block_third_party_cookies: false,
             homepage: "about:home".into(),
             search_engine: SearchEngine::DuckDuckGo,
@@ -153,6 +157,8 @@ impl Default for Settings {
             accept_language: rabbithole_net::locale::default_accept_language(),
             show_bookmarks_bar: false,
             smooth_scrolling: true,
+            motion_blur: true,
+            animations: true,
             cookie_consent: ConsentMode::Off,
             performance_overlay: false,
             tiled_rendering: true,
@@ -169,7 +175,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\nmotion_blur={}\nanimations={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -187,6 +193,8 @@ impl Settings {
             clean(&self.accept_language),
             b(self.show_bookmarks_bar),
             b(self.smooth_scrolling),
+            b(self.motion_blur),
+            b(self.animations),
             self.cookie_consent.id(),
             b(self.performance_overlay),
             b(self.tiled_rendering),
@@ -244,6 +252,8 @@ impl Settings {
             }
             "show_bookmarks_bar" => self.show_bookmarks_bar = on,
             "smooth_scrolling" => self.smooth_scrolling = on,
+            "motion_blur" => self.motion_blur = on,
+            "animations" => self.animations = on,
             "performance_overlay" => self.performance_overlay = on,
             "tiled_rendering" => self.tiled_rendering = on,
             "gpu_compositing" => self.gpu_compositing = on,
@@ -289,6 +299,8 @@ mod tests {
             accept_language: "en-US,en;q=0.9".into(),
             show_bookmarks_bar: true,
             smooth_scrolling: false,
+            motion_blur: false,
+            animations: false,
             cookie_consent: ConsentMode::Reject,
             performance_overlay: true,
             tiled_rendering: false,
@@ -311,9 +323,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("rh-settings-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("settings.txt");
-        assert!(!Settings::load(&path).block_trackers);
+        assert!(Settings::load(&path).block_trackers);
         std::fs::write(&path, "javascript=0\n").unwrap();
-        assert!(!Settings::load(&path).block_trackers);
+        assert!(Settings::load(&path).block_trackers);
         std::fs::write(&path, "block_trackers=0\n").unwrap();
         assert!(!Settings::load(&path).block_trackers);
         s.save(&path);

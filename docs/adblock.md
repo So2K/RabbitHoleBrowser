@@ -131,11 +131,15 @@ selector can apply to the host. It is skipped for non-http(s) pages and when blo
   being the downloaded file's modification time) and the rule counts from
   `Engine::stats()`.
 
+`crates/adblock/lists/own.txt` holds a few rules of our own, mostly for Russian
+ad networks and sites, which EasyList leaves to regional lists. It is compiled
+in and always loaded after the two lists.
+
 ## User interface
 
-* **Global switch.** Blocking is off by default for new profiles and
+* **Global switch.** Blocking is on by default for new profiles and
   existing profiles without a saved setting. A saved choice is kept.
-  Enable blocking under Privacy in `about:settings` or from the main menu.
+  Change it under Privacy in `about:settings` or from the main menu.
   Headless page commands such as `rabbithole screenshot` use the same
   profile setting, lists and site exceptions. They wait for the full lists
   before a web navigation with blocking enabled. The standalone `shot`

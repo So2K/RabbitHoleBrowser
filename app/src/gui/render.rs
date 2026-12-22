@@ -1,5 +1,6 @@
 //! Painting the window: page, overlays, chrome and popups.
 
+use super::motion::{Key, Shot};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
@@ -36,9 +37,11 @@ impl App {
         #[cfg(target_os = "android")]
         let resize = self.surface_geometry != Some((nw, nh));
         // Desktop: softbuffer leaves the window to the GPU presenter while that is on.
-        #[cfg(not(target_os = "android"))]
+        #[cfg(windows)]
+        let resize = false;
+        #[cfg(not(any(target_os = "android", windows)))]
         let resize = !self.gpu_desktop.wanted();
-                if resize {
+        if resize {
             if self.surface.as_mut().map(|s| s.resize(nw, nh).is_err()).unwrap_or(true) {
                 return;
             }
@@ -46,7 +49,13 @@ impl App {
             { self.surface_geometry = Some((nw, nh)); }
         }
         self.drop_expired_toasts(std::time::Instant::now());
-        if self.settings.performance_overlay && self.real_redraw.replace(false) {
+        let asked = self.real_redraw.replace(false);
+        #[cfg(windows)]
+        if !asked || self.gpu_desktop.wanted() {
+            // The system wants the window drawn: it may have lost the picture.
+            self.rows.forget();
+        }
+        if self.settings.performance_overlay && asked {
             self.perf_frames.record(std::time::Instant::now());
         }
         use rabbithole_engine::script::perf::{self, Counter};
@@ -135,6 +144,18 @@ impl App {
                 }
             }
         }
+        #[cfg(windows)]
+        if self.present_rows(w, h) {
+            if let Some((timing, path)) = picture { timing.composited(path); }
+            self.cover_start_page();
+            self.log_video_summary();
+            return;
+        }
+        // The window refused; another way through the same surface.
+        #[cfg(windows)]
+        if self.surface.as_mut().is_none_or(|s| s.resize(nw, nh).is_err()) {
+            return;
+        }
         let Some(surface) = self.surface.as_mut() else { return };
         if let Ok(mut buffer) = surface.buffer_mut() {
             let copy = perf::timer(Counter::CopyNs);
@@ -208,6 +229,15 @@ impl App {
         #[cfg(windows)]
         self.cover_start_page();
         self.log_video_summary();
+    }
+
+    #[cfg(windows)]
+    fn present_rows(&mut self, w: u32, h: u32) -> bool {
+        let Some(window) = self.hwnd() else { return false };
+        let moving = self.motion.speed != 0.0 || self.crossfade.is_some();
+        let sent = self.rows.present(window, &self.canvas.data, w as usize, h as usize, moving);
+        scrollstats::add(Stat::UiWinBytes, sent.unwrap_or(0) as u64 * w as u64 * 4);
+        sent.is_some()
     }
 
     /// Does the tab on show have the start page (or nothing painted yet)?
@@ -293,8 +323,11 @@ impl App {
             super::android_present::resize_canvas(&mut self.canvas, w, h, gpu.is_some());
             #[cfg(not(any(test, target_os = "android")))]
             self.canvas.resize(w, h);
+            self.chrome_fresh = false;
         }
         let idx = self.active;
+        let now = std::time::Instant::now();
+        self.motion.begin(now);
         // Only the tab on show keeps the window's copy of its page.
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != idx {
@@ -309,19 +342,31 @@ impl App {
         let area = chrome.page_area();
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
-        clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
+        let kept = std::mem::take(&mut self.chrome_fresh) && covered && !gpu;
+        if !kept {
+            clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
+        }
         scrollstats::end(Stat::UiClearUs, st);
         let st = scrollstats::start();
         let scale = self.page_scale();
+        let view = self.css_viewport().height;
+        if let Some(t) = self.tabs.get(idx) {
+            self.motion.scrolled(t.id, t.scroll.1, view);
+        }
+        let blur = if self.settings.motion_blur { self.motion.blur_radius(chrome.s) } else { 0 };
+        let painting = std::time::Instant::now();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
             Some((frame, scroll)) if gpu => {
                 let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
                 if rects.is_empty() { None } else { frame.present_patches(&mut self.canvas, area, &rects, scroll, scale) }
             }
             _ if gpu => None,
-            Some((frame, scroll)) => frame.present(&mut self.canvas, area, scroll, scale),
+            Some((frame, scroll)) => frame.present_moving(&mut self.canvas, area, scroll, scale, blur),
             None => { self.canvas.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
         };
+        if blur > 0 {
+            self.motion.blurred(painting.elapsed());
+        }
         // The damage the page's tiles give since the last redraw (diagnostic:
         // the window diff above still decides what is copied).
         if let Some(tab) = self.tabs.get_mut(idx) {
@@ -351,6 +396,14 @@ impl App {
         {
             self.draw_embedded_placeholders(chrome.s);
             self.draw_embedded_select(chrome.s);
+        }
+        // The page shown before fades out over this one.
+        if let Some(left) = self.crossfade.as_ref().map(|c| c.left(now)) {
+            let stride = self.canvas.width as usize;
+            match (left, &self.crossfade) {
+                (Some(k), Some(c)) => c.shot.blend(&mut self.canvas.data, stride, k),
+                _ => self.crossfade = None,
+            }
         }
         scrollstats::end(Stat::UiFrameUs, st);
         let st = scrollstats::start();
@@ -384,12 +437,18 @@ impl App {
         self.draw_hang_bar();
         self.draw_crash_bar();
         let t = scrollstats::start();
-        self.draw_tab_bar();
+        if !kept {
+            self.draw_tab_bar();
+        }
         scrollstats::end(Stat::UiTabBarUs, t);
         let t = scrollstats::start();
-        self.draw_toolbar();
+        if !kept {
+            self.draw_toolbar();
+        }
         scrollstats::end(Stat::UiToolbarUs, t);
-        self.draw_bookmarks_bar();
+        if !kept {
+            self.draw_bookmarks_bar();
+        }
         self.draw_find_bar();
         self.draw_prompt_bar();
         self.draw_devtools();
@@ -398,11 +457,71 @@ impl App {
         self.draw_stats(area);
         self.draw_perf_overlay(area);
         self.draw_popups();
-        if let Some((r, label)) = self.tooltip() {
+        let tip = self.tooltip();
+        // Nothing over the bars, nothing in them on the move.
+        self.chrome_fresh = !cfg!(target_os = "android")
+            && !self.motion.moving
+            && tip.is_none()
+            && self.menu.is_none()
+            && self.context_menu.is_none()
+            && self.dropdown.is_none()
+            && self.suggestions.is_empty()
+            && !self.devtools_open
+            && !self.animating();
+        let shown = self.opening(Key::Tooltip, tip.as_ref().map(|t| t.0));
+        if let Some((r, label)) = tip {
             self.draw_label_box(r, &label);
+            self.finish_opening(shown, 0.0);
         }
+        self.draw_autoscroll();
         scrollstats::end(Stat::UiChromeUs, st);
+        self.keep_moving();
         picture
+    }
+
+    /// Something is about to be drawn in `r`: keep what is under it while it
+    /// appears. None once it is fully there, or when there is nothing.
+    fn opening(&mut self, key: Key, r: Option<Rect>) -> Option<(Shot, f32)> {
+        let Some(r) = r else {
+            self.motion.forget(key);
+            return None;
+        };
+        let t = self.motion.ease(key, 0.0, 1.0, 26.0);
+        // Room for the shadow.
+        let m = 28.0 * self.ui_scale();
+        (t < 1.0).then(|| (Shot::take(&self.canvas.data, self.canvas.width as usize, (r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m)), t))
+    }
+
+    /// What `opening` announced is drawn: show it part way, `slide` logical
+    /// px above its place at first.
+    fn finish_opening(&mut self, shown: Option<(Shot, f32)>, slide: f32) {
+        let Some((under, t)) = shown else { return };
+        let stride = self.canvas.width as usize;
+        let by = (slide * self.ui_scale() * (1.0 - t)).round() as usize;
+        if by > 0 {
+            let mut drawn = under.again(&self.canvas.data, stride);
+            drawn.shift_up(by);
+            drawn.put(&mut self.canvas.data, stride);
+        }
+        under.blend(&mut self.canvas.data, stride, 1.0 - t);
+    }
+
+    /// The mark where the middle button started scrolling.
+    fn draw_autoscroll(&mut self) {
+        let Some(a) = self.autoscroll else { return };
+        // Never over the bars: they are not drawn again under it.
+        self.canvas.push_clip(self.chrome().page_area());
+        let (p, s) = (*pal(), self.ui_scale());
+        let d = 14.0 * s;
+        let r = Rect::new(a.x - d, a.y - d, 2.0 * d, 2.0 * d);
+        self.canvas.fill_rounded_rect(r, d, p.menu_bg);
+        self.canvas.stroke_rect(r, [1.0; 4], [p.text_muted; 4], [0; 4], d);
+        let dot = 2.5 * s;
+        self.canvas.fill_rounded_rect(Rect::new(a.x - dot, a.y - dot, 2.0 * dot, 2.0 * dot), dot, p.accent);
+        let (w, h) = (10.0 * s, 9.0 * s);
+        draw_icon(&mut self.canvas, Icon::Up, Rect::new(a.x - w / 2.0, a.y - 12.5 * s, w, h), 8.0 * s, p.text);
+        draw_icon(&mut self.canvas, Icon::Down, Rect::new(a.x - w / 2.0, a.y + 3.5 * s, w, h), 8.0 * s, p.text);
+        self.canvas.pop_clip();
     }
 
     /// "This page is not responding" with Wait / Stop buttons.
@@ -526,20 +645,38 @@ impl App {
         }
         let private_text = if self.options.private { Some(pal().private_fg) } else { None };
         let strip = chrome.tab_strip();
+        let first = !self.tabs.iter().any(|t| self.motion.known(Key::TabX(t.id)));
+        // A window being resized drags its tabs along at once.
+        let snap = std::mem::replace(&mut self.strip_width, strip.w) != strip.w || first;
         for i in order {
             let mut r = rects[i];
+            let id = self.tabs[i].id;
+            if snap {
+                self.motion.set(Key::TabX(id), r.x);
+                self.motion.set(Key::TabW(id), r.w);
+            }
+            // Tabs glide to their places; a new one grows out of its left edge.
+            r.x = self.motion.ease(Key::TabX(id), r.x, r.x, 22.0);
+            r.w = self.motion.ease(Key::TabW(id), 0.0, r.w, 22.0);
             if let Some(d) = drag.filter(|d| d.index == i) {
                 r = d.ghost(r, strip);
             }
             let active = i == self.active;
             let hovered = self.hover_tab == Some(i) && drag.is_none();
             let pill = Rect::new(r.x, r.y, r.w, r.h - 4.0 * s);
-            if active {
-                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, p.tab_bg);
-                self.canvas.stroke_rect(pill, [1.0; 4], [p.separator; 4], [0; 4], chrome::RADIUS * s);
-            } else if hovered || drag.is_some_and(|d| d.index == i) {
+            let hover = self.motion.fade(Key::TabHover(id), !active && (hovered || drag.is_some_and(|d| d.index == i)));
+            if hover > 0.0 {
                 let bg = if self.options.private { p.private_fg.with_alpha(30) } else { p.tab_hover_bg };
-                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, bg);
+                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(bg, hover));
+            }
+            let front = self.motion.fade(Key::TabActive(id), active);
+            if front > 0.0 {
+                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(p.tab_bg, front));
+                self.canvas.stroke_rect(pill, [1.0; 4], [chrome::faded(p.separator, front); 4], [0; 4], chrome::RADIUS * s);
+            }
+            // Too narrow to hold anything while it grows.
+            if r.w < 40.0 * s && r.w < rects[i].w - 1.0 {
+                continue;
             }
             let next_plain = i + 1 != self.active && self.hover_tab != Some(i + 1);
             if !active && !hovered && next_plain && i + 1 < rects.len() && drag.is_none() {
@@ -552,7 +689,7 @@ impl App {
             let icon_d = 16.0 * s;
             let icon_x = if tab.pinned { r.x + (r.w - icon_d) / 2.0 } else { r.x + 12.0 * s };
             let icon = Rect::new(icon_x, body.y + (body.h - icon_d) / 2.0, icon_d, icon_d);
-            let color = private_text.filter(|_| !active).unwrap_or(if active { p.text } else { p.text_muted });
+            let color = private_text.filter(|_| !active).unwrap_or(chrome::blend(p.text_muted, p.text, front));
             let mut text_x = r.x + 12.0 * s;
             if tab.is_loading() {
                 let t = tab.load_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
@@ -575,27 +712,29 @@ impl App {
             let label = ellipsize(&fonts, self.ui_font, size, tab.display_title(), max_w);
             self.canvas.draw_text(&fonts, self.ui_font, size, &label, text_x, baseline, color);
             if show_close {
-                if hovered && self.hover_tab_close {
-                    self.canvas.fill_rounded_rect(close, close.w / 2.0, p.hover_bg);
+                let hot = self.motion.fade(Key::TabClose(id), hovered && self.hover_tab_close);
+                if hot > 0.0 {
+                    self.canvas.fill_rounded_rect(close, close.w / 2.0, chrome::faded(p.hover_bg, hot));
                 }
                 draw_icon(&mut self.canvas, Icon::Close, close, 14.0 * s, color);
             }
         }
-        if self.hover_plus {
-            self.canvas.fill_rounded_rect(plus, 9.0 * s, private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg));
+        let hot = self.motion.fade(Key::Plus, self.hover_plus);
+        if hot > 0.0 {
+            self.canvas.fill_rounded_rect(plus, 9.0 * s, chrome::faded(private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg), hot));
         }
-        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(p.text_muted));
+        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(chrome::blend(p.text_muted, p.text, hot)));
         if chrome.title_bar {
             let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
             let icons = [Icon::Minimize, if maximized { Icon::Restore } else { Icon::Maximize }, Icon::Close];
             for (i, (r, icon)) in chrome.caption_buttons().into_iter().zip(icons).enumerate() {
-                let hovered = self.hover_caption == Some(i);
+                let hot = self.motion.fade(Key::Caption(i), self.hover_caption == Some(i));
                 let mut color = private_text.unwrap_or(p.text);
-                if hovered && i == 2 {
-                    self.canvas.fill_rect(r, Color::rgb(0xc4, 0x2b, 0x1c));
-                    color = Color::WHITE;
-                } else if hovered {
-                    self.canvas.fill_rect(r, color.with_alpha(28));
+                if hot > 0.0 && i == 2 {
+                    self.canvas.fill_rect(r, chrome::faded(Color::rgb(0xc4, 0x2b, 0x1c), hot));
+                    color = chrome::blend(color, Color::WHITE, hot);
+                } else if hot > 0.0 {
+                    self.canvas.fill_rect(r, chrome::faded(color.with_alpha(28), hot));
                 }
                 draw_icon(&mut self.canvas, icon, r, 16.0 * s, color);
             }
@@ -700,7 +839,8 @@ impl App {
             } else {
                 None
             };
-            draw_button(&mut self.canvas, s, rect, b.icon(loading, bookmarked), enabled, self.hover_button == Some(b), color);
+            let hot = self.motion.fade(Key::Button(b as usize), self.hover_button == Some(b));
+            draw_button(&mut self.canvas, s, rect, b.icon(loading, bookmarked), enabled, hot, color);
         }
         let focused = self.ui_focus == UiFocus::Url;
         let host = if focused { None } else { chrome::host_range(&self.url_field.text) };
@@ -720,7 +860,7 @@ impl App {
         // The bookmark star inside the right end of the URL field.
         let star = if chrome.mobile { chrome.star_rect() } else { chrome.button_rect(ToolButton::Star) };
         let color = if bookmarked { p.accent } else { p.text_muted };
-        let hovered = !chrome.mobile && self.hover_button == Some(ToolButton::Star);
+        let hovered = self.motion.fade(Key::Button(ToolButton::Star as usize), !chrome.mobile && self.hover_button == Some(ToolButton::Star));
         draw_button(&mut self.canvas, s, star, ToolButton::Star.icon(false, bookmarked), true, hovered, Some(color));
         // The saved rows never hold the moving progress bar.
         if let Some(key) = key {
@@ -897,14 +1037,15 @@ impl App {
         }
         for (i, r) in items {
             let b = &self.bookmarks.items[i];
-            if self.hover_bookmark == Some(i) {
-                self.canvas.fill_rounded_rect(r, 9.0 * s, p.hover_bg);
+            let hot = self.motion.fade(Key::Bookmark(i), self.hover_bookmark == Some(i));
+            if hot > 0.0 {
+                self.canvas.fill_rounded_rect(r, 9.0 * s, chrome::faded(p.hover_bg, hot));
             }
             let icon = Rect::new(r.x + 9.0 * s, r.y + (r.h - 15.0 * s) / 2.0, 15.0 * s, 15.0 * s);
             draw_icon(&mut self.canvas, Icon::Globe, icon, 15.0 * s, p.text_muted);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, b.label(), r.w - 40.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, if self.hover_bookmark == Some(i) { p.text } else { p.text_muted });
+            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, chrome::blend(p.text_muted, p.text, hot));
         }
         if let Some(m) = more {
             draw_icon(&mut self.canvas, Icon::ChevronsRight, m, 16.0 * s, p.text_muted);
@@ -934,8 +1075,8 @@ impl App {
             let field = chrome.find_field();
             self.canvas.stroke_rect(field, [2.0 * s; 4], [p.insecure; 4], [0; 4], field.h / 2.0);
         }
-        draw_button(&mut self.canvas, s, chrome.find_button(0), Icon::Up, n > 0, false, None);
-        draw_button(&mut self.canvas, s, chrome.find_button(1), Icon::Down, n > 0, false, None);
+        draw_button(&mut self.canvas, s, chrome.find_button(0), Icon::Up, n > 0, 0.0, None);
+        draw_button(&mut self.canvas, s, chrome.find_button(1), Icon::Down, n > 0, 0.0, None);
         let (count, color) = if text.is_empty() {
             (if chrome.mobile { String::new() } else { "Enter: next   Shift+Enter: previous   Esc: close".to_string() }, p.text_muted)
         } else if n == 0 {
@@ -947,7 +1088,7 @@ impl App {
         let bx = chrome.find_count_x();
         let baseline = baseline_in(&fonts, self.ui_font, size, chrome.find_field());
         self.canvas.draw_text(&fonts, self.ui_font, size, &count, bx, baseline, color);
-        draw_button(&mut self.canvas, s, chrome.find_close(), Icon::Close, true, false, None);
+        draw_button(&mut self.canvas, s, chrome.find_close(), Icon::Close, true, 0.0, None);
     }
 
     /// "Save as" prompt for a download.
@@ -1102,6 +1243,8 @@ impl App {
         let s = chrome.s;
         let p = *pal();
         let fonts = self.engine.fonts.clone();
+        let listed = (self.ui_focus == UiFocus::Url && !self.suggestions.is_empty()).then(|| self.suggestions_box()).flatten();
+        let shown = self.opening(Key::Suggestions, listed);
         if self.ui_focus == UiFocus::Url && !self.suggestions.is_empty() {
             let rects = self.suggestion_rects();
             if let Some(bg) = self.suggestions_box() {
@@ -1144,6 +1287,8 @@ impl App {
                 self.canvas.pop_clip();
             }
         }
+        self.finish_opening(shown, 6.0);
+        let shown = self.opening(Key::Dropdown, self.dropdown.as_ref().filter(|m| m.embedded_select().is_none()).map(|m| m.rect));
         if let Some(m) = &self.dropdown {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             let native = m.embedded_select().is_none();
@@ -1151,12 +1296,17 @@ impl App {
             let native = true;
             if native { m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s); }
         }
+        self.finish_opening(shown, 6.0);
+        let shown = self.opening(Key::Menu, self.menu.as_ref().map(|m| m.rect));
         if let Some(m) = &self.menu {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
+        self.finish_opening(shown, 8.0);
+        let shown = self.opening(Key::ContextMenu, self.context_menu.as_ref().map(|m| m.rect));
         if let Some(m) = &self.context_menu {
             m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
         }
+        self.finish_opening(shown, 8.0);
     }
 }
 

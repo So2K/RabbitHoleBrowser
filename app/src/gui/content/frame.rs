@@ -469,11 +469,18 @@ impl Frame {
         self.present_within(dst, area, area, scroll, scale)
     }
 
+    /// Like [`Frame::present`], with what scrolls blurred along y by `blur`
+    /// device px (fixed and sticky layers stay sharp).
+    pub fn present_moving(&self, dst: &mut Canvas, area: Rect, scroll: (f32, f32), scale: f32, blur: usize) -> Option<(FrameTiming, &'static str)> {
+        self.present_page_within(dst, area, area, scroll, scale, blur);
+        self.present_video(dst, area, scroll, scale)
+    }
+
     /// Like [`Frame::present`], but write only the pixels inside `clip`
     /// (a part of `area`; the frame is placed by `area` as before). Video
     /// layers are composited over the whole area.
     pub fn present_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
-        self.present_page_within(dst, area, clip, scroll, scale);
+        self.present_page_within(dst, area, clip, scroll, scale, 0);
         self.present_video(dst, area, scroll, scale)
     }
 
@@ -484,7 +491,7 @@ impl Frame {
     /// [`Frame::video_rects`].
     pub fn present_patches(&self, dst: &mut Canvas, area: Rect, rects: &[Rect], scroll: (f32, f32), scale: f32) -> Option<(FrameTiming, &'static str)> {
         for r in rects {
-            self.present_page_within(dst, area, *r, scroll, scale);
+            self.present_page_within(dst, area, *r, scroll, scale, 0);
         }
         self.present_video(dst, area, scroll, scale)
     }
@@ -500,12 +507,19 @@ impl Frame {
     }
 
     /// The page (tiles or canvas, layers) of `present_within`, without video.
-    fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32) {
+    fn present_page_within(&self, dst: &mut Canvas, area: Rect, clip: Rect, scroll: (f32, f32), scale: f32, blur: usize) {
         let (s, x, y) = self.placement(area, scroll, scale);
         let clip = clip.intersect(&area);
         if !self.covers_at(dst.width, dst.height, x as i32, y as i32, clip) {
             dst.fill_rect(clip, if self.background.a > 0 { Color { a: 255, ..self.background } } else { Color::WHITE });
         }
+        let soften = |dst: &mut Canvas| {
+            if blur > 0 {
+                let (w, h) = (dst.width as usize, dst.height as usize);
+                let span = |a: f32, b: f32, max: usize| ((a.ceil().max(0.0) as usize).min(max), (b.floor().max(0.0) as usize).min(max));
+                crate::gui::motion::blur_rows(&mut dst.data, w, span(clip.x, clip.right(), w), span(clip.y, clip.bottom(), h), blur);
+            }
+        };
         match &self.tiles {
             Some(t) => {
                 let (timer, faults) = (crate::gui::scrollstats::start(), crate::gui::scrollstats::on().then(crate::gui::scrollstats::thread_minor_faults));
@@ -513,6 +527,7 @@ impl Frame {
                     Some(page) => blit_clipped(dst, page, x as i32, y as i32, clip),
                     None => blit_tiled(dst, t, x as i32, y as i32, clip),
                 }
+                soften(dst);
                 self.blend_tile_layers(dst, t, area, (x as i32, y as i32), clip, scroll, s);
                 crate::gui::scrollstats::end(crate::gui::scrollstats::C::UiBlitUs, timer);
                 if timer.is_some() && rabbithole_engine::tiles::opt_in("BLITBENCH") {
@@ -522,7 +537,10 @@ impl Frame {
                     crate::gui::scrollstats::add(crate::gui::scrollstats::C::UiBlitFaults, crate::gui::scrollstats::thread_minor_faults().saturating_sub(f));
                 }
             }
-            None => blit_clipped(dst, &self.canvas, x as i32, y as i32, clip),
+            None => {
+                blit_clipped(dst, &self.canvas, x as i32, y as i32, clip);
+                soften(dst);
+            }
         }
         if !self.layers.is_empty() {
             let canvas = ((x as i32) as f32, (y as i32) as f32);

@@ -162,6 +162,29 @@ pub struct IncrementalState {
     pub(crate) anchor_fresh: bool,
 }
 
+/// How often a changing document is searched for new ads.
+const COSMETIC_EVERY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+impl Page {
+    /// In how long the document, changed since the last search for ads, is
+    /// due for another one.
+    pub fn next_ad_search(&self) -> Option<std::time::Duration> {
+        let seen = self.cosmetic_seen.filter(|_| self.cosmetic_dirty)?;
+        Some(COSMETIC_EVERY.saturating_sub(seen.elapsed()))
+    }
+
+    /// Search again at the next flush if that is due; returns whether it is.
+    pub fn look_for_new_ads(&mut self) -> bool {
+        let due = self.next_ad_search().is_some_and(|d| d.is_zero());
+        if due {
+            self.cosmetic_dirty = false;
+            self.cosmetic_seen = Some(std::time::Instant::now());
+            self.cosmetic_rescan = true;
+        }
+        due
+    }
+}
+
 impl IncrementalState {
     pub(crate) fn font_faces_seen(&self) -> Option<u64> {
         self.font_faces_seen
@@ -614,6 +637,9 @@ impl Engine {
         // Stylesheets fetched in the background arrived.
         let arrived = std::mem::take(&mut page.resources.sheets_arrived);
         let mut sheets_changed = false;
+        let grown = log.overflow || !log.entries.is_empty();
+        page.cosmetic_dirty |= grown;
+        page.look_for_new_ads();
         let mut rescan = std::mem::take(&mut page.cosmetic_rescan) && self.loader.cosmetic_filtering_applies(page.srcdoc.as_ref().map_or(&page.url, |s| &s.fallback_base));
         if rescan {
             // The load event fired: recompute the cosmetic sheet once (one
@@ -622,6 +648,7 @@ impl Engine {
             let fresh = self.loader.cosmetic_sheet(&page.doc, Some(origin));
             rescan = fresh.as_ref().map(|s| s.source_id) != page.cosmetic_sheet.as_ref().map(|s| s.source_id);
             page.cosmetic_sheet = fresh;
+            page.cosmetic_seen = Some(std::time::Instant::now());
         }
         if side_changed || touched || arrived || rescan {
             // Only the sheets outside the tree changed (adopted sheets,

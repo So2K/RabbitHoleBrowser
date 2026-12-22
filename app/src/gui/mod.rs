@@ -37,6 +37,9 @@ pub mod external;
 pub mod input;
 pub mod ipc;
 mod interact;
+pub(crate) mod motion;
+#[cfg(windows)]
+mod win_present;
 mod adblock_ui;
 pub mod shortcut;
 pub mod loader;
@@ -143,6 +146,8 @@ pub struct SavePrompt {
 
 /// Events delivered to the UI thread's event loop.
 pub enum UserEvent {
+    /// The display starts another picture and something is moving.
+    Step,
     /// A message from a tab's content thread.
     Content { tab_id: u64, epoch: u64, msg: FromContent },
     /// Android: another app sent a link to open (see `android::take_pending_urls`).
@@ -297,6 +302,18 @@ pub struct App {
     pub(crate) closed: ClosedTabs,
     pub(crate) tab_drag: Option<TabDrag>,
     pub(crate) scrollbar_drag: Option<interact::ScrollbarDrag>,
+    #[cfg(windows)]
+    pub(crate) rows: win_present::Rows,
+    /// The canvas holds the tab strip, toolbar and bookmarks as they are.
+    pub(crate) chrome_fresh: bool,
+    pub(crate) motion: motion::Motion,
+    pub(crate) clock: Option<motion::Clock>,
+    pub(crate) crossfade: Option<motion::Crossfade>,
+    pub(crate) autoscroll: Option<motion::AutoScroll>,
+    /// Steps of the clock since a picture was last painted.
+    pub(crate) unpainted: u32,
+    /// Width of the tab strip in the last picture.
+    pub(crate) strip_width: f32,
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
@@ -572,6 +589,15 @@ impl App {
             save_prompt: None,
             crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
             scroll_anim: None,
+            #[cfg(windows)]
+            rows: Default::default(),
+            chrome_fresh: false,
+            motion: Default::default(),
+            clock: None,
+            crossfade: None,
+            autoscroll: None,
+            unpainted: 0,
+            strip_width: 0.0,
             session_dirty: false,
             session_saved: Instant::now(),
             recovered_crash,
@@ -889,6 +915,7 @@ impl App {
         gpu::set_setting(self.settings.gpu_compositing);
         self.broadcast_settings();
         match key {
+            "animations" => self.motion.enabled = cfg!(windows) && self.window.is_some() && self.settings.animations,
             "theme" | "accent" | "pattern" | "ui_font" => {
                 (self.ui_font, self.ui_font_bold) = themes::use_font(&self.engine.fonts, &self.settings.ui_font);
                 self.toolbar_cache.invalidate();
@@ -1132,8 +1159,11 @@ impl App {
                 old.last_used = tab::next_use_stamp();
             }
             self.scroll_anim = None;
+            self.stop_autoscroll();
+            self.begin_crossfade();
         }
         self.active = idx;
+        self.chrome_fresh = false;
         self.tabs[idx].last_used = tab::next_use_stamp();
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
@@ -1417,6 +1447,9 @@ impl App {
             return false;
         }
         self.scrollbar_drag = None;
+        if idx == self.active {
+            self.stop_autoscroll();
+        }
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
         self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
@@ -2118,6 +2151,7 @@ impl App {
         }
         if idx == self.active {
             self.scroll_anim = None;
+            self.stop_autoscroll();
         }
         self.sync_view(idx);
         if !self.options.private && !url_str.starts_with("about:") {
@@ -2354,6 +2388,7 @@ impl App {
             }
         }
         self.tick_scroll();
+        self.keep_moving();
     }
 
     /// Animated jump to an absolute position (Home / End).
@@ -2362,6 +2397,60 @@ impl App {
         let vp = self.css_viewport();
         let max = self.tab().map(|t| (t.max_scroll_x(vp.width), t.max_scroll(vp.height))).unwrap_or((0.0, 0.0));
         self.scroll_by_smooth(x.clamp(0.0, max.0) - cx, y.clamp(0.0, max.1) - cy);
+    }
+
+    /// The page on show is about to be replaced: let it fade out.
+    fn begin_crossfade(&mut self) {
+        if !self.motion.enabled || self.canvas.data.is_empty() || self.crossfade.is_some() {
+            return;
+        }
+        let a = self.chrome().page_area();
+        let shot = motion::Shot::take(&self.canvas.data, self.canvas.width as usize, (a.x, a.y, a.w, a.h));
+        self.crossfade = Some(motion::Crossfade { shot, start: Instant::now() });
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn hwnd(&self) -> Option<isize> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        match self.window.as_ref()?.window_handle().ok()?.as_raw() {
+            RawWindowHandle::Win32(w) => Some(w.hwnd.get()),
+            _ => None,
+        }
+    }
+
+    /// Run the clock while anything moves, stop it when all is still.
+    pub(crate) fn keep_moving(&mut self) {
+        let on = self.motion.moving || self.motion.speed != 0.0 || self.scroll_anim.is_some() || self.autoscroll.is_some() || self.crossfade.is_some();
+        #[cfg(windows)]
+        if on && self.clock.is_none() {
+            if let (Some(proxy), Some(window)) = (self.proxy.clone(), self.hwnd()) {
+                self.clock = Some(motion::Clock::new(window, move || proxy.send_event(UserEvent::Step).is_ok()));
+            }
+        }
+        if let Some(c) = &mut self.clock {
+            c.run(on);
+        }
+    }
+
+    /// The display is ready for the next picture.
+    fn step(&mut self) {
+        // Nothing is painted in a minimised window, so nothing would arrive.
+        let shown = !self.hidden && self.window.as_ref().is_some_and(|w| w.inner_size().width > 0 && w.inner_size().height > 0);
+        let Some(c) = &mut self.clock else { return };
+        c.pending.store(false, std::sync::atomic::Ordering::Release);
+        // The same behind a locked screen or on another virtual desktop.
+        self.unpainted += 1;
+        if !shown || self.unpainted > 60 {
+            c.run(false);
+            self.crossfade = None;
+            self.autoscroll = None;
+            return;
+        }
+        if c.on {
+            self.step_autoscroll();
+            self.tick_scroll();
+            self.request_redraw();
+        }
     }
 
     /// Advance the scroll animation.
@@ -2547,6 +2636,9 @@ impl App {
                             tab.tile_damage.unknown();
                         }
                     }
+                }
+                if std::mem::take(&mut self.tabs[idx].unseen) && active {
+                    self.begin_crossfade();
                 }
                 self.tabs[idx].frame = Some(frame);
                 self.press_after_frame(tab_id);
@@ -3068,6 +3160,7 @@ impl App {
         let chrome_icon = self.chrome_cursor();
         let icon = if over_page && self.hang_bar().map(|(b, _, _)| !b.contains(self.cursor.x as f32, self.cursor.y as f32)).unwrap_or(true) {
             match self.tab().map(|t| t.cursor).unwrap_or("default") {
+                _ if self.autoscroll.is_some() => CursorIcon::AllScroll,
                 "pointer" => CursorIcon::Pointer,
                 "text" => CursorIcon::Text,
                 _ => CursorIcon::Default,
@@ -3446,6 +3539,7 @@ impl App {
         #[cfg(windows)]
         {
             self.layer = layer::Layer::default();
+            self.clock = None;
         }
         self.save_session();
         self.save_downloads();
@@ -3547,10 +3641,14 @@ impl App {
         let transient = self.status.as_ref().map(|(_, t)| t.elapsed() < Duration::from_secs(4)).unwrap_or(false) || !self.toasts.is_empty();
         // Watch a busy content thread so the "not responding" bar shows up.
         let busy = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).is_some();
-        if self.scroll_anim.is_some() {
+        // The clock steps what moves, where there is one.
+        let clocked = self.clock.as_ref().is_some_and(|c| c.on);
+        if self.scroll_anim.is_some() && !clocked {
             Some(Instant::now() + Duration::from_millis(8))
         } else if self.animating() || self.show_stats {
-            Some(Instant::now() + Duration::from_millis(50))
+            // Fluid at first; a page that loads for long is not worth it.
+            let fresh = self.motion.enabled && self.tab().and_then(|t| t.load_started).is_some_and(|t| t.elapsed() < Duration::from_secs(8));
+            Some(Instant::now() + Duration::from_millis(if fresh { 16 } else { 50 }))
         } else if busy || self.button_press.is_some() {
             // (A pending press moves its ring a step each time.)
             Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })
@@ -3576,7 +3674,7 @@ pub(crate) const TOAST_LIFE: Duration = Duration::from_secs(5);
 /// cache key where it shows them. Any other message may (downloads,
 /// settings...) and draws it again.
 fn keeps_toolbar(event: &UserEvent) -> bool {
-    if matches!(event, UserEvent::Perf(_)) {
+    if matches!(event, UserEvent::Perf(_) | UserEvent::Step) {
         return true;
     }
     let UserEvent::Content { msg, .. } = event else { return false };
@@ -3653,6 +3751,8 @@ impl ApplicationHandler<UserEvent> for App {
         window.set_ime_allowed(true);
         self.os_dark = window.theme() == Some(winit::window::Theme::Dark);
         self.window = Some(window);
+        // Elsewhere nothing steps the animations yet.
+        self.motion.enabled = cfg!(windows) && self.settings.animations;
         self.apply_theme();
         self.open_initial_tabs();
         #[cfg(target_os = "android")]
@@ -3706,6 +3806,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.request_redraw();
             return;
         }
+        if !matches!(&event, UserEvent::Step | UserEvent::Content { msg: FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady, .. }) {
+            self.chrome_fresh = false;
+        }
         if !keeps_toolbar(&event) {
             self.toolbar_cache.invalidate();
         }
@@ -3713,6 +3816,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
             #[cfg(target_os = "android")]
             UserEvent::PresentDone => {}
+            UserEvent::Step => self.step(),
             UserEvent::Task(f) => f(self),
             UserEvent::Perf(snapshot) => self.on_perf_snapshot(*snapshot),
             #[cfg(target_os = "android")]
@@ -3814,6 +3918,17 @@ impl ApplicationHandler<UserEvent> for App {
         if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Moved, .. })) {
             self.toolbar_cache.invalidate();
         }
+        if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::MouseWheel { .. }) {
+            self.chrome_fresh = false;
+        }
+        // The system may have thrown away what the window showed.
+        #[cfg(windows)]
+        if matches!(&event, WindowEvent::Resized(_) | WindowEvent::Moved(_) | WindowEvent::ScaleFactorChanged { .. } | WindowEvent::Focused(_) | WindowEvent::Occluded(_)) {
+            self.rows.forget();
+            if matches!(&event, WindowEvent::Resized(_)) {
+                self.stop_autoscroll();
+            }
+        }
         let kind = match &event {
             WindowEvent::RedrawRequested => "redraw",
             WindowEvent::KeyboardInput { .. } => "key",
@@ -3846,7 +3961,10 @@ impl ApplicationHandler<UserEvent> for App {
                 if !self.frame_ready() {
                     return;
                 }
-                self.tick_scroll();
+                self.unpainted = 0;
+                if !self.clock.as_ref().is_some_and(|c| c.on) {
+                    self.tick_scroll();
+                }
                 self.redraw();
                 if scrollstats::on() {
                     let missing = self.missing_page_px();
@@ -3916,6 +4034,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     if let Some(tab) = self.tab() { tab.embeds.cancel_input(); }
                 }
+                self.stop_autoscroll();
                 self.mouse_down = None;
                 self.caption_down = None;
                 self.tab_drag = None;

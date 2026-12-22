@@ -1,0 +1,82 @@
+[Adblock Plus 2.0]
+! Title: RabbitHole's own rules, mostly for Russian sites, which EasyList
+! leaves to regional lists.
+! --- ad networks
+||an.yandex.ru^
+||yandex.ru/ads/system/
+||yandex.ru/ads/$third-party
+||yandex.ru/an/
+||yandex.com/ads/$third-party
+||yastatic.net/partner-code
+||yandexadexchange.net^
+||adfox.ru^
+||adfox.yandex.ru^
+||ad.mail.ru^
+||ads.vk.com^$third-party
+||rs.mail.ru^
+||target.my.com^$third-party
+||adriver.ru^
+||begun.ru^
+||soloway.ru^
+||buzzoola.com^
+||betweendigital.com^
+||videonow.ru^
+||relap.io^$third-party
+||smi2.ru^$third-party
+||smi2.net^
+||24smi.net^
+||24smi.org^$third-party
+||infox.sg^$third-party
+||mgid.com^$third-party
+||marketgid.com^$third-party
+||lentainform.com^
+||directadvert.ru^
+||teasernet.com^
+||recreativ.ru^
+||luxup.ru^
+||gnezdo.ru^$third-party
+||gnezdo2.ru^
+||otm-r.com^
+||hybrid.ai^$third-party
+||moevideo.net^
+||moe.video^$third-party
+||sape.ru^$third-party
+||advmaker.ru^
+||adhigh.net^
+||bidvol.com^
+||kadam.net^$third-party
+||propellerads.com^$third-party
+||digitalcaramel.com^$third-party
+||utraff.com^$third-party
+! --- counters
+||mc.yandex.ru^$third-party
+||mc.yandex.com^$third-party
+||top-fwz1.mail.ru^
+||counter.yadro.ru^
+||counter.rambler.ru^
+||kraken.rambler.ru^
+! --- 2ip
+||static.2ip.io/banners/
+||static.2ip.ru/banners/
+2ip.io,2ip.ru,2ip.ua,2ip.me###top_banner
+2ip.io,2ip.ru,2ip.ua,2ip.me##.ad-container
+2ip.io,2ip.ru,2ip.ua,2ip.me##.add-top
+2ip.io,2ip.ru,2ip.ua,2ip.me##.mainadv
+2ip.io,2ip.ru,2ip.ua,2ip.me##.advMenuTab
+2ip.io,2ip.ru,2ip.ua,2ip.me##.telegram-float-banner
+2ip.io,2ip.ru,2ip.ua,2ip.me##a[href*="adBannerRedirector"]
+! --- common containers
+##.yandex-rtb
+##.yandex_rtb
+##.adfox-banner
+##.adfox_banner
+##.b-adfox
+##.adv-banner
+##.banner-adv
+##.reklama
+##.reklama-block
+##.block-reklama
+##.teaser-adv
+###yandex_rtb
+###yandex_ad
+###reklama

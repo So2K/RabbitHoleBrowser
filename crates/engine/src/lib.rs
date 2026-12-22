@@ -2294,6 +2294,11 @@ pub struct Page {
     /// sheet depends on the classes and ids present after scripts ran: set
     /// when the `load` event fires).
     pub cosmetic_rescan: bool,
+    /// When the document was last searched for ads: what scripts add later
+    /// is looked at again, a few times a second at most.
+    pub cosmetic_seen: Option<std::time::Instant>,
+    /// The document changed since then.
+    pub cosmetic_dirty: bool,
     /// The ad blocker's element-hiding sheet, computed when the page is
     /// built and again at the `load` event (never on other sheet
     /// collections, which append this cached copy).
@@ -2812,6 +2817,8 @@ impl Engine {
             pointer: pointer::PointerState::default(),
             sheet_signature: 0,
             cosmetic_rescan: false,
+            cosmetic_seen: None,
+            cosmetic_dirty: false,
             cosmetic_sheet: None,
             image_state: images::ImageState::default(),
             resources: Default::default(),

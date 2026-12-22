@@ -52,7 +52,10 @@ fn request_type(dest: Destination) -> RequestType {
 }
 
 fn decide(url: &Url, initiator: &Url, ty: RequestType) -> bool {
-    match rabbithole_adblock::engine() {
+    // Pages of a session restored at the start would show their ads with the
+    // fallback list; on a desktop the engine is ready in under 0.1 s.
+    let engine = if cfg!(target_os = "android") { rabbithole_adblock::engine() } else { Some(rabbithole_adblock::ensure_ready()) };
+    match engine {
         Some(engine) => {
             let third_party = crate::site_of(&initiator.host) != crate::site_of(&url.host);
             let full = url.to_string();

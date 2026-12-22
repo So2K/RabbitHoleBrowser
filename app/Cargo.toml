@@ -67,8 +67,11 @@ objc2-app-kit = { version = "0.2", default-features = false, features = ["NSAppl
 rabbithole-media = { workspace = true, optional = true }
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
+    "Wdk_Graphics_Direct3D",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
@@ -83,6 +86,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # The Direct3D layer of the start page (gui/layer).
 windows = { version = "0.62", default-features = false, features = ["std", "Win32_Foundation", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D11", "Win32_Graphics_DirectComposition", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi"] }

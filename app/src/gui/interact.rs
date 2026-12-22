@@ -24,6 +24,26 @@ use super::UserEvent;
 
 const LINE_SCROLL: f32 = 40.0;
 
+/// CSS px per wheel notch: 100 at the usual three lines, as in other
+/// browsers, or what the user chose in the system's mouse settings.
+#[cfg(all(windows, not(test)))]
+fn notch(page: f32) -> f32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES};
+    let mut lines = 3u32;
+    // SAFETY: the call writes one u32.
+    unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, (&mut lines as *mut u32).cast(), 0) };
+    match lines {
+        // "One screen at a time".
+        u32::MAX => page * 0.875,
+        n => n.min(30) as f32 * 100.0 / 3.0,
+    }
+}
+
+#[cfg(any(not(windows), test))]
+fn notch(_page: f32) -> f32 {
+    LINE_SCROLL
+}
+
 /// A press owned by the page scrollbar, not by page DOM input. The tab and
 /// view identity prevent a resize, zoom or tab switch from reusing the grab.
 #[derive(Clone, Copy)]
@@ -108,6 +128,9 @@ impl App {
     }
 
     pub(crate) fn handle_cursor_moved(&mut self) {
+        if self.autoscroll.is_some() {
+            return;
+        }
         if self.move_page_scrollbar() { return; }
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         // Popup hover.
@@ -270,6 +293,10 @@ impl App {
     }
 
     pub(crate) fn handle_mouse_down(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        // The press that ends it does nothing else.
+        if self.stop_autoscroll() {
+            return;
+        }
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let chrome = self.chrome();
         // A click dismisses the tooltip until the pointer goes elsewhere.
@@ -604,6 +631,9 @@ impl App {
             return;
         }
         self.scroll_anim = None;
+        if button == MouseButton::Middle && self.mouse_down.is_none() && self.start_autoscroll(css) {
+            return;
+        }
         // Double click → word selection (click + dblclick on release).
         let mut click_count = 1;
         if button == MouseButton::Left {
@@ -640,6 +670,64 @@ impl App {
         }
         if button != MouseButton::Right || cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) {
             self.mouse_down = Some(MouseDown { button, pos: self.cursor, on_page: true });
+        }
+    }
+
+    /// The middle button on something that scrolls and is not a link.
+    fn start_autoscroll(&mut self, css: (f32, f32)) -> bool {
+        // Only Windows has the clock that steps it.
+        if !cfg!(windows) {
+            return false;
+        }
+        let vp = self.css_viewport();
+        let Some(t) = self.tab() else { return false };
+        if t.cursor == "pointer" || t.hover_link.is_some() {
+            return false;
+        }
+        let inner = t.frame.as_ref().is_some_and(|f| f.scroll_container_at_axis(css, t.scroll, true));
+        if !inner && (t.max_scroll(vp.height) <= 0.0 && t.max_scroll_x(vp.width) <= 0.0 || t.state.scroll_lock_y) {
+            return false;
+        }
+        let now = Instant::now();
+        self.autoscroll = Some(super::motion::AutoScroll { x: self.cursor.x as f32, y: self.cursor.y as f32, since: now, last: now, inner });
+        self.apply_cursor();
+        self.request_redraw();
+        self.keep_moving();
+        true
+    }
+
+    /// Whether it was on.
+    pub(crate) fn stop_autoscroll(&mut self) -> bool {
+        let on = self.autoscroll.take().is_some();
+        if on {
+            self.apply_cursor();
+            self.request_redraw();
+        }
+        on
+    }
+
+    /// Move the page by the time since the last step.
+    pub(crate) fn step_autoscroll(&mut self) {
+        let Some(mut a) = self.autoscroll else { return };
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(a.last).as_secs_f32().min(0.05);
+        a.last = now;
+        self.autoscroll = Some(a);
+        let s = self.ui_scale();
+        let away = |p: f64, from: f32| super::motion::AutoScroll::speed((p as f32 - from) / s) * dt;
+        let lock = self.tab().map(|t| (t.state.scroll_lock_x, t.state.scroll_lock_y)).filter(|_| !a.inner).unwrap_or((false, false));
+        let dx = if lock.0 { 0.0 } else { away(self.cursor.x, a.x) };
+        let dy = if lock.1 { 0.0 } else { away(self.cursor.y, a.y) };
+        if dx == 0.0 && dy == 0.0 {
+            return;
+        }
+        if a.inner {
+            if let Some(css) = self.to_css(winit::dpi::PhysicalPosition::new(a.x as f64, a.y as f64)) {
+                let mods = self.pointer_modifiers();
+                self.send_active(ToContent::Wheel { x: css.0, y: css.1, dx, dy, mods, scrolled: false, precise: true });
+            }
+        } else {
+            self.scroll_by(dx, dy);
         }
     }
 
@@ -715,6 +803,18 @@ impl App {
     }
 
     pub(crate) fn handle_mouse_up(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if let Some(a) = self.autoscroll {
+            // Held or dragged: it ends with the button. A click keeps it on.
+            let away = (self.cursor.y as f32 - a.y).abs().max((self.cursor.x as f32 - a.x).abs()) > 10.0 * self.ui_scale();
+            if button != MouseButton::Middle {
+                self.stop_autoscroll();
+            } else if away || a.since.elapsed() > Duration::from_millis(220) {
+                self.stop_autoscroll();
+                return;
+            } else {
+                return;
+            }
+        }
         if let Some(i) = self.caption_down.filter(|_| button == MouseButton::Left) {
             self.caption_down = None;
             let hit = self.chrome().caption_buttons()[i].contains(self.cursor.x as f32, self.cursor.y as f32);
@@ -759,9 +859,13 @@ impl App {
     }
 
     pub(crate) fn handle_wheel(&mut self, delta: MouseScrollDelta) {
+        self.stop_autoscroll();
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         let (dx, dy, lines) = match delta {
-            MouseScrollDelta::LineDelta(h, v) => (-h * LINE_SCROLL, -v * LINE_SCROLL, true),
+            MouseScrollDelta::LineDelta(h, v) => {
+                let by = notch(self.css_viewport().height);
+                (-h * by, -v * by, true)
+            }
             MouseScrollDelta::PixelDelta(p) => (-(p.x as f32) / self.page_scale(), -(p.y as f32) / self.page_scale(), false),
         };
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1377,6 +1481,9 @@ impl App {
                 let k = self.key_input(event);
                 self.send_active(ToContent::Key(k));
             }
+            return;
+        }
+        if self.stop_autoscroll() {
             return;
         }
         let ctrl = self.modifiers.control_key() || self.modifiers.super_key();

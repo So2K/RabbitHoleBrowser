@@ -523,6 +523,8 @@ pub fn settings_page(s: &Settings, os_dark: bool, fonts: &[String], sites: &[Sit
     body.push_str(&select_row("Default zoom", "default_zoom", &zref, &cur));
     body.push_str(&toggle_row("Bookmarks bar", "Ctrl+Shift+B", "show_bookmarks_bar", s.show_bookmarks_bar));
     body.push_str(&toggle_row("Smooth scrolling", "Animate wheel and keyboard scrolling", "smooth_scrolling", s.smooth_scrolling));
+    body.push_str(&toggle_row("Motion blur", "Blur the page along a fast scroll; it is sharp again as soon as it slows down", "motion_blur", s.motion_blur));
+    body.push_str(&toggle_row("Animations", "Fades and glides of tabs, buttons, menus and pages", "animations", s.animations));
     body.push_str(&toggle_row("Performance overlay", "Memory, CPU and frame rate over the page. Memory counts each process's own pages (PSS, with swapped pages); graphics memory is not included.", "performance_overlay", s.performance_overlay));
     body.push_str(&toggle_row("Tiled rendering (experimental)", "Paints pages in tiles to scroll faster. Applies to tabs and pages opened after the change.", "tiled_rendering", s.tiled_rendering));
     if cfg!(target_os = "android") {
@@ -1045,7 +1047,7 @@ mod tests {
         assert!(page.contains("202612090942") && page.contains("bundled"));
         assert!(!page.contains("rules loading…"));
         assert!(page.contains("rabbithole://settings/set?key=javascript&amp;value=0"));
-        assert!(page.contains("rabbithole://settings/set?key=block_trackers&amp;value=1"));
+        assert!(page.contains("rabbithole://settings/set?key=block_trackers&amp;value=0"));
         let enabled = Settings { block_trackers: true, ..s };
         let enabled_page = settings_page(&enabled, false, &[], &[], "/home/u/Downloads", None, false, &ad);
         assert!(enabled_page.contains("rabbithole://settings/set?key=block_trackers&amp;value=0"));

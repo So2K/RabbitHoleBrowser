@@ -26,7 +26,7 @@ impl Loader {
         let page = page.filter(|p| self.cosmetic_filtering_applies(p))?;
         // Until the engine is built (first moments of a process) there is
         // nothing to hide; the load-event pass picks it up.
-        let engine = rabbithole_adblock::engine()?;
+        let engine = if cfg!(target_os = "android") { rabbithole_adblock::engine()? } else { rabbithole_adblock::ensure_ready() };
         let host = page.host.trim_end_matches('.').to_ascii_lowercase();
         if !engine.cosmetics_possible(&host) {
             return None;
