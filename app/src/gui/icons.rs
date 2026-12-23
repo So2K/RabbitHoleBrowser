@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
+use super::sheet::Sheet;
 use rabbithole_engine::gfx::{parse_svg_path, Canvas, Color, FillRule, LineCap, LineJoin, Paint, PathSeg, Rect, StrokeStyle};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -71,11 +72,16 @@ impl Icon {
 }
 
 /// Draw `icon` centred in `rect`, `size` device px across.
-pub fn draw_icon(canvas: &mut Canvas, icon: Icon, rect: Rect, size: f32, color: Color) {
-    let k = size / 24.0;
+pub fn draw_icon(sheet: &mut Sheet, icon: Icon, rect: Rect, size: f32, color: Color) {
     // Whole pixels keep straight strokes sharp.
     let x = (rect.x + (rect.w - size) / 2.0).round();
     let y = (rect.y + (rect.h - size) / 2.0).round();
+    sheet.icon(icon, x, y, size, color);
+}
+
+/// The icon itself, its box at `(x, y)`.
+pub fn paint(canvas: &mut Canvas, icon: Icon, x: f32, y: f32, size: f32, color: Color) {
+    let k = size / 24.0;
     if icon == Icon::Menu {
         let d = (3.6 * k).max(2.0);
         for cy in [5.5, 12.0, 18.5] {
@@ -105,7 +111,7 @@ mod tests {
         for icon in [Back, Forward, Reload, Close, Home, Star, StarFilled, Download, Menu, Plus, Search, Lock, Info, Warning, Clock, Globe, ChevronsRight, Up, Down, Minimize, Maximize, Restore] {
             let mut c = Canvas::new(40, 40);
             c.fill_rect(Rect::new(0.0, 0.0, 40.0, 40.0), Color::WHITE);
-            draw_icon(&mut c, icon, Rect::new(0.0, 0.0, 40.0, 40.0), 24.0, Color::BLACK);
+            paint(&mut c, icon, 8.0, 8.0, 24.0, Color::BLACK);
             let dark: Vec<usize> = (0..1600).filter(|i| Color::from_u32(c.data[*i]).r < 128).collect();
             assert!(dark.len() > 8, "{icon:?} paints nothing");
             assert!(dark.iter().all(|i| (7..33).contains(&(i % 40)) && (7..33).contains(&(i / 40))), "{icon:?} leaves its box");

@@ -25,7 +25,7 @@ pub struct Theme {
     backdrop: Backdrop,
 }
 
-/// What moves behind the start page (see `layer`).
+/// What moves behind the start page (see `screen`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backdrop {
     None,
@@ -166,17 +166,17 @@ static LOOK: RwLock<Look> = RwLock::new(Look { palette: &LIGHT, dark: false, bac
 
 /// The moving background in the current colours, if there is one.
 #[cfg(windows)]
-pub fn scene(scale: f32) -> Option<super::layer::Scene> {
+pub fn scene() -> Option<super::screen::Backdrop> {
     let l = look();
     let (kind, strength) = match l.backdrop {
         Backdrop::None => return None,
-        Backdrop::Orbit => (0, 1.35),
-        Backdrop::Flower => (1, 1.25),
-        Backdrop::Dots => (2, 1.0),
+        Backdrop::Orbit => (1, 1.35),
+        Backdrop::Flower => (2, 1.25),
+        Backdrop::Dots => (3, 1.0),
     };
     // Thin lines need more weight on paper.
     let strength = if l.dark { strength } else { strength * 1.15 };
-    Some(super::layer::Scene { kind, ground: l.palette.page_bg, ink: l.palette.accent, spark: l.accent2, strength, scale })
+    Some(super::screen::Backdrop { kind, ground: l.palette.page_bg, ink: l.palette.accent, spark: l.accent2, strength })
 }
 
 pub fn look() -> Look {
@@ -382,7 +382,7 @@ mod tests {
         for (id, theme, dark) in all {
             let p = compose(theme, dark, "", "").0;
             for c in [p.menu_bg, p.panel_bg, p.chrome_bg, p.toast_bg] {
-                assert_eq!(super::super::layer::bareness(c.to_u32(), p.page_bg.to_u32()), 0, "{id} {c:?}");
+                assert_eq!(super::super::screen::bareness(c.to_u32(), p.page_bg.to_u32()), 0, "{id} {c:?}");
             }
         }
     }

@@ -418,7 +418,6 @@ impl VideoPlane {
         // The page underneath: everything painted before the video.
         let mut page = Canvas::new(w, h);
         page.clear(Color::WHITE);
-        page.lcd = true;
         if background.a != 0 { page.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
         let mut state = setup(&mut page);
         for item in list[..target].iter().copied() { paint_item(item, &mut page, fonts, &mut state, view); }
@@ -529,7 +528,6 @@ impl VideoPlane {
         // only on its perimeter, so retain at most two rows and two columns.
         let mut canvas = Canvas::new(w, h);
         canvas.clear(Color::WHITE);
-        canvas.lcd = true;
         if background.a != 0 { canvas.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
@@ -898,7 +896,6 @@ impl PageLayer {
             let mut canvas = Canvas::new(w, h);
             canvas.clear(Color::BLACK);
             if item_profile_on() { record_phase("~canvas", t); }
-            canvas.lcd = true;
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_items(items, &mut canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
             canvas.pop_transform();
@@ -984,7 +981,6 @@ impl PageLayer {
         };
         let mut page = Canvas::new(w, h);
         page.data.copy_from_slice(&below.data[..(w * h) as usize]);
-        page.lcd = true;
         paint(&mut page);
         let width = w as usize;
         let covers = |r: &Rect| r.x <= 0.0 && r.y <= 0.0 && r.right() >= full.w && r.bottom() >= full.h;

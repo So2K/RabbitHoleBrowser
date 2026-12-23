@@ -113,9 +113,9 @@ impl App {
             self.dropdown = None;
             return;
         }
-        self.canvas.push_clip(menu.rect);
-        menu.draw(&mut self.canvas, &self.engine.fonts, self.ui_font, self.ui_font_bold, scale);
-        self.canvas.pop_clip();
+        self.sheet.push_clip(menu.rect);
+        menu.draw(&mut self.sheet, &self.engine.fonts, self.ui_font, self.ui_font_bold, scale);
+        self.sheet.pop_clip();
     }
 
     /// Shared by the native event loop and the windowless session driver.

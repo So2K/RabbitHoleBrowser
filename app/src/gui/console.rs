@@ -184,17 +184,17 @@ impl App {
         let p = *pal();
         let pane = chrome.devtools_pane();
         let s = chrome.s;
-        self.canvas.fill_rect(pane, p.panel_bg);
-        self.canvas.fill_rect(Rect::new(0.0, pane.y, pane.w, 1.0), p.separator);
+        self.sheet.fill_rect(pane, p.panel_bg);
+        self.sheet.fill_rect(Rect::new(0.0, pane.y, pane.w, 1.0), p.separator);
         let fonts = self.engine.fonts.clone();
         let header = chrome.devtools_header();
-        self.canvas.fill_rect(header, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0), p.separator);
+        self.sheet.fill_rect(header, p.chrome_bg);
+        self.sheet.fill_rect(Rect::new(header.x, header.bottom() - 1.0, header.w, 1.0), p.separator);
         for (i, panel) in Panel::ALL.iter().enumerate() {
             let r = chrome.devtools_tab(i);
             let active = *panel == self.panel;
             if active {
-                self.canvas.fill_rect(Rect::new(r.x, r.bottom() - 2.0 * s, r.w, 2.0 * s), p.accent);
+                self.sheet.fill_rect(Rect::new(r.x, r.bottom() - 2.0 * s, r.w, 2.0 * s), p.accent);
             }
             let label = match panel {
                 Panel::Console => {
@@ -208,9 +208,9 @@ impl App {
                 Panel::Network => format!("Network ({})", self.tab().map(|t| t.inspector.network.len()).unwrap_or(0)),
                 Panel::Elements => panel.label().to_string(),
             };
-            draw_centered(&mut self.canvas, &fonts, if active { self.ui_font_bold } else { self.ui_font }, 12.0 * s, &label, r, if active { p.text } else { p.text_muted });
+            draw_centered(&mut self.sheet, &fonts, if active { self.ui_font_bold } else { self.ui_font }, 12.0 * s, &label, r, if active { p.text } else { p.text_muted });
         }
-        draw_centered(&mut self.canvas, &fonts, self.ui_font, 14.0 * s, "×", chrome.devtools_close(), p.text_muted);
+        draw_centered(&mut self.sheet, &fonts, self.ui_font, 14.0 * s, "×", chrome.devtools_close(), p.text_muted);
         match self.panel {
             Panel::Console => self.draw_console_panel(),
             Panel::Elements => self.draw_elements_panel(),
@@ -230,14 +230,14 @@ impl App {
         let copy = chrome.console_copy_all();
         let enabled = self.console_copy_all_enabled();
         let hovered = copy.contains(self.cursor.x as f32, self.cursor.y as f32);
-        self.canvas.fill_rect(toolbar, p.chrome_bg);
-        self.canvas.fill_rounded_rect(copy, 4.0 * s, if enabled && hovered { p.hover_bg } else { p.field_bg });
-        self.canvas.stroke_rect(copy, [1.0; 4], [p.field_border; 4], [0; 4], 4.0 * s);
-        draw_centered(&mut self.canvas, &fonts, self.ui_font, size, "Copy all", copy, if enabled { p.text } else { p.text_disabled });
+        self.sheet.fill_rect(toolbar, p.chrome_bg);
+        self.sheet.fill_rounded_rect(copy, 4.0 * s, if enabled && hovered { p.hover_bg } else { p.field_bg });
+        self.sheet.border(copy, 4.0 * s, 1.0, p.field_border);
+        draw_centered(&mut self.sheet, &fonts, self.ui_font, size, "Copy all", copy, if enabled { p.text } else { p.text_disabled });
         let count = self.tab().map(|tab| tab.console.len()).unwrap_or(0);
         let count = if count == 1 { "1 message".to_string() } else { format!("{count} messages") };
         let baseline = baseline_in(&fonts, self.ui_font, size, toolbar);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &count, toolbar.x + 8.0 * s, baseline, p.text_muted);
+        self.sheet.draw_text(&fonts, self.ui_font, size, &count, toolbar.x + 8.0 * s, baseline, p.text_muted);
         let log_area = console_log_area(&chrome);
         let rows = (log_area.h / line_h).floor().max(0.0) as usize;
         if let Some(tab) = self.tabs.get_mut(self.active) {
@@ -257,11 +257,11 @@ impl App {
             tab.console_scroll = scroll;
         }
         let selected = self.tab().and_then(|t| t.console_selected);
-        self.canvas.push_clip(log_area);
+        self.sheet.push_clip(log_area);
         let mut y = log_area.y;
         if total == 0 {
             let baseline = baseline_in(&fonts, self.ui_font, size, Rect::new(log_area.x, y, log_area.w, line_h));
-            self.canvas.draw_text(&fonts, self.ui_font, size, "No console messages. Type JavaScript below and press Enter (Ctrl+L clears).", log_area.x + 8.0 * s, baseline, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, "No console messages. Type JavaScript below and press Enter (Ctrl+L clears).", log_area.x + 8.0 * s, baseline, p.text_muted);
         }
         for (id, level, label, header, expandable, expanded) in &lines {
             let row = Rect::new(log_area.x, y, log_area.w, line_h);
@@ -273,23 +273,23 @@ impl App {
                 _ => (None, p.text),
             };
             if selected == Some(*id) {
-                self.canvas.fill_rect(row, p.selection);
+                self.sheet.fill_rect(row, p.selection);
             } else if let Some(bg) = bg {
-                self.canvas.fill_rect(row, bg);
+                self.sheet.fill_rect(row, bg);
             }
             let baseline = baseline_in(&fonts, self.mono_font, size, row);
             if *header && *expandable {
-                self.canvas.draw_text(&fonts, self.mono_font, size, if *expanded { "▾" } else { "▸" }, log_area.x + 6.0 * s, baseline, fg);
+                self.sheet.draw_text(&fonts, self.mono_font, size, if *expanded { "▾" } else { "▸" }, log_area.x + 6.0 * s, baseline, fg);
             }
-            self.canvas.draw_text(&fonts, self.mono_font, size, label, log_area.x + 22.0 * s, baseline, fg);
+            self.sheet.draw_text(&fonts, self.mono_font, size, label, log_area.x + 22.0 * s, baseline, fg);
             y += line_h;
         }
-        self.canvas.pop_clip();
+        self.sheet.pop_clip();
         // Input line.
         let focused = self.ui_focus == UiFocus::Console && selected.is_none();
         let (text, caret, sel) = self.tab().map(|t| (t.console_input.text.clone(), t.console_input.caret, t.console_input.selection())).unwrap_or_default();
         let view = FieldView::new(input, &text, caret, if focused { sel } else { None }, focused, "Evaluate JavaScript in this page…");
-        draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
+        draw_field(&mut self.sheet, &fonts, self.ui_font, s, &view);
     }
 
     /// Split of the Elements body: (tree, styles).
@@ -313,21 +313,21 @@ impl App {
         let copy = chrome.elements_copy_all();
         let enabled = self.elements_copy_all_enabled();
         let hovered = copy.contains(self.cursor.x as f32, self.cursor.y as f32);
-        self.canvas.fill_rect(toolbar, p.chrome_bg);
-        self.canvas.fill_rounded_rect(copy, 4.0 * s, if enabled && hovered { p.hover_bg } else { p.field_bg });
-        self.canvas.stroke_rect(copy, [1.0; 4], [p.field_border; 4], [0; 4], 4.0 * s);
-        draw_centered(&mut self.canvas, &fonts, self.ui_font, size, "Copy all", copy, if enabled { p.text } else { p.text_disabled });
+        self.sheet.fill_rect(toolbar, p.chrome_bg);
+        self.sheet.fill_rounded_rect(copy, 4.0 * s, if enabled && hovered { p.hover_bg } else { p.field_bg });
+        self.sheet.border(copy, 4.0 * s, 1.0, p.field_border);
+        draw_centered(&mut self.sheet, &fonts, self.ui_font, size, "Copy all", copy, if enabled { p.text } else { p.text_disabled });
         let baseline = baseline_in(&fonts, self.ui_font, size, toolbar);
-        self.canvas.draw_text(&fonts, self.ui_font, size, "DOM as HTML", toolbar.x + 8.0 * s, baseline, p.text_muted);
+        self.sheet.draw_text(&fonts, self.ui_font, size, "DOM as HTML", toolbar.x + 8.0 * s, baseline, p.text_muted);
         let (tree, styles) = self.elements_split();
-        self.canvas.fill_rect(Rect::new(styles.x, styles.y, 1.0, styles.h), p.separator);
+        self.sheet.fill_rect(Rect::new(styles.x, styles.y, 1.0, styles.h), p.separator);
         let Some(tab) = self.tabs.get(self.active) else { return };
         let insp = &tab.inspector;
         let rows = (tree.h / line_h).floor().max(1.0) as usize;
-        self.canvas.push_clip(tree);
+        self.sheet.push_clip(tree);
         if insp.dom.is_empty() {
             let baseline = baseline_in(&fonts, self.ui_font, size, Rect::new(tree.x, tree.y, tree.w, line_h));
-            self.canvas.draw_text(&fonts, self.ui_font, size, "Loading the DOM… (right-click → Inspect selects an element)", tree.x + 8.0 * s, baseline, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, "Loading the DOM… (right-click → Inspect selects an element)", tree.x + 8.0 * s, baseline, p.text_muted);
         }
         let mut draws = Vec::new();
         for (i, row) in insp.dom.iter().enumerate().skip(insp.scroll).take(rows) {
@@ -337,15 +337,15 @@ impl App {
         }
         for (_, r, depth, label, is_text, selected) in draws {
             if selected {
-                self.canvas.fill_rect(r, p.selection);
+                self.sheet.fill_rect(r, p.selection);
             }
             let x = r.x + 8.0 * s + depth as f32 * 12.0 * s;
             let baseline = baseline_in(&fonts, self.mono_font, size, r);
             let color = if is_text { p.text } else { p.input_fg };
             let label = ellipsize(&fonts, self.mono_font, size, &label, (r.right() - x - 4.0 * s).max(10.0));
-            self.canvas.draw_text(&fonts, self.mono_font, size, &label, x, baseline, color);
+            self.sheet.draw_text(&fonts, self.mono_font, size, &label, x, baseline, color);
         }
-        self.canvas.pop_clip();
+        self.sheet.pop_clip();
         // Styles of the selected node.
         let Some(tab) = self.tabs.get(self.active) else { return };
         let d = &tab.inspector.details;
@@ -360,7 +360,7 @@ impl App {
                 lines.push((k.clone(), v.clone(), false));
             }
         }
-        self.canvas.push_clip(styles);
+        self.sheet.push_clip(styles);
         let key_w = 128.0 * s;
         for (i, (k, v, muted)) in lines.iter().enumerate() {
             let y = styles.y + 2.0 * s + i as f32 * line_h;
@@ -370,15 +370,15 @@ impl App {
             let r = Rect::new(styles.x + 8.0 * s, y, styles.w - 12.0 * s, line_h);
             let baseline = baseline_in(&fonts, self.mono_font, size, r);
             if *muted {
-                self.canvas.draw_text(&fonts, self.ui_font, size, k, r.x, baseline, p.text_muted);
+                self.sheet.draw_text(&fonts, self.ui_font, size, k, r.x, baseline, p.text_muted);
                 continue;
             }
             let kl = ellipsize(&fonts, self.mono_font, size, k, key_w - 6.0 * s);
-            self.canvas.draw_text(&fonts, self.mono_font, size, &kl, r.x, baseline, p.error_fg);
+            self.sheet.draw_text(&fonts, self.mono_font, size, &kl, r.x, baseline, p.error_fg);
             let vl = ellipsize(&fonts, self.mono_font, size, v, (r.w - key_w).max(10.0));
-            self.canvas.draw_text(&fonts, self.mono_font, size, &vl, r.x + key_w, baseline, p.text);
+            self.sheet.draw_text(&fonts, self.mono_font, size, &vl, r.x + key_w, baseline, p.text);
         }
-        self.canvas.pop_clip();
+        self.sheet.pop_clip();
     }
 
     /// Network view columns: x offsets (relative) and titles.
@@ -399,10 +399,10 @@ impl App {
         let body = chrome.devtools_body();
         let cols = self.network_columns(body.w - 16.0 * s);
         let head = Rect::new(body.x, body.y, body.w, line_h);
-        self.canvas.fill_rect(head, p.chrome_bg);
+        self.sheet.fill_rect(head, p.chrome_bg);
         let baseline = baseline_in(&fonts, self.ui_font_bold, size, head);
         for (x, title) in cols {
-            self.canvas.draw_text(&fonts, self.ui_font_bold, size, title, body.x + 8.0 * s + x, baseline, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font_bold, size, title, body.x + 8.0 * s + x, baseline, p.text_muted);
         }
         let Some(tab) = self.tabs.get(self.active) else { return };
         let insp = &tab.inspector;
@@ -431,31 +431,31 @@ impl App {
             out.push((i, Rect::new(list.x, y, list.w, line_h), name, status, resource_type(ev), sz, time, failed, insp.network_selected == Some(i)));
         }
         let summary = format!("{} requests · {} transferred (announced sizes)", insp.network.len(), human_size(total_bytes));
-        self.canvas.push_clip(list);
+        self.sheet.push_clip(list);
         for (i, r, name, status, ty, sz, time, failed, selected) in out {
             if selected {
-                self.canvas.fill_rect(r, p.selection);
+                self.sheet.fill_rect(r, p.selection);
             } else if i % 2 == 1 {
-                self.canvas.fill_rect(r, p.row_alt);
+                self.sheet.fill_rect(r, p.row_alt);
             }
             let b = baseline_in(&fonts, self.ui_font, size, r);
             let fg = if failed { p.error_fg } else { p.text };
             let x0 = r.x + 8.0 * s;
             let name = ellipsize(&fonts, self.ui_font, size, &name, cols[1].0 - 8.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &name, x0, b, fg);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &status, x0 + cols[1].0, b, fg);
-            self.canvas.draw_text(&fonts, self.ui_font, size, ty, x0 + cols[2].0, b, p.text_muted);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &sz, x0 + cols[3].0, b, p.text_muted);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &time, x0 + cols[4].0, b, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &name, x0, b, fg);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &status, x0 + cols[1].0, b, fg);
+            self.sheet.draw_text(&fonts, self.ui_font, size, ty, x0 + cols[2].0, b, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &sz, x0 + cols[3].0, b, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &time, x0 + cols[4].0, b, p.text_muted);
         }
         let sr = Rect::new(list.x, list.bottom() - line_h, list.w, line_h);
-        self.canvas.fill_rect(sr, p.chrome_bg);
+        self.sheet.fill_rect(sr, p.chrome_bg);
         let b = baseline_in(&fonts, self.ui_font, size, sr);
         // The selected request's full URL (or the totals).
         let foot = insp.network_selected.and_then(|i| insp.network.get(i)).map(|e| format!("{} {}{}", e.method, e.url, e.error.as_ref().map(|x| format!(" — {x}")).unwrap_or_default())).unwrap_or(summary);
         let foot = ellipsize(&fonts, self.ui_font, size, &foot, sr.w - 16.0 * s);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &foot, sr.x + 8.0 * s, b, p.text_muted);
-        self.canvas.pop_clip();
+        self.sheet.draw_text(&fonts, self.ui_font, size, &foot, sr.x + 8.0 * s, b, p.text_muted);
+        self.sheet.pop_clip();
         let _ = UI_FONT;
     }
 

@@ -98,7 +98,7 @@ pub fn text_runs(text: &str, small_caps: bool) -> Vec<(String, f32)> {
 // differ by a few float ulps. Use the same 1/64 px grid as transformed
 // glyphs, rounding half-pixel ties upwards even above the layer origin.
 #[inline]
-fn snap_baseline(y: f32) -> i32 {
+pub fn snap_baseline(y: f32) -> i32 {
     let subpixel = (y as f64 * 64.0 + 0.5).floor();
     ((subpixel + 32.0) / 64.0).floor() as i32
 }
@@ -761,7 +761,6 @@ impl Canvas {
         let dsize = size * sf;
         let origin = transform_point(&m, Point::new(x, baseline_y));
         let so = transform_point(&self.surface_transform(), Point::new(x, baseline_y));
-        let lcd = self.lcd && crate::host_text::stripes() != crate::host_text::Stripes::None;
         let mut pen = 0.0f32; // device-space advance along the baseline
 
         // Split the text into runs with their own size (small caps).
@@ -799,14 +798,11 @@ impl Canvas {
                         // the next pixel.
                         let quarters = (gx * 4.0).round() as i32;
                         let (cell, quarter) = (quarters.div_euclid(4), quarters.rem_euclid(4) as u8);
-                        let lcd = lcd && shear == 0.0;
-                        let bm = if lcd { fonts.rasterize_lcd(g.font, g.glyph, rsize, quarter) } else { fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter) };
+                        let bm = fonts.rasterize_subpixel(g.font, g.glyph, rsize, quarter);
                         if !bm.is_empty() {
                             let base_x = cell + bm.left;
                             let base_y = snap_baseline(so.y - g.dy) - bm.top;
-                            if lcd {
-                                self.draw_glyph_lcd(&bm, base_x - ox, base_y - oy, color);
-                            } else if shear == 0.0 {
+                            if shear == 0.0 {
                                 self.draw_glyph(&bm, base_x - ox, base_y - oy, color);
                             } else {
                                 // Shear around the baseline: x += (baseline - y) * shear

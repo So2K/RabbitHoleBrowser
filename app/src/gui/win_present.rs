@@ -31,6 +31,11 @@ impl Rows {
         self.hashes.clear();
     }
 
+    /// Is what the window shows unknown?
+    pub fn lost(&self) -> bool {
+        self.hashes.is_empty()
+    }
+
     /// The rows (first, end) that differ from the picture before.
     fn changed(&mut self, data: &[u32], w: usize, h: usize) -> (usize, usize) {
         let known = self.width == w && self.hashes.len() == h;
@@ -48,18 +53,22 @@ impl Rows {
         if known { span } else { (0, h) }
     }
 
+    /// The rows to send; `moving` as for [`Rows::present`].
+    pub fn span(&mut self, data: &[u32], w: usize, h: usize, moving: bool) -> (usize, usize) {
+        if moving {
+            self.forget();
+            return (0, h);
+        }
+        self.changed(data, w, h)
+    }
+
     /// Show the canvas; `moving` means most of it changed, so do not look for
     /// what did. Returns the rows sent, or None when the window refused.
     pub fn present(&mut self, hwnd: isize, data: &[u32], w: usize, h: usize, moving: bool) -> Option<usize> {
         if w == 0 || h == 0 || data.len() != w * h {
             return None;
         }
-        let (y0, y1) = if moving {
-            self.forget();
-            (0, h)
-        } else {
-            self.changed(data, w, h)
-        };
+        let (y0, y1) = self.span(data, w, h, moving);
         if y0 >= y1 {
             return Some(0);
         }

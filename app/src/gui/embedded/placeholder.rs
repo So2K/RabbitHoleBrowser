@@ -120,18 +120,18 @@ impl App {
         let holes: Vec<_> = self.tabs.get(self.active).map(|t| t.embeds.placeholders().collect()).unwrap_or_default();
         let p = pal();
         for (rect, kind, retry) in holes {
-            self.canvas.push_clip(rect);
-            self.canvas.fill_rect(rect, p.panel_bg);
-            self.canvas.stroke_rect(rect, [scale.max(1.0); 4], [p.field_border; 4], [0; 4], 0.0);
+            self.sheet.push_clip(rect);
+            self.sheet.fill_rect(rect, p.panel_bg);
+            self.sheet.border(rect, 0.0, scale.max(1.0), p.field_border);
             let line = 22.0 * scale;
             let top = rect.y + (rect.h - if retry { 2.0 * line } else { line }) / 2.0;
             let title = Rect::new(rect.x, top, rect.w, line);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 14.0 * scale, kind.title(), title, p.text);
+            draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font_bold, 14.0 * scale, kind.title(), title, p.text);
             if retry {
                 let hint = Rect::new(rect.x, top + line, rect.w, line);
-                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 12.0 * scale, "Tap to retry", hint, p.text_muted);
+                draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font, 12.0 * scale, "Tap to retry", hint, p.text_muted);
             }
-            self.canvas.pop_clip();
+            self.sheet.pop_clip();
         }
     }
 

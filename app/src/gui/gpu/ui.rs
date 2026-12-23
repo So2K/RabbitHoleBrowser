@@ -248,11 +248,12 @@ impl App {
         let vp = self.css_viewport();
         // The page area in whole px, and what the CPU composes in it.
         let area_px = clip_ints(w, h, area).map(|(x0, y0, x1, y1)| IRect::new(x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))).unwrap_or(IRect::new(0, 0, 0, 0));
-        let overlays = self.overlay_rects(area);
+        // The video card draws the overlays itself, over the page.
+        let overlays = if self.on_screen { Vec::new() } else { self.overlay_rects(area) };
         let set = self.patch_set(area, area_px, scale, &overlays);
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let tab = self.tabs.get(self.active)?;
-        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
+        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).filter(|_| !self.on_screen).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
         let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;

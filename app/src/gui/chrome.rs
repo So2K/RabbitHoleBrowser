@@ -1,14 +1,15 @@
 //! Browser chrome geometry, colours and widgets: tab bar, toolbar,
 //! bookmarks bar, find bar, status bar, devtools pane, menus and
-//! dropdowns. Everything is drawn on the canvas with the engine's own
+//! dropdowns. Everything is drawn on the sheet with the engine's own
 //! rasterizer.
 
 
 use rabbithole_engine::dom::NodeId;
-use rabbithole_engine::gfx::{Canvas, Color, FontContext, FontId, PathSeg, Point, Rect};
+use rabbithole_engine::gfx::{Color, FontContext, FontId, Rect};
 use rabbithole_engine::net::Url;
 
 use super::icons::{draw_icon, Icon};
+use super::sheet::Sheet;
 use super::tabstrip;
 
 pub const TAB_H: f32 = 41.0;
@@ -530,24 +531,24 @@ impl Menu {
         Rect::new(x, y, self.rect.right().max(shadow.right()) - x, self.rect.bottom().max(shadow.bottom()) - y)
     }
 
-    pub fn draw(&self, canvas: &mut Canvas, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
+    pub fn draw(&self, sheet: &mut Sheet, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
         let p = pal();
         let r = self.rect;
-        draw_popup_box(canvas, r, s);
+        draw_popup_box(sheet, r, s);
         let size = UI_FONT * s;
         let m = fonts.metrics(font, size);
         let view = self.viewport();
         let right = if self.mobile.is_some() { 8.0 * s } else { 4.0 * s };
         if self.mobile.is_some() {
-            canvas.push_clip(view.inset(0.0, right, 0.0, 0.0));
+            sheet.push_clip(view.inset(0.0, right, 0.0, 0.0));
         }
         for (i, row) in self.rows() {
             let it = &self.items[i];
             if it.separator_before && i != 0 && (self.mobile.is_some() || i != self.first_visible) {
-                canvas.fill_rect(Rect::new(r.x + 8.0 * s, row.y - self.sep_h / 2.0, r.w - 16.0 * s, 1.0), p.separator);
+                sheet.fill_rect(Rect::new(r.x + 8.0 * s, row.y - self.sep_h / 2.0, r.w - 16.0 * s, 1.0), p.separator);
             }
             if self.hover == Some(i) && it.enabled {
-                canvas.fill_rounded_rect(row.inset(0.0, right, 0.0, 4.0 * s), 8.0 * s, p.hover_bg);
+                sheet.fill_rounded_rect(row.inset(0.0, right, 0.0, 4.0 * s), 8.0 * s, p.hover_bg);
             }
             let baseline = row.y + (row.h + m.ascent - m.descent) / 2.0;
             let prominent = it.prominent && it.enabled;
@@ -558,21 +559,21 @@ impl Menu {
             } else {
                 p.text_disabled
             };
-            canvas.draw_text(fonts, if prominent { bold } else { font }, size, &it.label, r.x + 16.0 * s, baseline, color);
+            sheet.draw_text(fonts, if prominent { bold } else { font }, size, &it.label, r.x + 16.0 * s, baseline, color);
             if !it.shortcut.is_empty() {
                 let w = fonts.measure(font, size, &it.shortcut);
-                canvas.draw_text(fonts, font, size, &it.shortcut, r.right() - 16.0 * s - w, baseline, p.text_muted);
+                sheet.draw_text(fonts, font, size, &it.shortcut, r.right() - 16.0 * s - w, baseline, p.text_muted);
             }
         }
         if let Some(rows) = &self.mobile {
-            canvas.pop_clip();
+            sheet.pop_clip();
             if let Some(bar) = PageScrollbar::new(view, s, rows.height, view.h, rows.offset) {
                 let thumb = Rect::new(r.right() - 6.0 * s, bar.thumb.y, 3.0 * s, bar.thumb.h);
-                canvas.fill_rounded_rect(thumb, thumb.w / 2.0, p.scroll_thumb);
+                sheet.fill_rounded_rect(thumb, thumb.w / 2.0, p.scroll_thumb);
             }
         } else if self.items.len() > self.max_visible {
             let hint = if self.first_visible + self.max_visible < self.items.len() { "▼" } else { "▲" };
-            canvas.draw_text(fonts, font, size * 0.8, hint, r.right() - 16.0 * s, r.bottom() - 6.0 * s, p.text_muted);
+            sheet.draw_text(fonts, font, size * 0.8, hint, r.right() - 16.0 * s, r.bottom() - 6.0 * s, p.text_muted);
         }
     }
 }
@@ -584,12 +585,12 @@ pub fn popup_shadow(r: Rect, s: f32) -> Rect {
 }
 
 /// The box of a popup with its shadow and hairline.
-pub fn draw_popup_box(canvas: &mut Canvas, r: Rect, s: f32) {
+pub fn draw_popup_box(sheet: &mut Sheet, r: Rect, s: f32) {
     let p = pal();
     let radius = POPUP_RADIUS * s;
-    canvas.draw_box_shadow(r, [(radius, radius); 4], (0.0, 3.0 * s), 12.0 * s, 0.0, p.shadow, false);
-    canvas.fill_rounded_rect(r, radius, p.menu_bg);
-    canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], radius);
+    sheet.shadow(r, radius, 3.0 * s, 12.0 * s, p.shadow);
+    sheet.fill_rounded_rect(r, radius, p.menu_bg);
+    sheet.border(r, radius, 1.0, p.separator);
 }
 
 /// Window geometry in physical pixels for a UI scale `s`.
@@ -932,11 +933,11 @@ pub fn ellipsize(fonts: &FontContext, font: FontId, size: f32, text: &str, max_w
 }
 
 /// Draw centred text in a rect.
-pub fn draw_centered(canvas: &mut Canvas, fonts: &FontContext, font: FontId, size: f32, text: &str, rect: Rect, color: Color) {
+pub fn draw_centered(sheet: &mut Sheet, fonts: &FontContext, font: FontId, size: f32, text: &str, rect: Rect, color: Color) {
     let w = fonts.measure(font, size, text);
     let x = rect.x + (rect.w - w) / 2.0;
     let baseline = baseline_in(fonts, font, size, rect);
-    canvas.draw_text(fonts, font, size, text, x, baseline, color);
+    sheet.draw_text(fonts, font, size, text, x, baseline, color);
 }
 
 /// A text field (URL bar / find bar) rendering description.
@@ -984,52 +985,52 @@ pub fn field_shift(fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> 
 
 /// Draw an editable text field; returns the x where the text starts (for
 /// hit testing) and the horizontal shift applied.
-pub fn draw_field(canvas: &mut Canvas, fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> (f32, f32) {
+pub fn draw_field(sheet: &mut Sheet, fonts: &FontContext, font: FontId, s: f32, v: &FieldView) -> (f32, f32) {
     let p = pal();
     let r = v.rect;
     let radius = 11.0 * s;
-    canvas.fill_rounded_rect(r, radius, p.field_bg);
+    sheet.fill_rounded_rect(r, radius, p.field_bg);
     let (width, line) = if v.focused { ((1.25 * s).max(1.0), p.accent) } else { (1.0, p.separator) };
-    canvas.stroke_rect(r, [width; 4], [line; 4], [0; 4], radius);
+    sheet.border(r, radius, width, line);
     let inner = field_inner(v, s);
     let size = UI_FONT * s;
     let baseline = baseline_in(fonts, font, size, r);
     let m = fonts.metrics(font, size);
     let caret_x = fonts.measure(font, size, &v.text[..v.caret.min(v.text.len())]);
     let shift = field_shift(fonts, font, s, v);
-    canvas.push_clip(inner);
+    sheet.push_clip(inner);
     if let Some((a, b)) = v.selection {
         let x0 = fonts.measure(font, size, &v.text[..a.min(v.text.len())]);
         let x1 = fonts.measure(font, size, &v.text[..b.min(v.text.len())]);
-        canvas.fill_rect(Rect::new(inner.x - shift + x0, baseline - m.ascent, x1 - x0, m.ascent + m.descent), p.selection);
+        sheet.fill_rect(Rect::new(inner.x - shift + x0, baseline - m.ascent, x1 - x0, m.ascent + m.descent), p.selection);
     }
     if v.text.is_empty() {
-        canvas.draw_text(fonts, font, size, v.placeholder, inner.x, baseline, p.text_muted);
+        sheet.draw_text(fonts, font, size, v.placeholder, inner.x, baseline, p.text_muted);
     } else if let (Some((a, b)), false) = (v.emphasis, v.focused) {
         // scheme://  host  /path — the host stands out.
         let (a, b) = (a.min(v.text.len()), b.min(v.text.len()));
         let mut x = inner.x - shift;
-        x += canvas.draw_text(fonts, font, size, &v.text[..a], x, baseline, p.text_muted);
-        x += canvas.draw_text(fonts, font, size, &v.text[a..b], x, baseline, p.text);
-        canvas.draw_text(fonts, font, size, &v.text[b..], x, baseline, p.text_muted);
+        x += sheet.draw_text(fonts, font, size, &v.text[..a], x, baseline, p.text_muted);
+        x += sheet.draw_text(fonts, font, size, &v.text[a..b], x, baseline, p.text);
+        sheet.draw_text(fonts, font, size, &v.text[b..], x, baseline, p.text_muted);
     } else {
-        canvas.draw_text(fonts, font, size, v.text, inner.x - shift, baseline, p.text);
+        sheet.draw_text(fonts, font, size, v.text, inner.x - shift, baseline, p.text);
     }
     if v.focused && v.selection.is_none() {
-        canvas.fill_rect(Rect::new(inner.x - shift + caret_x, baseline - m.ascent, 1.0_f32.max(s.round()), m.ascent + m.descent), p.text);
+        sheet.fill_rect(Rect::new(inner.x - shift + caret_x, baseline - m.ascent, 1.0_f32.max(s.round()), m.ascent + m.descent), p.text);
     }
-    canvas.pop_clip();
+    sheet.pop_clip();
     (inner.x, shift)
 }
 
 /// Draw a toolbar button.
-pub fn draw_button(canvas: &mut Canvas, s: f32, rect: Rect, icon: Icon, enabled: bool, hover: f32, color: Option<Color>) {
+pub fn draw_button(sheet: &mut Sheet, s: f32, rect: Rect, icon: Icon, enabled: bool, hover: f32, color: Option<Color>) {
     let p = pal();
     if hover > 0.0 && enabled {
-        canvas.fill_rounded_rect(rect, (RADIUS * s).min(rect.h / 2.0), faded(p.hover_bg, hover));
+        sheet.fill_rounded_rect(rect, (RADIUS * s).min(rect.h / 2.0), faded(p.hover_bg, hover));
     }
     let c = color.unwrap_or(if !enabled { p.text_disabled } else { blend(p.text_muted, p.text, hover) });
-    draw_icon(canvas, icon, rect, 18.0 * s, c);
+    draw_icon(sheet, icon, rect, 18.0 * s, c);
 }
 
 /// `c` with `t` (0..1) of its opacity.
@@ -1044,19 +1045,19 @@ pub fn blend(a: Color, b: Color, t: f32) -> Color {
 }
 
 /// Indeterminate progress animation.
-pub fn draw_progress(canvas: &mut Canvas, rect: Rect, t: f32) {
+pub fn draw_progress(sheet: &mut Sheet, rect: Rect, t: f32) {
     let p = pal();
-    canvas.fill_rect(rect, p.accent.with_alpha(60));
+    sheet.fill_rect(rect, p.accent.with_alpha(60));
     let seg = rect.w * 0.3;
     let x = rect.x + ((t % 1.0) * (rect.w + seg)) - seg;
     let r = Rect::new(x.max(rect.x), rect.y, (x + seg).min(rect.right()) - x.max(rect.x), rect.h);
     if r.w > 0.0 {
-        canvas.fill_rect(r, p.accent);
+        sheet.fill_rect(r, p.accent);
     }
 }
 
 /// A loading spinner: a ring of dots fading around the circle.
-pub fn draw_spinner(canvas: &mut Canvas, center: (f32, f32), radius: f32, t: f32, color: Color) {
+pub fn draw_spinner(sheet: &mut Sheet, center: (f32, f32), radius: f32, t: f32, color: Color) {
     const DOTS: usize = 8;
     let head = (t * DOTS as f32).floor() as usize;
     let dot = (radius * 0.32).max(1.0);
@@ -1065,20 +1066,7 @@ pub fn draw_spinner(canvas: &mut Canvas, center: (f32, f32), radius: f32, t: f32
         let age = (head + DOTS - i) % DOTS;
         let alpha = (255.0 * (1.0 - age as f32 / DOTS as f32)).max(40.0) as u8;
         let (x, y) = (center.0 + a.cos() * (radius - dot), center.1 + a.sin() * (radius - dot));
-        canvas.fill_rounded_rect(Rect::new(x - dot, y - dot, dot * 2.0, dot * 2.0), dot, color.with_alpha(alpha));
-    }
-}
-
-/// A circular progress ring (downloads button).
-pub fn draw_ring(canvas: &mut Canvas, center: (f32, f32), radius: f32, fraction: f32, width: f32, color: Color, track: Color) {
-    let steps = 48;
-    for i in 0..steps {
-        let f0 = i as f32 / steps as f32;
-        let f1 = (i + 1) as f32 / steps as f32;
-        let a0 = f0 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let a1 = f1 * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-        let c = if f0 < fraction { color } else { track };
-        canvas.draw_line(center.0 + a0.cos() * radius, center.1 + a0.sin() * radius, center.0 + a1.cos() * radius, center.1 + a1.sin() * radius, width, c);
+        sheet.fill_rounded_rect(Rect::new(x - dot, y - dot, dot * 2.0, dot * 2.0), dot, color.with_alpha(alpha));
     }
 }
 
@@ -1114,9 +1102,9 @@ impl PageScrollbar {
 }
 
 /// Vertical scrollbar for the page area.
-pub fn draw_scrollbar(canvas: &mut Canvas, area: Rect, s: f32, content_h: f32, viewport_h: f32, scroll_y: f32) {
+pub fn draw_scrollbar(sheet: &mut Sheet, area: Rect, s: f32, content_h: f32, viewport_h: f32, scroll_y: f32) {
     if let Some(bar) = PageScrollbar::new(area, s, content_h, viewport_h, scroll_y) {
-        canvas.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, pal().scroll_thumb);
+        sheet.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, pal().scroll_thumb);
     }
 }
 
@@ -1392,11 +1380,13 @@ mod tests {
         let items = vec![MenuItem::new("Row", Action::Back); 4];
         let mut m = Menu::new(0.0, 0.0, items, 1.0, &fonts, font, 320.0, 100.0, true);
         m.scroll_pixels(24.0);
-        let mut canvas = Canvas::new(320, 120);
+        let mut canvas = rabbithole_engine::gfx::Canvas::new(320, 120);
         let clip = canvas.clip();
         for (i, inside, padding) in [(0, 6, 2), (2, 94, 97)] {
             m.hover = Some(i);
-            m.draw(&mut canvas, &fonts, font, font, 1.0);
+            let mut sheet = Sheet::default();
+            m.draw(&mut sheet, &fonts, font, font, 1.0);
+            sheet.replay(&mut canvas, &fonts);
             assert_eq!(canvas.clip(), clip);
             // Sample the highlight left of the text, in either theme.
             let pixel = |y: usize| canvas.data[y * 320 + 12];

@@ -25,9 +25,6 @@ pub trait TextRaster {
     fn rasterize(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap>;
     fn rasterize_unhinted(&self, font: FontId, glyph: u16, size: f32) -> Arc<GlyphBitmap>;
     fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap>;
-    /// [`TextRaster::rasterize_subpixel`] with a coverage for each of the
-    /// three colour stripes of a pixel.
-    fn rasterize_lcd(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap>;
     fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>>;
     fn metrics(&self, font: FontId, size: f32) -> LineMetrics;
     /// Append the outline of one shaped glyph. False means that appending
@@ -54,9 +51,6 @@ impl TextRaster for FontContext {
     fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
         FontContext::rasterize_subpixel(self, font, glyph, size, quarter)
     }
-    fn rasterize_lcd(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
-        rasterize_key(self, font, glyph, size, quarter % 4 | LCD, true)
-    }
     fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>> {
         FontContext::color_glyph(self, font, glyph, size)
     }
@@ -80,9 +74,6 @@ impl TextRaster for std::rc::Rc<FontContext> {
     }
     fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
         FontContext::rasterize_subpixel(self, font, glyph, size, quarter)
-    }
-    fn rasterize_lcd(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
-        rasterize_key(&**self, font, glyph, size, quarter % 4 | LCD, true)
     }
     fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>> {
         FontContext::color_glyph(self, font, glyph, size)
@@ -203,9 +194,6 @@ fn outside_clip(path: &[PathSeg], r: Rect) -> bool {
     true
 }
 
-/// Marks a stripe bitmap in a glyph key's subpixel byte.
-const LCD: u8 = 0x40;
-
 /// Rasterize (cached in the shared store) a glyph: from its outline, grid
 /// fitted when `hinted`, else with fontdue.
 pub(crate) fn rasterize_key<A: FaceAccess + ?Sized>(a: &A, font: FontId, glyph: u16, size: f32, quarter: u8, hinted: bool) -> Arc<GlyphBitmap> {
@@ -223,9 +211,11 @@ pub(crate) fn rasterize_key<A: FaceAccess + ?Sized>(a: &A, font: FontId, glyph: 
     } else {
         let (m, coverage) = a.parsed(face_idx).rasterize(glyph, size);
         let base = GlyphBitmap { width: m.width as u32, height: m.height as u32, left: m.xmin, top: m.ymin + m.height as i32, coverage };
-        let q = quarter & 3;
-        let grey = if q == 0 || base.is_empty() { base } else { shift_coverage(&base, q as f32 / 4.0) };
-        if quarter & LCD != 0 { crate::host_text::grey_as_stripes(&grey) } else { grey }
+        if quarter == 0 || base.is_empty() {
+            base
+        } else {
+            shift_coverage(&base, quarter as f32 / 4.0)
+        }
     };
     let rc = Arc::new(bitmap);
     a.store().bitmaps.insert(key, Arc::clone(&rc));
@@ -238,11 +228,7 @@ fn rasterize_outline<A: FaceAccess + ?Sized>(a: &A, face_idx: usize, glyph: u16,
     let hf = a.hint(face_idx)?;
     // (No outline: fontdue renders the glyph, glyph 0 for bad ids.)
     let fitted = hf.fitted(glyph, size, hinted)?;
-    let wide = if quarter & LCD != 0 { 3.0 } else { 1.0 };
-    let r = crate::glyph_raster::rasterize_wide(&fitted.cmds, size / hf.upem, wide, (quarter & 3) as f32 / 4.0, &fitted.knots);
-    if quarter & LCD != 0 {
-        return Some(crate::host_text::stripe_bitmap(&r));
-    }
+    let r = crate::glyph_raster::rasterize(&fitted.cmds, size / hf.upem, quarter as f32 / 4.0, &fitted.knots);
     Some(GlyphBitmap { width: r.width, height: r.height, left: r.left, top: r.top, coverage: r.coverage })
 }
 
@@ -390,9 +376,6 @@ impl TextRaster for RasterFonts {
     }
     fn rasterize_subpixel(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
         rasterize_key(self, font, glyph, size, quarter % 4, true)
-    }
-    fn rasterize_lcd(&self, font: FontId, glyph: u16, size: f32, quarter: u8) -> Arc<GlyphBitmap> {
-        rasterize_key(self, font, glyph, size, quarter % 4 | LCD, true)
     }
     fn color_glyph(&self, font: FontId, glyph: u16, size: f32) -> Option<Arc<ColorGlyph>> {
         color_glyph(self, font, glyph, size)

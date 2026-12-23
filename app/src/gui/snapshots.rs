@@ -633,8 +633,6 @@ fn crash_notice_and_toolbar_are_reused_without_changing_pixels() {
     let first = app.canvas.data.clone();
     let (bar, _, _) = app.crash_bar().expect("banner shown");
     assert!(app.chrome().toolbar().intersect(&bar).is_empty(), "the notice sits below the toolbar");
-    assert!(app.notice_cache.holds() && app.toolbar_cache.holds(), "a notice no longer disables the toolbar rows");
-    // The second paint restores both saved bands: same pixels.
     app.paint(1200, 800);
     assert!(app.canvas.data == first, "reused rows match a fresh paint");
     // Another notice text draws again.

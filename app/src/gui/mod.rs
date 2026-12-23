@@ -8,7 +8,7 @@
 
 #[cfg(target_os = "android")]
 pub mod android;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, windows, target_os = "android"))]
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 mod android_present;
 pub(crate) mod gpu;
@@ -24,7 +24,7 @@ pub mod session;
 pub mod chrome;
 pub mod icons;
 #[cfg(windows)]
-mod layer;
+mod screen;
 pub mod themes;
 pub mod console;
 pub mod content;
@@ -57,6 +57,7 @@ mod overlay;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
+mod sheet;
 pub mod stats;
 pub mod tab;
 pub mod tabstrip;
@@ -324,6 +325,10 @@ pub struct App {
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
     pub(crate) canvas: Canvas,
+    /// The interface over the page, as shapes.
+    pub(crate) sheet: sheet::Sheet,
+    /// The picture being made is drawn by the video card.
+    pub(crate) on_screen: bool,
     /// Android: the present thread and the second canvas buffer.
     #[cfg(target_os = "android")]
     pub(crate) presenter: android_present::Presenter,
@@ -336,13 +341,12 @@ pub struct App {
     /// Android: window buffer size last set on `surface`.
     /// The moving background of the start page.
     #[cfg(windows)]
-    pub(crate) layer: layer::Layer,
+    pub(crate) screen: screen::Screen,
+    /// When the start page's background last moved.
+    #[cfg(windows)]
+    sky_at: Instant,
     #[cfg(target_os = "android")]
     pub(crate) surface_geometry: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
-    /// Pixels of the mobile toolbar and bottom bar, reused while nothing they show changed.
-    pub(crate) toolbar_cache: render::ToolbarCache,
-    /// Pixels of the crash or hang notice bar, reused while it shows the same.
-    pub(crate) notice_cache: render::ToolbarCache,
     pub(crate) ui_focus: UiFocus,
     pub(crate) url_field: TextBuffer,
     /// The URL field shows user-typed text (not the page URL).
@@ -530,12 +534,7 @@ impl App {
             window: None,
             surface: None,
             sink,
-            canvas: {
-                // The window is opaque: its text is smoothed like the page's.
-                let mut c = Canvas::new(1, 1);
-                c.lcd = true;
-                c
-            },
+            canvas: Canvas::new(1, 1),
             #[cfg(target_os = "android")]
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -545,9 +544,11 @@ impl App {
             #[cfg(target_os = "android")]
             surface_geometry: None,
             #[cfg(windows)]
-            layer: layer::Layer::default(),
-            toolbar_cache: Default::default(),
-            notice_cache: Default::default(),
+            screen: Default::default(),
+            #[cfg(windows)]
+            sky_at: Instant::now(),
+            sheet: Default::default(),
+            on_screen: false,
             ui_focus: UiFocus::Page,
             url_field: TextBuffer::default(),
             url_edited: false,
@@ -930,7 +931,6 @@ impl App {
             "animations" => self.motion.enabled = cfg!(windows) && self.window.is_some() && self.settings.animations,
             "theme" | "accent" | "pattern" | "ui_font" => {
                 (self.ui_font, self.ui_font_bold) = themes::use_font(&self.engine.fonts, &self.settings.ui_font);
-                self.toolbar_cache.invalidate();
                 self.apply_theme();
                 // Re-render open internal pages in the new colours.
                 for i in 0..self.tabs.len() {
@@ -1060,7 +1060,6 @@ impl App {
             self.scrollbar_drag = None;
             self.fullscreen_exit_sent = None;
             if self.page_fullscreen { self.sync_page_fullscreen(); }
-            self.toolbar_cache.invalidate();
             self.update_title();
             self.apply_cursor();
         }
@@ -2416,7 +2415,16 @@ impl App {
 
     /// The page on show is about to be replaced: let it fade out.
     fn begin_crossfade(&mut self) {
-        if !self.motion.enabled || self.canvas.data.is_empty() || self.crossfade.is_some() {
+        if !self.motion.enabled || self.crossfade.is_some() {
+            return;
+        }
+        #[cfg(windows)]
+        if self.screen.keep_page() {
+            // (It holds the page itself.)
+            self.crossfade = Some(motion::Crossfade { shot: motion::Shot::take(&[], 1, (0.0, 0.0, 0.0, 0.0)), start: Instant::now() });
+            return;
+        }
+        if self.canvas.data.is_empty() || self.rows.lost() {
             return;
         }
         let a = self.chrome().page_area();
@@ -2433,9 +2441,15 @@ impl App {
         }
     }
 
+    fn moving(&self) -> bool {
+        self.motion.moving || self.motion.speed != 0.0 || self.scroll_anim.is_some() || self.autoscroll.is_some() || self.crossfade.is_some()
+    }
+
     /// Run the clock while anything moves, stop it when all is still.
     pub(crate) fn keep_moving(&mut self) {
-        let on = self.motion.moving || self.motion.speed != 0.0 || self.scroll_anim.is_some() || self.autoscroll.is_some() || self.crossfade.is_some();
+        let on = self.moving();
+        #[cfg(windows)]
+        let on = on || self.screen.moving();
         #[cfg(windows)]
         if on && self.clock.is_none() {
             if let (Some(proxy), Some(window)) = (self.proxy.clone(), self.hwnd()) {
@@ -2464,6 +2478,13 @@ impl App {
         if c.on {
             self.step_autoscroll();
             self.tick_scroll();
+            // The background alone is shown about sixty times a second.
+            #[cfg(windows)]
+            if !self.moving() && self.sky_at.elapsed() < Duration::from_millis(13) {
+                return;
+            }
+            #[cfg(windows)]
+            { self.sky_at = Instant::now(); }
             self.request_redraw();
         }
     }
@@ -3555,7 +3576,7 @@ impl App {
         crash::mark_running(false);
         #[cfg(windows)]
         {
-            self.layer = layer::Layer::default();
+            self.screen.release();
             self.clock = None;
         }
         self.save_session();
@@ -3827,7 +3848,6 @@ impl ApplicationHandler<UserEvent> for App {
             self.chrome_fresh = false;
         }
         if !keeps_toolbar(&event) {
-            self.toolbar_cache.invalidate();
         }
         match event {
             UserEvent::Content { tab_id, epoch, msg } => self.on_content(Some(event_loop), tab_id, epoch, msg),
@@ -3933,7 +3953,6 @@ impl ApplicationHandler<UserEvent> for App {
         let t = Instant::now();
         // Redraws and touch moves (a drag scrolling the page) leave the chrome as it was.
         if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::Touch(winit::event::Touch { phase: winit::event::TouchPhase::Moved, .. })) {
-            self.toolbar_cache.invalidate();
         }
         if !matches!(&event, WindowEvent::RedrawRequested | WindowEvent::MouseWheel { .. }) {
             self.chrome_fresh = false;
@@ -4002,12 +4021,12 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
                 #[cfg(windows)]
-                self.layer.pointer(Some((position.x as f32, position.y as f32)));
+                self.screen.pointer(Some((position.x as f32, position.y as f32)));
                 self.handle_cursor_moved();
             }
             WindowEvent::CursorLeft { .. } => {
                 #[cfg(windows)]
-                self.layer.pointer(None);
+                self.screen.pointer(None);
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if let Some(tab) = self.tab() {
                     tab.send(ToContent::PointerLeave { mods: self.pointer_modifiers() });
@@ -4035,12 +4054,12 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             WindowEvent::Focused(true) => {
                 #[cfg(windows)]
-                self.layer.active(true);
+                self.screen.active(true);
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
                 #[cfg(windows)]
-                self.layer.active(false);
+                self.screen.active(false);
                 #[cfg(target_os = "android")]
                 self.cancel_touch();
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -4105,7 +4124,6 @@ impl App {
             }
         }
         self.ui_focus = UiFocus::Page;
-        self.toolbar_cache.invalidate();
         self.request_redraw();
     }
 

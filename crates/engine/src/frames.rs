@@ -2143,7 +2143,6 @@ impl Engine {
         let mut fresh = false;
         if kept.as_ref().is_none_or(|c| c.width != pw || c.height != ph) {
             *kept = Some(Canvas::new(pw, ph));
-            kept.as_mut().expect("kept frame canvas").lcd = true;
             child.incr.forget_canvas();
             fresh = true;
         }
@@ -2186,7 +2185,6 @@ impl Engine {
         let pw = (size.0 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let ph = (size.1 * scale).ceil().clamp(1.0, MAX_RASTER) as u32;
         let mut canvas = Canvas::new(pw, ph);
-        canvas.lcd = true;
         if child.background.a == 255 {
             canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background);
         }

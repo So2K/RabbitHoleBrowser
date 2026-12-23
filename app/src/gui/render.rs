@@ -1,12 +1,13 @@
 //! Painting the window: page, overlays, chrome and popups.
 
-use super::motion::{Key, Shot};
+use super::motion::Key;
+use super::sheet::Group;
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use rabbithole_engine::gfx::{Color, FillRule, Paint, Rect};
+use rabbithole_engine::gfx::{Color, Rect};
 
-use super::chrome::{self, baseline_in, draw_button, draw_centered, draw_field, draw_progress, draw_ring, draw_scrollbar, draw_spinner, ellipsize, pal, FieldView, ToolButton, UI_FONT};
+use super::chrome::{self, baseline_in, draw_button, draw_centered, draw_field, draw_progress, draw_scrollbar, draw_spinner, ellipsize, pal, FieldView, ToolButton, UI_FONT};
 use super::icons::{draw_icon, Icon};
 use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
@@ -59,6 +60,10 @@ impl App {
             self.perf_frames.record(std::time::Instant::now());
         }
         use rabbithole_engine::script::perf::{self, Counter};
+        #[cfg(windows)]
+        if self.screen.wanted() && self.show(w, h) {
+            return;
+        }
         // Android: the present thread copies the canvas into the window
         // buffer. Otherwise (or after it failed) the UI does it below.
         #[cfg(target_os = "android")]
@@ -79,8 +84,6 @@ impl App {
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
         let patches = scene.as_ref().map(|s| s.patches.clone());
-        #[cfg(windows)]
-        self.leave_start_page();
         let mut picture = self.paint_scene(w, h, patches.as_deref());
         #[cfg(target_os = "android")]
         super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
@@ -147,7 +150,6 @@ impl App {
         #[cfg(windows)]
         if self.present_rows(w, h) {
             if let Some((timing, path)) = picture { timing.composited(path); }
-            self.cover_start_page();
             self.log_video_summary();
             return;
         }
@@ -226,8 +228,6 @@ impl App {
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
-        #[cfg(windows)]
-        self.cover_start_page();
         self.log_video_summary();
     }
 
@@ -243,40 +243,53 @@ impl App {
     /// Does the tab on show have the start page (or nothing painted yet)?
     #[cfg(windows)]
     fn on_start_page(&self) -> bool {
-        !self.gpu_desktop.wanted()
-            && self.tab().is_some_and(|t| t.isolation_notice.is_none() && t.current_url.as_ref().is_some_and(|u| u.scheme == "about" && matches!(u.path.as_str(), "home" | "newtab"))
-                // Not an error page in its place, nor the page before it.
-                && t.title == super::pages::START_TITLE && t.frame.is_some())
+        self.tab().is_some_and(|t| t.isolation_notice.is_none() && t.current_url.as_ref().is_some_and(|u| u.scheme == "about" && matches!(u.path.as_str(), "home" | "newtab"))
+            // Not an error page in its place, nor the page before it.
+            && t.title == super::pages::START_TITLE && t.frame.is_some())
     }
 
-    /// Before another page is painted the moving background goes away.
+    /// Show the window by the video card: the page from its tiles where it
+    /// can be (else from the canvas), everything else from the sheet.
     #[cfg(windows)]
-    fn leave_start_page(&mut self) {
-        if self.layer.visible() && (!self.on_start_page() || super::themes::scene(1.0).is_none()) {
-            self.layer.hide();
-        }
-    }
-
-    /// Tell the moving background where the painted start page is bare.
-    #[cfg(windows)]
-    fn cover_start_page(&mut self) {
-        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-        if self.layer.failed() || !self.on_start_page() {
-            return;
-        }
+    fn show(&mut self, w: u32, h: u32) -> bool {
+        use rabbithole_engine::script::perf::{self, Counter};
+        let Some(hwnd) = self.hwnd() else { return false };
+        self.on_screen = true;
+        let compose = perf::timer(Counter::ComposeNs);
+        self.sync_compositor(true);
+        let scene = self.scene_job(w, h);
+        let patches = scene.as_ref().map(|s| s.patches.clone());
+        let picture = self.paint_scene(w, h, patches.as_deref());
+        drop(compose);
         let chrome = self.chrome();
-        let Some(scene) = super::themes::scene(chrome.s) else { return };
-        let Some(RawWindowHandle::Win32(h)) = self.window.as_ref().and_then(|w| w.window_handle().ok()).map(|h| h.as_raw()) else { return };
-        let a = chrome.page_area();
-        let (w, h_px) = (self.canvas.width as usize, self.canvas.height as usize);
-        let y = (a.y.ceil() as usize).min(h_px);
-        let area = (0, y, w, (a.bottom().floor() as usize).min(h_px) - y);
-        if w == 0 || area.3 == 0 {
-            self.layer.hide();
-            return;
+        let backdrop = if self.on_start_page() { super::themes::scene() } else { None };
+        let blur = if self.settings.motion_blur && !self.on_screen { self.motion.blur_radius(chrome.s) } else { 0 };
+        let present = perf::timer(Counter::PresentNs);
+        let shown = self.screen.present(hwnd, &super::screen::Picture {
+            sheet: &self.sheet,
+            fonts: &self.engine.fonts,
+            canvas: &self.canvas,
+            scene: scene.as_ref(),
+            area: chrome.page_area(),
+            scale: chrome.s,
+            blur,
+            fading: self.crossfade.as_ref().and_then(|c| c.left(std::time::Instant::now())),
+            backdrop,
+        });
+        drop(present);
+        self.on_screen = false;
+        self.chrome_fresh = false;
+        // What the window's own surface holds is unknown from here on.
+        self.rows.forget();
+        if shown {
+            if let Some((timing, path)) = picture { timing.composited(path); }
+            self.log_video_summary();
+            self.keep_moving();
+        } else {
+            self.crossfade = None;
+            self.sync_compositor(false);
         }
-        let cover = super::layer::cover(&self.canvas.data, w, area, scene.ground);
-        self.layer.show(h.hwnd.get(), scene, cover);
+        shown
     }
 
     /// Android: whether a redraw can paint now. False while both canvas
@@ -319,12 +332,13 @@ impl App {
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
         if self.canvas.width != w || self.canvas.height != h {
             // With the GPU the page area is never painted: do not make it resident.
-            #[cfg(any(test, target_os = "android"))]
+            #[cfg(any(test, target_os = "android", windows))]
             super::android_present::resize_canvas(&mut self.canvas, w, h, gpu.is_some());
-            #[cfg(not(any(test, target_os = "android")))]
+            #[cfg(not(any(test, target_os = "android", windows)))]
             self.canvas.resize(w, h);
             self.chrome_fresh = false;
         }
+        self.sheet.clear();
         let idx = self.active;
         let now = std::time::Instant::now();
         self.motion.begin(now);
@@ -343,7 +357,8 @@ impl App {
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
         let kept = std::mem::take(&mut self.chrome_fresh) && covered && !gpu;
-        if !kept {
+        // (The video card needs only the page from the canvas.)
+        if !kept && !self.on_screen {
             clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
         }
         scrollstats::end(Stat::UiClearUs, st);
@@ -362,7 +377,7 @@ impl App {
             }
             _ if gpu => None,
             Some((frame, scroll)) => frame.present_moving(&mut self.canvas, area, scroll, scale, blur),
-            None => { self.canvas.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
+            None => { self.sheet.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
         };
         if blur > 0 {
             self.motion.blurred(painting.elapsed());
@@ -411,7 +426,7 @@ impl App {
         // where the CPU order (page, thumb, overlays) must hold.
         if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || !patches.is_empty()) {
             let vp = self.css_viewport();
-            draw_scrollbar(&mut self.canvas, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
+            draw_scrollbar(&mut self.sheet, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }
         if let Some(message) = self.tab().and_then(|tab| tab.isolation_notice) {
             // This state has no content process. Use only native chrome and
@@ -421,17 +436,17 @@ impl App {
             let top = area.y + area.h * 0.5 - line;
             let title = Rect::new(area.x, top, area.w, line);
             let hint = Rect::new(area.x, top + line, area.w, line);
-            self.canvas.push_clip(area);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
-            draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
+            self.sheet.push_clip(area);
+            draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
+            draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
             #[cfg(target_os = "android")]
             if let Some(r) = self.isolation_retry_button() {
                 let p = pal();
-                self.canvas.fill_rounded_rect(r, 6.0 * s, p.field_bg);
-                self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
-                draw_centered(&mut self.canvas, &self.engine.fonts, self.ui_font_bold, 15.0 * s, "Retry", r, p.accent);
+                self.sheet.fill_rounded_rect(r, 6.0 * s, p.field_bg);
+                self.sheet.border(r, 6.0 * s, 1.0, p.separator);
+                draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font_bold, 15.0 * s, "Retry", r, p.accent);
             }
-            self.canvas.pop_clip();
+            self.sheet.pop_clip();
         }
         self.draw_button_press(area);
         self.draw_hang_bar();
@@ -468,60 +483,62 @@ impl App {
             && self.suggestions.is_empty()
             && !self.devtools_open
             && !self.animating();
-        let shown = self.opening(Key::Tooltip, tip.as_ref().map(|t| t.0));
+        let shown = self.opening(Key::Tooltip, tip.as_ref().map(|t| t.0), 0.0);
         if let Some((r, label)) = tip {
             self.draw_label_box(r, &label);
-            self.finish_opening(shown, 0.0);
+            self.finish_opening(shown);
         }
         self.draw_autoscroll();
+        if !self.on_screen {
+            self.sheet.replay(&mut self.canvas, &self.engine.fonts);
+        }
         scrollstats::end(Stat::UiChromeUs, st);
         self.keep_moving();
         picture
     }
 
-    /// Something is about to be drawn in `r`: keep what is under it while it
-    /// appears. None once it is fully there, or when there is nothing.
-    fn opening(&mut self, key: Key, r: Option<Rect>) -> Option<(Shot, f32)> {
+    /// Something is about to be drawn in `r`: while it appears it belongs to
+    /// a group that fades in. False once it is fully there, or when there is
+    /// nothing. `slide` is how many logical px above its place it starts.
+    fn opening(&mut self, key: Key, r: Option<Rect>, slide: f32) -> bool {
         let Some(r) = r else {
             self.motion.forget(key);
-            return None;
+            return false;
         };
         let t = self.motion.ease(key, 0.0, 1.0, 26.0);
+        if t >= 1.0 {
+            return false;
+        }
         // Room for the shadow.
-        let m = 28.0 * self.ui_scale();
-        (t < 1.0).then(|| (Shot::take(&self.canvas.data, self.canvas.width as usize, (r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m)), t))
+        let s = self.ui_scale();
+        let m = 28.0 * s;
+        self.sheet.begin_group(Group { r: Rect::new(r.x - m, r.y - m, r.w + 2.0 * m, r.h + 2.0 * m), alpha: t, up: slide * s * (1.0 - t) });
+        true
     }
 
-    /// What `opening` announced is drawn: show it part way, `slide` logical
-    /// px above its place at first.
-    fn finish_opening(&mut self, shown: Option<(Shot, f32)>, slide: f32) {
-        let Some((under, t)) = shown else { return };
-        let stride = self.canvas.width as usize;
-        let by = (slide * self.ui_scale() * (1.0 - t)).round() as usize;
-        if by > 0 {
-            let mut drawn = under.again(&self.canvas.data, stride);
-            drawn.shift_up(by);
-            drawn.put(&mut self.canvas.data, stride);
+    /// What `opening` announced is drawn.
+    fn finish_opening(&mut self, shown: bool) {
+        if shown {
+            self.sheet.end_group();
         }
-        under.blend(&mut self.canvas.data, stride, 1.0 - t);
     }
 
     /// The mark where the middle button started scrolling.
     fn draw_autoscroll(&mut self) {
         let Some(a) = self.autoscroll else { return };
         // Never over the bars: they are not drawn again under it.
-        self.canvas.push_clip(self.chrome().page_area());
+        self.sheet.push_clip(self.chrome().page_area());
         let (p, s) = (*pal(), self.ui_scale());
         let d = 14.0 * s;
         let r = Rect::new(a.x - d, a.y - d, 2.0 * d, 2.0 * d);
-        self.canvas.fill_rounded_rect(r, d, p.menu_bg);
-        self.canvas.stroke_rect(r, [1.0; 4], [p.text_muted; 4], [0; 4], d);
+        self.sheet.fill_rounded_rect(r, d, p.menu_bg);
+        self.sheet.border(r, d, 1.0, p.text_muted);
         let dot = 2.5 * s;
-        self.canvas.fill_rounded_rect(Rect::new(a.x - dot, a.y - dot, 2.0 * dot, 2.0 * dot), dot, p.accent);
+        self.sheet.fill_rounded_rect(Rect::new(a.x - dot, a.y - dot, 2.0 * dot, 2.0 * dot), dot, p.accent);
         let (w, h) = (10.0 * s, 9.0 * s);
-        draw_icon(&mut self.canvas, Icon::Up, Rect::new(a.x - w / 2.0, a.y - 12.5 * s, w, h), 8.0 * s, p.text);
-        draw_icon(&mut self.canvas, Icon::Down, Rect::new(a.x - w / 2.0, a.y + 3.5 * s, w, h), 8.0 * s, p.text);
-        self.canvas.pop_clip();
+        draw_icon(&mut self.sheet, Icon::Up, Rect::new(a.x - w / 2.0, a.y - 12.5 * s, w, h), 8.0 * s, p.text);
+        draw_icon(&mut self.sheet, Icon::Down, Rect::new(a.x - w / 2.0, a.y + 3.5 * s, w, h), 8.0 * s, p.text);
+        self.sheet.pop_clip();
     }
 
     /// "This page is not responding" with Wait / Stop buttons.
@@ -542,55 +559,23 @@ impl App {
     }
 
     /// A notice bar over the top of the page: the first of `texts` that
-    /// fits (ellipsized otherwise) and two buttons. The pixel rows are
-    /// reused while nothing they show changed (text is slow to draw).
+    /// fits (ellipsized otherwise) and two buttons.
     fn draw_notice_bar(&mut self, bar: Rect, texts: &[&str], buttons: [(Rect, &str, Color); 2]) {
-        use std::hash::{Hash, Hasher};
         let p = pal();
         let s = self.chrome().s;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        texts.hash(&mut h);
-        for r in std::iter::once(bar).chain(buttons.iter().map(|b| b.0)) {
-            [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
-        }
-        for (_, label, color) in &buttons {
-            (label, color.to_u32()).hash(&mut h);
-        }
-        [p.notice_bg, p.separator, p.field_bg, p.text].map(|c| c.to_u32()).hash(&mut h);
-        (s.to_bits(), self.canvas.width, self.canvas.height).hash(&mut h);
-        // Saved rows span the canvas: only a full-width bar can use them.
-        let key = (bar.x <= 0.0 && bar.right() >= self.canvas.width as f32).then(|| h.finish());
-        let background = |canvas: &mut rabbithole_engine::gfx::Canvas| {
-            canvas.fill_rect(bar, p.notice_bg);
-            canvas.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
-        };
-        if key.is_some_and(|key| self.notice_cache.restore(&mut self.canvas, key)) {
-            // The partly covered edge rows blend with the page below.
-            for y in [bar.y, bar.bottom()] {
-                let strip = Rect::new(bar.x, y.floor(), bar.w, y.ceil() - y.floor());
-                if !strip.is_empty() {
-                    self.canvas.push_clip(strip);
-                    background(&mut self.canvas);
-                    self.canvas.pop_clip();
-                }
-            }
-            return;
-        }
+        self.sheet.fill_rect(bar, p.notice_bg);
+        self.sheet.fill_rect(Rect::new(bar.x, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let fonts = self.engine.fonts.clone();
         let size = UI_FONT * s;
-        background(&mut self.canvas);
         let baseline = baseline_in(&fonts, self.ui_font, size, bar);
         let room = (buttons[0].0.x - bar.x - 24.0 * s).max(10.0);
         let text = texts.iter().copied().find(|t| fonts.measure(self.ui_font, size, t) <= room).or(texts.last().copied()).unwrap_or("");
         let label = ellipsize(&fonts, self.ui_font, size, text, room);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
+        self.sheet.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline, p.text);
         for (r, label, color) in buttons {
-            self.canvas.fill_rounded_rect(r, 4.0 * s, p.field_bg);
-            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 4.0 * s);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, color);
-        }
-        if let Some(key) = key {
-            self.notice_cache.store(&self.canvas, key, &[bar]);
+            self.sheet.fill_rounded_rect(r, 4.0 * s, p.field_bg);
+            self.sheet.border(r, 4.0 * s, 1.0, p.separator);
+            draw_centered(&mut self.sheet, &fonts, self.ui_font, size, label, r, color);
         }
     }
 
@@ -619,10 +604,10 @@ impl App {
         let s = self.chrome().s;
         let fonts = self.engine.fonts.clone();
         let size = 12.0 * s;
-        self.canvas.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x09, 0x0f, 0x19, 225));
+        self.sheet.fill_rounded_rect(r, 4.0 * s, Color::rgba(0x09, 0x0f, 0x19, 225));
         let baseline = baseline_in(&fonts, self.ui_font, size, r);
         let label = ellipsize(&fonts, self.ui_font, size, &text, r.w - 16.0 * s);
-        self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 8.0 * s, baseline, Color::rgb(0xf0, 0xf7, 0xf9));
+        self.sheet.draw_text(&fonts, self.ui_font, size, &label, r.x + 8.0 * s, baseline, Color::rgb(0xf0, 0xf7, 0xf9));
     }
 
     fn draw_tab_bar(&mut self) {
@@ -633,7 +618,7 @@ impl App {
         let p = *pal();
         let bar = chrome.tab_bar();
         let s = chrome.s;
-        self.canvas.fill_rect(bar, if self.options.private { p.private_bg } else { p.tab_bar_bg });
+        self.sheet.fill_rect(bar, if self.options.private { p.private_bg } else { p.tab_bar_bg });
         let (rects, plus) = chrome.tab_rects(&self.pinned_flags());
         let fonts = self.engine.fonts.clone();
         let drag = self.tab_drag.filter(|d| d.dragging);
@@ -667,12 +652,12 @@ impl App {
             let hover = self.motion.fade(Key::TabHover(id), !active && (hovered || drag.is_some_and(|d| d.index == i)));
             if hover > 0.0 {
                 let bg = if self.options.private { p.private_fg.with_alpha(30) } else { p.tab_hover_bg };
-                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(bg, hover));
+                self.sheet.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(bg, hover));
             }
             let front = self.motion.fade(Key::TabActive(id), active);
             if front > 0.0 {
-                self.canvas.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(p.tab_bg, front));
-                self.canvas.stroke_rect(pill, [1.0; 4], [chrome::faded(p.separator, front); 4], [0; 4], chrome::RADIUS * s);
+                self.sheet.fill_rounded_rect(pill, chrome::RADIUS * s, chrome::faded(p.tab_bg, front));
+                self.sheet.border(pill, chrome::RADIUS * s, 1.0, chrome::faded(p.separator, front));
             }
             // Too narrow to hold anything while it grows.
             if r.w < 40.0 * s && r.w < rects[i].w - 1.0 {
@@ -681,7 +666,7 @@ impl App {
             let next_plain = i + 1 != self.active && self.hover_tab != Some(i + 1);
             if !active && !hovered && next_plain && i + 1 < rects.len() && drag.is_none() {
                 let line = private_text.map(|c| c.with_alpha(70)).unwrap_or(p.text_muted.with_alpha(90));
-                self.canvas.fill_rect(Rect::new(r.right().round(), r.y + 7.0 * s, 1.0, r.h - 20.0 * s), line);
+                self.sheet.fill_rect(Rect::new(r.right().round(), r.y + 7.0 * s, 1.0, r.h - 20.0 * s), line);
             }
             let body = Rect::new(r.x, r.y, r.w, r.h - 4.0 * s);
             let tab = &self.tabs[i];
@@ -693,13 +678,13 @@ impl App {
             let mut text_x = r.x + 12.0 * s;
             if tab.is_loading() {
                 let t = tab.load_started.map(|t| t.elapsed().as_secs_f32()).unwrap_or(0.0);
-                draw_spinner(&mut self.canvas, (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0), icon.w / 2.0, t * 1.2, p.accent);
+                draw_spinner(&mut self.sheet, (icon.x + icon.w / 2.0, icon.y + icon.h / 2.0), icon.w / 2.0, t * 1.2, p.accent);
                 text_x = icon.right() + 8.0 * s;
             } else if let Some(img) = tab.favicon.clone() {
-                self.canvas.draw_image(&img, icon, 1.0);
+                self.sheet.draw_image(&img, icon);
                 text_x = icon.right() + 8.0 * s;
             } else if tab.pinned || tab.current_url.as_ref().is_some_and(|u| !u.host.is_empty()) {
-                draw_icon(&mut self.canvas, Icon::Globe, icon, icon_d, color);
+                draw_icon(&mut self.sheet, Icon::Globe, icon, icon_d, color);
                 text_x = icon.right() + 8.0 * s;
             }
             if tab.pinned {
@@ -710,20 +695,20 @@ impl App {
             let size = UI_FONT * s;
             let baseline = baseline_in(&fonts, self.ui_font, size, body);
             let label = ellipsize(&fonts, self.ui_font, size, tab.display_title(), max_w);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, text_x, baseline, color);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &label, text_x, baseline, color);
             if show_close {
                 let hot = self.motion.fade(Key::TabClose(id), hovered && self.hover_tab_close);
                 if hot > 0.0 {
-                    self.canvas.fill_rounded_rect(close, close.w / 2.0, chrome::faded(p.hover_bg, hot));
+                    self.sheet.fill_rounded_rect(close, close.w / 2.0, chrome::faded(p.hover_bg, hot));
                 }
-                draw_icon(&mut self.canvas, Icon::Close, close, 14.0 * s, color);
+                draw_icon(&mut self.sheet, Icon::Close, close, 14.0 * s, color);
             }
         }
         let hot = self.motion.fade(Key::Plus, self.hover_plus);
         if hot > 0.0 {
-            self.canvas.fill_rounded_rect(plus, 9.0 * s, chrome::faded(private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg), hot));
+            self.sheet.fill_rounded_rect(plus, 9.0 * s, chrome::faded(private_text.map(|c| c.with_alpha(40)).unwrap_or(p.hover_bg), hot));
         }
-        draw_icon(&mut self.canvas, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(chrome::blend(p.text_muted, p.text, hot)));
+        draw_icon(&mut self.sheet, Icon::Plus, plus, 17.0 * s, private_text.unwrap_or(chrome::blend(p.text_muted, p.text, hot)));
         if chrome.title_bar {
             let maximized = self.window.as_ref().is_some_and(|w| w.is_maximized());
             let icons = [Icon::Minimize, if maximized { Icon::Restore } else { Icon::Maximize }, Icon::Close];
@@ -731,12 +716,12 @@ impl App {
                 let hot = self.motion.fade(Key::Caption(i), self.hover_caption == Some(i));
                 let mut color = private_text.unwrap_or(p.text);
                 if hot > 0.0 && i == 2 {
-                    self.canvas.fill_rect(r, chrome::faded(Color::rgb(0xc4, 0x2b, 0x1c), hot));
+                    self.sheet.fill_rect(r, chrome::faded(Color::rgb(0xc4, 0x2b, 0x1c), hot));
                     color = chrome::blend(color, Color::WHITE, hot);
                 } else if hot > 0.0 {
-                    self.canvas.fill_rect(r, chrome::faded(color.with_alpha(28), hot));
+                    self.sheet.fill_rect(r, chrome::faded(color.with_alpha(28), hot));
                 }
-                draw_icon(&mut self.canvas, icon, r, 16.0 * s, color);
+                draw_icon(&mut self.sheet, icon, r, 16.0 * s, color);
             }
         }
         if self.options.private {
@@ -746,7 +731,7 @@ impl App {
             let x = strip.right() - w - 4.0 * s;
             if x > plus.right() + 8.0 * s {
                 let baseline = baseline_in(&fonts, self.ui_font_bold, size, bar);
-                self.canvas.draw_text(&fonts, self.ui_font_bold, size, label, x, baseline, pal().private_fg);
+                self.sheet.draw_text(&fonts, self.ui_font_bold, size, label, x, baseline, pal().private_fg);
             }
         }
     }
@@ -754,14 +739,14 @@ impl App {
     /// Background and separator lines of the toolbar (and the bottom bar).
     fn draw_toolbar_background(&mut self, t: Rect, bottom_bar: Option<Rect>) {
         let p = *pal();
-        self.canvas.fill_rect(t, p.chrome_bg);
+        self.sheet.fill_rect(t, p.chrome_bg);
         // The bookmarks bar continues this surface.
         if self.chrome().bookmarks_bar().h <= 0.0 {
-            self.canvas.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
+            self.sheet.fill_rect(Rect::new(0.0, t.bottom() - 1.0, t.w, 1.0), p.separator);
         }
         if let Some(bb) = bottom_bar {
-            self.canvas.fill_rect(bb, p.chrome_bg);
-            self.canvas.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
+            self.sheet.fill_rect(bb, p.chrome_bg);
+            self.sheet.fill_rect(Rect::new(0.0, bb.y, bb.w, 1.0), p.separator);
         }
     }
 
@@ -773,28 +758,6 @@ impl App {
         let p = *pal();
         let t = chrome.toolbar();
         let s = chrome.s;
-        // The edge rows blend with what is beside the bars, so they are drawn
-        // every time (clipped to those rows when the saved rows are reused);
-        // the saved rows only hold what is entirely inside.
-        let key = self.toolbar_key();
-        if let Some(key) = key {
-            if self.toolbar_cache.restore(&mut self.canvas, key) {
-                scrollstats::count(Stat::UiToolbarHits);
-                let bb = chrome.mobile.then(|| chrome.bottom_bar());
-                for bar in std::iter::once(t).chain(bb) {
-                    for y in [bar.y, bar.bottom()] {
-                        let strip = Rect::new(0.0, y.floor(), bar.w.max(t.w), y.ceil() - y.floor());
-                        if !strip.is_empty() {
-                            self.canvas.push_clip(strip);
-                            self.draw_toolbar_background(t, bb);
-                            self.canvas.pop_clip();
-                        }
-                    }
-                }
-                self.draw_toolbar_progress();
-                return;
-            }
-        }
         self.draw_toolbar_background(t, chrome.mobile.then(|| chrome.bottom_bar()));
         let (back, fwd, loading) = self.tab().map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading())).unwrap_or((false, false, false));
         let bookmarked = self.is_bookmarked();
@@ -813,21 +776,21 @@ impl App {
                 let side = 22.0 * s;
                 let sq = Rect::new(rect.x + (rect.w - side) / 2.0, rect.y + (rect.h - side) / 2.0, side, side);
                 if self.hover_button == Some(b) {
-                    self.canvas.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
+                    self.sheet.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
                 }
-                self.canvas.stroke_rect(sq, [1.8 * s; 4], [p.text; 4], [0; 4], 4.0 * s);
+                self.sheet.border(sq, 4.0 * s, 1.8 * s, p.text);
                 let n = self.tabs.len().to_string();
-                draw_centered(&mut self.canvas, &fonts, self.ui_font, 12.0 * s, &n, sq, p.text);
+                draw_centered(&mut self.sheet, &fonts, self.ui_font, 12.0 * s, &n, sq, p.text);
                 continue;
             }
             if b == ToolButton::Downloads {
                 if let Some(f) = self.downloads.overall_progress() {
                     if self.hover_button == Some(b) {
-                        self.canvas.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
+                        self.sheet.fill_rounded_rect(rect, chrome::RADIUS * s, p.hover_bg);
                     }
                     let c = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
-                    draw_ring(&mut self.canvas, c, 10.0 * s, f, 2.0 * s, p.accent, p.separator);
-                    draw_icon(&mut self.canvas, Icon::Download, rect, 12.0 * s, p.accent);
+                    self.sheet.ring(c, 10.0 * s, 2.0 * s, f, p.accent, p.separator);
+                    draw_icon(&mut self.sheet, Icon::Download, rect, 12.0 * s, p.accent);
                     continue;
                 }
             }
@@ -840,7 +803,7 @@ impl App {
                 None
             };
             let hot = self.motion.fade(Key::Button(b as usize), self.hover_button == Some(b));
-            draw_button(&mut self.canvas, s, rect, b.icon(loading, bookmarked), enabled, hot, color);
+            draw_button(&mut self.sheet, s, rect, b.icon(loading, bookmarked), enabled, hot, color);
         }
         let focused = self.ui_focus == UiFocus::Url;
         let host = if focused { None } else { chrome::host_range(&self.url_field.text) };
@@ -854,18 +817,14 @@ impl App {
             placeholder: "Search or enter address",
             emphasis: host,
         };
-        draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
+        draw_field(&mut self.sheet, &fonts, self.ui_font, s, &view);
         self.draw_security_icon();
         self.draw_consent_icon();
         // The bookmark star inside the right end of the URL field.
         let star = if chrome.mobile { chrome.star_rect() } else { chrome.button_rect(ToolButton::Star) };
         let color = if bookmarked { p.accent } else { p.text_muted };
         let hovered = self.motion.fade(Key::Button(ToolButton::Star as usize), !chrome.mobile && self.hover_button == Some(ToolButton::Star));
-        draw_button(&mut self.canvas, s, star, ToolButton::Star.icon(false, bookmarked), true, hovered, Some(color));
-        // The saved rows never hold the moving progress bar.
-        if let Some(key) = key {
-            self.toolbar_cache.store(&self.canvas, key, &[chrome.toolbar(), chrome.bottom_bar()]);
-        }
+        draw_button(&mut self.sheet, s, star, ToolButton::Star.icon(false, bookmarked), true, hovered, Some(color));
         self.draw_toolbar_progress();
     }
 
@@ -874,51 +833,8 @@ impl App {
         if self.tab().is_some_and(|t| t.is_loading()) {
             let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
             let bar = self.chrome().progress_bar();
-            draw_progress(&mut self.canvas, bar, t_anim);
+            draw_progress(&mut self.sheet, bar, t_anim);
         }
-    }
-
-    /// Hash of everything the mobile toolbar and bottom bar show apart from
-    /// the loading animation (drawn over them each time), or None when they
-    /// must be drawn every time (desktop, text caret blinking, a bar
-    /// overlapping them).
-    fn toolbar_key(&self) -> Option<u64> {
-        use std::hash::{Hash, Hasher};
-        let chrome = self.chrome();
-        if !chrome.mobile || self.ui_focus == UiFocus::Url {
-            return None;
-        }
-        // The notice bars sit over the page, below the toolbar: only one
-        // reaching into the bars' rows makes them draw every time.
-        let bars = [chrome.toolbar(), chrome.bottom_bar()];
-        let notices = [self.hang_bar(), self.crash_bar()];
-        if notices.iter().flatten().any(|(n, _, _)| bars.iter().any(|b| !b.intersect(n).is_empty())) {
-            return None;
-        }
-        let tab = self.tab();
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for r in [chrome.toolbar(), chrome.bottom_bar(), chrome.url_field(), chrome.url_text(), chrome.star_rect(), chrome.security_icon(), chrome.consent_icon_rect()] {
-            [r.x, r.y, r.w, r.h].map(f32::to_bits).hash(&mut h);
-        }
-        chrome.s.to_bits().hash(&mut h);
-        chrome.consent_icon.hash(&mut h);
-        let p = pal();
-        [p.chrome_bg, p.text, p.text_muted, p.field_bg].map(|c| c.to_u32()).hash(&mut h);
-        (self.canvas.width, self.canvas.height).hash(&mut h);
-        tab.map(|t| (t.can_go_back(), t.can_go_forward(), t.is_loading(), t.isolation_notice.is_some())).hash(&mut h);
-        self.is_bookmarked().hash(&mut h);
-        self.hover_button.map(|b| ToolButton::ALL.iter().position(|x| *x == b)).hash(&mut h);
-        self.tabs.len().hash(&mut h);
-        self.downloads.overall_progress().map(f32::to_bits).hash(&mut h);
-        self.downloads.active().next().is_some().hash(&mut h);
-        self.url_field.text.hash(&mut h);
-        (self.url_field.caret, self.url_field.selection()).hash(&mut h);
-        self.url_edited.hash(&mut h);
-        tab.and_then(|t| t.current_url.as_ref()).map(|u| u.to_string()).hash(&mut h);
-        let consent = tab.and_then(|t| t.consent.as_ref()).map(|(e, _)| std::mem::discriminant(&e.outcome));
-        consent.hash(&mut h);
-        chrome.consent_icon_rect().contains(self.cursor.x as f32, self.cursor.y as f32).hash(&mut h);
-        Some(h.finish())
     }
 
     /// Lock (https), warning (http) or info (internal) at the left of the
@@ -940,7 +856,7 @@ impl App {
             Security::Local => (Icon::Info, p.text_muted),
             Security::None => (Icon::Search, p.text_muted),
         };
-        draw_icon(&mut self.canvas, icon, r, 16.0 * s, color);
+        draw_icon(&mut self.sheet, icon, r, 16.0 * s, color);
     }
 
     /// The cookie indicator at the right of the address bar: a cookie
@@ -957,16 +873,16 @@ impl App {
         let r = chrome.consent_icon_rect();
         let (x, y) = (self.cursor.x as f32, self.cursor.y as f32);
         if r.contains(x, y) {
-            self.canvas.fill_rounded_rect(Rect::new(r.x, r.y + 3.0 * s, r.w, r.h - 6.0 * s), chrome::RADIUS * s, p.hover_bg);
+            self.sheet.fill_rounded_rect(Rect::new(r.x, r.y + 3.0 * s, r.w, r.h - 6.0 * s), chrome::RADIUS * s, p.hover_bg);
         }
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let rad = 7.5 * s;
         let dough = Color::rgb(0xd4, 0x9a, 0x4f);
         let crumb = Color::rgb(0x6b, 0x3e, 0x1a);
-        self.canvas.fill_rounded_rect(Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad, dough);
+        self.sheet.fill_rounded_rect(Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0), rad, dough);
         for (dx, dy) in [(-3.0, -3.0), (2.5, -2.0), (-1.0, 2.5), (3.5, 3.0), (-4.0, 1.0)] {
             let d = 1.6 * s;
-            self.canvas.fill_rounded_rect(Rect::new(cx + dx * s - d / 2.0, cy + dy * s - d / 2.0, d, d), d / 2.0, crumb);
+            self.sheet.fill_rounded_rect(Rect::new(cx + dx * s - d / 2.0, cy + dy * s - d / 2.0, d, d), d / 2.0, crumb);
         }
         // Badge at the bottom right.
         let (badge, glyph) = match outcome {
@@ -975,10 +891,10 @@ impl App {
             _ => (p.insecure, "?"),
         };
         let b = Rect::new(cx + 2.0 * s, cy + 1.0 * s, 9.0 * s, 9.0 * s);
-        self.canvas.fill_rounded_rect(Rect::new(b.x - 1.0 * s, b.y - 1.0 * s, b.w + 2.0 * s, b.h + 2.0 * s), 5.5 * s, p.field_bg);
-        self.canvas.fill_rounded_rect(b, 4.5 * s, badge);
+        self.sheet.fill_rounded_rect(Rect::new(b.x - 1.0 * s, b.y - 1.0 * s, b.w + 2.0 * s, b.h + 2.0 * s), 5.5 * s, p.field_bg);
+        self.sheet.fill_rounded_rect(b, 4.5 * s, badge);
         let fonts = self.engine.fonts.clone();
-        draw_centered(&mut self.canvas, &fonts, self.ui_font_bold, 7.0 * s, glyph, b, p.on_accent);
+        draw_centered(&mut self.sheet, &fonts, self.ui_font_bold, 7.0 * s, glyph, b, p.on_accent);
     }
 
     /// Tooltip of the cookie indicator (status bar) when hovered.
@@ -1025,30 +941,30 @@ impl App {
         }
         let p = *pal();
         let s = chrome.s;
-        self.canvas.fill_rect(bar, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        self.sheet.fill_rect(bar, p.chrome_bg);
+        self.sheet.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let fonts = self.engine.fonts.clone();
         let size = 12.0 * s;
         let (items, more) = self.bookmark_bar_items();
         if items.is_empty() && more.is_none() {
             let baseline = baseline_in(&fonts, self.ui_font, size, bar);
-            self.canvas.draw_text(&fonts, self.ui_font, size, "Bookmarks appear here — press Ctrl+D on a page to add one.", 12.0 * s, baseline, p.text_muted);
+            self.sheet.draw_text(&fonts, self.ui_font, size, "Bookmarks appear here — press Ctrl+D on a page to add one.", 12.0 * s, baseline, p.text_muted);
             return;
         }
         for (i, r) in items {
             let b = &self.bookmarks.items[i];
             let hot = self.motion.fade(Key::Bookmark(i), self.hover_bookmark == Some(i));
             if hot > 0.0 {
-                self.canvas.fill_rounded_rect(r, 9.0 * s, chrome::faded(p.hover_bg, hot));
+                self.sheet.fill_rounded_rect(r, 9.0 * s, chrome::faded(p.hover_bg, hot));
             }
             let icon = Rect::new(r.x + 9.0 * s, r.y + (r.h - 15.0 * s) / 2.0, 15.0 * s, 15.0 * s);
-            draw_icon(&mut self.canvas, Icon::Globe, icon, 15.0 * s, p.text_muted);
+            draw_icon(&mut self.sheet, Icon::Globe, icon, 15.0 * s, p.text_muted);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, b.label(), r.w - 40.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, chrome::blend(p.text_muted, p.text, hot));
+            self.sheet.draw_text(&fonts, self.ui_font, size, &label, icon.right() + 7.0 * s, baseline, chrome::blend(p.text_muted, p.text, hot));
         }
         if let Some(m) = more {
-            draw_icon(&mut self.canvas, Icon::ChevronsRight, m, 16.0 * s, p.text_muted);
+            draw_icon(&mut self.sheet, Icon::ChevronsRight, m, 16.0 * s, p.text_muted);
         }
     }
 
@@ -1060,8 +976,8 @@ impl App {
         let p = *pal();
         let bar = chrome.find_bar();
         let s = chrome.s;
-        self.canvas.fill_rect(bar, p.chrome_bg);
-        self.canvas.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        self.sheet.fill_rect(bar, p.chrome_bg);
+        self.sheet.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let fonts = self.engine.fonts.clone();
         let (text, caret, sel, n, cur) = self
             .tab()
@@ -1069,14 +985,14 @@ impl App {
             .unwrap_or_default();
         let focused = self.ui_focus == UiFocus::Find;
         let view = FieldView::new(chrome.find_field(), &text, caret, if focused { sel } else { None }, focused, "Find in page");
-        draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
+        draw_field(&mut self.sheet, &fonts, self.ui_font, s, &view);
         if !text.is_empty() && n == 0 {
             // No match: a red border makes it obvious.
             let field = chrome.find_field();
-            self.canvas.stroke_rect(field, [2.0 * s; 4], [p.insecure; 4], [0; 4], field.h / 2.0);
+            self.sheet.border(field, field.h / 2.0, 2.0 * s, p.insecure);
         }
-        draw_button(&mut self.canvas, s, chrome.find_button(0), Icon::Up, n > 0, 0.0, None);
-        draw_button(&mut self.canvas, s, chrome.find_button(1), Icon::Down, n > 0, 0.0, None);
+        draw_button(&mut self.sheet, s, chrome.find_button(0), Icon::Up, n > 0, 0.0, None);
+        draw_button(&mut self.sheet, s, chrome.find_button(1), Icon::Down, n > 0, 0.0, None);
         let (count, color) = if text.is_empty() {
             (if chrome.mobile { String::new() } else { "Enter: next   Shift+Enter: previous   Esc: close".to_string() }, p.text_muted)
         } else if n == 0 {
@@ -1087,8 +1003,8 @@ impl App {
         let size = UI_FONT * s;
         let bx = chrome.find_count_x();
         let baseline = baseline_in(&fonts, self.ui_font, size, chrome.find_field());
-        self.canvas.draw_text(&fonts, self.ui_font, size, &count, bx, baseline, color);
-        draw_button(&mut self.canvas, s, chrome.find_close(), Icon::Close, true, 0.0, None);
+        self.sheet.draw_text(&fonts, self.ui_font, size, &count, bx, baseline, color);
+        draw_button(&mut self.sheet, s, chrome.find_close(), Icon::Close, true, 0.0, None);
     }
 
     /// "Save as" prompt for a download.
@@ -1100,25 +1016,25 @@ impl App {
         let p = *pal();
         let bar = chrome.prompt_bar();
         let s = chrome.s;
-        self.canvas.fill_rect(bar, p.notice_bg);
-        self.canvas.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
+        self.sheet.fill_rect(bar, p.notice_bg);
+        self.sheet.fill_rect(Rect::new(0.0, bar.bottom() - 1.0, bar.w, 1.0), p.separator);
         let fonts = self.engine.fonts.clone();
         let (field, ok, cancel) = chrome.prompt_controls();
         let size = UI_FONT * s;
         let baseline = baseline_in(&fonts, self.ui_font_bold, size, bar);
         let from = self.save_prompt.as_ref().and_then(|pr| rabbithole_engine::net::Url::parse(&pr.url)).map(|u| u.host).unwrap_or_default();
         let title = ellipsize(&fonts, self.ui_font_bold, size, &format!("Save from {from} as:"), field.x - 20.0 * s);
-        self.canvas.draw_text(&fonts, self.ui_font_bold, size, &title, 12.0 * s, baseline, p.text);
+        self.sheet.draw_text(&fonts, self.ui_font_bold, size, &title, 12.0 * s, baseline, p.text);
         if let Some(pr) = &self.save_prompt {
             let focused = self.ui_focus == UiFocus::Prompt;
             let text = pr.field.text.clone();
             let view = FieldView::new(field, &text, pr.field.caret, if focused { pr.field.selection() } else { None }, focused, "");
-            draw_field(&mut self.canvas, &fonts, self.ui_font, s, &view);
+            draw_field(&mut self.sheet, &fonts, self.ui_font, s, &view);
         }
         for (r, label, primary) in [(ok, "Save", true), (cancel, "Cancel", false)] {
-            self.canvas.fill_rounded_rect(r, r.h / 2.0, if primary { p.accent } else { p.field_bg });
-            self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], r.h / 2.0);
-            draw_centered(&mut self.canvas, &fonts, self.ui_font, size, label, r, if primary { p.on_accent } else { p.text });
+            self.sheet.fill_rounded_rect(r, r.h / 2.0, if primary { p.accent } else { p.field_bg });
+            self.sheet.border(r, r.h / 2.0, 1.0, p.separator);
+            draw_centered(&mut self.sheet, &fonts, self.ui_font, size, label, r, if primary { p.on_accent } else { p.text });
         }
     }
 
@@ -1142,11 +1058,11 @@ impl App {
         let texts: Vec<String> = self.toasts.iter().map(|(t, _)| t.clone()).collect();
         for (text, r) in texts.into_iter().zip(self.toast_rects(area)) {
             let w = r.w;
-            self.canvas.fill_rounded_rect(Rect::new(r.x + 1.0 * s, r.y + 2.0 * s, r.w, r.h), 6.0 * s, pal().shadow);
-            self.canvas.fill_rounded_rect(r, 6.0 * s, pal().toast_bg);
+            self.sheet.fill_rounded_rect(Rect::new(r.x + 1.0 * s, r.y + 2.0 * s, r.w, r.h), 6.0 * s, pal().shadow);
+            self.sheet.fill_rounded_rect(r, 6.0 * s, pal().toast_bg);
             let baseline = baseline_in(&fonts, self.ui_font, size, r);
             let label = ellipsize(&fonts, self.ui_font, size, &text, w - 24.0 * s);
-            self.canvas.draw_text(&fonts, self.ui_font, size, &label, r.x + 12.0 * s, baseline, pal().toast_fg);
+            self.sheet.draw_text(&fonts, self.ui_font, size, &label, r.x + 12.0 * s, baseline, pal().toast_fg);
         }
     }
 
@@ -1200,10 +1116,10 @@ impl App {
         let p = *pal();
         let fonts = self.engine.fonts.clone();
         let size = 12.0 * s;
-        self.canvas.fill_rounded_rect(r, 6.0 * s, p.menu_bg);
-        self.canvas.stroke_rect(r, [1.0; 4], [p.separator; 4], [0; 4], 6.0 * s);
+        self.sheet.fill_rounded_rect(r, 6.0 * s, p.menu_bg);
+        self.sheet.border(r, 6.0 * s, 1.0, p.separator);
         let baseline = baseline_in(&fonts, self.ui_font, size, r);
-        self.canvas.draw_text(&fonts, self.ui_font, size, label, r.x + 10.0 * s, baseline, p.text);
+        self.sheet.draw_text(&fonts, self.ui_font, size, label, r.x + 10.0 * s, baseline, p.text);
     }
 
     /// The suggestion list's box (without its shadow).
@@ -1244,16 +1160,16 @@ impl App {
         let p = *pal();
         let fonts = self.engine.fonts.clone();
         let listed = (self.ui_focus == UiFocus::Url && !self.suggestions.is_empty()).then(|| self.suggestions_box()).flatten();
-        let shown = self.opening(Key::Suggestions, listed);
+        let shown = self.opening(Key::Suggestions, listed, 6.0);
         if self.ui_focus == UiFocus::Url && !self.suggestions.is_empty() {
             let rects = self.suggestion_rects();
             if let Some(bg) = self.suggestions_box() {
-                chrome::draw_popup_box(&mut self.canvas, bg, s);
+                chrome::draw_popup_box(&mut self.sheet, bg, s);
             }
             let size = UI_FONT * s;
             for (i, r) in rects.iter().enumerate() {
                 if self.suggestion_sel == Some(i) {
-                    self.canvas.fill_rounded_rect(Rect::new(r.x + 4.0 * s, r.y, r.w - 8.0 * s, r.h), 4.0 * s, p.hover_bg);
+                    self.sheet.fill_rounded_rect(Rect::new(r.x + 4.0 * s, r.y, r.w - 8.0 * s, r.h), 4.0 * s, p.hover_bg);
                 }
                 let sug = &self.suggestions[i];
                 let baseline = baseline_in(&fonts, self.ui_font, size, *r);
@@ -1264,95 +1180,49 @@ impl App {
                     SuggestionKind::History => Icon::Clock,
                 };
                 let icon_rect = Rect::new(r.x + 9.0 * s, r.y, 22.0 * s, r.h);
-                draw_icon(&mut self.canvas, icon, icon_rect, 16.0 * s, p.text_muted);
+                draw_icon(&mut self.sheet, icon, icon_rect, 16.0 * s, p.text_muted);
                 let x0 = icon_rect.right() + 6.0 * s;
-                self.canvas.push_clip(*r);
+                self.sheet.push_clip(*r);
                 match sug.kind {
                     SuggestionKind::Search | SuggestionKind::Url => {
                         let text = if sug.kind == SuggestionKind::Url { sug.url.clone() } else { sug.title.clone() };
                         let t = ellipsize(&fonts, self.ui_font, size, &text, r.right() - x0 - 8.0 * s);
-                        self.canvas.draw_text(&fonts, self.ui_font, size, &t, x0, baseline, p.text);
+                        self.sheet.draw_text(&fonts, self.ui_font, size, &t, x0, baseline, p.text);
                     }
                     _ => {
                         let title = if sug.title.trim().is_empty() { sug.url.clone() } else { sug.title.clone() };
                         let max_title = (r.w * 0.45).max(60.0);
                         let t = ellipsize(&fonts, self.ui_font, size, &title, max_title);
                         let tw = fonts.measure(self.ui_font, size, &t);
-                        self.canvas.draw_text(&fonts, self.ui_font, size, &t, x0, baseline, p.text);
+                        self.sheet.draw_text(&fonts, self.ui_font, size, &t, x0, baseline, p.text);
                         let ux = x0 + tw + 10.0 * s;
                         let u = ellipsize(&fonts, self.ui_font, size, &format!("— {}", sug.url), r.right() - ux - 8.0 * s);
-                        self.canvas.draw_text(&fonts, self.ui_font, size, &u, ux, baseline, p.accent);
+                        self.sheet.draw_text(&fonts, self.ui_font, size, &u, ux, baseline, p.accent);
                     }
                 }
-                self.canvas.pop_clip();
+                self.sheet.pop_clip();
             }
         }
-        self.finish_opening(shown, 6.0);
-        let shown = self.opening(Key::Dropdown, self.dropdown.as_ref().filter(|m| m.embedded_select().is_none()).map(|m| m.rect));
+        self.finish_opening(shown);
+        let shown = self.opening(Key::Dropdown, self.dropdown.as_ref().filter(|m| m.embedded_select().is_none()).map(|m| m.rect), 6.0);
         if let Some(m) = &self.dropdown {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             let native = m.embedded_select().is_none();
             #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
             let native = true;
-            if native { m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s); }
+            if native { m.draw(&mut self.sheet, &fonts, self.ui_font, self.ui_font_bold, s); }
         }
-        self.finish_opening(shown, 6.0);
-        let shown = self.opening(Key::Menu, self.menu.as_ref().map(|m| m.rect));
+        self.finish_opening(shown);
+        let shown = self.opening(Key::Menu, self.menu.as_ref().map(|m| m.rect), 8.0);
         if let Some(m) = &self.menu {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
+            m.draw(&mut self.sheet, &fonts, self.ui_font, self.ui_font_bold, s);
         }
-        self.finish_opening(shown, 8.0);
-        let shown = self.opening(Key::ContextMenu, self.context_menu.as_ref().map(|m| m.rect));
+        self.finish_opening(shown);
+        let shown = self.opening(Key::ContextMenu, self.context_menu.as_ref().map(|m| m.rect), 8.0);
         if let Some(m) = &self.context_menu {
-            m.draw(&mut self.canvas, &fonts, self.ui_font, self.ui_font_bold, s);
+            m.draw(&mut self.sheet, &fonts, self.ui_font, self.ui_font_bold, s);
         }
-        self.finish_opening(shown, 8.0);
-    }
-}
-
-/// Pixel rows of the bars drawn by `draw_toolbar`, kept between frames.
-#[derive(Default)]
-pub(crate) struct ToolbarCache {
-    key: Option<u64>,
-    bands: Vec<(usize, Vec<u32>)>,
-}
-
-impl ToolbarCache {
-    /// Something other than the page changed: draw the bars again.
-    pub(crate) fn invalidate(&mut self) {
-        self.key = None;
-    }
-
-    /// Rows are saved (for tests).
-    #[cfg(test)]
-    pub(crate) fn holds(&self) -> bool {
-        self.key.is_some()
-    }
-
-    /// Copy the saved rows back when they were drawn for `key`.
-    fn restore(&self, canvas: &mut rabbithole_engine::gfx::Canvas, key: u64) -> bool {
-        let w = canvas.width as usize;
-        if self.key != Some(key) || self.bands.iter().any(|(y, rows)| (y * w + rows.len()) > canvas.data.len()) {
-            return false;
-        }
-        for (y, rows) in &self.bands {
-            canvas.data[y * w..y * w + rows.len()].copy_from_slice(rows);
-        }
-        true
-    }
-
-    /// Save the pixel rows entirely inside `rects`.
-    fn store(&mut self, canvas: &rabbithole_engine::gfx::Canvas, key: u64, rects: &[Rect]) {
-        let (w, h) = (canvas.width as usize, canvas.height as usize);
-        self.bands.clear();
-        for r in rects.iter().filter(|r| !r.is_empty()) {
-            let y0 = (r.y.ceil().max(0.0) as usize).min(h);
-            let y1 = (r.bottom().floor().max(0.0) as usize).min(h);
-            if y1 > y0 {
-                self.bands.push((y0, canvas.data[y0 * w..y1 * w].to_vec()));
-            }
-        }
-        self.key = Some(key);
+        self.finish_opening(shown);
     }
 }
 
@@ -1445,22 +1315,5 @@ mod tests {
         assert!(app.drop_expired_toasts(t0 + super::super::TOAST_LIFE + std::time::Duration::from_secs(1)));
         assert!(app.toasts.is_empty());
         assert!(!app.drop_expired_toasts(t0), "nothing left to drop");
-    }
-
-    #[test]
-    fn toolbar_cache_restores_inner_rows_for_the_same_key_only() {
-        let mut c = Canvas::new(4, 10);
-        let mut cache = ToolbarCache::default();
-        c.data.fill(7);
-        // Rows 2.5..6.5: rows 3, 4, 5 are entirely inside.
-        cache.store(&c, 11, &[Rect::new(0.0, 2.5, 4.0, 4.0), Rect::new(0.0, 0.0, 0.0, 0.0)]);
-        c.data.fill(1);
-        assert!(!cache.restore(&mut c, 12), "another key draws again");
-        assert!(c.data.iter().all(|p| *p == 1));
-        assert!(cache.restore(&mut c, 11));
-        let at = |c: &Canvas, y: usize| c.data[y * 4];
-        assert_eq!((at(&c, 2), at(&c, 3), at(&c, 5), at(&c, 6)), (1, 7, 7, 1));
-        cache.invalidate();
-        assert!(!cache.restore(&mut c, 11));
     }
 }

@@ -120,8 +120,8 @@ impl App {
         let side = r.w.min(r.h);
         let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
         let disc = Self::press_disc(r);
-        self.canvas.push_clip(area);
-        self.canvas.fill_rounded_rect(disc, disc.w / 2.0, Color::rgba(255, 255, 255, 70));
+        self.sheet.push_clip(area);
+        self.sheet.fill_rounded_rect(disc, disc.w / 2.0, Color::rgba(255, 255, 255, 70));
         let phase = ButtonPress::phase(p.since.elapsed());
         let ring = side * 0.30;
         let dot = (side * 0.09).max(2.0);
@@ -131,9 +131,9 @@ impl App {
             // The dot at `phase` is the brightest; the ones behind it fade.
             let behind = (DOTS + phase - k) % DOTS;
             let alpha = 255u32.saturating_sub(behind * 30) as u8;
-            self.canvas.fill_rounded_rect(Rect::new(x - dot / 2.0, y - dot / 2.0, dot, dot), dot / 2.0, Color::rgba(255, 255, 255, alpha));
+            self.sheet.fill_rounded_rect(Rect::new(x - dot / 2.0, y - dot / 2.0, dot, dot), dot / 2.0, Color::rgba(255, 255, 255, alpha));
         }
-        self.canvas.pop_clip();
+        self.sheet.pop_clip();
     }
 }
 
