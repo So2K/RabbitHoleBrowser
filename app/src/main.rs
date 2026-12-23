@@ -88,7 +88,46 @@ config directory under `rabbithole/` (override with RABBITHOLE_PROFILE).
 #[global_allocator]
 static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
+/// Draw text as Windows does: its fonts for the generic families, ClearType
+/// when it is on. A sandboxed renderer cannot ask the system, so it reads
+/// what the browser process put into the environment.
+#[cfg(windows)]
+fn use_host_text() {
+    use rabbithole_engine::gfx::host_text::{enable, Stripes};
+    const VAR: &str = "RH_TEXT_STRIPES";
+    let known = std::env::var(VAR).ok();
+    let renderer = std::env::args().nth(1).as_deref() == Some("--renderer");
+    let name = match known {
+        Some(v) => v,
+        None if renderer => "none".into(),
+        None => {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETFONTSMOOTHING, SPI_GETFONTSMOOTHINGORIENTATION, SPI_GETFONTSMOOTHINGTYPE};
+            let ask = |what| {
+                let mut v = 0u32;
+                // SAFETY: each of these three writes one 32-bit value.
+                let ok = unsafe { SystemParametersInfoW(what, 0, (&mut v as *mut u32).cast(), 0) };
+                (ok != 0).then_some(v)
+            };
+            let clear_type = ask(SPI_GETFONTSMOOTHING) == Some(1) && ask(SPI_GETFONTSMOOTHINGTYPE) == Some(2);
+            let name = match ask(SPI_GETFONTSMOOTHINGORIENTATION) {
+                _ if !clear_type => "none",
+                Some(0) => "bgr",
+                _ => "rgb",
+            };
+            std::env::set_var(VAR, name);
+            name.into()
+        }
+    };
+    enable(match name.as_str() {
+        "rgb" => Stripes::Rgb,
+        "bgr" => Stripes::Bgr,
+        _ => Stripes::None,
+    });
+}
+
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    use_host_text();
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
         rabbithole_js::alloc::trap_large_allocations(mb << 20);
     }

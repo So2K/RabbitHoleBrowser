@@ -66,7 +66,15 @@ pub fn scale_factor(m: &Matrix) -> f32 {
 /// Map an axis-aligned rect through an axis-aligned matrix.
 pub fn transform_rect_aligned(m: &Matrix, r: Rect) -> Rect {
     let p = transform_point(m, Point::new(r.x, r.y));
-    Rect::new(p.x, p.y, r.w * m[0], r.h * m[3])
+    let (w, h) = (r.w * m[0], r.h * m[3]);
+    if crate::host_text::enabled() {
+        // An edge put on the pixel grid stays on it through the rounding of
+        // a fractional scale.
+        let near = |v: f32| if (v - v.round()).abs() < 0.01 { v.round() } else { v };
+        let (x0, y0, x1, y1) = (near(p.x), near(p.y), near(p.x + w), near(p.y + h));
+        return Rect::new(x0, y0, x1 - x0, y1 - y0);
+    }
+    Rect::new(p.x, p.y, w, h)
 }
 
 /// Bounding box of a rect mapped through any matrix.

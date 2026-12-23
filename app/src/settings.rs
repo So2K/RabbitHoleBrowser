@@ -124,6 +124,10 @@ pub struct Settings {
     pub motion_blur: bool,
     /// Fades and glides of the interface.
     pub animations: bool,
+    /// Skip sponsored parts of YouTube videos (SponsorBlock data).
+    pub skip_sponsors: bool,
+    /// The same for self-promotion and subscribe reminders.
+    pub skip_promotion: bool,
     /// Automatic handling of cookie-consent dialogs.
     pub cookie_consent: ConsentMode,
     /// Show memory, CPU and frame rate over the page (off by default).
@@ -159,6 +163,8 @@ impl Default for Settings {
             smooth_scrolling: true,
             motion_blur: true,
             animations: true,
+            skip_sponsors: true,
+            skip_promotion: false,
             cookie_consent: ConsentMode::Off,
             performance_overlay: false,
             tiled_rendering: true,
@@ -175,7 +181,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\nmotion_blur={}\nanimations={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\nmotion_blur={}\nanimations={}\nskip_sponsors={}\nskip_promotion={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -195,6 +201,8 @@ impl Settings {
             b(self.smooth_scrolling),
             b(self.motion_blur),
             b(self.animations),
+            b(self.skip_sponsors),
+            b(self.skip_promotion),
             self.cookie_consent.id(),
             b(self.performance_overlay),
             b(self.tiled_rendering),
@@ -254,6 +262,8 @@ impl Settings {
             "smooth_scrolling" => self.smooth_scrolling = on,
             "motion_blur" => self.motion_blur = on,
             "animations" => self.animations = on,
+            "skip_sponsors" => self.skip_sponsors = on,
+            "skip_promotion" => self.skip_promotion = on,
             "performance_overlay" => self.performance_overlay = on,
             "tiled_rendering" => self.tiled_rendering = on,
             "gpu_compositing" => self.gpu_compositing = on,
@@ -301,6 +311,8 @@ mod tests {
             smooth_scrolling: false,
             motion_blur: false,
             animations: false,
+            skip_sponsors: false,
+            skip_promotion: true,
             cookie_consent: ConsentMode::Reject,
             performance_overlay: true,
             tiled_rendering: false,

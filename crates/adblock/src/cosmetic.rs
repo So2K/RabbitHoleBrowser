@@ -22,7 +22,7 @@ pub const INCLUDE_UNKEYED_GENERIC: bool = false;
 pub(crate) struct CosmeticLine<'a> {
     pub exception: bool,
     pub domains: &'a str,
-    pub selector: &'a str,
+    pub selector: std::borrow::Cow<'a, str>,
 }
 
 pub(crate) enum CosmeticParse<'a> {
@@ -62,7 +62,8 @@ pub(crate) fn parse_line(line: &str) -> CosmeticParse<'_> {
     let sep = &line[s..e];
     let selector = &line[e..];
     let domains = &line[..s];
-    if sep != "##" && sep != "#@#" {
+    // Adblock Plus marks `:has()` rules `#?#` and spells it `:-abp-has()`.
+    if !matches!(sep, "##" | "#@#" | "#?#" | "#@?#") {
         return CosmeticParse::Unsupported;
     }
     // Domain part must look like a domain list (not a URL pattern with `#`).
@@ -71,11 +72,12 @@ pub(crate) fn parse_line(line: &str) -> CosmeticParse<'_> {
     }) {
         return CosmeticParse::No;
     }
-    if selector.is_empty() || unsupported_selector(selector) {
+    let selector = if selector.contains(":-abp-has(") { selector.replace(":-abp-has(", ":has(").into() } else { std::borrow::Cow::Borrowed(selector) };
+    if selector.is_empty() || unsupported_selector(&selector) {
         return CosmeticParse::Unsupported;
     }
     CosmeticParse::Line(CosmeticLine {
-        exception: sep == "#@#",
+        exception: sep.starts_with("#@"),
         domains,
         selector,
     })
@@ -234,7 +236,7 @@ impl CosmeticBuilder {
             if !exc.is_empty() {
                 return Err(());
             }
-            let e = self.exceptions.entry(l.selector.into()).or_default();
+            let e = self.exceptions.entry(l.selector.as_ref().into()).or_default();
             if inc.is_empty() {
                 e.push("".into());
             } else {
@@ -242,9 +244,9 @@ impl CosmeticBuilder {
             }
             return Ok(());
         }
-        let id = self.id(l.selector);
+        let id = self.id(&l.selector);
         if inc.is_empty() {
-            match selector_key(l.selector) {
+            match selector_key(&l.selector) {
                 Some(k) => self.keyed.push(k.as_bytes(), id),
                 None => self.unkeyed.push(id),
             }
@@ -501,7 +503,7 @@ mod tests {
     #[test]
     fn unsupported_cosmetic_syntax() {
         for l in [
-            "a.test#?#div:has(> .x)",
+            "a.test#?#div:-abp-properties(x)",
             "a.test#$#body{x:y}",
             "a.test#%#//scriptlet('x')",
             "a.test##+js(aopr, x)",
@@ -510,6 +512,9 @@ mod tests {
             "a.test#@$#x",
         ] {
             assert!(matches!(parse_line(l), CosmeticParse::Unsupported), "{l}");
+        }
+        for l in ["a.test#?#div:has(> .x)", "a.test#?#div:-abp-has(> .x)"] {
+            assert!(matches!(parse_line(l), CosmeticParse::Line(c) if c.selector == "div:has(> .x)" && !c.exception), "{l}");
         }
         assert!(matches!(parse_line("||x.test^$script"), CosmeticParse::No));
         assert!(matches!(parse_line("/path#frag"), CosmeticParse::No));

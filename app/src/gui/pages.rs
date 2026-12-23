@@ -549,7 +549,9 @@ pub fn settings_page(s: &Settings, os_dark: bool, fonts: &[String], sites: &[Sit
     body.push_str("</table></div>");
 
     body.push_str("<h2 id=\"privacy\">Privacy</h2><div class=\"card\"><table>");
-    body.push_str(&toggle_row("Block ads and trackers", "Off by default. Reload open web pages to apply a change.", "block_trackers", s.block_trackers));
+    body.push_str(&toggle_row("Block ads and trackers", "Reload open web pages to apply a change.", "block_trackers", s.block_trackers));
+    body.push_str(&toggle_row("Skip sponsors in YouTube videos", "Times from SponsorBlock (sponsor.ajay.app, CC BY-NC-SA 4.0), which is told a part of a hash and not the video", "skip_sponsors", s.skip_sponsors));
+    body.push_str(&toggle_row("Skip self-promotion and subscribe reminders too", "Needs the setting above", "skip_promotion", s.skip_promotion));
     body.push_str(&toggle_row("Block third-party cookies", "Cross-site subresources get no cookies and cannot set any", "block_third_party_cookies", s.block_third_party_cookies));
     body.push_str(&select_row("Cookie dialogs<span class=\"help\">Answer European cookie-consent banners automatically</span>", "cookie_consent", &[("off", "Off (ask me)"), ("reject", "Auto-reject"), ("accept", "Auto-accept")], s.cookie_consent.id()));
     body.push_str("<tr><td>Handled cookie dialogs</td><td class=\"c\"><a class=\"toggle\" href=\"about:autocookies\">Log and per-site rules</a></td></tr>");

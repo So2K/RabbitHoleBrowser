@@ -726,6 +726,7 @@ impl Page {
         let mut canvas = Canvas::new(pw, ph);
         // As `Engine::render_scaled` starts: white, then an opaque background.
         canvas.clear(rabbithole_gfx::Color::WHITE);
+        canvas.lcd = true;
         if child.background.a == 255 { canvas.fill_rect(Rect::new(0.0, 0.0, pw as f32, ph as f32), child.background); }
         let (sx, sy) = child.page_scroll;
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);

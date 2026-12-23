@@ -66,6 +66,7 @@ impl TileView {
 fn base_canvas(w: u32, h: u32, origin: (i32, i32), background: Color) -> Canvas {
     let mut canvas = Canvas::new(w, h);
     canvas.origin = origin;
+    canvas.lcd = true;
     canvas.clear(Color::WHITE);
     if background.a == 255 {
         canvas.fill_rect(Rect::new(0.0, 0.0, w as f32, h as f32), background);
@@ -189,8 +190,10 @@ pub(super) fn raster_layer_pixels(items: &[DisplayItem], index: Option<&crate::i
     }
     // The second raster reuses the image samples of the first.
     let _samples = rabbithole_gfx::canvas_ext::SampleReuse::begin();
+    let opaque = opaque_cover_tile(items, tile, view);
     let paint = |backdrop: Color| -> Vec<u32> {
         let mut canvas = Canvas::new(tile.w, tile.h);
+        canvas.lcd = opaque;
         canvas.origin = (tile.x, tile.y);
         canvas.clear(backdrop);
         canvas.push_surface_transform([s, 0.0, 0.0, s, shift.0, shift.1]);
@@ -202,7 +205,7 @@ pub(super) fn raster_layer_pixels(items: &[DisplayItem], index: Option<&crate::i
         canvas.data
     };
     let mut black = paint(Color::BLACK);
-    if opaque_cover_tile(items, tile, view) {
+    if opaque {
         for p in &mut black {
             *p = (*p & 0xffffff) | 0xff00_0000;
         }

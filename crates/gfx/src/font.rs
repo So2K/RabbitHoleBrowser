@@ -855,7 +855,7 @@ impl FontContext {
     /// On Android the system's generic family (Roboto, Noto Serif, Droid
     /// Sans Mono) comes first; elsewhere this is [`FontContext::select_bundled`].
     pub fn select(&self, family: Family, weight: u16, italic: bool) -> FontId {
-        if cfg!(target_os = "android") {
+        if cfg!(target_os = "android") || crate::host_text::enabled() {
             return self.select_host_generic(family, weight, italic);
         }
         self.select_bundled(family, weight, italic)
@@ -1206,6 +1206,22 @@ impl FontContext {
         }
         // 2. Bundled faces of the same generic, then all bundled.
         let generic = generic.unwrap_or(Family::Sans);
+        let host = |ch: char| {
+            crate::font_ext::script_fallback_families(ch).iter().find_map(|fam| {
+                let ids = self.family_faces(fam)?;
+                self.best_of(&ids, prim_weight, prim_italic).filter(|&i| i != primary && has(i))
+            })
+        };
+        // Where the host's fonts are wanted, they come before the bundled ones.
+        if crate::host_text::enabled() {
+            let same = self.select_host_generic(generic, prim_weight, prim_italic).0;
+            if same != primary && has(same) {
+                return Some(same);
+            }
+            if let Some(idx) = host(ch) {
+                return Some(idx);
+            }
+        }
         let bundled_pref: Vec<usize> = match generic {
             Family::Serif => vec![SERIF, SERIF_BOLD],
             Family::Mono => vec![MONO],

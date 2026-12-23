@@ -418,6 +418,7 @@ impl VideoPlane {
         // The page underneath: everything painted before the video.
         let mut page = Canvas::new(w, h);
         page.clear(Color::WHITE);
+        page.lcd = true;
         if background.a != 0 { page.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
         let mut state = setup(&mut page);
         for item in list[..target].iter().copied() { paint_item(item, &mut page, fonts, &mut state, view); }
@@ -528,6 +529,7 @@ impl VideoPlane {
         // only on its perimeter, so retain at most two rows and two columns.
         let mut canvas = Canvas::new(w, h);
         canvas.clear(Color::WHITE);
+        canvas.lcd = true;
         if background.a != 0 { canvas.fill_rect(Rect::new(0.0, 0.0, clip.w, clip.h), background); }
         canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
         let fixed = (viewport.x - self.clip.x, viewport.y - self.clip.y);
@@ -896,6 +898,7 @@ impl PageLayer {
             let mut canvas = Canvas::new(w, h);
             canvas.clear(Color::BLACK);
             if item_profile_on() { record_phase("~canvas", t); }
+            canvas.lcd = true;
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_items(items, &mut canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
             canvas.pop_transform();
@@ -981,6 +984,7 @@ impl PageLayer {
         };
         let mut page = Canvas::new(w, h);
         page.data.copy_from_slice(&below.data[..(w * h) as usize]);
+        page.lcd = true;
         paint(&mut page);
         let width = w as usize;
         let covers = |r: &Rect| r.x <= 0.0 && r.y <= 0.0 && r.right() >= full.w && r.bottom() >= full.h;
@@ -1425,6 +1429,14 @@ fn uniform_radius(r: &Radii) -> Option<f32> {
 /// the pixel grid onto itself (mirrors, offsets).
 fn snap(r: Rect, canvas: &Canvas) -> Rect {
     let m = canvas.transform();
+    if let Some((s, x, y)) = page_grid(canvas) {
+        let (x0, y0) = (round_half_up(r.x * s + x), round_half_up(r.y * s + y));
+        let (x1, y1) = (round_half_up((r.x + r.w) * s + x), round_half_up((r.y + r.h) * s + y));
+        if (x1 <= x0 && r.w > 0.0) || (y1 <= y0 && r.h > 0.0) {
+            return r;
+        }
+        return Rect::new((x0 - x) / s, (y0 - y) / s, (x1 - x0) / s, (y1 - y0) / s);
+    }
     if !is_unit_shift(&m) {
         // Under mirrors / offsets the pixel grid maps onto itself: snap
         // the device rect and map it back.
@@ -1443,6 +1455,25 @@ fn snap(r: Rect, canvas: &Canvas) -> Rect {
         return r;
     }
     snap_edges(r)
+}
+
+/// On a display scaled to `s` device px per CSS px, how the page's own boxes
+/// (not those a CSS transform resizes) land on it: `(s, x, y)` maps `v` to
+/// `v * s + x`. `None` at unit scale, which the callers handle themselves.
+fn page_grid(canvas: &Canvas) -> Option<(f32, f32, f32)> {
+    let m = canvas.surface_transform();
+    let s = canvas.base_scale();
+    let page = m[0] == s && m[3] == s && m[1] == 0.0 && m[2] == 0.0;
+    (page && s != 1.0 && rabbithole_gfx::host_text::enabled()).then_some((s, m[4], m[5]))
+}
+
+/// Border widths in whole device px, at least one, as other engines draw them.
+fn whole_borders(w: &mut [f32; 4], canvas: &Canvas) {
+    if let Some((s, ..)) = page_grid(canvas) {
+        for w in w.iter_mut().filter(|w| **w > 0.0) {
+            *w = (*w * s + 1e-3).floor().max(1.0) / s;
+        }
+    }
 }
 
 /// Round to the nearest whole number, halves up. Unlike `f32::round` (halves
@@ -2406,6 +2437,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
         }
         DisplayItem::PushClipRounded(r, radii) => {
             let r = r.translate(dx, dy);
+            let r = if page_grid(canvas).is_some() { snap(r, canvas) } else { r };
             if st.ext && radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0) {
                 canvas.push_clip_rounded(r, translate_radii(*radii));
             } else {
@@ -2602,6 +2634,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
                     c[i] = Color::TRANSPARENT;
                 }
             }
+            whole_borders(&mut w, canvas);
             let s = [style_code(styles[0]), style_code(styles[1]), style_code(styles[2]), style_code(styles[3])];
             match uniform_radius(radii) {
                 Some(rad) => canvas.stroke_rect(r, w, c, s, rad),
@@ -2619,6 +2652,7 @@ pub(crate) fn paint_item(item: &DisplayItem, canvas: &mut Canvas, fonts: &dyn Te
             inset,
         } => {
             let r = rect.translate(dx, dy);
+            let r = if page_grid(canvas).is_some() { snap(r, canvas) } else { r };
             let reach = blur * 2.0 + spread.abs() + offset.0.abs().max(offset.1.abs());
             let test = Rect::new(r.x - reach, r.y - reach, r.w + 2.0 * reach, r.h + 2.0 * reach);
             if test.intersect(&view).is_empty() {
@@ -2842,19 +2876,7 @@ fn text_in_view(px: f32, py: f32, size: f32, shadows: &[Shadow], stroke: Option<
 }
 
 fn draw_text_basic(canvas: &mut Canvas, fonts: &dyn TextRaster, font: FontId, size: f32, text: &str, px: f32, py: f32, color: Color, letter_spacing: f32) {
-    if letter_spacing.abs() < 0.01 {
-        canvas.draw_text(fonts, font, size, text, px, py, color);
-    } else {
-        for g in fonts.shape(font, size, text, letter_spacing) {
-            let bmp = fonts.rasterize(g.font, g.glyph, size);
-            if bmp.width == 0 || bmp.height == 0 {
-                continue;
-            }
-            let gx = (px + g.x + g.dx).round() as i32 + bmp.left;
-            let gy = (py - g.dy).round() as i32 - bmp.top;
-            canvas.draw_glyph(&bmp, gx, gy, color);
-        }
-    }
+    canvas.draw_text_ext(fonts, font, size, text, px, py, color, letter_spacing, false, false);
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -60,6 +60,11 @@ fn copy_buffer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     Ok(make_array_buffer(realm, bytes))
 }
 
+/// SHA-256 of `data` in lower-case hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    digest::digest(&digest::SHA256, data).as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 fn hash(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let (algorithm, _) = algorithms(realm, args)?;
     let data = buffer_source_bytes(realm, &arg(args, 1), "digest")?;

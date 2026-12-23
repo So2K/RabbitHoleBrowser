@@ -199,6 +199,9 @@ pub struct Canvas {
     /// position for a tile. Grids that must not depend on how the surface is
     /// cut (the reduced copy of a wide blur) align to it.
     pub origin: (i32, i32),
+    /// Everything drawn here lies on opaque ground: text may be smoothed
+    /// along the display's colour stripes (see `host_text`).
+    pub lcd: bool,
 }
 
 /// Integer pixel bounds [x0, x1) × [y0, y1).
@@ -246,13 +249,14 @@ impl Canvas {
             image_smoothing: true,
             fast_image_scaling: false,
             origin: (0, 0),
+            lcd: false,
         }
     }
 
     /// A canvas holding `data` (`width * height` pixels): no fill pass.
     pub fn from_pixels(width: u32, height: u32, data: Vec<u32>) -> Canvas {
         assert_eq!(data.len(), (width * height) as usize, "pixel count");
-        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), surface: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0) }
+        Canvas { width, height, data, clips: Vec::new(), transforms: Vec::new(), surface: Vec::new(), layers: Vec::new(), image_smoothing: true, fast_image_scaling: false, origin: (0, 0), lcd: false }
     }
 
     pub fn resize(&mut self, width: u32, height: u32) {
@@ -371,6 +375,11 @@ impl Canvas {
             return self.fill_path(&path, FillRule::NonZero, &Paint::Solid(color));
         };
         self.fill_device_rect(rect, color);
+    }
+
+    /// Device px per unit of the outermost transform (1 without one).
+    pub fn base_scale(&self) -> f32 {
+        self.surface.first().map_or(1.0, |m| m[3])
     }
 
     /// Fill a device-space rect (no transform), honoring clip and mask.
@@ -501,6 +510,20 @@ impl Canvas {
         if color.a == 0 || width <= 0.0 {
             return;
         }
+        // The same on the device's grid: a rule is as crisp on a scaled display.
+        if crate::host_text::enabled() && is_axis_aligned(&self.transform()) {
+            let m = self.surface_transform();
+            let (a, b) = (crate::path::transform_point(&m, Point::new(x0, y0)), crate::path::transform_point(&m, Point::new(x1, y1)));
+            let w = (width * m[3]).round().max(1.0);
+            let (ox, oy) = (self.origin.0 as f32, self.origin.1 as f32);
+            let near = |v: f32| (v - w / 2.0 + 0.5).floor();
+            if (a.y - b.y).abs() < 0.01 {
+                return self.fill_device_rect(Rect::new(a.x.min(b.x) - ox, near(a.y) - oy, (b.x - a.x).abs(), w), color);
+            }
+            if (a.x - b.x).abs() < 0.01 {
+                return self.fill_device_rect(Rect::new(near(a.x) - ox, a.y.min(b.y) - oy, w, (b.y - a.y).abs()), color);
+            }
+        }
         let half = width / 2.0;
         let aligned = is_identity(&self.transform()) || is_axis_aligned(&self.transform());
         // Axis-aligned lines are snapped to the pixel grid so 1px rules
@@ -534,7 +557,13 @@ impl Canvas {
         let bw = bitmap.width as usize;
         let a = color.a as u32;
         let luma = (color.r as u32 * 299 + color.g as u32 * 587 + color.b as u32 * 114) / 1000;
-        let lut = if luma < 140 { Some(text_gamma_lut()) } else { None };
+        let lut = if crate::host_text::enabled() {
+            Some(crate::host_text::grey_table(color))
+        } else if luma < 140 {
+            Some(text_gamma_lut())
+        } else {
+            None
+        };
         for py in b.y0..b.y1 {
             let srow = (py - y) as usize * bw;
             let drow = py as usize * w;
@@ -552,6 +581,45 @@ impl Canvas {
                 }
                 let idx = drow + px as usize;
                 self.data[idx] = blend(self.data[idx], color, alpha);
+            }
+        }
+    }
+
+    /// Blit a mask of three coverages a pixel (`TextRaster::rasterize_lcd`)
+    /// with its top-left at device (x, y).
+    pub fn draw_glyph_lcd(&mut self, bitmap: &GlyphBitmap, x: i32, y: i32, color: Color) {
+        if color.a == 0 || bitmap.width == 0 || bitmap.height == 0 {
+            return;
+        }
+        let b = self.bounds(&Rect::new(x as f32, y as f32, bitmap.width as f32, bitmap.height as f32));
+        if b.is_empty() {
+            return;
+        }
+        let mask = self.current_mask();
+        let (w, bw) = (self.width as usize, bitmap.width as usize);
+        let tables = crate::host_text::channel_tables(color);
+        // Which byte of the mask belongs to red, green and blue.
+        let order = if crate::host_text::stripes() == crate::host_text::Stripes::Bgr { [2, 1, 0] } else { [0, 1, 2] };
+        let (a, src) = (color.a as u32, color.to_u32());
+        for py in b.y0..b.y1 {
+            let from = ((py - y) as usize * bw + (b.x0 - x) as usize) * 3;
+            let row = &bitmap.coverage[from..from + (b.x1 - b.x0) as usize * 3];
+            let drow = py as usize * w + b.x0 as usize;
+            for (i, c) in row.chunks_exact(3).enumerate() {
+                if c[0] | c[1] | c[2] == 0 {
+                    continue;
+                }
+                let a = match &mask {
+                    Some(m) => (a * m.get(b.x0 + i as i32, py) as u32 + 127) / 255,
+                    None => a,
+                };
+                let dst = self.data[drow + i];
+                let mut out = 0;
+                for ((k, sh), t) in order.into_iter().zip([16, 8, 0]).zip(tables) {
+                    let alpha = (t[c[k] as usize] as u32 * a + 127) / 255;
+                    out |= (((src >> sh & 255) * alpha + (dst >> sh & 255) * (255 - alpha) + 127) / 255) << sh;
+                }
+                self.data[drow + i] = out;
             }
         }
     }

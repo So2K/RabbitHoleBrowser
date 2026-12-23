@@ -1450,6 +1450,7 @@ impl Encode for ToContent {
             ToContent::CopySelection => w.tag(24),
             ToContent::SelectionText => w.tag(47),
             ToContent::Eval(text) => { w.tag(25); text.encode(w); }
+            ToContent::Helper(text) => { w.tag(48); text.encode(w); }
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText => w.tag(27),
             ToContent::ShortcutLinks => w.tag(28),
@@ -1558,6 +1559,7 @@ impl Decode for ToContent {
             24 => ToContent::CopySelection,
             47 => ToContent::SelectionText,
             25 => ToContent::Eval(String::decode(r)?),
+            48 => ToContent::Helper(String::decode(r)?),
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText,
             28 => ToContent::ShortcutLinks,
@@ -1800,14 +1802,15 @@ mod tests {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
-            T::SelectionText => TO_COUNT - 1,
+            T::SelectionText => TO_COUNT - 2,
+            T::Helper(_) => TO_COUNT - 1,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 48 } else { 44 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 45 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1896,6 +1899,7 @@ mod tests {
                 ],
             },
             T::SelectionText,
+            T::Helper("1".into()),
         ]
     }
 

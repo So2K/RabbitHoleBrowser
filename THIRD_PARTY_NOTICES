@@ -96,7 +96,7 @@ https://datatracker.ietf.org/ipr/1526/
 ------------------------------------------------------------------------------
 EasyList and EasyPrivacy filter lists (crates/adblock/lists/)
 
-The two files are unmodified copies (gzip-compressed) of
+The EasyList and EasyPrivacy files are unmodified copies (gzip-compressed) of
 https://easylist.to/easylist/easylist.txt (version 202612090942) and
 https://easylist.to/easylist/easyprivacy.txt (version 202612090942),
 downloaded on 2026-12-09. They are separately licensed data files, not part
@@ -112,6 +112,19 @@ version). RabbitHole uses them under the Creative Commons
 Attribution-ShareAlike 3.0 Unported licence
 (https://creativecommons.org/licenses/by-sa/3.0/); "The EasyList authors
 (https://easylist.to/)" are attributed as the source. See docs/adblock.md.
+
+------------------------------------------------------------------------------
+RU AdList filter list (crates/adblock/lists/ruadlist.txt.gz)
+
+An unmodified copy (gzip-compressed) of
+https://easylist-downloads.adblockplus.org/ruadlist.txt (version
+202612222302), downloaded on 2026-12-23. A separately licensed data file, not
+part of RabbitHole's Apache-2.0-licensed source code.
+
+By the RU AdList authors (https://forums.lanik.us/viewforum.php?f=102): denis-ovs,
+Akuma, Radik245, Lain_13 and dimisa, used under the Creative Commons
+Attribution 3.0 licence (https://creativecommons.org/licenses/by/3.0/) stated in
+its header.
 
 ------------------------------------------------------------------------------
 BoringSSL (linked through the boring and boring-sys crates, crates/net)

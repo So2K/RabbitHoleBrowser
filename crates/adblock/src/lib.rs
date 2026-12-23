@@ -384,17 +384,19 @@ impl Engine {
 // Bundled lists
 
 static EASYLIST_GZ: &[u8] = include_bytes!("../lists/easylist.txt.gz");
+static RUADLIST_GZ: &[u8] = include_bytes!("../lists/ruadlist.txt.gz");
 /// Rules of our own, always used.
 static OWN: &str = include_str!("../lists/own.txt");
 static EASYPRIVACY_GZ: &[u8] = include_bytes!("../lists/easyprivacy.txt.gz");
 
 /// The bundled lists: (file stem, download URL).
-pub const LISTS: [(&str, &str); 2] = [
+pub const LISTS: [(&str, &str); 3] = [
     ("easylist", "https://easylist.to/easylist/easylist.txt"),
     (
         "easyprivacy",
         "https://easylist.to/easylist/easyprivacy.txt",
     ),
+    ("ruadlist", "https://easylist-downloads.adblockplus.org/ruadlist.txt"),
 ];
 
 fn gunzip(data: &[u8]) -> String {
@@ -408,11 +410,12 @@ fn gunzip(data: &[u8]) -> String {
     s
 }
 
-/// Text of a bundled list (`"easylist"` or `"easyprivacy"`).
+/// Text of a bundled list (a name from [`LISTS`]).
 pub fn bundled_list(name: &str) -> Option<String> {
     match name {
         "easylist" => Some(gunzip(EASYLIST_GZ)),
         "easyprivacy" => Some(gunzip(EASYPRIVACY_GZ)),
+        "ruadlist" => Some(gunzip(RUADLIST_GZ)),
         _ => None,
     }
 }
@@ -707,8 +710,8 @@ mod tests {
         let e = eng("[Adblock Plus 2.0]\n! Version: 1\n! Title: T\n||a.test^\n@@||b.test^\n||c.test^$redirect=x\n/re[0-9]/\n||d.test^$popup\nx.test#?#div:has(a)\n##.ad\ny.test$$script[tag-content=\"x\"]\n");
         let s = &e.stats().lists[0];
         assert_eq!((s.title.as_str(), s.version.as_str()), ("T", "1"));
-        assert_eq!((s.block, s.exceptions, s.cosmetic_hide), (1, 1, 1));
-        assert_eq!(s.unsupported_total(), 5);
+        assert_eq!((s.block, s.exceptions, s.cosmetic_hide), (1, 1, 2));
+        assert_eq!(s.unsupported_total(), 4);
         assert_eq!(s.unsupported["regex"], 1);
         assert_eq!(s.unsupported["html-filter"], 1);
     }
@@ -765,9 +768,11 @@ mod tests {
         assert!(newer("202612090942", "202612090941"));
         assert!(!newer("202612090942", "202612090942"));
         assert!(newer("1000", "999"));
-        let bundled = bundled_list("easylist").unwrap();
-        assert!(validate_list(&bundled).is_ok());
-        assert!(list_version(&bundled).is_some());
+        for (name, _) in LISTS {
+            let bundled = bundled_list(name).unwrap();
+            assert!(validate_list(&bundled).is_ok(), "{name}");
+            assert!(list_version(&bundled).is_some(), "{name}");
+        }
     }
 
     #[test]

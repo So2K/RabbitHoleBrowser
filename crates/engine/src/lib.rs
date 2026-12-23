@@ -3319,6 +3319,7 @@ impl Engine {
         // (A translucent background is painted by the display list over the
         // white backdrop; filling it here too would apply it twice.)
         canvas.clear(Color::WHITE);
+        canvas.lcd = true;
         if page.background.a == 255 {
             let full = Rect::new(0.0, 0.0, canvas.width as f32, canvas.height as f32);
             canvas.fill_rect(full, page.background);

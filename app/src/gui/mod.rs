@@ -49,6 +49,7 @@ pub mod reader_page;
 pub mod pdf;
 mod render;
 mod site_navigation;
+mod sponsor;
 pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
@@ -167,8 +168,11 @@ pub enum UserEvent {
     /// The performance overlay's sampler has a new snapshot.
     Perf(Box<perfstat::Snapshot>),
     /// A background job finished; the closure runs on the UI thread.
-    Task(Box<dyn FnOnce(&mut App) + Send>),
+    Task(Task),
 }
+
+/// Work for the UI thread.
+pub(crate) type Task = Box<dyn FnOnce(&mut App) + Send>;
 
 /// How this window was started.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -291,6 +295,8 @@ pub struct App {
     pub(crate) lists_dir: PathBuf,
     /// Wakes the event loop from worker threads.
     pub(crate) proxy: Option<EventLoopProxy<UserEvent>>,
+    /// Where background jobs send their results without a window.
+    pub(crate) tasks: Option<std::sync::mpsc::Sender<Task>>,
     /// A filter-list update is running.
     pub(crate) adblock_updating: bool,
     pub(crate) downloads: Downloads,
@@ -510,6 +516,7 @@ impl App {
             autoplay_sites,
             lists_dir: profile_dir_copy,
             proxy: None,
+            tasks: None,
             adblock_updating: false,
             downloads,
             next_download_id: Arc::new(AtomicU64::new(next_download_id)),
@@ -523,7 +530,12 @@ impl App {
             window: None,
             surface: None,
             sink,
-            canvas: Canvas::new(1, 1),
+            canvas: {
+                // The window is opaque: its text is smoothed like the page's.
+                let mut c = Canvas::new(1, 1);
+                c.lcd = true;
+                c
+            },
             #[cfg(target_os = "android")]
             presenter: Default::default(),
             #[cfg(not(target_os = "android"))]
@@ -933,6 +945,7 @@ impl App {
                 self.sync_view(i);
             }
             "performance_overlay" => self.apply_perf_overlay(),
+            "skip_sponsors" | "skip_promotion" => self.refresh_videos(),
             _ => {}
         }
         self.request_redraw();
@@ -2161,6 +2174,7 @@ impl App {
         self.save_cookies();
         self.session_dirty = true;
         crash::event(format_args!("nav commit tab={idx} {url_str}"));
+        self.note_video(idx);
         self.note_tab_urls();
         if idx == self.active {
             if self.devtools_open && self.panel == Panel::Elements {
@@ -2205,6 +2219,7 @@ impl App {
             let tab = &mut self.tabs[idx];
             tab.current_url = Some(url.clone());
             tab.send(ToContent::TraverseSameDocument(url));
+            self.note_video(idx);
             self.session_dirty = true;
             if idx == self.active {
                 self.url_edited = false;
@@ -2712,6 +2727,7 @@ impl App {
                 } else {
                     tab.replace_history(url);
                 }
+                self.note_video(idx);
                 self.session_dirty = true;
                 if active {
                     self.sync_url_field();
@@ -2722,6 +2738,7 @@ impl App {
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 self.tabs[idx].follow_traversal(delta as isize, url);
+                self.note_video(idx);
                 self.session_dirty = true;
                 if active {
                     self.sync_url_field();

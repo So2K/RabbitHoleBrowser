@@ -134,6 +134,8 @@ pub struct Tab {
     /// The page's cookie dialog was handled automatically (URL-bar
     /// indicator), and when.
     pub consent: Option<(crate::autocookies::ConsentEvent, std::time::Instant)>,
+    /// The YouTube video shown, once its sponsor segments were asked for.
+    pub video: Option<String>,
 }
 
 impl Tab {
@@ -184,6 +186,7 @@ impl Tab {
             inspector: Inspector::default(),
             load_started: None,
             consent: None,
+            video: None,
         }
     }
 
@@ -289,6 +292,7 @@ impl Tab {
     pub fn new_document(&mut self) {
         self.document += 1;
         self.unseen = true;
+        self.video = None;
     }
 
     /// Whether history entry `target` belongs to the document shown, so

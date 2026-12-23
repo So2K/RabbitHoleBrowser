@@ -132,6 +132,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
 pub(crate) struct Session {
     pub(crate) app: App,
     rx: Receiver<Msg>,
+    tasks: Receiver<super::Task>,
     shots: Option<PathBuf>,
     owner: PrivateProfile,
     last_paint: Instant,
@@ -182,8 +183,10 @@ impl Session {
         });
         let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
         app.lists_dir = dir;
+        let (task_tx, tasks) = channel();
+        app.tasks = Some(task_tx);
         app.new_tab(None, false);
-        let mut s = Session { app, rx, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
+        let mut s = Session { app, rx, tasks, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
         s.pump(Duration::from_millis(500));
         Ok(s)
     }
@@ -209,6 +212,9 @@ impl Session {
             while let Ok(m) = self.rx.try_recv() {
                 self.on_message(m);
             }
+        }
+        while let Ok(task) = self.tasks.try_recv() {
+            task(&mut self.app);
         }
         if self.last_paint.elapsed() >= FRAME {
             self.last_paint = Instant::now();

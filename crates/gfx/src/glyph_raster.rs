@@ -405,13 +405,19 @@ pub(crate) struct Raster {
     pub coverage: Vec<u8>,
 }
 
+/// [`rasterize_wide`] at the outline's own proportions.
+#[cfg(test)]
+pub(crate) fn rasterize(cmds: &[Cmd], scale: f32, shift: f32, knots: &[(f32, f32)]) -> Raster {
+    rasterize_wide(cmds, scale, 1.0, shift, knots)
+}
+
 /// Rasterize an outline at `scale` px per font unit, shifted right by
 /// `shift` px, with its y coordinates (px, y up) mapped through `knots`.
-pub(crate) fn rasterize(cmds: &[Cmd], scale: f32, shift: f32, knots: &[(f32, f32)]) -> Raster {
+pub(crate) fn rasterize_wide(cmds: &[Cmd], scale: f32, wide: f32, shift: f32, knots: &[(f32, f32)]) -> Raster {
     // Device points (y up) of every command; the bounds of the control
     // points contain the curves.
     let mut pts: Vec<(f32, f32)> = Vec::with_capacity(cmds.len() * 2);
-    let mut push = |x: f32, y: f32| pts.push((x * scale + shift, fit_y(knots, y * scale)));
+    let mut push = |x: f32, y: f32| pts.push(((x * scale + shift) * wide, fit_y(knots, y * scale)));
     for c in cmds {
         match *c {
             Cmd::Move(x, y) | Cmd::Line(x, y) => push(x, y),

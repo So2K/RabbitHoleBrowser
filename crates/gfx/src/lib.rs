@@ -11,6 +11,7 @@ pub mod fxhash;
 pub mod font_ext;
 mod glyph_raster;
 mod glyph_store;
+pub mod host_text;
 pub mod raster_fonts;
 mod facebytes;
 pub mod image;

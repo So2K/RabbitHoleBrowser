@@ -259,6 +259,8 @@ pub enum ToContent {
     SelectionText,
     /// Evaluate a console line.
     Eval(String),
+    /// Run a script of the browser's own in the page; no answer.
+    Helper(String),
     JavascriptUrl(Url),
     /// Show the page's readable text (about:text).
     ShowText,

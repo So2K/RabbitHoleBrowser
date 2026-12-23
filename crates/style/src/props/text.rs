@@ -73,6 +73,11 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
             out.push(lower);
             continue;
         }
+        // The interface font is not the sans-serif one on the host.
+        if lower == "system-ui" && rabbithole_gfx::host_text::enabled() {
+            out.push(lower);
+            continue;
+        }
         if matches!(
             lower.as_str(),
             "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif"

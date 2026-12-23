@@ -1464,6 +1464,12 @@ impl Worker {
                 self.send(FromContent::EvalResult(result));
                 self.after_script_activity();
             }
+            ToContent::Helper(src) => {
+                let Some(page) = self.page.as_mut() else { return };
+                let (_, out) = self.engine.eval_with_outcome(page, &src);
+                self.apply_outcome(out);
+                self.after_script_activity();
+            }
             ToContent::JavascriptUrl(url) => {
                 if let Some(page) = self.page.as_mut() {
                     let _ = crate::scripting::run_javascript_url(&self.engine, page, &url);

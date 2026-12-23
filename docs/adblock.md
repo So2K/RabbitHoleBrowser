@@ -12,6 +12,7 @@ sheets.
 | --- | --- | --- | --- | --- |
 | EasyList | 202612090942 (09 Dec 2026 09:42 UTC) | 2026-12-09 | 82352 | `339e4229137a54720eb2086f6a6b18b572f2c33a706d23dc30ae9e93e60c288c` |
 | EasyPrivacy | 202612090942 (09 Dec 2026 09:42 UTC) | 2026-12-09 | 57788 | `dbd637001f9b902695af164dd4b3b4372fa628c91bb40c7c988f4721844cad1c` |
+| RU AdList | 202612222302 (22 Dec 2026 23:02 UTC) | 2026-12-23 | 27857 | `9c18dc3cf4bc855f49a7256453f35b8a839628e8e40fa0115040955c6cb1c7cb` |
 
 `crates/adblock/lists/*.txt.gz` are the unmodified downloads, gzip-compressed
 (`gzip -9 -n`), embedded with `include_bytes!`. Per
@@ -20,7 +21,9 @@ EasyPrivacy included) is dual licensed under GPLv3-or-later and
 CC BY-SA 3.0-or-later; attribution is "The EasyList authors
 (https://easylist.to/)". RabbitHole's source is Apache-2.0. The list files
 are separately licensed data files used under CC BY-SA 3.0. Modified copies
-must be shared under the same terms. See [third-party notices](../THIRD_PARTY_NOTICES).
+must be shared under the same terms. RU AdList (Russian, Ukrainian, Uzbek and
+Kazakh sites; <https://forums.lanik.us/viewforum.php?f=102>) states CC BY 3.0 in
+its header. See [third-party notices](../THIRD_PARTY_NOTICES).
 
 To refresh the bundled copies: download both files into a new empty
 directory, `gzip -9 -n` them into `crates/adblock/lists/`, and update the
@@ -44,7 +47,8 @@ Skipped and counted (not applied): regular-expression filters (no regex at
 match time), `$redirect`, `$redirect-rule`, `$csp`, `$removeparam`,
 `$rewrite`, `$popup`, `$badfilter`, `$denyallow`, `$to`, `$header` and any
 other unknown option, `$document` on a blocking filter, `$$` HTML filters,
-procedural cosmetic filters (`#?#`, `:has-text`, `:-abp-*`, `:xpath` ...),
+procedural cosmetic filters (`:has-text`, `:-abp-contains`, `:xpath` ...; `:-abp-has()`
+is applied as the standard `:has()`),
 scriptlets (`##+js(...)`, `#%#`), `#$#` style injection, entity domains
 (`google.*`). Unsupported options skip the whole filter, because ignoring
 them would make the filter match more than intended.

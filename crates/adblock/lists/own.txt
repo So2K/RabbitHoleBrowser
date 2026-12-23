@@ -65,6 +65,10 @@
 2ip.io,2ip.ru,2ip.ua,2ip.me##.advMenuTab
 2ip.io,2ip.ru,2ip.ua,2ip.me##.telegram-float-banner
 2ip.io,2ip.ru,2ip.ua,2ip.me##a[href*="adBannerRedirector"]
+! --- 4pda.to: names are random, the banners are bare pictures in new tabs
+4pda.to##article.post:not([itemid])
+4pda.to##:has(> * > a[target="_blank"][href^="/20"] > img[title=""])
+rbc.ru##[data-name="ForLiveTimer"]
 ! --- common containers
 ##.yandex-rtb
 ##.yandex_rtb
