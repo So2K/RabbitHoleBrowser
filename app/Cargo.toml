@@ -64,6 +64,8 @@ objc2-foundation = { version = "0.2", default-features = false, features = ["NSD
 objc2-app-kit = { version = "0.2", default-features = false, features = ["NSApplication", "NSImage", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
+rabbithole-angle = { path = "../crates/angle" }
+rabbithole-webgl = { path = "../crates/webgl" }
 rabbithole-media = { workspace = true, optional = true }
 windows-sys = { version = "0.61", features = [
     "Wdk_Foundation",
@@ -74,9 +76,11 @@ windows-sys = { version = "0.61", features = [
     "Win32_Graphics_Gdi",
     "Win32_Networking_WinSock",
     "Win32_Security",
+    "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Security_Isolation",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Memory",

@@ -18,9 +18,15 @@ pub(crate) mod embedding;
 #[cfg(any(test, target_os = "android"))]
 #[path = "android/recovery.rs"]
 pub(crate) mod recovery;
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", windows))]
 #[path = "android/avc.rs"]
 pub(crate) mod avc;
+#[cfg(windows)]
+#[path = "windows/avc_process.rs"]
+pub(crate) mod avc_process;
+#[cfg(windows)]
+#[path = "windows/gl_process.rs"]
+pub(crate) mod gl_process;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) mod orb_parser;
 

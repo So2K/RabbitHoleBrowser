@@ -115,6 +115,10 @@ pub struct ContentSettings {
     pub consent: crate::autocookies::ConsentPolicy,
     /// The "Tiled rendering (experimental)" setting.
     pub tiles: bool,
+    /// What `prefers-color-scheme` answers: true for `dark`.
+    pub dark: bool,
+    /// Video without sound may start by itself.
+    pub silent_autoplay: bool,
 }
 
 impl ContentSettings {
@@ -130,6 +134,8 @@ impl ContentSettings {
             ask_download: false,
             consent: crate::autocookies::ConsentPolicy::default(),
             tiles: true,
+            dark: false,
+            silent_autoplay: false,
         }
     }
 }
@@ -517,6 +523,8 @@ pub(crate) enum Inbox {
     Download(Request),
     /// A batch of tiles rastered in the background is done (see `tiled`).
     TilesReady,
+    /// A page's worker thread sent something: tick the page.
+    WorkerMail,
 }
 
 /// Monotonic clock shared by the busy indicators.
@@ -570,7 +578,7 @@ pub(crate) fn spawn_worker_thread(
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
             // Media players created here bind browser-side decoders to this tab.
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", windows))]
             rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
             worker::run(tab_id, epoch, config, sink, rx, tx, busy);
             on_exit();

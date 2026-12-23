@@ -107,6 +107,20 @@ impl TextBuffer {
         i
     }
 
+    /// Select the word at the caret (a double click): letters and digits
+    /// together, else the run of the same kind of characters.
+    pub fn select_word(&mut self) {
+        let class = |c: char| if c.is_alphanumeric() || c == '_' { 0 } else if c.is_whitespace() { 1 } else { 2 };
+        let after = self.text[self.caret..].chars().next().map(class);
+        let before = self.text[..self.caret].chars().next_back().map(class);
+        // At the end of a word the word before the caret is meant.
+        let Some(kind) = (match (before, after) { (Some(0), Some(k)) if k != 0 => Some(0), (b, a) => a.or(b) }) else { return };
+        let start = self.text[..self.caret].char_indices().rev().take_while(|(_, c)| class(*c) == kind).last().map_or(self.caret, |(i, _)| i);
+        let end = self.text[self.caret..].find(|c| class(c) != kind).map_or(self.text.len(), |i| self.caret + i);
+        self.anchor = (start < end).then_some(start);
+        self.caret = end;
+    }
+
     /// Delete the selection; returns true when something was removed.
     pub fn delete_selection(&mut self) -> bool {
         match self.selection() {
@@ -281,6 +295,17 @@ mod tests {
         assert_eq!(b.caret, 2);
         b.set_caret(1, true);
         assert_eq!(b.selection(), Some((1, 2)));
+    }
+
+    #[test]
+    fn a_double_click_selects_the_word_under_it() {
+        let word = |at: usize| { let mut b = TextBuffer::new("привет мир, 42 ok"); b.set_caret(at, false); b.select_word(); b.selected_text().unwrap_or("").to_string() };
+        assert_eq!(word(0), "привет");
+        assert_eq!(word(6), "привет");
+        assert_eq!(word("привет".len()), "привет");
+        assert_eq!(word("привет м".len()), "мир");
+        assert_eq!(word("привет мир, 4".len()), "42");
+        assert_eq!(word(1000), "ok");
     }
 
     #[test]

@@ -490,6 +490,8 @@ impl Encode for ContentSettings {
         self.ask_download.encode(w);
         self.consent.encode(w);
         self.tiles.encode(w);
+        self.dark.encode(w);
+        self.silent_autoplay.encode(w);
     }
 }
 impl Decode for ContentSettings {
@@ -505,6 +507,8 @@ impl Decode for ContentSettings {
             ask_download: bool::decode(r)?,
             consent: ConsentPolicy::decode(r)?,
             tiles: bool::decode(r)?,
+            dark: bool::decode(r)?,
+            silent_autoplay: bool::decode(r)?,
         })
     }
 }
@@ -673,7 +677,7 @@ fn decode_icon(r: &mut Reader) -> Result<Option<Arc<Image>>, WireError> {
             if rgba.len() as u64 != width as u64 * height as u64 * 4 { return Err(WireError::Invalid("icon pixels")); }
             Ok(Some(Arc::new(Image {
                 width, height, rgba: Arc::new(rgba), video_frame: false, natural_width, natural_height,
-                frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
+                frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None,
             })))
         }
         _ => Err(WireError::Invalid("option")),
@@ -1906,7 +1910,7 @@ mod tests {
     fn icon() -> Arc<Image> {
         Arc::new(Image {
             width: 2, height: 1, rgba: Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]), video_frame: false, natural_width: 16, natural_height: 8,
-            frame_raster: false, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None,
+            frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None,
         })
     }
 

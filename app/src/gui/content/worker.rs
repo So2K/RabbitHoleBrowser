@@ -70,9 +70,16 @@ pub(super) fn max_ahead_vh() -> f32 {
     static MAX: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
         let low = cfg!(target_os = "android") && crate::gui::memlog::total_ram_kb().is_some_and(|kb| kb <= 4_500_000);
-        if low { 1.5 } else { 2.0 }
+        if low { 1.5 } else if cfg!(target_os = "android") { 2.0 } else { DESKTOP_AHEAD }
     })
 }
+
+/// Desktop: a wheel or the scroll bar moves by whole screens at once and the
+/// page's thread may be busy with a script meanwhile, so more is painted
+/// ahead of time. Only for pages whose frames travel as tiles: those raster in
+/// the background, a canvas would be painted whole before each frame.
+const DESKTOP_AHEAD: f32 = 4.0;
+const DESKTOP_REST: f32 = 2.0;
 
 /// Tests: tabs that run with the kill switch (the environment is process-wide).
 #[cfg(test)]
@@ -530,6 +537,8 @@ struct Worker {
     ahead_level: f32,
     /// Velocity-aware margins on (tiles on and no kill switch).
     ahead_on: bool,
+    /// The last frame's base went out as tiles.
+    tiles_travel: bool,
     /// Tests: paint as before pixel reuse and directional overscan.
     legacy_scroll: bool,
     dirty: bool,
@@ -559,6 +568,8 @@ struct Worker {
     tiled_base: bool,
     /// Do frames carry the base layer as tiles (`RH_TILES_NO_TRANSPORT=1` off)? Read once, when the tab starts.
     tile_transport: bool,
+    /// The column ArrowUp and ArrowDown keep in a multi-line field: the field, the caret they left and the x.
+    edit_column: Option<(NodeId, usize, f32)>,
     /// The fixed, sticky and scrolling layers made from tiles (`RH_TILES_NO_LAYERS=1` off). Read once.
     tiled_layers_on: bool,
     layer_tiles: tiled_layers::TiledLayers,
@@ -597,6 +608,7 @@ impl Worker {
         rabbithole_js::heap::defer_teardown(true);
         // The tiles switches below are read once per tab: give them this tab's setting first.
         rabbithole_engine::tiles::set_setting(config.settings.tiles);
+        rabbithole_engine::css::media::set_prefers_dark(config.settings.dark);
         let mut engine = if config.system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.window_context = config.window_context.as_ref().map(|binding| binding.context());
         engine.loader = config.loader.clone();
@@ -631,6 +643,10 @@ impl Worker {
         tiles.set_waker(move || {
             let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::TilesReady);
         });
+        let wake_tx = std::sync::Mutex::new(tx.clone());
+        engine.worker_waker = Some(Arc::new(move || {
+            let _ = wake_tx.lock().unwrap_or_else(|e| e.into_inner()).send(Inbox::WorkerMail);
+        }));
         let mut w = Worker {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             remote: remote::State::configure(&mut engine, &config),
@@ -677,6 +693,7 @@ impl Worker {
             vel_at: Instant::now(),
             ahead_level: REST_MARGIN,
             ahead_on: rabbithole_engine::tiles::feature("AHEAD") && tiled::base_on() && tiled::transport_on() && !no_ahead_for_tests(tab_id),
+            tiles_travel: false,
             legacy_scroll: false,
             dirty: false,
             frame_seq: 0,
@@ -694,6 +711,7 @@ impl Worker {
             tiles_wake: false,
             tiled_base: tiled::base_on(),
             tile_transport: tiled::transport_on(),
+            edit_column: None,
             tiled_layers_on: tiled_layers::layers_on(),
             layer_tiles: tiled_layers::TiledLayers::new(),
             compositor: fake_compositor(),
@@ -800,6 +818,8 @@ impl Worker {
                     Inbox::Load { generation, result } => self.on_load(generation, result),
                     Inbox::Download(req) => self.download(req),
                     Inbox::TilesReady => self.tiles_wake = true,
+                    // (`tick_if_due` below: the page has something due.)
+                    Inbox::WorkerMail => {}
                 }
                 if self.quit {
                     return;
@@ -1544,6 +1564,18 @@ impl Worker {
             ContentSettings { javascript: false, ..s }
         } else { s };
         rabbithole_engine::tiles::set_setting(s.tiles);
+        // The process shares the answer: ask what this tab showed before.
+        rabbithole_engine::css::media::set_prefers_dark(s.dark);
+        if s.dark != self.config.settings.dark {
+            if let Some(page) = self.page.as_mut() {
+                page.invalidate_all();
+                let viewport = page.viewport;
+                self.engine.relayout(page, viewport);
+                self.engine.flush_display_list(page);
+                self.dirty = true;
+                self.dispatch_window("rh-mediachange");
+            }
+        }
         self.engine.scripting = s.javascript;
         self.engine.loader.load_scripts = s.javascript;
         self.engine.loader.load_images = s.images;
@@ -1693,6 +1725,7 @@ impl Worker {
         // Video autoplay follows the top-level site too.
         let autoplay = url.is_http() && !s.autoplay_allowed.is_empty() && s.autoplay_allowed.contains(&rabbithole_engine::net::site_of(&url.host));
         rabbithole_engine::script::set_autoplay_allowed(autoplay);
+        rabbithole_engine::script::set_silent_autoplay(s.silent_autoplay);
     }
 
     fn navigate(&mut self, request: Request, push_history: bool) {
@@ -2021,6 +2054,8 @@ impl Worker {
         // forget what was sent so the new document's state is sent again
         // even when it equals the old one's.
         self.sent_state = PageState::default();
+        // (Pages of one site share the decoded icon.)
+        self.sent_favicon = 0;
         self.inner_scroll_key = None;
         #[cfg(target_os = "android")]
         {
@@ -2366,12 +2401,23 @@ impl Worker {
                 _ => (OVERSCAN, OVERSCAN),
             };
         }
-        let ahead = self.ahead_level.clamp(REST_MARGIN, max_ahead_vh());
+        let ahead = if cfg!(target_os = "android") {
+            self.ahead_level.clamp(REST_MARGIN, max_ahead_vh())
+        } else if self.tiles_travel {
+            self.ahead_level.clamp(DESKTOP_REST, DESKTOP_AHEAD)
+        } else {
+            self.ahead_level.clamp(REST_MARGIN, 2.0)
+        };
         match dir {
             1 => (SCROLL_BEHIND, ahead),
             -1 => (ahead, SCROLL_BEHIND),
-            _ => (REST_MARGIN, REST_MARGIN),
+            _ => (self.rest_margin(), self.rest_margin()),
         }
+    }
+
+    /// The margin of a page at rest, in viewport heights.
+    fn rest_margin(&self) -> f32 {
+        if self.tiles_travel && !cfg!(target_os = "android") { DESKTOP_REST } else { REST_MARGIN }
     }
 
     /// Does the last frame still show the viewport at the current scroll?
@@ -2392,7 +2438,7 @@ impl Worker {
             match self.scroll_dir {
                 1 => (0.0, vh * mb * AHEAD_KEEP),
                 -1 => (vh * mt * AHEAD_KEEP, 0.0),
-                _ => (vh * REST_MARGIN * REST_KEEP, vh * REST_MARGIN * REST_KEEP),
+                _ => (vh * self.rest_margin() * REST_KEEP, vh * self.rest_margin() * REST_KEEP),
             }
         } else {
             match self.scroll_dir {
@@ -2599,6 +2645,7 @@ impl Worker {
         self.sync_remote_frames();
         self.dirty = false;
         let margins_now = self.margins();
+        let rest_margin = self.rest_margin();
         let page = self.page.as_mut().expect("page");
         let present_end = video_paint.map(|_| Instant::now());
         let s = self.view.scale;
@@ -2617,7 +2664,7 @@ impl Worker {
         // the canvas keeps its height and its pixels stay reusable.
         let span = vp.height + margin_top + margin_bottom;
         let bottom = (oy + span).max(sy + vp.height + margin_bottom).min(content_h.max(sy + vp.height));
-        let max_h = self.view.height as f32 * if self.ahead_on { 1.0 + (max_ahead_vh() + SCROLL_BEHIND).max(2.0 * REST_MARGIN) } else { 1.0 + 2.0 * OVERSCAN } + 2.0;
+        let max_h = self.view.height as f32 * if self.ahead_on { 1.0 + (max_ahead_vh() + SCROLL_BEHIND).max(2.0 * rest_margin) } else { 1.0 + 2.0 * OVERSCAN } + 2.0;
         // (A whole number of device rows within float error stays that
         // number: the canvas keeps its height as the origin moves.)
         let rows = (bottom - oy) * s;
@@ -2708,6 +2755,9 @@ impl Worker {
             Some(_) => independent,
             None => !has_page_fixed,
         };
+        if !reusable && scrollstats::on() {
+            scrollstats::trace(&format!("nested fixed-ground={} {}", page.layout.depends_on_page_scroll(), page.display_list.nesting_report()));
+        }
         // A layer that reads the pixels below it is a snapshot of one scroll
         // position: it must be painted again as the page scrolls.
         let backdrop = plan.as_ref().is_some_and(|p| p.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_))));
@@ -2812,6 +2862,7 @@ impl Worker {
         // (A backdrop layer reads only the rows under it: those are composed from the tiles below,
         // and the layer travels beside them.)
         let transport = tiled_ok && self.tile_transport && (backdrop_tiles() || !backdrop) && (plan.is_some() || overlays_idle) && !merges_into_base;
+        self.tiles_travel = transport;
         if scrollstats::on() && !transport {
             scrollstats::trace(&format!("notransport reusable={reusable} tiled_base={} base_end={} tl={} whole_origin={} whole_paint={} tt={} bd={backdrop} plan={} idle={overlays_idle} merges={merges_into_base} legacy={} over={}", self.tiled_base, base_end, tile_layers.is_some(), whole_origin, tiled::needs_whole_paint(&page.display_list.items[..base_end]), self.tile_transport, plan.is_some(), self.legacy_scroll, self.layer_tiles.over_budget()));
         }
@@ -3564,15 +3615,15 @@ impl Worker {
 
     /// The element the UI draws a focus ring around: the focused element
     /// when it matches `:focus-visible` (keyboard focus, text entry; not a
-    /// tap on a button), except a text control being edited (it has its own
-    /// frame) and a frame owner, whose document draws any ring it needs.
+    /// tap on a button), except a frame owner, whose document draws any ring it needs.
     /// Painting and the video-layer check both use this.
     fn ring_node(focus: Option<NodeId>, edit: Option<NodeId>, page: &Page) -> Option<NodeId> {
         let n = focus?;
-        if edit == Some(n) || Engine::is_frame_owner(page, n) {
+        if Engine::is_frame_owner(page, n) {
             return None;
         }
-        let visible = if page.state.focused == Some(n) { page.state.focus_visible } else { page.focus_should_be_visible(n) };
+        // A text field shows it as soon as it is edited.
+        let visible = if edit == Some(n) { true } else if page.state.focused == Some(n) { page.state.focus_visible } else { page.focus_should_be_visible(n) };
         // A page that turned its focus outline off (`outline: none`, as
         // players do for the element they focus with a script) shows none.
         let outlined = page.styles.get(n).is_none_or(|s| s.outline_auto || s.outline_style != rabbithole_engine::style::computed::BorderStyle::None);
@@ -3594,10 +3645,10 @@ impl Worker {
         // selections are painted with the page).
         if let Some((edit, (a, b))) = self.edit.as_ref().and_then(|e| e.buf.selection().map(|r| (e, r))) {
             if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let x0 = page.caret_x(&page.fonts, edit.node, a).unwrap_or(0.0);
-                let x1 = page.caret_x(&page.fonts, edit.node, b).unwrap_or(x0);
-                let pad = (3.0 * s).min(screen.h / 4.0);
-                canvas.fill_rect(Rect::new(screen.x + x0 * s, screen.y + pad, ((x1 - x0) * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), SELECTION);
+                for r in page.control_selection_rects(&page.fonts, edit.node, a, b) {
+                    let r = Rect::new(screen.x + r.x * s, screen.y + r.y * s, r.w * s, r.h * s).intersect(&screen);
+                    if !r.is_empty() { canvas.fill_rect(r, SELECTION); }
+                }
             }
         }
         if !self.find.query.is_empty() {
@@ -3614,11 +3665,13 @@ impl Worker {
         }
         if let Some(edit) = &self.edit {
             if let Some(screen) = page.rect_of(edit.node).and_then(|r| place(Some(edit.node), r)) {
-                let rel = page.caret_x(&page.fonts, edit.node, edit.buf.caret).unwrap_or(4.0);
-                let cx = screen.x + rel * s;
-                let pad = (3.0 * s).min(screen.h / 4.0);
-                canvas.stroke_rect(screen, [1.5; 4], [ACCENT; 4], [0; 4], 2.0);
-                canvas.fill_rect(Rect::new(cx, screen.y + pad, (1.0 * s).max(1.0), (screen.h - 2.0 * pad).max(2.0)), TEXT);
+                let caret = page.control_caret(&page.fonts, edit.node, edit.buf.caret);
+                let color = page.styles.get(edit.node).map_or(TEXT, |st| st.rare.as_ref().and_then(|r| r.caret_color).unwrap_or(st.color));
+                let bar = match caret {
+                    Some(c) => Rect::new((screen.x + c.x * s).round(), (screen.y + c.y * s).round(), s.round().max(1.0), (c.h * s).round().max(2.0)),
+                    None => Rect::new(screen.x + 4.0 * s, screen.y + screen.h / 4.0, s.round().max(1.0), (screen.h / 2.0).max(2.0)),
+                }.intersect(&screen);
+                if edit.buf.selection().is_none() && !bar.is_empty() { canvas.fill_rect(bar, color); }
             }
         }
     }
@@ -3868,8 +3921,7 @@ impl Worker {
                                 edit.buf.select_all();
                             } else if click_count == 2 {
                                 // The word around the caret.
-                                edit.buf.move_left(false, true);
-                                edit.buf.move_right(true, true);
+                                edit.buf.select_word();
                             }
                         }
                         if click_count >= 2 {
@@ -4244,19 +4296,7 @@ impl Worker {
     fn place_caret_from_click(&mut self, control: NodeId, doc: (f32, f32), extend: bool) {
         let Some(page) = self.page.as_ref() else { return };
         let Some(rect) = page.rect_of(control) else { return };
-        let text = page.control_text(control);
-        let rel_x = doc.0 - rect.x;
-        let mut best = text.len();
-        let mut best_d = f32::MAX;
-        for (i, _) in text.char_indices().chain(std::iter::once((text.len(), ' '))) {
-            if let Some(cx) = page.caret_x(&page.fonts, control, i) {
-                let d = (cx - rel_x).abs();
-                if d < best_d {
-                    best_d = d;
-                    best = i;
-                }
-            }
-        }
+        let best = page.control_offset_at(&page.fonts, control, doc.0 - rect.x, doc.1 - rect.y).unwrap_or(usize::MAX);
         if let Some(edit) = self.edit.as_mut() {
             edit.buf.set_caret(best, extend);
         }
@@ -4410,8 +4450,25 @@ impl Worker {
             "Delete" => self.edit_control(ControlAction::Delete(ctrl), if ctrl { "deleteWordForward" } else { "deleteContentForward" }, None),
             "ArrowLeft" => { self.edit.as_mut().unwrap().buf.move_left(shift, ctrl); self.publish_edit_selection(); }
             "ArrowRight" => { self.edit.as_mut().unwrap().buf.move_right(shift, ctrl); self.publish_edit_selection(); }
-            "Home" => { self.edit.as_mut().unwrap().buf.home(shift); self.publish_edit_selection(); }
-            "End" => { self.edit.as_mut().unwrap().buf.end(shift); self.publish_edit_selection(); }
+            key @ ("ArrowUp" | "ArrowDown") if kind == ControlKind::TextArea => {
+                let caret = self.edit.as_ref().unwrap().buf.caret;
+                let down = key == "ArrowDown";
+                // Repeated presses keep the column they started from.
+                let x = match self.edit_column { Some((n, at, x)) if n == node && at == caret => x, _ => page.caret_x(&page.fonts, node, caret).unwrap_or(0.0) };
+                let to = page.control_line_move(&page.fonts, node, caret, if down { 1 } else { -1 }, x).unwrap_or(caret);
+                let edit = self.edit.as_mut().unwrap();
+                edit.buf.set_caret(to, shift);
+                self.edit_column = Some((node, edit.buf.caret, x));
+                self.publish_edit_selection();
+            }
+            key @ ("Home" | "End") => {
+                let caret = self.edit.as_ref().unwrap().buf.caret;
+                let line = if ctrl { None } else { page.control_line_bounds(node, caret) };
+                let buf = &mut self.edit.as_mut().unwrap().buf;
+                let to = if key == "Home" { line.map_or(0, |l| l.0) } else { line.map_or(buf.text.len(), |l| l.1) };
+                buf.set_caret(to, shift);
+                self.publish_edit_selection();
+            }
             " " if !ctrl => self.edit_control(ControlAction::Insert(" "), "insertText", Some(" ")),
             key if ctrl && key.chars().count() == 1 => match key.to_lowercase().as_str() {
                 "a" => { self.edit.as_mut().unwrap().buf.select_all(); self.publish_edit_selection(); }
@@ -5490,11 +5547,13 @@ pub(super) fn shift_rows_for_tests(c: &mut Canvas, dy: i64) {
 /// The image (`<img src>`) under a node, resolved.
 fn image_of(page: &Page, node: NodeId) -> Option<Url> {
     let img = page.doc.ancestor_or_self(node, |n| page.doc.is_element(n, "img"))?;
-    let src = page.doc.attr(img, "src")?;
+    // The picture on screen (`srcset`, `<picture>`), not the fallback.
+    let shown = page.image_info(img).current_src;
+    let src = if shown.trim().is_empty() { page.doc.attr(img, "src")?.to_string() } else { shown };
     if src.trim().is_empty() {
         return None;
     }
-    page.resolve(src)
+    page.resolve(&src)
 }
 
 #[cfg(test)]

@@ -3,6 +3,9 @@
 //! Entry point: hand-rolled argument parsing dispatching to the GUI, the
 //! headless CLI subcommands or the MCP server.
 
+// The window needs no console; commands typed in one still print there.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
+
 mod autocookies;
 mod bookmarks;
 mod cli;
@@ -88,7 +91,28 @@ config directory under `rabbithole/` (override with RABBITHOLE_PROFILE).
 #[global_allocator]
 static ALLOC: rabbithole_js::alloc::RhAlloc = rabbithole_js::alloc::RhAlloc;
 
+/// Print to the console the program was typed in, if any. Handles given by
+/// the parent (a pipe, a file) stay as they are.
+#[cfg(windows)]
+fn join_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE};
+    // SAFETY: plain calls without pointers.
+    unsafe {
+        if GetStdHandle(STD_OUTPUT_HANDLE).is_null() {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() -> ExitCode {
+    let code = start();
+    rabbithole_net::storage_io::flush();
+    code
+}
+
+fn start() -> ExitCode {
+    #[cfg(windows)]
+    join_console();
     #[cfg(windows)]
     rabbithole_engine::gfx::host_text::enable();
     if let Some(mb) = std::env::var("RH_ALLOC_TRAP_MB").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -106,6 +130,14 @@ fn main() -> ExitCode {
             eprintln!("rabbithole: renderer processes are not supported on this platform");
             return ExitCode::FAILURE;
         }
+    }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--avc-decoder") {
+        return gui::ipc::avc_process::main();
+    }
+    #[cfg(windows)]
+    if std::env::args().nth(1).as_deref() == Some("--graphics") {
+        return gui::ipc::gl_process::main();
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // JavaScript engine switches, read by every realm (set before any
@@ -182,6 +214,7 @@ fn run_headless(args: Vec<String>) -> ExitCode {
     use std::io::Write;
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
+    rabbithole_net::storage_io::flush();
     std::process::exit(code)
 }
 

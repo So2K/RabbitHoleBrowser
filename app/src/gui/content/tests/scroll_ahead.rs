@@ -46,9 +46,10 @@ fn a_fling_that_ends_soon_does_not_paint_past_its_end() {
 #[test]
 fn the_cap_follows_the_memory_of_the_device() {
     let m = max_ahead_vh();
-    assert!(m == 2.0 || m == 1.5, "{m}");
-    if !cfg!(target_os = "android") {
-        assert_eq!(m, 2.0);
+    if cfg!(target_os = "android") {
+        assert!(m == 2.0 || m == 1.5, "{m}");
+    } else {
+        assert_eq!(m, 4.0);
     }
 }
 
@@ -101,9 +102,10 @@ fn a_fast_scroll_paints_more_ahead_than_a_slow_one_and_a_page_at_rest_gets_margi
     }
     let (slow_ahead, _) = run(31_001, false, 3.0, 40);
     let (fast_ahead, behind) = run(31_002, false, 48.0, 40);
-    // 6000 px/s: the cap (2 viewports of 600 px, 1.5 on a small device), against 0.75 for a crawl.
-    assert!(slow_ahead <= 600.0 * 0.75 + 260.0, "slow scroll painted {slow_ahead} ahead");
-    assert!(fast_ahead >= 600.0 * 1.25, "fast scroll painted only {fast_ahead} ahead");
+    // 6000 px/s: the cap (4 viewports of 600 px, on Android 2 or 1.5), against 2 (0.75) for a crawl.
+    let (rest, fast) = if cfg!(target_os = "android") { (0.75, 1.25) } else { (2.0, 2.75) };
+    assert!(slow_ahead <= 600.0 * rest + 260.0, "slow scroll painted {slow_ahead} ahead");
+    assert!(fast_ahead >= 600.0 * fast, "fast scroll painted only {fast_ahead} ahead");
     // At rest the margin behind is the base margin again (0.75 viewports), not the 0.25 of a scroll.
     assert!(behind >= 600.0 * 0.675 - 2.0, "{behind} painted behind after the scroll ended");
 }

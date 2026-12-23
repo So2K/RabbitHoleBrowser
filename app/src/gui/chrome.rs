@@ -296,6 +296,8 @@ pub enum Action {
     CycleCookieConsent,
     AutoCookies,
     ToggleDevtools,
+    /// A button of the downloads panel, for one download or for all.
+    Download(super::downloads_panel::Verb, Option<u64>),
     /// The less used part of the main menu.
     MoreTools,
     Inspect(f32, f32),
@@ -368,9 +370,21 @@ pub struct Menu {
     /// Desktop page size, or the initial number of whole rows on mobile.
     pub max_visible: usize,
     mobile: Option<MobileRows>,
+    /// The downloads panel: the items are its clickable parts.
+    panel: Option<super::downloads_panel::Panel>,
 }
 
 impl Menu {
+    /// A panel in the menu's place, already laid out.
+    pub fn panel(rect: Rect, items: Vec<MenuItem>, panel: super::downloads_panel::Panel, s: f32) -> Menu {
+        let max_visible = items.len();
+        Menu { rect, items, hover: None, item_h: 32.0 * s, sep_h: 9.0 * s, pad_top: 0.0, first_visible: 0, max_visible, mobile: None, panel: Some(panel) }
+    }
+
+    pub fn is_panel(&self) -> bool {
+        self.panel.is_some()
+    }
+
     /// Lay out a menu anchored at (x, y) in physical px, kept inside the window.
     #[allow(clippy::too_many_arguments)]
     pub fn new(x: f32, y: f32, items: Vec<MenuItem>, s: f32, fonts: &FontContext, font: FontId, win_w: f32, win_h: f32, mobile: bool) -> Menu {
@@ -416,14 +430,14 @@ impl Menu {
             let pad_top = (4.0 * s).min(h / 4.0);
             let max_visible = tops.partition_point(|top| top + item_h <= h - 2.0 * pad_top);
             let mobile = Some(MobileRows { tops, height, offset: 0.0 });
-            return Menu { rect, items, hover: None, item_h, sep_h, pad_top, first_visible: 0, max_visible, mobile };
+            return Menu { rect, items, hover: None, item_h, sep_h, pad_top, first_visible: 0, max_visible, mobile, panel: None };
         }
         let max_visible = (((win_h - 16.0 * s) / item_h).floor() as usize).clamp(1, 26);
         let visible = items.len().min(max_visible);
         let seps = items.iter().take(visible).filter(|i| i.separator_before).count() as f32;
         let h = visible as f32 * item_h + seps * sep_h + 8.0 * s;
         let y = if y + h > win_h { (y - h).max(0.0) } else { y };
-        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, pad_top: 4.0 * s, first_visible: 0, max_visible, mobile: None }
+        Menu { rect: Rect::new(x, y, w, h), items, hover: None, item_h, sep_h, pad_top: 4.0 * s, first_visible: 0, max_visible, mobile: None, panel: None }
     }
 
     fn viewport(&self) -> Rect {
@@ -457,6 +471,9 @@ impl Menu {
     }
 
     pub fn item_at(&self, x: f32, y: f32) -> Option<usize> {
+        if let Some(panel) = &self.panel {
+            return panel.item_at(x, y);
+        }
         if self.mobile.is_some() && !self.viewport().contains(x, y) {
             return None;
         }
@@ -532,6 +549,9 @@ impl Menu {
     }
 
     pub fn draw(&self, sheet: &mut Sheet, fonts: &FontContext, font: FontId, bold: FontId, s: f32) {
+        if let Some(panel) = &self.panel {
+            return panel.draw(self, sheet, fonts, font, bold, s);
+        }
         let p = pal();
         let r = self.rect;
         draw_popup_box(sheet, r, s);

@@ -41,6 +41,8 @@ pub struct Message {
 enum Side {
     Browser(OnceLock<OwnedHandle>),
     Renderer,
+    /// Two processes that do not trust each other: no handles either way.
+    Peer,
 }
 
 pub struct Channel {
@@ -83,6 +85,21 @@ impl Channel {
     }
 
     pub fn pair_for_child() -> io::Result<(Self, OwnedHandle)> {
+        let (server, client) = Self::pipe()?;
+        Ok((Self::new(server, Side::Browser(OnceLock::new()))?, client))
+    }
+
+    /// Either end of a pipe that carries no handles.
+    pub fn peer(end: OwnedHandle) -> io::Result<Self> {
+        // SAFETY: live handle, only its kind is asked for.
+        if unsafe { GetNamedPipeInfo(end.as_raw_handle(), null_mut(), null_mut(), null_mut(), null_mut()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Self::new(end, Side::Peer)
+    }
+
+    /// The server and the client end of a new pipe.
+    pub fn pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
         let mut nonce = [0; 16];
         // SAFETY: system RNG with a writable 16-byte output.
         if unsafe { BCryptGenRandom(null_mut(), nonce.as_mut_ptr(), 16, BCRYPT_USE_SYSTEM_PREFERRED_RNG) } < 0 {
@@ -133,7 +150,7 @@ impl Channel {
         if pid != unsafe { GetCurrentProcessId() } {
             return Err(invalid("unexpected pipe client"));
         }
-        Ok((Self::new(server, Side::Browser(OnceLock::new()))?, client))
+        Ok((server, client))
     }
 
     /// # Safety
@@ -157,6 +174,10 @@ impl Channel {
             return Err(io::ErrorKind::PermissionDenied.into());
         };
         child.set(handle.try_clone_to_owned()?).map_err(|_| io::ErrorKind::AlreadyExists.into())
+    }
+
+    pub fn closed(&self) -> bool {
+        lock(&self.pipe).is_none()
     }
 
     pub fn shutdown(&self) {

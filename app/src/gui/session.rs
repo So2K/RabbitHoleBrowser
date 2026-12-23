@@ -19,6 +19,7 @@
 //! type TEXT | key NAME (Enter, Tab, Escape, ArrowDown, ...)
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
+//! timed-open URL [SECONDS] (address, first picture, most of it, loaded)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
@@ -90,12 +91,15 @@ struct Stats {
     swaps: usize,
     crashes: usize,
     frames: usize,
+    /// When the frames since the last `drag` or `frames` command came.
+    frame_times: Vec<Instant>,
     notes: Vec<String>,
     /// Largest resident size seen per renderer pid (KiB, from `tabs`).
     rss: BTreeMap<u32, u64>,
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
+    super::scrollstats::refresh();
     let mut script = None;
     let mut shots = None;
     let mut seed = None;
@@ -263,7 +267,10 @@ impl Session {
             t.embeds.live_frames().any(|(c, _)| c.tab_id == tab && c.epoch == epoch)
         }));
         match &msg {
-            FromContent::Frame(_) if current => self.stats.frames += 1,
+            FromContent::Frame(_) if current => {
+                self.stats.frames += 1;
+                self.stats.frame_times.push(Instant::now());
+            }
             FromContent::Crashed(why) if current => {
                 self.stats.crashes += 1;
                 self.stats.notes.push(format!("tab id {tab} crashed: {why}"));
@@ -272,6 +279,15 @@ impl Session {
             _ => {}
         }
         self.app.on_content(None, tab, epoch, msg);
+    }
+
+    /// How evenly the frames since `start` came.
+    fn frame_report(&self, start: Instant) -> String {
+        let times = &self.stats.frame_times;
+        let mut gaps: Vec<f64> = std::iter::once(&start).chain(times).zip(times).map(|(a, b)| (*b - *a).as_secs_f64() * 1000.0).collect();
+        gaps.sort_by(f64::total_cmp);
+        let at = |k: f64| gaps.get((gaps.len() as f64 * k) as usize).or(gaps.last()).copied().unwrap_or(0.0);
+        format!("{} frames in {:.0} ms, gap median {:.0} p95 {:.0} max {:.0} ms", times.len(), start.elapsed().as_secs_f64() * 1000.0, at(0.5), at(0.95), gaps.last().copied().unwrap_or(0.0))
     }
 
     /// Note renderer processes and swaps (a new epoch for another key).
@@ -329,6 +345,49 @@ impl Session {
                 self.app.submit_url_field();
                 self.pump(SETTLE);
                 Ok(String::new())
+            }
+            // `open`, then watch the page for S seconds: when its address
+            // changed, when it first showed something, when most of the final
+            // picture was there and when it stopped loading.
+            "timed-open" => {
+                need("a URL")?;
+                let (url, seconds) = arg.split_once(char::is_whitespace).unwrap_or((arg, "8"));
+                let seconds: f64 = seconds.trim().parse().map_err(|_| "timed-open needs a URL and seconds")?;
+                let before = self.app.tab().and_then(|t| t.current_url.clone());
+                self.app.url_field.set_text(url);
+                self.app.url_edited = true;
+                self.stats.frame_times.clear();
+                let start = Instant::now();
+                let mut looks: Vec<(Instant, Vec<u32>)> = Vec::new();
+                let (mut seen, mut committed, mut loaded) = (0, None, None);
+                self.app.submit_url_field();
+                self.pump_until(Duration::from_secs_f64(seconds.clamp(0.1, 60.0)), |s| {
+                    if committed.is_none() && s.app.tab().is_some_and(|t| t.current_url != before) {
+                        committed = Some(Instant::now());
+                        seen = 0;
+                    }
+                    if s.app.tab().is_some_and(|t| t.is_loading()) {
+                        loaded = None;
+                    } else {
+                        loaded.get_or_insert_with(Instant::now);
+                    }
+                    if committed.is_some() && s.stats.frame_times.len() != seen {
+                        seen = s.stats.frame_times.len();
+                        let at = Instant::now();
+                        let _ = s.app.paint(1200, 800);
+                        let c = &s.app.canvas;
+                        let look = (95..c.height).step_by(9).flat_map(|y| (0..c.width).step_by(9).map(move |x| (x, y))).map(|(x, y)| c.data[(y * c.width + x) as usize]).collect();
+                        looks.push((at, look));
+                    }
+                    false
+                });
+                let ms = |t: Option<Instant>| t.map_or("never".to_owned(), |t| format!("{:.0} ms", (t - start).as_secs_f64() * 1000.0));
+                let blank = |look: &[u32]| look.iter().filter(|p| **p != look[0]).count() * 100 < look.len();
+                let last = looks.last().map(|(_, look)| look.clone()).unwrap_or_default();
+                let near = |look: &[u32]| look.iter().zip(&last).filter(|(a, b)| a == b).count() * 100 >= look.len() * 85;
+                let first = looks.iter().find(|(_, look)| !blank(look)).map(|(at, _)| *at);
+                let most = looks.iter().find(|(_, look)| !blank(look) && near(look)).map(|(at, _)| *at);
+                Ok(format!("address {}, first picture {}, most of it {}, loaded {}, {} frames", ms(committed), ms(first), ms(most), ms(loaded), looks.len()))
             }
             "newtab" => {
                 need("a URL")?;
@@ -411,6 +470,35 @@ impl Session {
                 // A following shot can capture the browser's immediate scroll
                 // before the renderer supplies its next frame.
                 Ok(String::new())
+            }
+            // Press at X Y, move to X2 Y2 in MS milliseconds and let go; tells
+            // how evenly the page's frames came meanwhile.
+            "drag" => {
+                let v: Vec<f32> = arg.split_whitespace().filter_map(|v| v.parse().ok()).collect();
+                let [x, y, x2, y2, ms] = v[..] else { return Err("drag needs X Y X2 Y2 MS".into()) };
+                let mods = Modifiers::default();
+                self.app.send_active(ToContent::PointerMove { x, y, mods });
+                self.app.send_active(ToContent::PointerDown { x, y, button: 0, mods, click_count: 1 });
+                self.stats.frame_times.clear();
+                let start = Instant::now();
+                loop {
+                    let k = (start.elapsed().as_secs_f32() * 1000.0 / ms.max(1.0)).min(1.0);
+                    self.app.send_active(ToContent::PointerMove { x: x + (x2 - x) * k, y: y + (y2 - y) * k, mods });
+                    if k >= 1.0 {
+                        break;
+                    }
+                    self.pump(Duration::from_millis(8));
+                }
+                self.app.send_active(ToContent::PointerUp { x: x2, y: y2, button: 0, mods, inside: true });
+                Ok(self.frame_report(start))
+            }
+            // Let MS milliseconds pass and tell the same.
+            "frames" => {
+                let ms = arg.trim().parse::<u64>().map_err(|_| "frames needs MS")?;
+                self.stats.frame_times.clear();
+                let start = Instant::now();
+                self.pump(Duration::from_millis(ms));
+                Ok(self.frame_report(start))
             }
             "click-text" => {
                 need("the text")?;

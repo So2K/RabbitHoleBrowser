@@ -1,4 +1,5 @@
-//! H.264 for the isolated Android renderer, decoded in the browser process
+//! H.264 for isolated renderers, decoded in the browser process on Android
+//! and in a sandboxed decoder process on Windows ([`super::avc_process`])
 //! (see docs/multiprocess.md, "H.264 across processes").
 //!
 //! The renderer has no platform codec, hardware access or extra permission.
@@ -341,6 +342,15 @@ pub(crate) fn start_probe() {
     }
 }
 
+#[cfg(windows)]
+pub(crate) use super::avc_process::Platform;
+
+/// The capability for a new renderer: is the system's decoder installed?
+#[cfg(windows)]
+pub(crate) fn capability() -> bool {
+    rabbithole_engine::script::android_avc::probe()
+}
+
 /// The browser's H.264 capability for a new renderer (waits for the probe).
 #[cfg(target_os = "android")]
 pub(crate) fn capability() -> bool {
@@ -349,10 +359,10 @@ pub(crate) fn capability() -> bool {
 
 // -------------------------------------------------------------- renderer
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", windows))]
 pub(crate) use client::{deliver, install};
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", windows))]
 mod client {
     use super::super::protocol::avc::{MAX_CONFIG, MAX_UNIT};
     use super::super::protocol::{AvcPicture, AvcReply, AvcRequest, ToBrowser};
@@ -416,7 +426,7 @@ mod client {
         fn open(link: &Arc<Link>, config: &[u8]) -> Option<RemoteDecoder> {
             // A player outside a tab's thread has no tab to bind a decoder to.
             let Some((tab, epoch)) = android_avc::thread_owner() else {
-                log::info!("isolation avc: a player without a tab");
+                note!("isolation avc: a player without a tab");
                 return None;
             };
             if config.len() > MAX_CONFIG {
@@ -456,7 +466,7 @@ mod client {
                     Ok(_) => continue,
                     Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                         // Stop here: a late answer must not overlap new work.
-                        log::info!("isolation avc decoder={} timed out", self.id);
+                        note!("isolation avc decoder={} timed out", self.id);
                         self.failed = true;
                         return Vec::new();
                     }

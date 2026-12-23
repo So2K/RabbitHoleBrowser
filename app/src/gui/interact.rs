@@ -482,10 +482,11 @@ impl App {
                     }
                 }
                 Some(ToolButton::Star) => self.toggle_bookmark(),
-                Some(ToolButton::Downloads) => {
+                Some(ToolButton::Downloads) if chrome.mobile => {
                     let idx = self.active;
                     self.navigate_tab(idx, "about:downloads", true);
                 }
+                Some(ToolButton::Downloads) => self.open_downloads_panel(),
                 Some(ToolButton::Menu) => self.open_main_menu(),
                 Some(ToolButton::Tabs) => self.open_tabs_menu(),
                 None => {}
@@ -1306,6 +1307,7 @@ impl App {
             Action::Bookmarks => self.navigate_tab(idx, "about:bookmarks", true),
             Action::History => self.navigate_tab(idx, "about:history", true),
             Action::Downloads => self.navigate_tab(idx, "about:downloads", true),
+            Action::Download(verb, id) => self.downloads_panel_action(verb, id),
             Action::Settings => self.navigate_tab(idx, "about:settings", true),
             Action::About => self.navigate_tab(idx, "about:version", true),
             Action::ZoomIn => self.set_zoom(self.tab().map(|t| t.zoom).unwrap_or(1.0) + 0.1),
@@ -2006,6 +2008,43 @@ fn single_line(s: &str) -> String {
 }
 
 /// DOM `KeyboardEvent.key` value for a winit key.
+/// The Latin letter of the pressed key, for a shortcut typed in another
+/// layout: Ctrl+Ф is Ctrl+A in the Russian one, as in every other program.
+/// None when the layout has a Latin character on the key already.
+pub(crate) fn latin_shortcut_key(key: &Key, physical: &winit::keyboard::PhysicalKey) -> Option<Key> {
+    let Key::Character(c) = key else { return None };
+    let winit::keyboard::PhysicalKey::Code(code) = physical else { return None };
+    if c.is_ascii() {
+        return None;
+    }
+    let name = format!("{code:?}");
+    let latin = match name.as_str() {
+        "BracketLeft" => "[".to_string(),
+        "BracketRight" => "]".to_string(),
+        "Semicolon" => ";".to_string(),
+        "Quote" => "'".to_string(),
+        "Comma" => ",".to_string(),
+        "Period" => ".".to_string(),
+        "Backquote" => "`".to_string(),
+        _ => name.strip_prefix("Key").filter(|l| l.len() == 1)?.to_string(),
+    };
+    let upper = c.chars().any(char::is_uppercase);
+    Some(Key::Character(if upper { latin.into() } else { latin.to_ascii_lowercase().into() }))
+}
+
+#[cfg(test)]
+#[test]
+fn shortcuts_work_in_a_cyrillic_layout() {
+    use winit::keyboard::{KeyCode, PhysicalKey};
+    let press = |c: &str, code| latin_shortcut_key(&Key::Character(c.into()), &PhysicalKey::Code(code));
+    assert_eq!(press("ф", KeyCode::KeyA), Some(Key::Character("a".into())));
+    assert_eq!(press("М", KeyCode::KeyV), Some(Key::Character("V".into())));
+    assert_eq!(press("б", KeyCode::Comma), Some(Key::Character(",".into())));
+    // (Dvorak and the like name their own Latin letters.)
+    assert_eq!(press("o", KeyCode::KeyS), None);
+    assert_eq!(latin_shortcut_key(&Key::Named(NamedKey::Enter), &PhysicalKey::Code(KeyCode::Enter)), None);
+}
+
 fn key_name(key: &Key) -> String {
     match key {
         Key::Character(c) => c.to_string(),

@@ -522,6 +522,8 @@ pub fn settings_page(s: &Settings, os_dark: bool, fonts: &[String], sites: &[Sit
     let cur = zref.iter().map(|(v, _)| *v).find(|v| *v == cur).unwrap_or("1.00").to_string();
     body.push_str(&select_row("Default zoom", "default_zoom", &zref, &cur));
     body.push_str(&toggle_row("Bookmarks bar", "Ctrl+Shift+B", "show_bookmarks_bar", s.show_bookmarks_bar));
+    body.push_str(&toggle_row("Dark sites", "With a dark theme, sites that have a dark version show it", "dark_sites", s.dark_sites));
+    body.push_str(&toggle_row("Silent videos start by themselves", "Videos with sound always wait for a click", "silent_autoplay", s.silent_autoplay));
     body.push_str(&toggle_row("Smooth scrolling", "Animate wheel and keyboard scrolling", "smooth_scrolling", s.smooth_scrolling));
     body.push_str(&toggle_row("Motion blur", "Blur the page along a fast scroll; it is sharp again as soon as it slows down", "motion_blur", s.motion_blur));
     body.push_str(&toggle_row("Animations", "Fades and glides of tabs, buttons, menus and pages", "animations", s.animations));

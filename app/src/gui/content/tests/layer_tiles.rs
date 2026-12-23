@@ -136,7 +136,7 @@ const WRAPPER_PAGE: &str = "<!doctype html><html><body style='margin:0;font:16px
 const STICKY_PAGE: &str = "<!doctype html><html><body style='margin:0;font:16px sans-serif'>\
     <div style='height:120px;background:#eee;padding:16px'>intro</div>\
     <div style='position:sticky;top:0;height:48px;background:rgba(30,30,30,.85);color:#fff;padding:12px 16px;box-sizing:border-box;box-shadow:0 3px 8px rgba(0,0,0,.4);z-index:3'>sticky bar</div>\
-    <div style='height:4000px;background:repeating-linear-gradient(#cfc 0 50px,#ccf 50px 100px)'>content</div></body></html>";
+    <div style='height:16000px;background:repeating-linear-gradient(#cfc 0 50px,#ccf 50px 100px)'>content</div></body></html>";
 
 #[test]
 fn a_fixed_header_shows_the_same_pixels_in_every_mode_at_scale_one() {
@@ -161,7 +161,8 @@ fn a_whole_page_fixed_wrapper_shows_the_same_pixels_in_every_mode() {
 
 #[test]
 fn a_sticky_header_shows_the_same_pixels_in_every_mode() {
-    let steps = &[Step::Scroll(60.0), Step::Scroll(300.5), Step::Scroll(1234.0), Step::Scroll(100.0), Step::Scroll(0.0)];
+    // (Every step leaves the painted margin: within it no frame comes.)
+    let steps = &[Step::Scroll(3000.0), Step::Scroll(6300.5), Step::Scroll(12340.0), Step::Scroll(5000.0), Step::Scroll(0.0)];
     all_modes(1540, "sticky", STICKY_PAGE, DEV1, steps);
     all_modes(1550, "sticky 2.625", STICKY_PAGE, DEV2, steps);
 }

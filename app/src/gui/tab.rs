@@ -208,6 +208,12 @@ impl Tab {
     }
 
     pub fn display_title(&self) -> &str {
+        // A tab opened on an address says where it is going until the page
+        // has a title.
+        let fresh = self.title.trim().is_empty() || (self.current_url.is_none() && self.title == super::pages::START_TITLE);
+        if let (true, Some(host)) = (fresh, self.loading.as_ref().map(|u| u.host.as_str()).filter(|h| !h.is_empty())) {
+            return host.trim_start_matches("www.");
+        }
         if self.title.trim().is_empty() {
             "New tab"
         } else {

@@ -37,7 +37,7 @@ use std::path::PathBuf;
 use std::process::Child;
 #[cfg(any(windows, target_os = "android"))]
 use super::child::Child;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
@@ -98,7 +98,7 @@ const MAX_FRAME_BUFFER: usize = 256 << 20;
 const MAX_FRAME_PROCESS_BYTES: usize = if cfg!(target_os = "android") { 96 << 20 } else { 768 << 20 };
 /// Buffer ids are unique across the whole browser, so an id the renderer was
 /// not given never names a buffer of another tab by accident.
-static NEXT_BUFFER_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+static NEXT_BUFFER_ID: AtomicU32 = AtomicU32::new(1);
 
 fn next_buffer_id() -> u32 {
     loop {
@@ -453,8 +453,13 @@ struct Process {
     overlay: Mutex<OverlayStats>,
     /// The audio output opened for this renderer, if any.
     audio: Mutex<Option<Arc<AudioStream>>>,
+    /// The graphics process of this renderer, and how many it asked for.
+    #[cfg(windows)]
+    graphics: Mutex<Option<super::child::Child>>,
+    #[cfg(windows)]
+    graphics_asked: AtomicU32,
     /// The H.264 decoders the browser runs for this renderer.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows))]
     avc: super::avc::AvcBroker,
     /// What a test build's renderer self-check reported.
     #[cfg(test)]
@@ -775,6 +780,7 @@ pub fn start_tab(tab: u64, epoch: u64, config: ContentConfig, sink: Sink, rx: Re
 /// finish the shutdown, but a stalled worker must not leave the monitor asleep.
 #[cfg(windows)]
 pub fn shutdown_renderers() {
+    spare::close();
     let Some(host) = HOST.get() else { return };
     let mut pending: Vec<_> = lock(&host.pending).drain(..).filter_map(|p| p.upgrade()).collect();
     // Allow the normal exit grace, one second for TerminateProcess and
@@ -927,7 +933,7 @@ impl Host {
         let mut tabs = lock(&process.tabs);
         tabs.remove(&(tab, epoch));
         // The tab's H.264 decoders end with it (closed or navigated away).
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows))]
         process.avc.close_tab(tab, epoch);
         let last = tabs.is_empty();
         if last {
@@ -938,20 +944,85 @@ impl Host {
     }
 }
 
+/// One renderer process that waits for its first message. Making a sandboxed
+/// process takes Windows tens of milliseconds, which a page would otherwise
+/// wait for after Enter. It knows nothing of any site: that comes with the
+/// messages it gets when it is taken.
+#[cfg(windows)]
+mod spare {
+    use super::*;
+
+    type Waiting = (Channel, Child);
+    static SPARE: Mutex<Option<Waiting>> = Mutex::new(None);
+    static MAKING: AtomicBool = AtomicBool::new(false);
+    static CLOSED: AtomicBool = AtomicBool::new(false);
+    static STARTING: AtomicBool = AtomicBool::new(false);
+    /// The page that took the last one starts first.
+    const DELAY: Duration = Duration::from_millis(1500);
+
+    fn make() -> io::Result<Waiting> {
+        let (channel, child_end) = Channel::pair_for_child()?;
+        let child = spawn_with_channel(renderer_command()?, child_end)?;
+        channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
+        Ok((channel, child))
+    }
+
+    pub(super) fn take() -> io::Result<Waiting> {
+        let waiting = lock(&SPARE).take().filter(|(_, child)| matches!(child.wait_timeout(Duration::ZERO), Ok(None)));
+        prepare();
+        waiting.map_or_else(make, Ok)
+    }
+
+    fn prepare() {
+        // (Tests count processes.)
+        if cfg!(test) || MAKING.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let started = std::thread::Builder::new().name("rabbithole-spare".into()).spawn(|| {
+            std::thread::sleep(DELAY);
+            STARTING.store(true, Ordering::SeqCst);
+            if !CLOSED.load(Ordering::SeqCst) {
+                if let Ok(made) = make() {
+                    let mut slot = lock(&SPARE);
+                    if !CLOSED.load(Ordering::SeqCst) {
+                        *slot = Some(made);
+                    }
+                }
+            }
+            STARTING.store(false, Ordering::SeqCst);
+            MAKING.store(false, Ordering::SeqCst);
+        });
+        if started.is_err() {
+            MAKING.store(false, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn close() {
+        CLOSED.store(true, Ordering::SeqCst);
+        // One that is just being made has a sandbox profile to delete.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while STARTING.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        lock(&SPARE).take();
+    }
+}
+
 /// Start the renderer process of a new key with its reader and writer threads
 /// and send it `Hello`.
 fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, tab: u64, epoch: u64, entry: Arc<TabEntry>) -> io::Result<Arc<Process>> {
+    #[cfg(windows)]
+    let (channel, child) = spare::take()?;
+    #[cfg(not(windows))]
     let (channel, child_end) = Channel::pair_for_child()?;
     let channel = Arc::new(channel);
-    #[cfg(not(target_os = "android"))]
+    #[cfg(not(any(target_os = "android", windows)))]
     let child = spawn_with_channel(renderer_command()?, child_end)?;
     #[cfg(target_os = "android")]
     let child = Child::bind(child_end, &channel)?;
-    #[cfg(windows)]
-    channel.set_child(std::os::windows::io::AsHandle::as_handle(&child))?;
     let pid = child.id();
     let (out, out_rx) = channel_of();
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows))]
     let avc = super::avc::AvcBroker::new(Arc::new(super::avc::Platform), out.clone());
     #[cfg(windows)]
     let (monitor, events) = std::sync::mpsc::channel();
@@ -1000,8 +1071,12 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
         video_bytes: ChunkBudget::new(super::media::MAX_VIDEO_PROCESS_BYTES),
         overlay: Mutex::new(OverlayStats::default()),
         audio: Mutex::new(None),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows))]
         avc,
+        #[cfg(windows)]
+        graphics: Mutex::new(None),
+        #[cfg(windows)]
+        graphics_asked: AtomicU32::new(0),
         #[cfg(test)]
         reports: Mutex::new(Vec::new()),
     });
@@ -1009,7 +1084,7 @@ fn spawn_process(config: &ContentConfig, key: Option<String>, restrict: bool, ta
     process.send(&ToRenderer::Hello {
         filter_lists: host.and_then(|h| h.lists_dir.as_deref()).map(rabbithole_engine::net::blocker::user_list_overrides).unwrap_or_default(),
         private: host.is_some_and(|h| h.private),
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", windows))]
         avc: super::avc::capability(),
         #[cfg(target_os = "android")]
         media_stats: rabbithole_engine::script::perf::stats_enabled(),
@@ -1182,7 +1257,7 @@ fn forward_loop(host: Arc<Host>, process: Arc<Process>, entry: Arc<TabEntry>, ta
         let (msg, handed_off) = match inbox {
             Inbox::Ui(msg) => (msg, false),
             Inbox::ContextHandoff(msg) => (msg, true),
-            Inbox::Load { .. } | Inbox::Download(_) | Inbox::TilesReady => continue,
+            Inbox::Load { .. } | Inbox::Download(_) | Inbox::TilesReady | Inbox::WorkerMail => continue,
         };
         if matches!(&msg, ToContent::ContextNavigate { .. }) {
             if let Some(site) = context_handoff_site(&process.scope(), &msg) {
@@ -1301,8 +1376,10 @@ fn reader_loop(process: Arc<Process>) {
         audio.close();
     }
     // The renderer ended or crashed: free every decoder it had.
-    #[cfg(target_os = "android")]
+    #[cfg(any(target_os = "android", windows))]
     process.avc.close_all();
+    #[cfg(windows)]
+    lock(&process.graphics).take();
     process.channel.shutdown();
     #[cfg(target_os = "android")]
     lock(&process.child).take();
@@ -1592,10 +1669,10 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             }
         }
         ToBrowser::Avc(request) => {
-            // Only the isolated Android renderer uses the browser's decoder.
-            #[cfg(target_os = "android")]
+            // Isolated renderers of Android and Windows have no decoder.
+            #[cfg(any(target_os = "android", windows))]
             return process.avc.handle(request, |tab, epoch| process.entry(tab, epoch).is_some());
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", windows)))]
             {
                 let _ = request;
                 return false;
@@ -1608,6 +1685,12 @@ fn handle_message(process: &Arc<Process>, message: Message) -> bool {
             // `file` indexes the catalog the browser sent; anything else gets
             // no descriptor. The renderer never names a path.
             send_granted(process, id, 0, fonts::open(file));
+        }
+        ToBrowser::GraphicsOpen { id } => {
+            if !fds.is_empty() {
+                return false;
+            }
+            open_graphics(process, id);
         }
         ToBrowser::AudioData { stream, samples } => {
             let current = lock(&process.audio).clone();
@@ -1762,6 +1845,47 @@ fn send_granted(process: &Process, id: u64, buffer: u32, fd: Option<super::Owned
     let fds: Vec<_> = fd.iter().map(|fd| fd.as_fd()).collect();
     // A dead renderer is noticed by the reader.
     let _ = process.channel.send(KIND_TO_RENDERER, &payload, &fds);
+}
+
+/// Graphics processes one renderer may use up before its pages have to do
+/// without the graphics card.
+#[cfg(windows)]
+const MAX_GRAPHICS: u32 = 3;
+
+/// `GraphicsOpen`: starting a process takes long, so not on this thread.
+fn open_graphics(process: &Arc<Process>, id: u64) {
+    #[cfg(windows)]
+    if process.graphics_asked.fetch_add(1, Ordering::SeqCst) < MAX_GRAPHICS {
+        let opener = process.clone();
+        let started = std::thread::Builder::new().name("rabbithole-graphics-start".into()).spawn(move || {
+            let mut graphics = lock(&opener.graphics);
+            if let Some(old) = graphics.take() {
+                // (10 and above: see `rabbithole_angle::Trouble`.)
+                let ended = old.wait_timeout(Duration::from_secs(1)).ok().flatten();
+                eprintln!("rabbithole: the graphics process ended: {}", ended.map_or("it hangs".into(), super::child::describe_exit));
+            }
+            // (Whoever ends the renderer sets `closing`, then takes what is here.)
+            let end = if opener.closing.load(Ordering::SeqCst) || opener.shutting_down.load(Ordering::SeqCst) { None } else {
+                match super::gl_process::start() {
+                    Ok((child, end)) => {
+                        *graphics = Some(child);
+                        Some(end)
+                    }
+                    Err(e) => {
+                        if e.kind() != io::ErrorKind::NotFound {
+                            eprintln!("rabbithole: no graphics process: {e}");
+                        }
+                        None
+                    }
+                }
+            };
+            send_granted(&opener, id, 0, end);
+        });
+        if started.is_ok() {
+            return;
+        }
+    }
+    send_granted(process, id, 0, None);
 }
 
 /// `AllocBuffer`: create the buffer here (the browser sizes and seals it),
@@ -5308,10 +5432,11 @@ pub(crate) mod tests {
         outcome
     }
 
-    /// The Seatbelt profile lets VideoToolbox decode (see `crates/sandbox/src/macos.rs`).
-    #[cfg(target_os = "macos")]
+    /// The Seatbelt profile lets VideoToolbox decode (see `crates/sandbox/src/macos.rs`);
+    /// Windows decodes in a process of its own (`windows/avc_process.rs`).
+    #[cfg(any(target_os = "macos", windows))]
     #[test]
-    fn h264_plays_in_a_sandboxed_renderer_on_macos() {
+    fn h264_plays_in_a_sandboxed_renderer() {
         // The page autoplays: video starts by itself only where it is allowed.
         let _env = ChildEnv::set(&[("RH_AUTOPLAY", "1")]);
         assert_eq!(h264_outcome(), "played");
@@ -5319,6 +5444,7 @@ pub(crate) mod tests {
 
     /// Without the VideoToolbox rules (macOS, `RH_SANDBOX_VIDEOTOOLBOX=0`) or
     /// without a system decoder (Linux) the page fails gracefully.
+    #[cfg(not(windows))]
     #[test]
     fn h264_fails_gracefully_where_the_sandbox_has_no_decoder() {
         let _env = ChildEnv::set(&[("RH_SANDBOX_VIDEOTOOLBOX", "0"), ("RH_AUTOPLAY", "1")]);

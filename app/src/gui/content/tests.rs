@@ -264,7 +264,7 @@ fn frames_keep_arriving_while_a_slow_script_runs() {
     let (sink, rx) = sink();
     let slow = spawn(1, &sink);
     let other = spawn(2, &sink);
-    load(&other, TALL);
+    load(&other, &TALL.replace("5000px", "15000px"));
     wait_for(&rx, 2, Duration::from_secs(10), is_frame).expect("other tab first frame");
     load(&slow, "<html><body><p>slow</p><script>var t = Date.now() + 1500; while (Date.now() < t) {}</script></body></html>");
 
@@ -280,7 +280,7 @@ fn frames_keep_arriving_while_a_slow_script_runs() {
     let mut answered = 0;
     let mut worst = Duration::ZERO;
     for i in 1..=4 {
-        let y = (i * 1100) as f32;
+        let y = (i * 3300) as f32;
         let sent = Instant::now();
         other.send(ToContent::Scroll { x: 0.0, y });
         let (t, _) = wait_for(&rx, 2, Duration::from_secs(2), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == y)).expect("frame from the other tab while the slow script runs");
@@ -803,7 +803,10 @@ fn incremental_scroll_and_damage_match_full_paints() {
         settled_frame(&rx, &format!("scroll to {y}"), Some(y), |f| reference_paint(&html, f));
     }
     assert!(super::worker::PARTIAL_PAINTS.load(Ordering::Relaxed) > before, "scrolling used partial paints");
-    // A style change repaints only its damage.
+    // A style change repaints only its damage. (From far away: a scroll
+    // within the painted margin sends no frame.)
+    h.send(ToContent::Scroll { x: 0.0, y: 5000.0 });
+    wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == 5000.0)).expect("near the end");
     h.send(ToContent::Scroll { x: 0.0, y: 0.0 });
     wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Frame(f) if f.scroll.1 == 0.0)).expect("back at the top");
     let before = super::worker::PARTIAL_PAINTS.load(Ordering::Relaxed);

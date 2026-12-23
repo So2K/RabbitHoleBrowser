@@ -287,6 +287,23 @@ impl FdLink {
     }
 }
 
+/// This renderer's graphics process: started on the first call, and anew when
+/// it has died. `None` from the first refusal on.
+#[cfg(windows)]
+fn graphics() -> Option<Arc<dyn rabbithole_engine::script::webgl::GlDrawer>> {
+    use super::gl_process::Remote;
+    static CURRENT: Mutex<(Option<Arc<Remote>>, bool)> = Mutex::new((None, false));
+    let mut current = lock(&CURRENT);
+    if current.1 {
+        return None;
+    }
+    if current.0.as_ref().is_none_or(|remote| remote.closed()) {
+        current.0 = FD_LINK.get()?.request(None, |id| ToBrowser::GraphicsOpen { id }).and_then(|(_, end)| Remote::connect(end?));
+        current.1 = current.0.is_none();
+    }
+    current.0.clone().map(|remote| remote as _)
+}
+
 // ------------------------------------------------------------------- fonts
 
 /// Font files this renderer keeps open at most; the least recently used is
@@ -1601,6 +1618,10 @@ impl Proc {
         let _ = self.base.set(base);
         // Shared buffers and font files come from the browser as descriptors.
         let _ = FD_LINK.set(Arc::new(FdLink { out: self.out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(HashMap::new()) }));
+        // Drawing with the graphics card is another process's, started by the
+        // browser at the first WebGL context.
+        #[cfg(windows)]
+        rabbithole_engine::script::webgl::set_gl_drawer(Box::new(graphics));
         // The audio device is the browser's: the mixer of this process sends
         // its PCM there (a sandboxed renderer cannot open a device).
         let link = Arc::new(AudioLink { rpc: self.rpc.clone(), out: self.out.clone(), st: Mutex::new(AudioState::default()), cv: Condvar::new() });
@@ -2093,7 +2114,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
             return 3;
         }
         match decoded {
-            ToRenderer::Hello { filter_lists, private, #[cfg(target_os = "android")] avc, #[cfg(target_os = "android")] media_stats } => {
+            ToRenderer::Hello { filter_lists, private, #[cfg(any(target_os = "android", windows))] avc, #[cfg(target_os = "android")] media_stats } => {
                 // Only the first `Hello` counts: the sandbox is entered once.
                 if let Some(rx) = pending_threads.take() {
                     #[cfg(target_os = "android")]
@@ -2101,7 +2122,11 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
                     proc.hello(filter_lists, private);
                     // H.264 is decoded by the browser; `avc` is its capability.
                     #[cfg(target_os = "android")]
-                    if crate::lab::isolated_browser() {
+                    let isolated = crate::lab::isolated_browser();
+                    #[cfg(windows)]
+                    let isolated = true;
+                    #[cfg(any(target_os = "android", windows))]
+                    if isolated {
                         let out = proc.out.clone();
                         super::avc::install(Arc::new(move |m: &ToBrowser| out.send(m)), avc);
                     }
@@ -2220,9 +2245,9 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
         }
         // Answers of the browser's H.264 decoders (isolated Android renderer).
         ToRenderer::Avc(reply) => {
-            #[cfg(target_os = "android")]
+            #[cfg(any(target_os = "android", windows))]
             super::avc::deliver(reply);
-            #[cfg(not(target_os = "android"))]
+            #[cfg(not(any(target_os = "android", windows)))]
             let _ = reply;
         }
         ToRenderer::Hello { .. }

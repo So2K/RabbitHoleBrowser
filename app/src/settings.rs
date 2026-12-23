@@ -118,6 +118,10 @@ pub struct Settings {
     /// `Accept-Language` request header.
     pub accept_language: String,
     pub show_bookmarks_bar: bool,
+    /// Ask sites for their dark version while the theme is dark.
+    pub dark_sites: bool,
+    /// Video without sound may start by itself.
+    pub silent_autoplay: bool,
     /// Animate wheel and keyboard scrolling.
     pub smooth_scrolling: bool,
     /// Blur the page along a fast scroll.
@@ -160,6 +164,8 @@ impl Default for Settings {
             ui_font: String::new(),
             accept_language: rabbithole_net::locale::default_accept_language(),
             show_bookmarks_bar: false,
+            dark_sites: true,
+            silent_autoplay: cfg!(windows),
             smooth_scrolling: true,
             motion_blur: true,
             animations: true,
@@ -181,7 +187,7 @@ impl Settings {
     pub fn serialize(&self) -> String {
         let b = |v: bool| v as u8;
         format!(
-            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\nsmooth_scrolling={}\nmotion_blur={}\nanimations={}\nskip_sponsors={}\nskip_promotion={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
+            "javascript={}\nimages={}\nblock_trackers={}\nblock_third_party_cookies={}\nhomepage={}\nsearch_engine={}\nrestore_session={}\ndefault_zoom={:.2}\ndownload_dir={}\nask_download={}\ntheme={}\naccent={}\npattern={}\nui_font={}\naccept_language={}\nshow_bookmarks_bar={}\ndark_sites={}\nsilent_autoplay={}\nsmooth_scrolling={}\nmotion_blur={}\nanimations={}\nskip_sponsors={}\nskip_promotion={}\ncookie_consent={}\nperformance_overlay={}\ntiled_rendering={}\ngpu_compositing={}\n",
             b(self.javascript),
             b(self.images),
             b(self.block_trackers),
@@ -198,6 +204,8 @@ impl Settings {
             self.ui_font,
             clean(&self.accept_language),
             b(self.show_bookmarks_bar),
+            b(self.dark_sites),
+            b(self.silent_autoplay),
             b(self.smooth_scrolling),
             b(self.motion_blur),
             b(self.animations),
@@ -259,6 +267,8 @@ impl Settings {
                 self.accept_language = v.to_string();
             }
             "show_bookmarks_bar" => self.show_bookmarks_bar = on,
+            "dark_sites" => self.dark_sites = on,
+            "silent_autoplay" => self.silent_autoplay = on,
             "smooth_scrolling" => self.smooth_scrolling = on,
             "motion_blur" => self.motion_blur = on,
             "animations" => self.animations = on,
@@ -308,6 +318,8 @@ mod tests {
             ui_font: "JetBrains Mono".into(),
             accept_language: "en-US,en;q=0.9".into(),
             show_bookmarks_bar: true,
+            dark_sites: false,
+            silent_autoplay: true,
             smooth_scrolling: false,
             motion_blur: false,
             animations: false,

@@ -31,6 +31,9 @@ pub enum Icon {
     Minimize,
     Maximize,
     Restore,
+    Pause,
+    Play,
+    Folder,
 }
 
 const STAR: &str = "M12 3.6l2.6 5.3 5.8.8-4.2 4.1 1 5.8L12 16.9l-5.2 2.7 1-5.8-4.2-4.1 5.8-.8z";
@@ -59,6 +62,9 @@ impl Icon {
             Icon::Down => "M5.5 9l6.5 6.5L18.5 9".into(),
             Icon::Minimize => "M5 12H19".into(),
             Icon::Maximize => "M5.5 5.5H18.5V18.5H5.5z".into(),
+            Icon::Pause => "M8.5 5.5V18.5M15.5 5.5V18.5".into(),
+            Icon::Play => "M8 5.5L18.5 12L8 18.5z".into(),
+            Icon::Folder => "M4 6.5H10L12 9H20V18.5H4z".into(),
             Icon::Restore => "M5 8.5H15.5V19H5zM8.5 8.5V5H19V15.5H15.5".into(),
         }
     }

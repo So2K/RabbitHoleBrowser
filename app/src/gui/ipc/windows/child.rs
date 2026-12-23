@@ -40,6 +40,33 @@ fn denied() -> io::Error {
 struct Profile(Vec<u16>);
 struct Sid(PSID);
 
+/// The one capability of the graphics process, `registryRead`: Direct3D and
+/// the driver look up the card and its settings in the system's registry.
+/// It lets nothing be written and opens no files.
+const REGISTRY_READ: &str = "S-1-15-3-1024-1065365936-1281604716-3511738428-1654721687-432734479-3232135806-4053264122-3456934681";
+
+/// A SID from its text form; freed with LocalFree.
+struct LocalSid(PSID);
+
+impl LocalSid {
+    fn parse(text: &str) -> io::Result<LocalSid> {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let mut sid = null_mut();
+        // SAFETY: a terminated string and a valid output.
+        checked(unsafe { Authorization::ConvertStringSidToSidW(text.as_ptr(), &mut sid) })?;
+        Ok(LocalSid(sid))
+    }
+}
+
+impl Drop for LocalSid {
+    fn drop(&mut self) {
+        // SAFETY: unique allocation of ConvertStringSidToSidW.
+        unsafe {
+            LocalFree(self.0);
+        }
+    }
+}
+
 impl Profile {
     fn create() -> io::Result<(Self, Sid)> {
         let mut nonce = [0u8; 16];
@@ -105,11 +132,20 @@ enum Role {
     Renderer,
     Interpreter,
     ScriptParser,
+    /// Media Foundation's H.264 decoder: its system libraries need USER32.
+    /// Nothing else is relaxed (no files, network, children or new code).
+    VideoDecoder,
+    /// WebGL on the graphics card: the driver needs USER32 and may make code.
+    Graphics,
 }
 
 // The syntax check handles a bounded source, runs once and never executes JS.
 // Limit committed memory separately from the input cap and IPC deadline.
 const PARSER_MEMORY: usize = 512 << 20;
+// Two dozen 4096 x 2304 pictures and the queues around them.
+const DECODER_MEMORY: usize = 1 << 30;
+// Textures live on the card, but the driver keeps copies of many.
+const GRAPHICS_MEMORY: usize = 6 << 30;
 
 impl Role {
     fn renderer() -> Self {
@@ -131,18 +167,27 @@ impl Role {
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.ActiveProcessLimit = 1;
         limits.BasicLimitInformation.LimitFlags = LIMITS;
-        if self == Self::ScriptParser {
+        if let Some(memory) = self.memory() {
             limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
-            limits.ProcessMemoryLimit = PARSER_MEMORY;
+            limits.ProcessMemoryLimit = memory;
         }
         limits
+    }
+
+    fn memory(self) -> Option<usize> {
+        match self {
+            Self::ScriptParser => Some(PARSER_MEMORY),
+            Self::VideoDecoder => Some(DECODER_MEMORY),
+            Self::Graphics => Some(GRAPHICS_MEMORY),
+            Self::Renderer | Self::Interpreter => None,
+        }
     }
 
     fn accepts_job(self, limits: &JOBOBJECT_EXTENDED_LIMIT_INFORMATION) -> bool {
         let flags = limits.BasicLimitInformation.LimitFlags;
         limits.BasicLimitInformation.ActiveProcessLimit == 1 && flags & LIMITS == LIMITS
-            && (self != Self::ScriptParser || (flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
-                && (1..=PARSER_MEMORY).contains(&limits.ProcessMemoryLimit)))
+            && self.memory().is_none_or(|most| flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0
+                && (1..=most).contains(&limits.ProcessMemoryLimit))
     }
 
     fn mitigations(self) -> u64 {
@@ -158,6 +203,8 @@ impl Role {
         match self {
             Self::Renderer => base,
             Self::Interpreter | Self::ScriptParser => base | PROHIBIT_DYNAMIC_CODE,
+            Self::VideoDecoder => (base & !DISABLE_WIN32K) | PROHIBIT_DYNAMIC_CODE,
+            Self::Graphics => base & !DISABLE_WIN32K,
         }
     }
 }
@@ -204,15 +251,22 @@ fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
     // SAFETY: buffers match the requested token, process and job classes.
     // Reject oversized capability lists on API failure as well as nonempty ones.
     unsafe {
-        let mut groups = TOKEN_GROUPS::default();
+        // (Room for one capability and its SID.)
+        let mut buffer = [0usize; 32];
         checked(GetTokenInformation(
             tok.as_raw_handle(),
             TokenCapabilities,
-            (&raw mut groups).cast(),
-            size_of_val(&groups) as u32,
+            buffer.as_mut_ptr().cast(),
+            size_of_val(&buffer) as u32,
             &mut count,
         ))?;
-        if count < 4 || groups.GroupCount != 0 {
+        let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        let expected = if role == Role::Graphics {
+            count > 4 && groups.GroupCount == 1 && EqualSid(groups.Groups[0].Sid, LocalSid::parse(REGISTRY_READ)?.0) != 0
+        } else {
+            count >= 4 && groups.GroupCount == 0
+        };
+        if !expected {
             return Err(denied());
         }
         let mut win32k = 0u32;
@@ -221,6 +275,10 @@ fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
         checked(GetProcessMitigationPolicy(process, ProcessSystemCallDisablePolicy, (&raw mut win32k).cast(), 4))?;
         checked(GetProcessMitigationPolicy(process, ProcessExtensionPointDisablePolicy, (&raw mut extensions).cast(), 4))?;
         checked(GetProcessMitigationPolicy(process, ProcessImageLoadPolicy, (&raw mut images).cast(), 4))?;
+        if matches!(role, Role::VideoDecoder | Role::Graphics) {
+            // The roles that may call USER32.
+            win32k |= 1;
+        }
         let mut in_job = 0;
         checked(IsProcessInJob(process, job, &mut in_job))?;
         if !restricted_loading(win32k, extensions, images) || in_job == 0 {
@@ -237,7 +295,7 @@ fn verify(process: HANDLE, job: HANDLE, role: Role) -> io::Result<()> {
         if !role.accepts_job(&limits) {
             return Err(denied());
         }
-        if role != Role::Renderer {
+        if !matches!(role, Role::Renderer | Role::Graphics) {
             let mut dynamic = 0u32;
             checked(GetProcessMitigationPolicy(process, ProcessDynamicCodePolicy, (&raw mut dynamic).cast(), 4))?;
             if !locked_dynamic_code(dynamic) {
@@ -259,6 +317,51 @@ pub fn check_sandbox() -> io::Result<Vec<String>> {
 pub(super) fn check_parser_sandbox() -> io::Result<()> {
     // SAFETY: the process verifies its own primary job before accepting bytes.
     verify(unsafe { GetCurrentProcess() }, null_mut(), Role::ScriptParser)
+}
+
+pub(super) fn check_decoder_sandbox() -> io::Result<()> {
+    // SAFETY: as for the parser.
+    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::VideoDecoder)
+}
+
+pub(super) fn check_graphics_sandbox() -> io::Result<()> {
+    // SAFETY: as for the parser.
+    verify(unsafe { GetCurrentProcess() }, null_mut(), Role::Graphics)
+}
+
+/// Lets sandboxed processes read and run `file`, a library that lies next to
+/// the program, if they may not yet.
+pub(super) fn readable_in_sandbox(file: &std::path::Path) -> io::Result<()> {
+    use windows_sys::Win32::Security::Authorization::*;
+    const READ_AND_RUN: u32 = 0x1200A9;
+    // ALL RESTRICTED APPLICATION PACKAGES.
+    let packages = LocalSid::parse("S-1-15-2-2")?;
+    let path: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+    let done = |code: u32| if code == ERROR_SUCCESS { Ok(()) } else { Err(io::Error::from_raw_os_error(code as i32)) };
+    // SAFETY: live NUL-terminated strings and valid outputs. What the system
+    // allocates is freed once with LocalFree, the documented counterpart.
+    unsafe {
+        let (mut old, mut new, mut descriptor) = (null_mut(), null_mut(), null_mut());
+        let result = (|| {
+            done(GetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut old, null_mut(), &mut descriptor))?;
+            let mut entry = EXPLICIT_ACCESS_W { grfAccessPermissions: READ_AND_RUN, grfAccessMode: GRANT_ACCESS, grfInheritance: NO_INHERITANCE, ..Default::default() };
+            entry.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+            entry.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+            entry.Trustee.ptstrName = packages.0.cast();
+            let mut has = 0;
+            if GetEffectiveRightsFromAclW(old, &entry.Trustee, &mut has) == ERROR_SUCCESS && has & READ_AND_RUN == READ_AND_RUN {
+                return Ok(());
+            }
+            done(SetEntriesInAclW(1, &entry, old, &mut new))?;
+            done(SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), new, null_mut()))
+        })();
+        for memory in [descriptor, new.cast()] {
+            if !memory.is_null() {
+                LocalFree(memory);
+            }
+        }
+        result
+    }
 }
 
 pub struct Child {
@@ -420,6 +523,14 @@ pub(super) fn spawn_parser(cmd: Command, child_end: OwnedHandle) -> io::Result<C
     spawn(cmd, child_end, Role::ScriptParser)
 }
 
+pub(super) fn spawn_decoder(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
+    spawn(cmd, child_end, Role::VideoDecoder)
+}
+
+pub(super) fn spawn_graphics(cmd: Command, child_end: OwnedHandle) -> io::Result<Child> {
+    spawn(cmd, child_end, Role::Graphics)
+}
+
 fn spawn(cmd: Command, child_end: OwnedHandle, role: Role) -> io::Result<Child> {
     let image = std::env::current_exe()?;
     if cmd.get_program() != image.as_os_str() {
@@ -443,7 +554,12 @@ fn spawn(cmd: Command, child_end: OwnedHandle, role: Role) -> io::Result<Child> 
     let (profile, sid) = Profile::create()?;
     let job = create_job(role)?;
     let job_handle = job.as_raw_handle();
-    let caps = SECURITY_CAPABILITIES { AppContainerSid: sid.0, ..Default::default() };
+    let registry = LocalSid::parse(REGISTRY_READ)?;
+    let mut granted = SID_AND_ATTRIBUTES { Sid: registry.0, Attributes: 4 /* SE_GROUP_ENABLED */ };
+    let mut caps = SECURITY_CAPABILITIES { AppContainerSid: sid.0, ..Default::default() };
+    if role == Role::Graphics {
+        (caps.Capabilities, caps.CapabilityCount) = (&mut granted, 1);
+    }
     let mitigation = role.mitigations();
     let lpac = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
     let children = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
@@ -530,11 +646,22 @@ fn spawn(cmd: Command, child_end: OwnedHandle, role: Role) -> io::Result<Child> 
 }
 
 pub fn channel_from_inherited_fd() -> io::Result<Channel> {
+    check_sandbox()?;
+    inherited_channel()
+}
+
+/// The pipe of a process whose sandbox was verified.
+pub(super) fn inherited_channel() -> io::Result<Channel> {
+    // SAFETY: the client end of the pipe to the browser that started us.
+    unsafe { Channel::from_owned_handle(inherited_pipe()?) }
+}
+
+/// That pipe's end by itself.
+pub(super) fn inherited_pipe() -> io::Result<OwnedHandle> {
     static TAKEN: AtomicBool = AtomicBool::new(false);
     if TAKEN.swap(true, Ordering::SeqCst) {
         return Err(io::ErrorKind::AlreadyExists.into());
     }
-    check_sandbox()?;
     let raw = std::env::var(PIPE_ENV).ok().and_then(|s| s.parse::<usize>().ok()).ok_or_else(denied)? as HANDLE;
     // SAFETY: the trusted browser transmitted one inheritable client pipe.
     // Validate its type and flags before taking unique ownership. Only the
@@ -551,7 +678,7 @@ pub fn channel_from_inherited_fd() -> io::Result<Channel> {
             return Err(denied());
         }
         checked(SetHandleInformation(raw, HANDLE_FLAG_INHERIT, 0))?;
-        Channel::from_owned_handle(OwnedHandle::from_raw_handle(raw))
+        Ok(OwnedHandle::from_raw_handle(raw))
     }
 }
 

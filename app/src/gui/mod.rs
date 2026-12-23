@@ -33,6 +33,7 @@ pub mod crash;
 pub mod crash_native;
 pub mod browsing_context;
 pub mod downloads;
+mod downloads_panel;
 pub mod external;
 pub mod input;
 pub mod ipc;
@@ -869,6 +870,8 @@ impl App {
             ask_download: self.settings.ask_download,
             consent: ConsentPolicy { mode: self.settings.cookie_consent, sites: self.autocookies.sites.clone() },
             tiles: self.settings.tiled_rendering,
+            dark: self.dark && self.settings.dark_sites,
+            silent_autoplay: self.settings.silent_autoplay,
         }
     }
 
@@ -932,6 +935,8 @@ impl App {
             "theme" | "accent" | "pattern" | "ui_font" => {
                 (self.ui_font, self.ui_font_bold) = themes::use_font(&self.engine.fonts, &self.settings.ui_font);
                 self.apply_theme();
+                // Pages follow the theme too.
+                self.broadcast_settings();
                 // Re-render open internal pages in the new colours.
                 for i in 0..self.tabs.len() {
                     let about = self.tabs[i].current_url.clone().filter(|u| u.scheme == "about" && u.path != "text" && (u.path != "home" || !cfg!(target_os = "android")));
@@ -1166,6 +1171,8 @@ impl App {
         }
         self.scrollbar_drag = None;
         if idx != self.active {
+            // A message about the other tab (its zoom, a copied link).
+            self.status = None;
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
@@ -2043,7 +2050,7 @@ impl App {
         }
     }
 
-    fn download_action(&mut self, verb: &str, id: Option<u64>) {
+    pub(crate) fn download_action(&mut self, verb: &str, id: Option<u64>) {
         match (verb, id) {
             ("cancel", Some(id)) => self.downloads.cancel(id),
             ("pause", Some(id)) => self.downloads.pause(id),
@@ -2663,6 +2670,9 @@ impl App {
                 }
                 {
                     let tab = &mut self.tabs[idx];
+                    if tab.tile_store.from_source(epoch) {
+                        tab.tile_damage.unknown();
+                    }
                     match frame.tiles.as_mut().map(|t| tab.tile_store.apply(t)) {
                         Some(d) => {
                             scrollstats::add(scrollstats::C::TilesSent, d.changed.len() as u64);
@@ -3169,6 +3179,7 @@ impl App {
 
     /// Re-render an open about:downloads page (throttled for progress).
     fn refresh_downloads_page(&mut self, force: bool) {
+        self.refresh_downloads_panel();
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         if !force {
             let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
@@ -4027,6 +4038,13 @@ impl ApplicationHandler<UserEvent> for App {
                     android::normalize_key(&mut event);
                     event
                 };
+                let mut event = event;
+                // (Without Alt: AltGr types characters.)
+                if (self.modifiers.control_key() || self.modifiers.super_key()) && !self.modifiers.alt_key() {
+                    if let Some(latin) = interact::latin_shortcut_key(&event.logical_key, &event.physical_key) {
+                        event.logical_key = latin;
+                    }
+                }
                 self.handle_key(&event, event_loop)
             }
             WindowEvent::Ime(winit::event::Ime::Commit(text)) => self.handle_text_input(&text),

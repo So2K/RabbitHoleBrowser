@@ -41,6 +41,8 @@ pub struct TileStore {
     /// Counts the times the store was forgotten: what a generation means
     /// (the tab's tiles restarted) changes with it.
     pub epoch: u64,
+    /// The content thread (its epoch) the generations are from.
+    source: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
@@ -65,6 +67,19 @@ impl TileStore {
         self.chains.clear();
         self.tree = None;
         self.epoch += 1;
+    }
+
+    /// The next frames are from content thread `source`. Another thread
+    /// (the tab moved to another renderer) counts its generations from the
+    /// start: compared with the ones held, a tile could pass for unchanged
+    /// and show the page before it. True when everything was forgotten.
+    pub fn from_source(&mut self, source: u64) -> bool {
+        let moved = self.source.is_some_and(|s| s != source);
+        self.source = Some(source);
+        if moved {
+            self.forget();
+        }
+        moved
     }
 
     /// Take a frame's tiles: what is new is returned, what the frame does
@@ -247,6 +262,21 @@ mod tests {
         let d = s.apply(&mut frame(&tree(2.0), &[(0, 0, 1, false)]));
         assert_eq!(d.changed.len(), 1);
         assert!(d.tree_changed);
+    }
+
+    #[test]
+    fn another_renderer_starts_over_though_its_generations_match() {
+        let t = tree(1.0);
+        let mut s = TileStore::new();
+        assert!(!s.from_source(7));
+        s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 2, false)]));
+        let epoch = s.epoch;
+        assert!(!s.from_source(7));
+        assert_eq!(s.epoch, epoch);
+        assert!(s.from_source(8));
+        assert_ne!(s.epoch, epoch, "the textures of the page before are not reused");
+        let d = s.apply(&mut frame(&t, &[(0, 0, 1, false), (1, 0, 2, false)]));
+        assert_eq!((d.changed.len(), d.unchanged), (2, 0));
     }
 
     #[test]

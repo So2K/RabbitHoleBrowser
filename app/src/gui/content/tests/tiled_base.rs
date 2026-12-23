@@ -255,10 +255,10 @@ pub(super) fn has_pool() -> bool {
 #[test]
 fn the_margin_is_prepainted_in_the_background_and_a_scroll_into_it_rasters_nothing_first() {
     for (tab, dev) in [(1170, DEV1), (1180, DEV2)] {
-        // (A page at its top is painted 1.5 viewports down at load: the first scrolls need no paint. 600 css px
-        // takes the viewport to 1200 and asks for the next margin, which then comes from the background.
-        // 704 is a whole number of device rows at scale 2.625: the same pixels whichever canvas shows them.)
-        let on = both(tab, "prepaint", &text_page(), dev, &[Step::Scroll(600.0), Step::Scroll(704.0)]);
+        // (A page at its top is painted two viewports down at load: the first scrolls need no paint. 1600 css px
+        // takes the viewport to 2200 and asks for the next margin, which then comes from the background.
+        // 1704 is a whole number of device rows at scale 2.625: the same pixels whichever canvas shows them.)
+        let on = both(tab, "prepaint", &text_page(), dev, &[Step::Scroll(1600.0), Step::Scroll(1704.0)]);
         // The paints of a step (the frame and the follow-ups that take the margin in).
         if has_pool() {
             assert!(on[0].arrived > 0, "scale {}: no tile came from the background at load", dev.2);

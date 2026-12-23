@@ -135,8 +135,9 @@ impl Motion {
         if self.sharp_until.zip(self.last).is_some_and(|(until, now)| now < until) {
             return 0;
         }
-        // A slow page stays sharp: it is being read.
-        let deviation = ((self.speed.abs() - 240.0) * 0.00095).clamp(0.0, 3.6) * scale;
+        // A page stays sharp while its text can still be followed; past that
+        // the blur only softens the steps between pictures.
+        let deviation = ((self.speed.abs() - 700.0) * 0.0007).clamp(0.0, 2.0) * scale;
         // A box of this radius has that deviation.
         (deviation * 1.7320508).round() as usize
     }
@@ -535,10 +536,12 @@ mod tests {
             m
         };
         assert_eq!(run(1.0).blur_radius(1.5), 0);
+        // (570 px/s: a page read while it moves.)
+        assert_eq!(run(4.0).blur_radius(1.5), 0);
         let mut m = run(30.0);
-        assert!(m.blur_radius(1.5) >= 6);
+        assert_eq!(m.blur_radius(1.5), 5);
         m.blurred(Duration::from_millis(1));
-        assert!(m.blur_radius(1.5) >= 6);
+        assert_eq!(m.blur_radius(1.5), 5);
         let mut busy = run(30.0);
         busy.blurred(Duration::from_millis(20));
         assert_eq!(busy.blur_radius(1.5), 0);

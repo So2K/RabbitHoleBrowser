@@ -2382,6 +2382,7 @@ dependencies = [
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
  "rabbithole-agent",
+ "rabbithole-angle",
  "rabbithole-engine",
  "rabbithole-gfx",
  "rabbithole-js",
@@ -2389,6 +2390,7 @@ dependencies = [
  "rabbithole-net",
  "rabbithole-sandbox",
  "rabbithole-tls",
+ "rabbithole-webgl",
  "serde",
  "serde_json",
  "softbuffer",
@@ -2436,6 +2438,14 @@ dependencies = [
  "serde_json",
  "softbuffer",
  "winit",
+]
+
+[[package]]
+name = "rabbithole-angle"
+version = "0.2.79"
+dependencies = [
+ "rabbithole-webgl",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
