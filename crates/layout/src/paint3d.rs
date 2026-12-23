@@ -49,6 +49,41 @@ fn collect<'a>(g: &'a Group3d, parent: &Mat4, prefix: &[&'a DisplayItem], out: &
     }
 }
 
+/// Whether nothing in a group leaves the page's plane: the usual
+/// `translate3d(x, y, 0)` that only asks for a layer. Such a group paints as
+/// ordinary 2D transforms, in place and sharper than resampled pixels.
+///
+/// Only the z = 0 plane of a group is painted, so what its matrix does with
+/// z cannot show: a map's stage under `perspective` is flat as long as
+/// nothing tilts or lifts it.
+pub(crate) fn is_flat(g: &Group3d) -> bool {
+    let m = &g.matrix;
+    let affine = m[12] == 0.0 && m[13] == 0.0 && m[15] == 1.0 && (!g.backface_hidden || mat4::is_2d(m));
+    affine && has_flat_contents(g)
+}
+
+fn has_flat_contents(g: &Group3d) -> bool {
+    g.blend == 0
+        && g.items.iter().all(|it| match it {
+            DisplayItem::Transform3d(c) => !g.preserve || (mat4::is_2d(&c.matrix) && has_flat_contents(c)),
+            // These mix with what the group has painted so far, not with the page.
+            DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. } | DisplayItem::BackdropFilter { .. } => false,
+            _ => true,
+        })
+}
+
+/// Appends the items of a flat group, its planes in painting order.
+pub(crate) fn flatten(g: Group3d, out: &mut Vec<DisplayItem>) {
+    out.push(DisplayItem::PushTransform(mat4::flatten_2d(&g.matrix)));
+    for it in g.items {
+        match it {
+            DisplayItem::Transform3d(c) if g.preserve => flatten(*c, out),
+            _ => out.push(it),
+        }
+    }
+    out.push(DisplayItem::PopTransform);
+}
+
 fn mul2(m: &Matrix, n: &Matrix) -> Matrix {
     rabbithole_style::multiply_matrix(*m, *n)
 }

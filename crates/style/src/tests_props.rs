@@ -181,6 +181,10 @@ fn border_radius_and_resolved_radii() {
     let s = one("border-radius: 100px");
     let r = s.resolved_radii(50.0, 50.0);
     assert!((r[0].0 - 25.0).abs() < 0.01, "{r:?}");
+    // `rounded-full` of Tailwind 4.
+    let s = one("border-radius: calc(infinity * 1px)");
+    let r = s.resolved_radii(80.0, 50.0);
+    assert!((r[0].0 - 25.0).abs() < 0.01 && (r[2].1 - 25.0).abs() < 0.01, "{r:?}");
 }
 
 #[test]
@@ -271,6 +275,23 @@ fn font_family_list_order() {
     // inherited into children
     let (doc, t) = styled("<div><span>x</span></div>", "div { font-family: Roboto, sans-serif }");
     assert_eq!(style_of(&doc, &t, "span").font_family_list, vec!["Roboto".to_string()]);
+}
+
+#[test]
+fn a_generic_keyword_inside_a_family_name_is_part_of_the_name() {
+    // Google's search field: the whole `font` used to be dropped.
+    let s = one("font: 16px Google Sans, Arial, sans-serif, Noto Color Emoji");
+    assert_eq!(s.font_size, 16.0);
+    assert_eq!(s.font_family_list, vec!["Google Sans".to_string(), "Arial".to_string(), "Noto Color Emoji".to_string()]);
+    assert_eq!(one("font-family: Cambria Math, serif").font_family_list, vec!["Cambria Math".to_string()]);
+    assert!(one("font-family: Roboto; font-family: serif Foo").font_family_list == vec!["Roboto".to_string()]);
+}
+
+#[test]
+fn attribute_selectors_reach_camel_case_svg_attributes() {
+    let (doc, t) = styled("<svg viewBox='0 0 24 24'></svg>", "svg[viewBox='0 0 24 24'] { width: 24px } [viewBox] { height: 25px }");
+    let s = style_of(&doc, &t, "svg");
+    assert_eq!((s.width, s.height), (Length::Px(24.0), Length::Px(25.0)));
 }
 
 #[test]
@@ -2652,4 +2673,52 @@ fn background_repeat_does_not_disable_the_native_appearance_of_a_widget() {
     assert!(!style_of(&doc, &t, "button").author_widget_style);
     let (doc, t) = styled("<button>x</button>", "button { background-position: 1px 1px }");
     assert!(style_of(&doc, &t, "button").author_widget_style);
+}
+
+#[test]
+fn a_list_of_variables_on_every_element_is_shared_and_stays_correct() {
+    let html = "<div id=a><p id=b style='--a: 5px'><i id=c></i></p><p id=d><i id=e></i></p></div>";
+    let css = "* { --a: 1px; --b: 2px; --c: 3px; --d: calc(var(--a) + 1px); width: var(--a); height: var(--d) } #d { --b: 9px } #e { --a: 7px; min-width: var(--b) } p { margin-left: var(--b) }";
+    let mut doc = rabbithole_html::parse(html);
+    let sheets = vec![parse_stylesheet(css)];
+    let state = MatchState::default();
+    let opts = StyleOptions { state: &state, resolve_url: &|_, s| Some(s.to_string()), document_base: "" };
+    let mut engine = crate::restyle::StyleEngine::new(&sheets, &env());
+    let mut tree = engine.full(&doc, &sheets, &opts);
+    let get = |tree: &StyledTree, doc: &rabbithole_dom::Document, id: &str| tree.get(doc.element_by_id(id).unwrap()).unwrap().clone();
+    assert_eq!(get(&tree, &doc, "a").width, Length::Px(1.0));
+    assert_eq!((get(&tree, &doc, "b").width, get(&tree, &doc, "b").height), (Length::Px(5.0), Length::Px(6.0)));
+    assert_eq!(get(&tree, &doc, "c").width, Length::Px(1.0));
+    assert_eq!(get(&tree, &doc, "d").margin.left, Length::Px(9.0));
+    assert_eq!((get(&tree, &doc, "e").width, get(&tree, &doc, "e").height, get(&tree, &doc, "e").min_width), (Length::Px(7.0), Length::Px(8.0), Length::Px(2.0)));
+    doc.track_mutations(true);
+    let (b, e) = (doc.element_by_id("b").unwrap(), doc.element_by_id("e").unwrap());
+    doc.set_attr(b, "style", Some("--a: 6px"));
+    doc.set_attr(e, "id", Some("f"));
+    let log = doc.take_mutations();
+    engine.update(&doc, &mut tree, &log, &opts, &sheets);
+    assert_eq!(get(&tree, &doc, "b").width, Length::Px(6.0));
+    let full = style_tree_with(&doc, &sheets, &env(), &opts);
+    for id in ["a", "b", "c", "d", "f"] {
+        assert_eq!(get(&tree, &doc, id), get(&full, &doc, id), "{id}");
+    }
+}
+
+/// Google's image grid sizes its rows this way.
+#[test]
+fn comparisons_inside_a_calculation_keep_every_argument() {
+    use crate::Length;
+    let width = |v: &str| one(&format!("width: {v}")).width.clone();
+    let vw = match width("100vw") { Length::Px(v) => v, other => panic!("{other:?}") };
+    assert!(vw > 500.0);
+    let near = |v: &str, want: f32| match width(v) {
+        Length::Px(got) => assert!((got - want).abs() < 0.01, "{v}: {got}, not {want}"),
+        other => panic!("{v}: {other:?}"),
+    };
+    near("calc(0.1 * max(420px, -20px + 100vw))", 0.1 * (vw - 20.0));
+    near("calc(max(420px, 100vw) / 10)", vw / 10.0);
+    near("calc(1px + min(100vw, 420px))", 421.0);
+    near("calc(1px + clamp(10px, 100vw, 400px))", 401.0);
+    let s = one("grid-auto-rows: calc(0.01 * max(420px, 100vw))");
+    assert!(matches!(&s.grid_auto_rows[..], [TrackSize::Length(Length::Px(v))] if (v - vw / 100.0).abs() < 0.01), "{:?}", s.grid_auto_rows);
 }

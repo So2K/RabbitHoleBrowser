@@ -35,6 +35,14 @@ pub trait FilterResources {
     fn image(&self, url: &str) -> Option<filter::FilterImage>;
     fn filter(&self, url: &str) -> Option<(Arc<filter::FilterDef>, Arc<SvgTree>)>;
     fn local_filter_id(&self, url: &str) -> Option<String>;
+    /// The document and element id a `<use>` of another file names
+    /// (`/sprite.svg#icon`), when that file is there already.
+    fn sprite(&self, _url: &str) -> Option<(Arc<Document>, String)> { None }
+}
+
+/// The parsed document of an SVG file other drawings `<use>` parts of.
+pub fn sprite_document(xml: &str) -> Option<Document> {
+    read_document(xml).map(|(doc, _)| doc)
 }
 
 /// Decode a URL fragment once, preserving literal plus signs and malformed
@@ -261,6 +269,12 @@ impl SvgTree {
         viewport: Option<(f32, f32)>, resources: Option<&dyn FilterResources>,
     ) -> Option<SvgTree> {
         parse::build_in(doc, root, Some(styles), style_of, viewport, resources).map(|built| SvgTree { built })
+    }
+
+    /// References of `<use>` elements that lead nowhere yet: the id of an
+    /// element of the page, or the address of another file.
+    pub fn missing(&self) -> &[String] {
+        &self.built.missing
     }
 
     /// A non-scaling stroke needs the CSS viewport even with a viewBox.
@@ -499,43 +513,64 @@ impl SvgTree {
         let width = width.max(1);
         let height = height.max(1);
         let dest = Rect::new(0.0, 0.0, width as f32, height as f32);
-        let mut on_black = Canvas::new(width, height);
-        on_black.clear(Color::BLACK);
-        match viewport {
+        rasterize_transparent(width, height, |canvas| match viewport {
             Some((vw, vh)) => {
-                on_black.push_transform([width as f32 / vw.max(1e-3), 0.0, 0.0, height as f32 / vh.max(1e-3), 0.0, 0.0]);
-                self.render_mode(&mut on_black, fonts, Rect::new(0.0, 0.0, vw, vh), true, selection);
-                on_black.pop_transform();
+                canvas.push_transform([width as f32 / vw.max(1e-3), 0.0, 0.0, height as f32 / vh.max(1e-3), 0.0, 0.0]);
+                self.render_mode(canvas, fonts, Rect::new(0.0, 0.0, vw, vh), true, selection);
+                canvas.pop_transform();
             }
-            None => self.render_mode(&mut on_black, fonts, dest, false, selection),
-        }
-        let mut on_white = Canvas::new(width, height);
-        on_white.clear(Color::WHITE);
-        match viewport {
-            Some((vw, vh)) => {
-                on_white.push_transform([width as f32 / vw.max(1e-3), 0.0, 0.0, height as f32 / vh.max(1e-3), 0.0, 0.0]);
-                self.render_mode(&mut on_white, fonts, Rect::new(0.0, 0.0, vw, vh), true, selection);
-                on_white.pop_transform();
-            }
-            None => self.render_mode(&mut on_white, fonts, dest, false, selection),
-        }
-        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-        for (pb, pw) in on_black.data.iter().zip(on_white.data.iter()) {
-            let (rb, gb, bb) = ((pb >> 16) & 0xff, (pb >> 8) & 0xff, pb & 0xff);
-            let (rw, gw, bw) = ((pw >> 16) & 0xff, (pw >> 8) & 0xff, pw & 0xff);
-            // alpha = 1 - (white - black) / 255, averaged over channels.
-            let diff = (rw as i32 - rb as i32) + (gw as i32 - gb as i32) + (bw as i32 - bb as i32);
-            let alpha = (255 - (diff / 3).clamp(0, 255)) as u32;
-            if alpha == 0 {
-                rgba.extend_from_slice(&[0, 0, 0, 0]);
-                continue;
-            }
-            // Un-premultiply the black-background sample.
-            let un = |c: u32| ((c * 255 + alpha / 2) / alpha).min(255) as u8;
-            rgba.extend_from_slice(&[un(rb), un(gb), un(bb), alpha as u8]);
-        }
-        Image::new(width, height, rgba)
+            None => self.render_mode(canvas, fonts, dest, false, selection),
+        })
     }
+
+    /// The `<foreignObject>` elements still without a picture and their
+    /// boxes in user space.
+    pub fn foreign_objects(&self) -> Vec<(NodeId, Rect)> {
+        self.built.nodes.iter().filter_map(|n| match &n.kind {
+            parse::Kind::Foreign { rect, picture } if picture.get().is_none() => Some((n.dom?, *rect)),
+            _ => None,
+        }).collect()
+    }
+
+    /// Give the `<foreignObject>` `node` the picture of its content, which
+    /// covers `area` (user space).
+    pub fn set_foreign_picture(&self, node: NodeId, image: Image, area: Rect) {
+        for n in &self.built.nodes {
+            if let (Some(dom), parse::Kind::Foreign { picture, .. }) = (n.dom, &n.kind) {
+                if dom == node {
+                    let _ = picture.set((image, area));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Draw with an alpha channel: the canvas is opaque, so `draw` runs over
+/// black and over white and the difference gives the coverage.
+pub fn rasterize_transparent(width: u32, height: u32, mut draw: impl FnMut(&mut Canvas)) -> Image {
+    let mut on_black = Canvas::new(width, height);
+    on_black.clear(Color::BLACK);
+    draw(&mut on_black);
+    let mut on_white = Canvas::new(width, height);
+    on_white.clear(Color::WHITE);
+    draw(&mut on_white);
+    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    for (pb, pw) in on_black.data.iter().zip(on_white.data.iter()) {
+        let (rb, gb, bb) = ((pb >> 16) & 0xff, (pb >> 8) & 0xff, pb & 0xff);
+        let (rw, gw, bw) = ((pw >> 16) & 0xff, (pw >> 8) & 0xff, pw & 0xff);
+        // alpha = 1 - (white - black) / 255, averaged over channels.
+        let diff = (rw as i32 - rb as i32) + (gw as i32 - gb as i32) + (bw as i32 - bb as i32);
+        let alpha = (255 - (diff / 3).clamp(0, 255)) as u32;
+        if alpha == 0 {
+            rgba.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        // Un-premultiply the black-background sample.
+        let un = |c: u32| ((c * 255 + alpha / 2) / alpha).min(255) as u8;
+        rgba.extend_from_slice(&[un(rb), un(gb), un(bb), alpha as u8]);
+    }
+    Image::new(width, height, rgba)
 }
 
 #[cfg(test)]

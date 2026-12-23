@@ -178,7 +178,7 @@ meter { inline-size: 5em; }
 img, video, audio, canvas, embed, iframe, svg, math, picture, source { display: inline-block; }
 picture, source { display: inline; }
 img { vertical-align: baseline; }
-svg:not(:root) { overflow: hidden; }
+svg:not(:root), foreignObject { overflow: hidden; }
 img, video, canvas, embed, object, iframe { overflow: clip; overflow-clip-margin: content-box; }
 iframe { border: 2px solid #c0c0c0; }
 video { object-fit: contain; }
@@ -208,6 +208,40 @@ hr[color], hr[noshade] { border-style: solid; }
 textarea[cols] { width: auto; }
 textarea[rows] { height: auto; }
 ruby { display: inline; }
+
+/* ---- formulas: MathML boxes put together from ordinary ones ---- */
+annotation, annotation-xml, maction > :not(:first-child), mprescripts, none { display: none; }
+math { font-family: Cambria, "STIX Two Text", "Times New Roman", serif; font-style: normal; font-weight: normal;
+  letter-spacing: normal; word-spacing: normal; text-indent: 0; text-transform: none; }
+math[display=block i] { display: block; text-align: center; }
+mspace { display: inline-block; }
+mphantom { visibility: hidden; }
+mtext { white-space: pre; }
+merror { border: 1px solid red; }
+mfrac { display: inline-block; vertical-align: middle; text-align: center; margin: 0 0.1em; }
+mfrac > * { display: block; padding: 0 0.15em; line-height: 1.2; }
+mfrac > :first-child { border-bottom: 1px solid; }
+mfrac[linethickness="0"] > :first-child, mfrac[linethickness="0pt"] > :first-child, mfrac[linethickness="0px"] > :first-child { border-bottom: none; }
+msub > :nth-child(2), msup > :nth-child(2) { font-size: 0.7em; line-height: 0; }
+msub > :nth-child(2) { vertical-align: -0.35em; }
+msup > :nth-child(2) { vertical-align: 0.65em; }
+msubsup, munderover, munder { display: inline-grid; vertical-align: middle; line-height: 1.1; }
+msubsup { grid-template-columns: auto auto; align-items: center; justify-items: start; }
+msubsup > :nth-child(1) { grid-area: 1 / 1 / 3 / 2; }
+msubsup > :nth-child(2) { grid-area: 2 / 2; font-size: 0.7em; }
+msubsup > :nth-child(3) { grid-area: 1 / 2; font-size: 0.7em; }
+munderover, munder { justify-items: center; }
+munderover > :nth-child(1), munder > :nth-child(1) { grid-area: 2 / 1; }
+munderover > :nth-child(2), munder > :nth-child(2) { grid-area: 3 / 1; font-size: 0.7em; }
+munderover > :nth-child(3) { grid-area: 1 / 1; font-size: 0.7em; }
+mover { display: inline-block; position: relative; padding-top: 0.25em; line-height: 1.1; }
+mover > :nth-child(2) { position: absolute; top: -0.3em; left: 0; right: 0; text-align: center; font-size: 0.8em; }
+msqrt, mroot > :first-child { display: inline-block; border-top: 1px solid; margin: 0.1em 0.1em 0 0.75em; padding: 0 0.1em; position: relative; }
+msqrt::before, mroot > :first-child::before { content: "\221A"; position: absolute; right: 100%; top: -0.1em; font-size: 1.15em; }
+mroot > :nth-child(2) { font-size: 0.6em; vertical-align: 0.8em; }
+mtable { display: inline-table; vertical-align: middle; border-collapse: separate; border-spacing: 0; text-align: center; }
+mtr, mlabeledtr { display: table-row; }
+mtd { display: table-cell; padding: 0.2em 0.4em; vertical-align: baseline; }
 rt { display: inline; font-size: 50%; text-emphasis: none; }
 rp { display: none; }
 pre, code, kbd, samp, tt { text-autospace: no-autospace; }

@@ -16,8 +16,8 @@ pub mod video;
 pub mod video_stats;
 #[cfg(target_os = "android")]
 mod android_codec;
-/// H.264 decoded by the browser for the isolated Android renderer.
-#[cfg(any(target_os = "android", test))]
+/// H.264 decoded outside the renderer (Android and Windows).
+#[cfg(any(target_os = "android", windows, test))]
 pub mod android_avc;
 #[cfg(target_os = "android")]
 pub use android_codec::disable_avc_in_isolated_renderer;

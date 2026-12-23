@@ -18,6 +18,7 @@ const MF_MT_SUBTYPE: GUID = GUID::from_u128(0xf7e34c9a_42e8_4714_b74b_cb29d72c35
 const MF_MT_FRAME_SIZE: GUID = GUID::from_u128(0x1652c33d_d6b2_4012_b834_72030849a37d);
 const MF_MT_DEFAULT_STRIDE: GUID = GUID::from_u128(0x644b4e48_1e02_4516_b0eb_c01ca9d49ac6);
 const MF_MT_YUV_MATRIX: GUID = GUID::from_u128(0x3e23d450_2c75_4d25_a00e_b91670d12327);
+const MF_MT_VIDEO_NOMINAL_RANGE: GUID = GUID::from_u128(0xc21b8ee5_b956_4071_8daf_325edf5cab11);
 const MF_MEDIA_TYPE_VIDEO: GUID = GUID::from_u128(0x73646976_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_H264: GUID = GUID::from_u128(0x34363248_0000_0010_8000_00aa00389b71);
 const MF_VIDEO_FORMAT_NV12: GUID = GUID::from_u128(0x3231564e_0000_0010_8000_00aa00389b71);
@@ -54,12 +55,19 @@ fn api() -> Option<&'static Api> {
         // SAFETY: loading a system DLL and resolving documented exports
         // with their documented signatures; the library is never unloaded.
         unsafe {
-            let lib = Library::load_with_flags("mfplat.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok()?;
+            let Ok(lib) = Library::load_with_flags("mfplat.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+                refused("mfplat.dll", last_error());
+                return None;
+            };
             let startup: StartupFn = *lib.get::<StartupFn>(b"MFStartup\0").ok()?;
             let create_media_type: CreateFn = *lib.get::<CreateFn>(b"MFCreateMediaType\0").ok()?;
             let create_sample: CreateFn = *lib.get::<CreateFn>(b"MFCreateSample\0").ok()?;
             let create_memory_buffer: CreateBufferFn = *lib.get::<CreateBufferFn>(b"MFCreateMemoryBuffer\0").ok()?;
-            if startup(MF_VERSION, MFSTARTUP_NOSOCKET) < 0 {
+            let hr = startup(MF_VERSION, MFSTARTUP_NOSOCKET);
+            // An empty AppContainer may be refused the platform's services. The
+            // decoder, samples and buffers used here work without them.
+            if hr < 0 && !sandboxed_decoder() {
+                refused("MFStartup", hr);
                 return None;
             }
             std::mem::forget(lib);
@@ -67,6 +75,38 @@ fn api() -> Option<&'static Api> {
         }
     })
     .as_ref()
+}
+
+thread_local! {
+    static REFUSAL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Note why the decoder cannot open (for the log of the process that asked).
+fn refused(step: &str, hr: HRESULT) {
+    REFUSAL.with(|r| *r.borrow_mut() = format!("{step} ({hr:#010x})"));
+}
+
+static SANDBOXED_DECODER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called once in the decoder process: its AppContainer has no access to
+/// the COM and Media Foundation services, so the decoder is taken from its
+/// own module and runs in this process without them.
+pub(crate) fn enter_sandboxed_decoder() {
+    SANDBOXED_DECODER.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn sandboxed_decoder() -> bool {
+    SANDBOXED_DECODER.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The last step that failed on this thread.
+pub(crate) fn refusal() -> String {
+    REFUSAL.with(|r| r.borrow().clone())
+}
+
+/// The error of the last failed system call, as an HRESULT.
+fn last_error() -> HRESULT {
+    (std::io::Error::last_os_error().raw_os_error().unwrap_or(0) & 0xffff) | 0x80070000u32 as i32
 }
 
 /// A renderer under Win32k lockdown may be unable to load OLE32. Calling
@@ -79,11 +119,19 @@ fn com_init() -> Option<()> {
         // SAFETY: resolve only the operating system library in System32.
         unsafe { Library::load_with_flags("ole32.dll", LOAD_LIBRARY_SEARCH_SYSTEM32).ok() }
     })
-    .as_ref()?;
+    .as_ref()
+    .or_else(|| {
+        refused("ole32.dll", last_error());
+        None
+    })?;
     // SAFETY: reserved argument is null. A pre-existing apartment is usable.
     let hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32) };
     const RPC_E_CHANGED_MODE: HRESULT = 0x80010106u32 as i32;
-    (hr >= 0 || hr == RPC_E_CHANGED_MODE).then_some(())
+    if hr < 0 && hr != RPC_E_CHANGED_MODE {
+        refused("CoInitializeEx", hr);
+        return None;
+    }
+    Some(())
 }
 
 /// Is the H.264 decoder MFT available? (Checked once, on a helper thread
@@ -177,11 +225,37 @@ struct OutputDataBuffer {
 
 fn create_transform() -> Option<Com> {
     let mut p: *mut c_void = std::ptr::null_mut();
-    // SAFETY: documented CoCreateInstance call; checked result.
-    let hr = unsafe { CoCreateInstance(&CLSID_CMSH264_DECODER_MFT, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_IMF_TRANSFORM, &mut p) };
-    if hr < 0 || p.is_null() {
-        None
-    } else {
+    if !sandboxed_decoder() {
+        // SAFETY: documented CoCreateInstance call; checked result.
+        let hr = unsafe { CoCreateInstance(&CLSID_CMSH264_DECODER_MFT, std::ptr::null_mut(), CLSCTX_INPROC_SERVER, &IID_IMF_TRANSFORM, &mut p) };
+        return (hr >= 0 && !p.is_null()).then(|| Com(p));
+    }
+    // Ask the decoder's own module for its class factory.
+    const IID_CLASS_FACTORY: GUID = GUID::from_u128(0x00000001_0000_0000_c000_000000000046);
+    const FACTORY_CREATE_INSTANCE: usize = 3;
+    type GetClassObject = unsafe extern "system" fn(*const GUID, *const GUID, *mut *mut c_void) -> HRESULT;
+    // SAFETY: a system module (never unloaded) and its documented export;
+    // results are checked and owned by `Com`.
+    unsafe {
+        let Ok(lib) = Library::load_with_flags("msmpeg2vdec.dll", LOAD_LIBRARY_SEARCH_SYSTEM32) else {
+            refused("msmpeg2vdec.dll", last_error());
+            return None;
+        };
+        let get: GetClassObject = *lib.get::<GetClassObject>(b"DllGetClassObject\0").ok()?;
+        std::mem::forget(lib);
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        let hr = get(&CLSID_CMSH264_DECODER_MFT, &IID_CLASS_FACTORY, &mut factory);
+        if hr < 0 || factory.is_null() {
+            refused("DllGetClassObject", hr);
+            return None;
+        }
+        let factory = Com(factory);
+        let mut p: *mut c_void = std::ptr::null_mut();
+        let hr = call!(factory, FACTORY_CREATE_INSTANCE, fn(*mut c_void, *const GUID, *mut *mut c_void), std::ptr::null_mut(), &IID_IMF_TRANSFORM, &mut p);
+        if hr < 0 || p.is_null() {
+            refused("CreateInstance", hr);
+            return None;
+        }
         Some(Com(p))
     }
 }
@@ -197,12 +271,18 @@ pub struct MfH264Decoder {
     height: usize,
     stride: usize,
     matrix: Matrix,
+    full_range: bool,
     out_info: OutputStreamInfo,
+    /// Hand pictures over as compact YUV instead of RGBA frames.
+    compact: bool,
+    pictures: Vec<crate::android_avc::YuvPicture>,
 }
 
 impl MfH264Decoder {
     pub fn new(avcc: &[u8]) -> Option<MfH264Decoder> {
-        com_init()?;
+        if !sandboxed_decoder() {
+            com_init()?;
+        }
         let api = api()?;
         let t = create_transform()?;
         // SAFETY: COM calls on live interfaces with valid out pointers.
@@ -219,19 +299,33 @@ impl MfH264Decoder {
             let mt = Com(mt);
             call!(mt, ATTR_SET_GUID, fn(*const GUID, *const GUID), &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
             call!(mt, ATTR_SET_GUID, fn(*const GUID, *const GUID), &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_H264);
-            if call!(t, T_SET_INPUT_TYPE, fn(u32, *mut c_void, u32), 0, mt.0, 0) < 0 {
+            let hr = call!(t, T_SET_INPUT_TYPE, fn(u32, *mut c_void, u32), 0, mt.0, 0);
+            if hr < 0 {
+                refused("SetInputType", hr);
                 return None;
             }
             let param_sets = avcc_parameter_sets(avcc);
             let visible = param_sets.iter().find(|p| p.first().is_some_and(|b| b & 0x1f == 7)).and_then(|sps| h264_sps_dimensions(sps)).map(|(w, h)| (w as usize, h as usize));
-            let mut d = MfH264Decoder { t, param_sets, visible, width: 0, height: 0, stride: 0, matrix: Matrix::Bt709, out_info: OutputStreamInfo::default() };
+            let mut d = MfH264Decoder { t, param_sets, visible, width: 0, height: 0, stride: 0, matrix: Matrix::Bt709, full_range: false, out_info: OutputStreamInfo::default(), compact: false, pictures: Vec::new() };
             if !d.negotiate_output() {
+                refused("no NV12 output", 0);
                 return None;
             }
             call!(d.t, T_PROCESS_MESSAGE, fn(u32, usize), MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
             call!(d.t, T_PROCESS_MESSAGE, fn(u32, usize), MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             Some(d)
         }
+    }
+
+    /// A decoder whose pictures come out of [`Self::take_pictures`].
+    pub fn new_compact(avcc: &[u8]) -> Option<MfH264Decoder> {
+        let mut d = MfH264Decoder::new(avcc)?;
+        d.compact = true;
+        Some(d)
+    }
+
+    pub fn take_pictures(&mut self) -> Vec<crate::android_avc::YuvPicture> {
+        std::mem::take(&mut self.pictures)
     }
 
     /// Pick the NV12 output type and read the picture geometry.
@@ -271,6 +365,9 @@ impl MfH264Decoder {
                         _ => Matrix::Bt709,
                     };
                 }
+                let mut range: u32 = 0;
+                // MFNominalRange: 1 = 0..255.
+                self.full_range = call!(ty, ATTR_GET_UINT32, fn(*const GUID, *mut u32), &MF_MT_VIDEO_NOMINAL_RANGE, &mut range) >= 0 && range == 1;
                 let mut info = OutputStreamInfo::default();
                 call!(self.t, T_GET_OUTPUT_STREAM_INFO, fn(u32, *mut OutputStreamInfo), 0, &mut info);
                 self.out_info = info;
@@ -342,6 +439,16 @@ impl MfH264Decoder {
                 // NV12: the UV plane follows the (16-aligned) Y plane.
                 let y_rows = if data.len() >= stride * h.next_multiple_of(16) * 3 / 2 { h.next_multiple_of(16) } else { h };
                 let (w, h) = self.visible.map_or((w, h), |(vw, vh)| (w.min(vw), h.min(vh)));
+                if self.compact {
+                    if let Some(data) = crate::android_avc::compact(data, stride, y_rows, (0, 0, w, h), false) {
+                        self.pictures.push(crate::android_avc::YuvPicture {
+                            pts_us: t100.saturating_add(5).div_euclid(10), width: w as u32, height: h as u32, planar: false,
+                            matrix: crate::android_avc::matrix_code(self.matrix), full_range: self.full_range, data,
+                        });
+                    }
+                    call!(buf, BUF_UNLOCK, fn());
+                    continue;
+                }
                 let conversion = crate::video_stats::clock();
                 let rgba = if w > 0 && h > 0 && data.len() >= stride * y_rows + stride * h.div_ceil(2) { nv12_to_rgba(data, stride, w, h, stride * y_rows, self.matrix) } else { Vec::new() };
                 call!(buf, BUF_UNLOCK, fn());

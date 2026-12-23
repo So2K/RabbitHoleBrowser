@@ -78,6 +78,8 @@ impl ClampState {
 
 pub(crate) struct Layouter<'a> {
     pub ctx: &'a LayoutContext<'a>,
+    /// Lay out only the content of this element (`layout_fragment`).
+    fragment: Option<rabbithole_dom::NodeId>,
     clamped_scroll: bool,
     pub measurer: Measurer<'a>,
     /// grid/flex hook: when set, the next `layout_block` call uses this
@@ -615,6 +617,7 @@ impl<'a> Layouter<'a> {
     pub fn new(ctx: &'a LayoutContext<'a>) -> Self {
         Layouter {
             ctx,
+            fragment: None,
             clamped_scroll: false,
             measurer: Measurer::new(ctx.fonts),
             forced_content_height: None,
@@ -759,6 +762,12 @@ impl<'a> Layouter<'a> {
         style.is_italic() && style.font_synthesis_style && self.font_ext && self.ctx.fonts.needs_synthetic_italic(font, true)
     }
 
+    /// Lay out the content of `node` alone, the viewport being its box.
+    pub fn layout_fragment(&mut self, node: rabbithole_dom::NodeId) -> LayoutTree {
+        self.fragment = Some(node);
+        self.layout_pass(None)
+    }
+
     pub fn layout_document(&mut self) -> LayoutTree {
         self.layout_document_with(None)
     }
@@ -807,7 +816,10 @@ impl<'a> Layouter<'a> {
         let debug = crate::incremental::debug_timing();
         let t0 = std::time::Instant::now();
         let builder = Builder::new(self.ctx, reuse);
-        let mut raw_root = builder.build_root();
+        let mut raw_root = match self.fragment {
+            Some(node) => builder.build_fragment_root(node),
+            None => builder.build_root(),
+        };
         self.anchor_areas.apply_lengths(&mut raw_root);
         let (mut root, has_orthogonal_flow) = crate::wm::prepare(raw_root, self.ctx.doc.body());
         self.has_orthogonal_flow = has_orthogonal_flow;

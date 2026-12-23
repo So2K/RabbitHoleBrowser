@@ -1,4 +1,5 @@
-//! H.264 for the isolated Android renderer, decoded by the browser process
+//! H.264 for isolated renderers, decoded by the browser process on Android
+//! and by a sandboxed decoder process on Windows
 //! (see docs/multiprocess.md, "H.264 across processes").
 //!
 //! The isolated renderer has no platform codec. It keeps demuxing MP4 and MSE
@@ -31,9 +32,9 @@ pub const MAX_UNIT: usize = 4 << 20;
 pub const MAX_PICTURES: usize = 8;
 /// Access units a browser decoder may hold back (no free input buffer)
 /// before it reports the stream as failed.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 const MAX_BACKLOG: usize = 32;
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 const MAX_BACKLOG_BYTES: usize = 16 << 20;
 
 /// A decoded picture on its way from the browser to a renderer: the visible
@@ -85,7 +86,7 @@ pub fn config_size(avcc: &[u8]) -> Option<(u32, u32)> {
         .and_then(|sps| crate::video::h264_sps_dimensions(sps))
 }
 
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 pub(crate) fn matrix_code(m: Matrix) -> u8 {
     match m {
         Matrix::Bt601 => 0,
@@ -105,7 +106,7 @@ fn matrix_from(code: u8) -> Option<Matrix> {
 
 /// Copy the visible `crop` of a decoder output buffer (NV12 or I420 with the
 /// given stride and slice height) into a compact picture.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 pub(crate) fn compact(data: &[u8], stride: usize, slice_height: usize, crop: (usize, usize, usize, usize), planar: bool) -> Option<Vec<u8>> {
     let (cl, ct, w, h) = crop;
     let len = picture_len(u32::try_from(w).ok()?, u32::try_from(h).ok()?)?;
@@ -203,6 +204,61 @@ pub fn probe() -> bool {
     crate::android_codec::local_h264_available()
 }
 
+/// Is the system's H.264 decoder installed? (Editions of Windows without
+/// the media features lack it.) Loading it is left to the decoder process.
+#[cfg(windows)]
+pub fn probe() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into())).join("System32");
+        ["mfplat.dll", "msmpeg2vdec.dll"].iter().all(|f| system.join(f).is_file())
+    })
+}
+
+/// The Media Foundation decoder of one renderer stream, in the decoder
+/// process. The same checks as on Android apply to what it is given.
+#[cfg(windows)]
+pub struct BrowserDecoder(crate::mf::MfH264Decoder);
+
+#[cfg(windows)]
+impl BrowserDecoder {
+    /// This process is the sandboxed decoder process (call before `open`).
+    pub fn enter_process() {
+        crate::mf::enter_sandboxed_decoder();
+    }
+
+    /// Why the last `open` on this thread failed.
+    pub fn refusal() -> String {
+        crate::mf::refusal()
+    }
+
+    pub fn open(avcc: &[u8]) -> Option<BrowserDecoder> {
+        if avcc.len() > MAX_CONFIG {
+            return None;
+        }
+        config_size(avcc).filter(|&(w, h)| size_allowed(w, h))?;
+        crate::mf::MfH264Decoder::new_compact(avcc).map(BrowserDecoder)
+    }
+
+    pub fn decode(&mut self, data: &[u8], pts_us: i64) -> Result<Vec<YuvPicture>, ()> {
+        if data.len() > MAX_UNIT {
+            return Err(());
+        }
+        self.0.decode(data, pts_us as f64 / 1e6);
+        Ok(checked(self.0.take_pictures()))
+    }
+
+    pub fn end_of_stream(&mut self) -> Vec<YuvPicture> {
+        VideoDecoder::end_of_stream(&mut self.0);
+        checked(self.0.take_pictures())
+    }
+
+    pub fn flush(&mut self) {
+        VideoDecoder::flush(&mut self.0);
+        self.0.take_pictures();
+    }
+}
+
 /// A browser-side `AMediaCodec` decoder for one renderer stream. Everything
 /// it is given comes from an untrusted renderer: the configuration and the
 /// coded size are checked before the codec is created, the backlog of units
@@ -253,7 +309,7 @@ impl BrowserDecoder {
     }
 }
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", windows))]
 fn checked(pictures: Vec<YuvPicture>) -> Vec<YuvPicture> {
     pictures.into_iter().filter(|p| picture_len(p.width, p.height) == Some(p.data.len())).collect()
 }
@@ -277,13 +333,13 @@ pub fn use_remote_decoder(available: bool, open: OpenRemote) {
 }
 
 /// The browser's capability, when this process uses the browser's decoder.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 pub(crate) fn capability() -> Option<bool> {
     REMOTE.get().map(|r| r.available)
 }
 
 /// Some(decoder or None) when this process uses the browser's decoder.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 pub(crate) fn open_remote(config: &[u8]) -> Option<Option<Box<dyn VideoDecoder>>> {
     REMOTE.get().map(|r| if r.available { (r.open)(config) } else { None })
 }
@@ -303,7 +359,7 @@ pub fn thread_owner() -> Option<(u64, u64)> {
 }
 
 /// Carry a captured owner over to a new media thread.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "android", windows)), allow(dead_code))]
 pub(crate) fn inherit(owner: Option<(u64, u64)>) {
     OWNER.with(|o| o.set(owner));
 }

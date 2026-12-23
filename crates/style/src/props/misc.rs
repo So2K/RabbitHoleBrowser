@@ -652,11 +652,12 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "color-scheme" => {
-            // The first of `light` / `dark` listed is the preferred scheme
-            // (we render light: `dark` alone or first switches controls).
+            // Of `light` and `dark` the one the user prefers, when both are
+            // listed; the order says nothing (CSS Color Adjust 1 §2.2).
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
             if !kws.is_empty() {
-                style.color_scheme_dark = kws.iter().find(|k| *k == "light" || *k == "dark").is_some_and(|k| k == "dark");
+                let has = |name: &str| kws.iter().any(|k| k == name);
+                style.color_scheme_dark = has("dark") && (!has("light") || rabbithole_css::media::prefers_dark());
             }
         }
         "appearance" => {

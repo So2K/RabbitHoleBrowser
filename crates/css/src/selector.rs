@@ -1869,6 +1869,13 @@ pub fn matches_slotted(sel: &Selector, doc: &Document, node: NodeId, slot: NodeI
     matches_with(&host_part, doc, slot, state)
 }
 
+/// The slots `node` is assigned to, the one of its parent's shadow tree
+/// first: a slot that is itself a child of a shadow host passes the node on
+/// to a slot of that tree, and the `::slotted()` rules of each tree apply.
+pub fn slots_of(doc: &Document, node: NodeId) -> impl Iterator<Item = NodeId> + '_ {
+    std::iter::successors(doc.assigned_slot(node), |&slot| doc.assigned_slot(slot))
+}
+
 /// Is this selector's subject a shadow host (`:host...` in its last
 /// compound)?
 pub fn is_host_selector(sel: &Selector) -> bool {
@@ -2099,10 +2106,14 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 let ns = doc.attr_namespace(node, name);
                 if !a.any_namespace && ns.unwrap_or("") != a.namespace.as_deref().unwrap_or("") { return false; }
                 let local = if ns.is_some() { name.rsplit(':').next().unwrap_or(name) } else { name };
-                local == a.name && matches_value(value)
+                local.eq_ignore_ascii_case(&a.name) && matches_value(value)
             })
         } else {
-            el.attr(&a.name).is_some_and(|v| matches_value(v) && doc.attr_namespace(node, &a.name).is_none())
+            // Selectors keep names lower-cased, foreign elements the case of
+            // the source (`svg[viewBox="0 0 24 24"]`): like their tags.
+            let foreign = el.ns != rabbithole_dom::Namespace::Html || !doc.is_html;
+            el.attrs.iter().any(|(name, v)| (*name == a.name || (foreign && name.eq_ignore_ascii_case(&a.name)))
+                && matches_value(v) && doc.attr_namespace(node, name).is_none())
         };
         if !ok {
             return false;

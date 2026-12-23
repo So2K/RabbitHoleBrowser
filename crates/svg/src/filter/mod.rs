@@ -611,16 +611,35 @@ fn turbulence(w: usize, h: usize, sub: IRect, m: &Matrix, sub_user: Rect, base: 
     }
     let gen = noise::Turbulence::new(seed);
     let tile = stitch.then_some([sub_user.x as f64, sub_user.y as f64, sub_user.w as f64, sub_user.h as f64]);
-    for y in sub.y0.max(0)..sub.y1.min(h as i32) {
-        for x in sub.x0.max(0)..sub.x1.min(w as i32) {
-            let p = transform_point(&inv, Point { x: x as f32 + 0.5, y: y as f32 + 0.5 });
-            let mut c = [0.0f32; 4];
-            for (k, v) in c.iter_mut().enumerate() {
-                let n = gen.turbulence(k, [p.x as f64, p.y as f64], base.0 as f64, base.1 as f64, octaves, fractal, tile);
-                *v = (if fractal { (n * 255.0 + 255.0) / 2.0 } else { n * 255.0 } / 255.0).clamp(0.0, 1.0) as f32;
+    let (y0, y1) = (sub.y0.max(0) as usize, sub.y1.clamp(0, h as i32) as usize);
+    let (x0, x1) = (sub.x0.max(0) as usize, sub.x1.clamp(0, w as i32) as usize);
+    if x1 <= x0 || y1 <= y0 {
+        return out;
+    }
+    let rows = |first: usize, band: &mut [[f32; 4]]| {
+        for (r, row) in band.chunks_exact_mut(w).enumerate() {
+            for (x, px) in row.iter_mut().enumerate().take(x1).skip(x0) {
+                let p = transform_point(&inv, Point { x: x as f32 + 0.5, y: (first + r) as f32 + 0.5 });
+                let n = gen.turbulence([p.x as f64, p.y as f64], base.0 as f64, base.1 as f64, octaves, fractal, tile);
+                let c = n.map(|n| (if fractal { (n * 255.0 + 255.0) / 2.0 } else { n * 255.0 } / 255.0).clamp(0.0, 1.0) as f32);
+                *px = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
             }
-            out.px[y as usize * w + x as usize] = [c[0] * c[3], c[1] * c[3], c[2] * c[3], c[3]];
         }
+    };
+    let area = &mut out.px[y0 * w..y1 * w];
+    // Every pixel is independent: large fields are split between threads.
+    let cost = (x1 - x0) * (y1 - y0) * octaves.max(1) as usize;
+    let threads = if cost < 60_000 { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get().div_ceil(2)).min(8) };
+    let band = (y1 - y0).div_ceil(threads) * w;
+    if threads == 1 {
+        rows(y0, area);
+    } else {
+        std::thread::scope(|s| {
+            for (i, chunk) in area.chunks_mut(band).enumerate() {
+                let rows = &rows;
+                s.spawn(move || rows(y0 + i * (band / w), chunk));
+            }
+        });
     }
     out
 }

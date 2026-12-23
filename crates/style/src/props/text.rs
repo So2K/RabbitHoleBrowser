@@ -22,6 +22,8 @@ pub fn valid_family_list(comps: &[&[Token]]) -> bool {
         match fam.as_slice() {
             [] => false,
             [[Token::String(_)]] => true,
+            // (A generic keyword is the whole name or a later part of one.)
+            [[Token::Ident(first)], _, ..] if crate::cascade::is_generic_family(first) => false,
             parts => parts.iter().all(|c| matches!(c, [Token::Ident(_)])),
         }
     })

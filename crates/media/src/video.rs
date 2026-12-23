@@ -108,7 +108,8 @@ fn h264_available() -> bool {
     if use_lab() {
         return true;
     }
-    crate::mf::h264_available()
+    // A sandboxed renderer uses the decoder process.
+    crate::android_avc::capability().unwrap_or_else(crate::mf::h264_available)
 }
 
 #[cfg(target_os = "android")]
@@ -202,7 +203,8 @@ pub fn new_decoder(codec: &str, config: &[u8]) -> Option<Box<dyn VideoDecoder>> 
         #[cfg(all(windows, feature = "lab-h264"))]
         "h264" if use_lab() => avc_lab::Avc::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(windows)]
-        "h264" => crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
+        "h264" => crate::android_avc::open_remote(config)
+            .unwrap_or_else(|| crate::mf::MfH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>)),
         #[cfg(target_os = "macos")]
         "h264" => crate::vt::VtH264Decoder::new(config).map(|d| Box::new(d) as Box<dyn VideoDecoder>),
         #[cfg(target_os = "android")]

@@ -2284,6 +2284,37 @@ fn three_d_transforms_build_groups() {
 }
 
 #[test]
+fn a_flat_stage_under_perspective_paints_as_2d() {
+    let images = HashMap::new();
+    let bgs = HashMap::new();
+    let groups = |child: &str| {
+        let fx = Fixture::new(&format!("<div style='perspective:1000px;width:300px;height:200px'><div style='transform-style:preserve-3d;transform:translate3d(4px,2px,0)'><div style='transform:{child};height:10px;background:red'></div></div></div>"), "");
+        let ctx = fx.ctx(&images, &bgs);
+        let list = build_display_list(&layout(&ctx), &ctx);
+        list.items.iter().filter(|i| matches!(i, DisplayItem::Transform3d(_))).count()
+    };
+    assert_eq!(groups("translate3d(10px,5px,0)"), 0);
+    // Lifted or tilted planes need the perspective.
+    assert_eq!(groups("translateZ(20px)"), 1);
+    assert_eq!(groups("rotateY(20deg)"), 1);
+}
+
+#[test]
+fn a_sticky_list_with_its_own_scroll_leaves_the_column_clip() {
+    let html = "<div id=c><div id=s><div id=l></div></div></div>";
+    let css = "body{margin:0} #c{overflow:clip;width:200px;height:3000px} #s{position:sticky;top:0;max-height:300px;overflow-y:auto} #l{height:5000px;background:red}";
+    let images = HashMap::new();
+    let bgs = HashMap::new();
+    let fx = Fixture::new(html, css);
+    let ctx = fx.ctx(&images, &bgs);
+    let list = build_display_list(&layout(&ctx), &ctx);
+    assert_eq!(list.sticky.len(), 1);
+    assert_eq!(list.sticky[0].bounds.h, 300.0);
+    let plan = list.layer_plan().expect("layers");
+    assert!(list.plan_is_scroll_independent(&plan), "{}", list.nesting_report());
+}
+
+#[test]
 fn transformed_boxes_contain_fixed_descendants() {
     let html = "<div style='height:50px'></div><div id=t style='transform:translateX(0);height:100px'><div style='position:fixed;top:10px;left:10px;width:5px;height:5px'></div></div>";
     let fx = Fixture::new(html, "");
@@ -2427,6 +2458,27 @@ fn layer_plan_promotes_page_scrolled_sticky_boxes_only() {
     let fx = Fixture::new("<div id=box><h2>Sticky</h2><p>text</p></div>",
         "body{margin:0} #box{height:100px;overflow:auto} h2{position:sticky;top:0;height:20px;margin:0} p{height:500px}");
     assert_eq!(fx.display_list().layer_plan(), Err("no-layers"));
+}
+
+/// Wikipedia's side columns: the sticky box sits in a column that clips.
+#[test]
+fn a_plain_clip_around_a_sticky_or_fixed_box_does_not_cost_its_layer() {
+    use crate::{LayerKind, DisplayItem::{PopClip, PopTransform, PushClip, PushTransform}};
+    let page = |css: &str| Fixture::new("<main><p>one</p><h2><i></i></h2><p>two</p></main>",
+        &format!("body{{margin:0}} main{{height:3000px;width:200px;overflow:clip}} h2{{position:sticky;top:0;height:20px;margin:0;background:red}} i{{display:block;width:260px;height:20px;background:blue}} {css}")).display_list();
+    let list = page("");
+    let plan = list.layer_plan().unwrap();
+    assert!(layer_kinds(&plan).contains(&LayerKind::Sticky(0)), "{:?}", layer_kinds(&plan));
+    assert!(list.plan_is_scroll_independent(&plan));
+    let at = list.sticky[0].item;
+    // The clip is closed before the box, cuts its sides inside it, and is back after it.
+    assert!(matches!(list.items[at - 1], PopClip));
+    assert!(matches!((&list.items[at], &list.items[at + 1]), (PushTransform(_), PushClip(r)) if r.x == 0.0 && r.w == 200.0 && r.h > 1e6));
+    let end = at + list.items[at..].iter().position(|i| matches!(i, PopTransform)).unwrap();
+    assert!(matches!((&list.items[end - 1], &list.items[end + 1]), (PopClip, PushClip(r)) if r.w == 200.0));
+    // A clip that can cut the box from below keeps it inside.
+    let list = page("i{height:4000px}");
+    assert!(matches!(list.items[list.sticky[0].item - 1], PushClip(_) | crate::DisplayItem::Text { .. }));
 }
 
 #[test]
@@ -4281,6 +4333,20 @@ fn scroll_padding_is_appended_to_the_child_border_even_when_it_fits_the_padding_
 }
 
 #[test]
+fn fields_center_their_text_whatever_their_display() {
+    let fx = Fixture::new(
+        "<input value=A><input class=f value=A><input class=g value=A><input class=f placeholder=A>",
+        "input{display:block;box-sizing:border-box;height:60px;width:100px;padding:0;border:0;font:15px/20px 'DejaVu Sans Mono'} .f{display:flex} .g{display:grid}",
+    );
+    let tree = fx.layout();
+    let offsets: Vec<f32> = fx.find(&tree, "input").iter().map(|b| {
+        let line = b.lines.first().expect("a line of text");
+        line.rect.y - b.rect.y
+    }).collect();
+    assert_eq!(offsets, [20.0; 4]);
+}
+
+#[test]
 fn empty_controls_match_the_baseline_of_their_first_character() {
     // Inserting text must not move the widget, even with odd leading.
     let fx = Fixture::new(
@@ -4392,6 +4458,13 @@ fn excluding_unreachable_transforms_applies_to_scroll_containers_only() {
     }
 }
 
+/// The width of a field of `n` characters at 16px: `average` and `max` in
+/// 1/2048 em; on Windows an "x" and the widest glyph box in whole pixels.
+fn text_entry_width(n: usize, average: f32, max: f32, x: f32, glyph_box: f32) -> f32 {
+    let unit = 16.0 / 2048.0;
+    if cfg!(windows) { ((n - 1) as f32 * x * unit + glyph_box).ceil() } else { ((n - 1) as f32 * average + max) * unit }
+}
+
 #[test]
 fn text_entry_sizes_use_the_primary_font_without_letter_spacing() {
     // DejaVu Sans Mono has equal average and maximum advances, 1233/2048 em.
@@ -4401,10 +4474,9 @@ fn text_entry_sizes_use_the_primary_font_without_letter_spacing() {
     );
     let tree = fx.layout();
     let controls = fx.find(&tree, "input");
-    let unit = 16.0 * 1233.0 / 2048.0;
     for (i, n) in [20, 10, 10, 20, 1, 10, 3, 0, 8].into_iter().enumerate() {
         let w = controls[i].rect.w;
-        let expected = if n == 0 { 32.0 } else { n as f32 * unit };
+        let expected = if n == 0 { 32.0 } else { text_entry_width(n, 1233.0, 1233.0, 1233.0, 20.0) };
         assert!((w - expected).abs() < 0.02, "input {i} width {w}, expected {expected}");
     }
 }
@@ -4418,9 +4490,8 @@ fn text_entry_sizes_reserve_one_maximum_advance_and_respect_inline_size() {
     );
     let tree = fx.layout();
     let b: Vec<_> = fx.find(&tree, "input").iter().map(|b| tree.box_in_document(&fx.doc, b.node.unwrap()).unwrap().1).collect();
-    let unit = 16.0 / 2048.0;
-    let three = (3838.0 + 2.0 * 1038.0) * unit;
-    for (i, (size, want)) in [(b[0].w, 3838.0 * unit), (b[1].w, three), (b[2].h, three), (b[3].h, 83.0), (b[4].h, three), (b[4].w, 33.0)].into_iter().enumerate() {
+    let [one, three] = [1, 3].map(|n| text_entry_width(n, 1038.0, 3838.0, 1212.0, 45.0));
+    for (i, (size, want)) in [(b[0].w, one), (b[1].w, three), (b[2].h, three), (b[3].h, 83.0), (b[4].h, three), (b[4].w, 33.0)].into_iter().enumerate() {
         assert!((size - want).abs() < 0.02, "dimension {i} was {size}, expected {want}");
     }
 }
@@ -4434,7 +4505,7 @@ fn text_entry_sizes_yield_to_stretch_but_not_to_a_single_inset() {
     let tree = fx.layout();
     let b = fx.find(&tree, "input");
     assert_eq!(b[0].rect.w, 344.0);
-    assert!((b[1].rect.w - 10.0 * 16.0 * 1233.0 / 2048.0).abs() < 0.02);
+    assert!((b[1].rect.w - text_entry_width(10, 1233.0, 1233.0, 1233.0, 20.0)).abs() < 0.02);
     assert_eq!(b[2].rect.w, 82.0);
 }
 
@@ -4980,4 +5051,22 @@ fn a_frame_without_a_declared_size_has_the_default_size_whatever_its_attributes_
     let t = fx.layout();
     let b = fx.find(&t, "iframe")[0];
     assert_eq!((b.rect.w, b.rect.h), (44.0, 33.0));
+}
+
+#[test]
+fn a_flex_pseudo_element_centres_its_text_in_its_stretched_box() {
+    for display in ["flex", "grid"] {
+        let fx = Fixture::new(
+            "<div></div>",
+            &format!("body{{margin:0;font:16px/16px serif}} div{{position:relative;width:160px;height:44px}} \
+                 div::before{{content:'Get';position:absolute;inset:0;display:{display};align-items:center;justify-content:center;justify-items:center}}"),
+        );
+        let list = fx.display_list();
+        let baseline = list.items.iter().find_map(|i| match i {
+            DisplayItem::Text { text, x, y, .. } if text.contains("Get") => Some((*x, *y)),
+            _ => None,
+        }).expect("the text is drawn");
+        assert!(baseline.0 > 40.0 && baseline.0 < 90.0, "{display}: centred across: {baseline:?}");
+        assert!(baseline.1 > 20.0 && baseline.1 < 34.0, "{display}: centred down: {baseline:?}");
+    }
 }

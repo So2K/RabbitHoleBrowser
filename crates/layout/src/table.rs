@@ -1437,7 +1437,10 @@ impl<'a> Layouter<'a> {
         let nrows = g.rows.len();
         let ncols = g.ncols;
         if nrows == 0 || ncols == 0 {
-            let mut s = (*tstyle).clone();
+            let mut s = (*table.style).clone();
+            s.border_width = tstyle.border_width.clone();
+            s.border_style = tstyle.border_style.clone();
+            s.border_color = tstyle.border_color.clone();
             s.padding = Edges::all(Length::ZERO);
             if nrows != 0 {
                 // A zero-column row grid has no cell edges with which to
@@ -1486,7 +1489,9 @@ impl<'a> Layouter<'a> {
         } else {
             Some(Box::new(TablePaint::CollapsedBorders { edges, projected: projection }))
         };
-        let mut ts = (*tstyle).clone();
+        // (The table's own style, not the cascaded one: with a caption the
+        // wrapper box has taken the margins, the float and the position.)
+        let mut ts = (*table.style).clone();
         ts.padding = Edges::all(Length::ZERO);
         ts.border_width = Edges { top: tw[0], right: tw[1], bottom: tw[2], left: tw[3] };
         let style_of = |side: usize| if segmented[side] { BorderStyle::None } else { tb[side].1 };

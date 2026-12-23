@@ -143,6 +143,13 @@ pub fn layout(ctx: &LayoutContext) -> LayoutTree {
     tree::layout_document(ctx)
 }
 
+/// Lay out the content of `node` alone in a box of the context's viewport
+/// size at the origin: the HTML of an SVG `<foreignObject>`, which has no
+/// box in the document's own tree.
+pub fn layout_fragment(ctx: &LayoutContext, node: NodeId) -> LayoutTree {
+    crate::block::Layouter::new(ctx).layout_fragment(node)
+}
+
 /// Build a display list from a laid out tree.
 pub fn build_display_list(tree: &LayoutTree, ctx: &LayoutContext) -> DisplayList {
     display_list::build(tree, ctx, None, None)

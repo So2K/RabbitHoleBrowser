@@ -277,6 +277,18 @@ fn captions_sit_outside_the_table_box() {
 }
 
 #[test]
+fn a_captioned_table_with_collapsed_borders_applies_its_margin_once() {
+    let fx = Fx::new(
+        "<table id=t><caption id=c>Cap</caption><tr><td id=a>x</td></tr></table>",
+        &format!("{RESET} table {{ border: 2px solid; border-collapse: collapse; margin-left: 40px; float: left }} td {{ padding: 0 }}"),
+    );
+    let t = fx.layout();
+    let (c, a) = (fx.rect(&t, "c"), fx.rect(&t, "a"));
+    assert_px!(c.x, 40.0, t);
+    assert!((a.x - 41.0).abs() < 1.5, "cell at {} beside the caption at {}\n{}", a.x, c.x, t.dump());
+}
+
+#[test]
 fn caption_min_content_sets_the_table_width_floor() {
     let fx = Fx::new(
         r#"<table>

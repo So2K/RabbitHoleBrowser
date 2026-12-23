@@ -217,6 +217,17 @@ struct FeatureInfo {
 
 const NO_VALUES: &[&str] = &[];
 
+static PREFERS_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What the user wants sites to look like (`prefers-color-scheme`).
+pub fn set_prefers_dark(dark: bool) {
+    PREFERS_DARK.store(dark, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn prefers_dark() -> bool {
+    PREFERS_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn feature_info(name: &str) -> Option<FeatureInfo> {
     let r = |class| FeatureInfo { class, range: true, values: NO_VALUES, current: "" };
     let d = |values: &'static [&'static str], current: &'static str| FeatureInfo { class: Class::Discrete, range: false, values, current };
@@ -242,7 +253,7 @@ fn feature_info(name: &str) -> Option<FeatureInfo> {
         "display-state" => d(&["fullscreen", "maximized", "minimized", "normal"], "normal"),
         "navigation-controls" => d(&["none", "back-button"], "none"),
         "resizable" => d(&["true", "false"], "true"),
-        "prefers-color-scheme" => d(&["light", "dark"], "light"),
+        "prefers-color-scheme" => d(&["light", "dark"], if prefers_dark() { "dark" } else { "light" }),
         "prefers-reduced-motion" | "prefers-reduced-data" | "prefers-reduced-transparency" => d(&["no-preference", "reduce"], "no-preference"),
         "prefers-contrast" => d(&["no-preference", "more", "less", "custom"], "no-preference"),
         "forced-colors" => d(&["none", "active"], "none"),

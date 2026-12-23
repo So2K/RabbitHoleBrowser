@@ -372,6 +372,10 @@ impl<'a> Builder<'a> {
             self.finish_row(&mut b, children);
         } else if crate::table::is_row_group(&b) {
             self.finish_row_group(&mut b, children);
+        } else if matches!(style.display, Display::Flex | Display::InlineFlex) {
+            self.finish_flex(&mut b, children);
+        } else if matches!(style.display, Display::Grid | Display::InlineGrid) {
+            self.finish_grid(&mut b, children);
         } else {
             if kind == BoxKind::TableCell {
                 b.bfc_root = true;
@@ -427,6 +431,22 @@ impl<'a> Builder<'a> {
             }
             None => Vec::new(),
         };
+        let children = self.fix_misparented(children, &root.style, false);
+        self.finish_container(&mut root, children, false);
+        root
+    }
+
+    /// The tree of the content of `node` alone, in a block of the viewport's
+    /// size (HTML in an SVG `<foreignObject>`).
+    pub fn build_fragment_root(&self, node: NodeId) -> LayoutBox {
+        let own = self.ctx.styles.get(node).cloned().unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let mut style = ComputedStyle::inherit_from(&own);
+        style.display = Display::Block;
+        style.width = rabbithole_style::Length::Px(self.ctx.viewport_width);
+        style.height = rabbithole_style::Length::Px(self.ctx.viewport_height);
+        let mut root = LayoutBox::new(BoxKind::Block, None, Rc::new(style));
+        root.bfc_root = true;
+        let children = self.build_children(node, &root.style, false);
         let children = self.fix_misparented(children, &root.style, false);
         self.finish_container(&mut root, children, false);
         root
@@ -705,7 +725,7 @@ impl<'a> Builder<'a> {
         // (One showing a document is replaced until its load fails.)
         let object_fallback = tag == "object" && self.ctx.images.get(&node).map_or(!crate::object_shows_document(doc, node), |i| i.broken);
         let image_alt = if tag == "img"
-            && self.ctx.images.get(&node).is_some_and(|image| image.broken)
+            && self.ctx.images.get(&node).is_some_and(|image| image.broken && !image.blocked)
             && doc.attr(node, "width").and_then(parse_dimension_attr).is_none()
             && doc.attr(node, "height").and_then(parse_dimension_attr).is_none()
             && style.width.is_auto()
@@ -1083,8 +1103,14 @@ impl<'a> Builder<'a> {
         match kind {
             BoxKind::TableRow => self.finish_row(&mut b, children),
             _ => {
-                if matches!(style.display, Display::Flex | Display::InlineFlex) {
+                // The text of a field or a menu is laid out by the control
+                // itself: `display: flex` or `grid` only makes it block-level.
+                let field = matches!(tag, "input" | "select" | "textarea");
+                if !field && matches!(style.display, Display::Flex | Display::InlineFlex) {
+                    let children = if style.webkit_box { self.wrap_inline_runs(&b, children) } else { children };
                     self.finish_flex(&mut b, children);
+                } else if field && matches!(style.display, Display::Grid | Display::InlineGrid) {
+                    self.finish_container(&mut b, children, false);
                 } else if tag=="frameset" || matches!(style.display, Display::Grid | Display::InlineGrid) {
                     self.finish_grid(&mut b, children);
                 } else if crate::table::is_row_group(&b) {
@@ -1128,9 +1154,12 @@ impl<'a> Builder<'a> {
             }
         }
         b.attr_size = (attr_w, attr_h);
-        if tag == "img" && broken && doc.attr(node, "alt").is_none() && b.attr_size == (None, None) {
+        if tag == "img" && broken && !b.image.as_ref().is_some_and(|i| i.blocked) && doc.attr(node, "alt").is_none() && b.attr_size == (None, None) {
             // No alt at all: a 16×16 broken-image icon.
             b.attr_size = (Some(16.0), Some(16.0));
+        }
+        if tag == "img" && b.image.as_ref().is_some_and(|i| i.blocked) && b.attr_size == (None, None) {
+            b.attr_size = (Some(0.0), Some(0.0));
         }
         b.ratio_only = tag == "svg" && attr_w.is_none() && attr_h.is_none() && b.image.is_some() && (doc.attr(node, "viewBox").is_some() || doc.attr(node, "viewbox").is_some());
         let has_media = b.image.as_ref().map(|i| !i.broken).unwrap_or(false);
@@ -1161,9 +1190,17 @@ impl<'a> Builder<'a> {
 
     /// Style of the placeholder text of a text field: its `::placeholder`
     /// style (carried in the marker slot for `input` / `textarea`), else
-    /// the field's style.
+    /// the field's style. The text has no box that could be a group of its
+    /// own: its `opacity` goes into the colour.
     fn placeholder_style(&self, node: NodeId, style: &Rc<ComputedStyle>) -> Rc<ComputedStyle> {
-        self.ctx.styles.pseudo(node, PseudoElement::Marker).cloned().unwrap_or_else(|| style.clone())
+        let Some(own) = self.ctx.styles.pseudo(node, PseudoElement::Marker) else { return style.clone() };
+        if own.opacity >= 1.0 {
+            return own.clone();
+        }
+        let mut faded = (**own).clone();
+        faded.color.a = (faded.color.a as f32 * own.opacity.max(0.0)).round() as u8;
+        faded.opacity = 1.0;
+        Rc::new(faded)
     }
 
     fn text_box(style: Rc<ComputedStyle>, text: &str) -> LayoutBox {
@@ -1410,23 +1447,28 @@ impl<'a> Builder<'a> {
             b.items = items;
             b.children = atomics;
         } else if has_inline {
-            let mut out = Vec::new();
-            let mut run: Vec<LayoutBox> = Vec::new();
-            for c in children {
-                if c.is_inline_level() || (!c.flow.is_in_flow() && !run.is_empty()) {
-                    run.push(c);
-                } else {
-                    self.flush_run(&mut run, &mut out, &b.style, true);
-                    out.push(c);
-                }
-            }
-            self.flush_run(&mut run, &mut out, &b.style, true);
-            b.children = out;
+            b.children = self.wrap_inline_runs(b, children);
             b.formatting = Formatting::Block;
         } else {
             b.children = children;
             b.formatting = Formatting::Block;
         }
+    }
+
+    /// Each run of inline-level children in an anonymous block of its own.
+    fn wrap_inline_runs(&self, b: &LayoutBox, children: Vec<LayoutBox>) -> Vec<LayoutBox> {
+        let mut out = Vec::new();
+        let mut run: Vec<LayoutBox> = Vec::new();
+        for c in children {
+            if c.is_inline_level() || (!c.flow.is_in_flow() && !run.is_empty()) {
+                run.push(c);
+            } else {
+                self.flush_run(&mut run, &mut out, &b.style, true);
+                out.push(c);
+            }
+        }
+        self.flush_run(&mut run, &mut out, &b.style, true);
+        out
     }
 
     /// The contents of a `<ruby>`: each run of base content followed by an

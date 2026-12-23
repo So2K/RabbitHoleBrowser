@@ -369,7 +369,7 @@ impl InvalidationMap {
             tags.contains(el.tag.as_str())
                 || el.id().is_some_and(|id| ids.contains(id))
                 || el.attr("class").is_some_and(|c| c.split_ascii_whitespace().any(|c| classes.contains(c)))
-                || el.attrs.iter().any(|(name, _)| attrs.contains(name.as_str()))
+                || el.attrs.iter().any(|(name, _)| attrs.contains(&*crate::cascade::selector_name(name)))
         })
     }
 
@@ -1250,7 +1250,7 @@ pub struct StyleEngine {
     /// Pseudo-elements with custom properties other than the element's.
     pseudo_vars: HashMap<NodeId, Vec<(rabbithole_css::PseudoElement, Rc<Vars>)>>,
     /// Inputs and result of each element's last custom-property cascade.
-    vars_memo: Vec<Option<crate::cascade::VarsMemo>>,
+    vars_memo: Vec<Option<Rc<crate::cascade::VarsMemo>>>,
     /// Element uses `inherit` on a non-inherited property.
     inherit_dep: Vec<bool>,
     need: Vec<u8>,
@@ -1474,6 +1474,7 @@ impl StyleEngine {
         self.defined_seen = doc.defined_custom.clone();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
+        let _shared_vars = crate::cascade::SharedVars::scope();
         self.walk(doc, &mut tree, opts, true, &mut Vec::new(), None);
         tree
     }
@@ -1674,7 +1675,9 @@ impl StyleEngine {
         let mut changes = Vec::new();
         crate::props::text::set_feature_values(self.feature_values.clone());
         crate::color_profile::set_names(self.color_profiles.clone());
+        let shared_vars = crate::cascade::SharedVars::scope();
         let recomputed = self.walk(doc, tree, opts, false, &mut changes, None);
+        drop(shared_vars);
         RestyleOutcome { full: false, changes, recomputed, flat_changed, previous: Vec::new() }
     }
 
@@ -1800,6 +1803,23 @@ impl StyleEngine {
                     }
                 }
             }
+            // Styles that depend on content: `<meta name=color-scheme>` sets the
+            // schemes of the root, letters and operators of formulas have a
+            // look of their own (see `presentational_css`).
+            let (scheme, text_of) = match mu {
+                Mutation::Attr { node, name, .. } => (doc.is_element(*node, "meta") && matches!(name.as_str(), "name" | "content"), None),
+                Mutation::Children { parent, child } => (doc.is_element(*child, "meta"), Some(*parent)),
+                Mutation::Text { node } => (false, doc.parent(*node)),
+                Mutation::Node { .. } => (false, None),
+            };
+            if scheme {
+                if let Some(root) = doc.html_element() {
+                    m.mark(root, N_SELF);
+                }
+            }
+            if let Some(p) = text_of.filter(|&p| doc.element(p).is_some_and(|e| matches!(e.tag.as_str(), "mi" | "mo")) && doc.is_connected(p)) {
+                m.mark(p, N_SELF);
+            }
             match mu {
                 Mutation::Attr { node, name, old } => {
                     let node = *node;
@@ -1807,9 +1827,9 @@ impl StyleEngine {
                         continue;
                     }
                     m.mark(node, N_SELF);
-                    let mut dep = inval.attrs.get(name.as_str()).cloned().unwrap_or_default();
+                    let mut dep = inval.attrs.get(&*crate::cascade::selector_name(name)).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
-                    if let Some(sels) = inval.attr_sels.get(name.as_str()) {
+                    if let Some(sels) = inval.attr_sels.get(&*crate::cascade::selector_name(name)) {
                         for (a, d) in sels {
                             if a.any_namespace || a.namespace.is_some() || rabbithole_css::selector::attr_value_matches(a, old.as_deref()) != rabbithole_css::selector::attr_value_matches(a, new) {
                                 dep.merge(d);

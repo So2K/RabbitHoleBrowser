@@ -29,6 +29,8 @@ pub struct Image {
     /// Placeholder for a resource that failed to load or decode (layout
     /// shows the broken-image icon / alt text instead).
     pub broken: bool,
+    /// Broken because the ad blocker refused it: nothing is painted.
+    pub blocked: bool,
     /// The natural size is only the default object size: the image has
     /// no natural aspect ratio (an SVG without width/height or viewBox).
     pub no_ratio: bool,
@@ -459,7 +461,7 @@ impl Image {
     /// Keep a producer's immutable RGBA allocation for the lifetime of the image.
     pub fn from_shared_rgba(width: u32, height: u32, rgba: Arc<Vec<u8>>) -> Image {
         debug_assert_eq!(rgba.len(), (width * height * 4) as usize);
-        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, no_ratio: false, vector: None, unoriented: None, source: None }
+        Image { width, height, rgba, video_frame: false, frame_raster: false, natural_width: width, natural_height: height, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None }
     }
 
     /// Marker image for a failed load (1×1 transparent, natural size 0).
@@ -469,6 +471,11 @@ impl Image {
         i.natural_height = 0;
         i.broken = true;
         i
+    }
+
+    /// [`Image::broken`] for a picture the ad blocker refused.
+    pub fn blocked() -> Image {
+        Image { blocked: true, ..Image::broken() }
     }
 
     /// Same pixels with a different intrinsic (CSS) size, e.g. a 2x
@@ -663,7 +670,7 @@ impl Image {
                 a.loop_count,
             ))
         });
-        Image { width: nw, height: nh, rgba: Arc::new(rgba), video_frame: self.video_frame, frame_raster: self.frame_raster, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
+        Image { width: nw, height: nh, rgba: Arc::new(rgba), video_frame: self.video_frame, frame_raster: self.frame_raster, natural_width: self.natural_width, natural_height: self.natural_height, anim, broken: self.broken, blocked: self.blocked, no_ratio: self.no_ratio, vector: self.vector.clone(), unoriented: self.unoriented.as_ref().map(|u| {
             let swapped = u.width == self.height && u.height == self.width && self.width != self.height;
             Arc::new(if swapped { u.resized(nh, nw) } else { u.resized(nw, nh) })
         }), source: self.source.clone() }

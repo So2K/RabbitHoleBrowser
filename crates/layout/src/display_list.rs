@@ -428,6 +428,36 @@ impl DisplayList {
         true
     }
 
+    /// What keeps the page's sticky and fixed boxes, and what reads the pixels
+    /// below, out of layers of their own (for diagnostics).
+    pub fn nesting_report(&self) -> String {
+        use DisplayItem::*;
+        let mut open: Vec<String> = Vec::new();
+        let mut out = String::new();
+        for (i, item) in self.items.iter().enumerate() {
+            let sticky = self.sticky.iter().position(|p| p.item == i && p.port.is_none());
+            let reads = matches!(item, BackdropFilter { .. } | LayerBlend(_) | Blended { .. }) || matches!(item, Transform3d(g) if g.blend != 0);
+            if (sticky.is_some() || matches!(item, PushFixed) || reads || Self::nested_has_fixed(item)) && !open.is_empty() || reads {
+                let what = match sticky {
+                    Some(n) => format!("sticky {n} {:?} in {:?}", self.sticky[n].bounds, self.sticky[n].cb),
+                    None => crate::paint::item_kind_name(item),
+                };
+                out += &format!("\n  {i} {what} inside [{}]", open.join(" > "));
+            }
+            match item {
+                PushClip(r) => open.push(format!("clip {r:?}")),
+                PushClipRounded(r, _) => open.push(format!("round clip {r:?}")),
+                PushClipPath { bounds, .. } => open.push(format!("path {bounds:?}")),
+                PushTransform(m) => open.push(match sticky { Some(n) => format!("sticky {n}"), None => format!("transform {m:?}") }),
+                PushLayer(r) => open.push(format!("group {r:?}")),
+                PushFixed => open.push("fixed".into()),
+                PopClip | PopTransform | PopLayer(_) | PopFixed => { open.pop(); }
+                _ => {}
+            }
+        }
+        out
+    }
+
     /// A group item (filter, blend, isolation, 3D) holds a fixed scope.
     fn nested_has_fixed(item: &DisplayItem) -> bool {
         let any = |items: &[DisplayItem]| items.iter().any(|i| matches!(i, DisplayItem::PushFixed) || Self::nested_has_fixed(i));
@@ -1003,11 +1033,125 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
     }
     let hits = std::mem::take(&mut p.hits);
     list.hits = hits;
+    // (A fixed box may also be below the end of a short page.)
+    let seen = Rect::new(bounds.x, bounds.y, bounds.w.max(ctx.viewport_width - bounds.x), bounds.h.max(ctx.viewport_height - bounds.y));
+    list.lift_out_of_clips(seen);
     list.validate_animated();
     list
 }
 
 impl DisplayList {
+    /// Move the page's sticky and fixed boxes out of plain rectangular clips
+    /// around them (`overflow: clip` or paint containment of a page column),
+    /// so that they can be layers of their own: the clip is closed before the
+    /// box and opened again after it. Only where the picture stays the same at
+    /// every scroll position: the clip never cuts the box from above or below,
+    /// and what it cuts at the sides is clipped inside the box instead.
+    fn lift_out_of_clips(&mut self, page: Rect) {
+        use DisplayItem::*;
+        const EPS: f32 = 0.01;
+        let has_fixed = !self.fixed_bounds.is_empty();
+        if !has_fixed && !self.sticky.iter().any(|p| p.port.is_none()) {
+            return;
+        }
+        let sticky: std::collections::HashMap<usize, usize> = self.sticky.iter().enumerate().filter(|(_, p)| p.port.is_none()).map(|(n, p)| (p.item, n)).collect();
+        let scroller_clips: std::collections::HashSet<usize> = self.scrollers.iter().map(|s| s.item).collect();
+        let animated: std::collections::HashSet<usize> = self.animated.iter().map(|r| r.start).collect();
+        let opens = |i: &DisplayItem| matches!(i, PushClip(_) | PushClipRounded(..) | PushClipPath { .. } | PushTransform(_) | PushLayer(_) | PushFixed);
+        let closes = |i: &DisplayItem| matches!(i, PopClip | PopTransform | PopLayer(_) | PopFixed);
+        // The runs to lift: (first, end, the clips around it, the side clip it needs).
+        let mut runs: Vec<(usize, usize, Vec<rabbithole_gfx::Rect>, Option<rabbithole_gfx::Rect>)> = Vec::new();
+        // The open scopes: `Some` for a plain clip that may be reopened.
+        let mut stack: Vec<Option<rabbithole_gfx::Rect>> = Vec::new();
+        let mut i = 0;
+        while i < self.items.len() {
+            let item = &self.items[i];
+            let patch = sticky.get(&i).map(|&n| &self.sticky[n]);
+            if !stack.is_empty() && (patch.is_some() || matches!(item, PushFixed)) {
+                if let Some(clips) = stack.iter().copied().collect::<Option<Vec<rabbithole_gfx::Rect>>>() {
+                    let mut side: Option<rabbithole_gfx::Rect> = None;
+                    let ok = clips.iter().all(|c| match patch {
+                        None => c.x <= page.x + EPS && c.y <= page.y + EPS && c.right() >= page.right() - EPS && c.bottom() >= page.bottom() - EPS,
+                        Some(p) => {
+                            use rabbithole_style::Length;
+                            let (above, below) = (p.bounds.y - p.border_rect.y, p.bounds.bottom() - p.border_rect.bottom());
+                            let vertical = matches!((&p.inset.left, &p.inset.right), (Length::Auto, Length::Auto));
+                            let top = p.cb.y.min(p.border_rect.y) + above.min(0.0);
+                            let bottom = p.cb.bottom().max(p.border_rect.bottom()) + below.max(0.0);
+                            if p.bounds.x < c.x || p.bounds.right() > c.right() {
+                                let (x0, x1) = side.map_or((c.x, c.right()), |s| (s.x.max(c.x), s.right().min(c.right())));
+                                side = Some(rabbithole_gfx::Rect::new(x0, -1e6, (x1 - x0).max(0.0), 1e7));
+                            }
+                            vertical && top >= c.y - EPS && bottom <= c.bottom() + EPS
+                        }
+                    });
+                    if ok {
+                        let mut depth = 0usize;
+                        let end = self.items[i..].iter().position(|x| {
+                            if opens(x) { depth += 1 } else if closes(x) { depth = depth.saturating_sub(1) }
+                            depth == 0
+                        });
+                        let Some(len) = end else { return };
+                        runs.push((i, i + len + 1, clips, side));
+                        i += len + 1;
+                        continue;
+                    }
+                }
+            }
+            if opens(item) {
+                stack.push(match item {
+                    PushClip(r) if !scroller_clips.contains(&i) && !animated.contains(&i) => Some(*r),
+                    _ => None,
+                });
+            } else if closes(item) {
+                stack.pop();
+            }
+            i += 1;
+        }
+        if runs.is_empty() {
+            return;
+        }
+        let old = std::mem::take(&mut self.items);
+        let count = old.len();
+        let mut out: Vec<DisplayItem> = Vec::with_capacity(count + runs.len() * 6);
+        let mut at: Vec<usize> = Vec::with_capacity(count + 1);
+        let mut next = runs.into_iter().peekable();
+        let mut closing: Option<(usize, usize, Vec<rabbithole_gfx::Rect>, bool)> = None;
+        for (i, item) in old.into_iter().enumerate() {
+            if let Some((_, end, clips, side)) = next.next_if(|r| r.0 == i) {
+                out.extend(clips.iter().map(|_| PopClip));
+                at.push(out.len());
+                out.push(item);
+                if let Some(r) = side { out.push(PushClip(r)); }
+                closing = Some((i, end, clips, side.is_some()));
+            } else {
+                if closing.as_ref().is_some_and(|c| c.3 && i + 1 == c.1) { out.push(PopClip); }
+                at.push(out.len());
+                out.push(item);
+            }
+            if closing.as_ref().is_some_and(|c| i + 1 == c.1) {
+                let (_, _, clips, _) = closing.take().unwrap();
+                out.extend(clips.into_iter().map(PushClip));
+            }
+        }
+        at.push(out.len());
+        self.items = out;
+        for p in &mut self.sticky { p.item = at[p.item]; }
+        for s in &mut self.scrollers {
+            s.item = at[s.item];
+            if s.end <= count { s.end = at[s.end]; }
+        }
+        for r in &mut self.animated {
+            // `end` is exclusive: just after the last item of the run.
+            let last = r.end.checked_sub(1).filter(|&e| e < count);
+            r.end = last.map_or(r.end, |e| at[e] + 1);
+            r.start = at[r.start];
+            r.transform = at[r.transform];
+            r.layer = at[r.layer];
+            r.pop_layer = at[r.pop_layer];
+        }
+    }
+
     /// Keep only the runs whose items still have the recorded shape (an
     /// enclosing group may have moved items around).
     fn validate_animated(&mut self) {
@@ -1462,7 +1606,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     border_rect: root.rect,
                     cb,
                     inset: root.style.inset,
-                    bounds: root.subtree_bounds(),
+                    bounds: root.clipped_bounds(),
                     port: self.nested_port.then_some(self.sticky_scrollport),
                 });
             }
@@ -1507,6 +1651,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         // A box under a 3D transform or in a 3D rendering context: its
         // items are grouped (from `group3d.0`) and mapped at paint time.
         let mut group3d: Option<(usize, usize, Group3d)> = None;
+        let mut inside3d = false;
         let blended = root.style.mix_blend_mode != 0 && root.style.has_transform();
         let matrix = if root.wm_transform.is_none() && (parent3d != 0 || blended || root.style.transform3d.is_some() || !root.style.transform.iter().all(rabbithole_style::TransformOp::is_2d)) {
             use rabbithole_gfx::mat4;
@@ -1549,6 +1694,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 self.push_scope(HitScope::Transform(inverse));
                 // The mapping is not affine: no culling inside.
                 self.bounds = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+                inside3d = in_context;
                 group3d = Some((self.list.items.len(), self.list.sticky.len(), Group3d { matrix: snapped, backface_hidden, preserve, blend: 0, items: Vec::new() }));
                 None
             } else if mat4::is_2d(&full) && p3d.and_then(|p| p.perspective).is_none() {
@@ -1767,7 +1913,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if blend_outside {
                 g.blend = root.style.mix_blend_mode;
             }
-            self.list.push(DisplayItem::Transform3d(Box::new(g)));
+            // (Decided for a whole 3D rendering context: its planes sort by depth.)
+            if g.items.is_empty() {
+                // Nothing to map (and no reason to keep the page out of tiles).
+            } else if !inside3d && crate::paint3d::is_flat(&g) {
+                crate::paint3d::flatten(g, &mut self.list.items);
+            } else {
+                self.list.push(DisplayItem::Transform3d(Box::new(g)));
+            }
         }
         self.pop_wrappers(pushed_matrix, pushed_transform);
         if promote && layer && pushed_matrix && !pushed_transform && !clipped && !rect_clipped && mask_none && self.list.sticky.len() == sticky_start && run_transform == start {
@@ -3076,6 +3229,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             self.list.push(DisplayItem::Rect { rect: b.content_rect, color: Color::rgb(0, 0, 0), radius: 0.0 });
         }
         match &b.image {
+            Some(img) if img.blocked => {}
             Some(img) if img.broken => self.paint_broken_image(b),
             Some(img) => self.paint_image_content(b, img.clone()),
             None if b.text.is_some() => self.paint_pending_image_alt(b),
@@ -3096,7 +3250,10 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// round play button in the middle.
     fn paint_blocked_play(&mut self, b: &LayoutBox, poster: bool) {
         let r = b.content_rect;
-        if !poster {
+        // A silent loop is a moving background: what the page put behind it
+        // (a still picture, usually) stays visible.
+        let background = b.node.is_some_and(|n| self.ctx.doc.attr(n, "muted").is_some() && self.ctx.doc.attr(n, "loop").is_some());
+        if !poster && !background {
             self.list.push(DisplayItem::Rect { rect: r, color: Color::rgb(24, 24, 24), radius: 0.0 });
         }
         let Some((circle, _)) = crate::button_hit::blocked_play_button(r) else { return };

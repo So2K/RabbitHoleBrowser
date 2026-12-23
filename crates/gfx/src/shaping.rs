@@ -686,6 +686,12 @@ impl FontContext {
                 Some(u16::from_be_bytes([bytes[0], bytes[1]]))
             };
             let em = face.units_per_em() as f32;
+            // Browsers on Windows measure an "x" and the widest glyph box.
+            if cfg!(windows) {
+                let x = face.glyph_hor_advance(face.glyph_index('x')?).filter(|&w| w > 0)? as f32;
+                let all = face.global_bounding_box();
+                return Some((x / em, x.max(all.x_max as f32 - all.x_min as f32) / em));
+            }
             let average = word(b"OS/2", 2)
                 .map(|w| w as i16)
                 .filter(|&w| w > 0)
@@ -695,7 +701,8 @@ impl FontContext {
             Some((average / em, max / em))
         });
         let (average, max) = metrics.unwrap_or((0.5, 1.0));
-        (columns.saturating_sub(1) as f32 * average + max) * size
+        let width = columns.saturating_sub(1) as f32 * average * size;
+        if cfg!(windows) { (width + (max * size).round()).ceil() } else { width + max * size }
     }
 
     /// `ch` (advance of "0") and `ex` (x-height) of the font chosen for a

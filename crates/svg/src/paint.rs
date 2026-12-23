@@ -237,6 +237,12 @@ impl<'a> Painter<'a> {
                     }
                 }
             }
+            Kind::Foreign { picture, .. } => {
+                if let (true, Some((image, area))) = (props.visible, picture.get()) {
+                    let src = Rect::new(0.0, 0.0, image.width as f32, image.height as f32);
+                    self.canvas.draw_image_region(image, src, *area, 1.0);
+                }
+            }
             Kind::Use { href, x, y, width, height } => {
                 if self.tree.context_paint {
                     let bbox = node.bbox.unwrap_or(Rect::new(*x, *y, 0.0, 0.0));

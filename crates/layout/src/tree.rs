@@ -1334,6 +1334,37 @@ impl LayoutBox {
         }
     }
 
+    /// [`LayoutBox::subtree_bounds`] without what overflow clips inside the
+    /// subtree hide (a scrolled list is as tall as its box). A box that
+    /// absolute or fixed descendants may escape counts whole.
+    pub(crate) fn clipped_bounds(&self) -> Rect {
+        let mut inner: Option<Rect> = None;
+        let mut add = |r: Rect| inner = Some(inner.map_or(r, |i| i.union(&r)));
+        self.lines.iter().flat_map(|l| &l.fragments).for_each(|f| add(f.rect));
+        self.children.iter().for_each(|c| add(c.clipped_bounds()));
+        let Some(mut inner) = inner else { return self.rect };
+        let (x, y) = self.overflow_clip_axes();
+        if (x || y) && self.wm_transform.is_none() && self.col_pieces.is_none() && !self.has_escaping_descendant(crate::block::contains_absolutes(&self.style)) {
+            let edge = crate::background::overflow_clip_edge(self).0;
+            if x {
+                let (l, r) = (inner.x.max(edge.x), inner.right().min(edge.right()));
+                (inner.x, inner.w) = (l, (r - l).max(0.0));
+            }
+            if y {
+                let (t, b) = (inner.y.max(edge.y), inner.bottom().min(edge.bottom()));
+                (inner.y, inner.h) = (t, (b - t).max(0.0));
+            }
+            if inner.w <= 0.0 || inner.h <= 0.0 { return self.rect; }
+        }
+        self.rect.union(&inner)
+    }
+
+    fn has_escaping_descendant(&self, contained: bool) -> bool {
+        self.children.iter().any(|c| c.fixed
+            || (!contained && c.flow == Flow::Absolute)
+            || c.has_escaping_descendant(contained || crate::block::contains_absolutes(&c.style)))
+    }
+
     /// Union of the border boxes / fragments of the subtree (ignores clips).
     pub fn subtree_bounds(&self) -> Rect {
         let mut r = self.rect;

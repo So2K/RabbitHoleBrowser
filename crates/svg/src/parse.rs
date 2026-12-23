@@ -100,6 +100,12 @@ pub enum Kind {
         rect: Rect,
         par: AspectRatio,
     },
+    /// `<foreignObject>`: the picture of its HTML, once drawn, and the area
+    /// that covers (overflow is visible when CSS says so).
+    Foreign {
+        rect: Rect,
+        picture: std::sync::Arc<std::sync::OnceLock<(Image, Rect)>>,
+    },
     Gradient(Gradient),
     ClipPath {
         units_bbox: bool,
@@ -191,6 +197,8 @@ pub struct Built {
     pub view_transform: Option<rabbithole_gfx::Matrix>,
     pub context_paint: bool,
     pub has_markers: bool,
+    /// References of `<use>` elements without a target.
+    pub missing: Vec<String>,
 }
 
 const MAX_DEPTH: usize = 64;
@@ -208,6 +216,7 @@ struct Builder<'a> {
     paths: Vec<usize>,
     viewport: (f32, f32),
     filters: HashMap<String, std::sync::Arc<crate::filter::FilterDef>>,
+    missing: Vec<String>,
 }
 
 /// Only path nodes need this temporary. Keep the final segments in
@@ -333,8 +342,9 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     let par = parse_aspect_ratio(attr_ci(doc, root, "preserveaspectratio"));
     let (vw, vh) = view.root(viewport);
 
-    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), paths: Vec::new(), viewport: (vw, vh), filters: HashMap::new() };
+    let mut b = Builder { doc, styles, style_of, resources, rules, nodes: Vec::new(), ids: HashMap::new(), built: HashMap::new(), paths: Vec::new(), viewport: (vw, vh), filters: HashMap::new(), missing: Vec::new() };
     let root_idx = b.build_node(root, 0, true, TextFlow::default())?;
+    b.resolve_outside();
     b.resolve_filters();
     b.resolve_gradients();
     b.resolve_patterns();
@@ -345,7 +355,7 @@ pub fn build_in(doc: &Document, root: NodeId, styles: Option<&rabbithole_style::
     };
     let context_paint = b.nodes.iter().any(|node| contextual(&node.spec)
         || matches!(&node.kind, Kind::Text(t) if t.chunks.iter().any(|c| contextual(&c.spec))));
-    let mut built = Built { context_paint, has_markers: false, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
+    let mut built = Built { context_paint, has_markers: false, missing: b.missing, nodes: b.nodes, root: root_idx, ids: b.ids, width, height, viewbox, par, overflow_visible, filters: b.filters, background: None, zero_viewbox, zero_size, view_transform: None };
     if !b.paths.is_empty() {
         // A shape's own box is independent of text. Resolve its transform
         // before measuring the text path, so enclosing groups and text
@@ -630,6 +640,52 @@ impl<'a> Builder<'a> {
         idx
     }
 
+    /// Add the element a `<use>` of another file names to this drawing,
+    /// under the reference itself as its id. It inherits from the `<use>`
+    /// like a local target; the page's selectors do not reach it.
+    fn import(&mut self, href: &str, depth: usize, flow: TextFlow) {
+        let Some((doc, id)) = self.resources.and_then(|r| r.sprite(href)) else {
+            self.missing.push(href.to_string());
+            return;
+        };
+        let Some(target) = doc.element_by_id(&id) else { return };
+        let first = self.nodes.len();
+        let unstyled = |_: NodeId, _: &str| None;
+        let mut file = Builder {
+            doc: &doc, styles: None, style_of: &unstyled, resources: None, rules: Vec::new(),
+            nodes: std::mem::take(&mut self.nodes), ids: std::mem::take(&mut self.ids), built: HashMap::new(), paths: Vec::new(),
+            viewport: self.viewport, filters: HashMap::new(), missing: Vec::new(),
+        };
+        let index = file.build_node(target, depth + 1, false, flow);
+        // Gradients, masks and clip paths it refers to.
+        let mut wanted: Vec<String> = Vec::new();
+        for n in std::iter::once(target).chain(doc.descendants(target)) {
+            for (_, v) in doc.element(n).map(|e| e.attrs.as_slice()).unwrap_or_default() {
+                for part in v.split("url(").skip(1) {
+                    let name = part.split(')').next().unwrap_or("").trim().trim_matches(['"', '\'']);
+                    if let Some(name) = name.strip_prefix('#') {
+                        wanted.push(name.to_string());
+                    }
+                }
+            }
+        }
+        for name in wanted {
+            if !file.ids.contains_key(&name) {
+                if let Some(n) = doc.element_by_id(&name) {
+                    let _ = file.build_node(n, depth + 1, false, flow);
+                }
+            }
+        }
+        (self.nodes, self.ids) = (file.nodes, file.ids);
+        // (Hit testing maps nodes to the page's elements.)
+        for node in &mut self.nodes[first..] {
+            node.dom = None;
+        }
+        if let Some(index) = index {
+            self.ids.insert(href.to_string(), index);
+        }
+    }
+
     fn element_children(&self, n: NodeId) -> Vec<NodeId> {
         self.doc.child_elements(n).collect()
     }
@@ -753,9 +809,16 @@ impl<'a> Builder<'a> {
                 mk(Kind::Symbol { viewbox, par, width, height, overflow_visible }, children)
             }
             "use" => {
-                let href = self.reference_id(n)?;
+                let mut href = self.reference_id(n)?;
                 if href.is_empty() {
                     return None;
+                }
+                let mut file = self.href(n).is_some_and(|h| !h.starts_with('#'));
+                if file {
+                    // The page's own address in front of a local id.
+                    if let Some(id) = self.resources.and_then(|r| r.local_filter_id(&href)) {
+                        (href, file) = (id, false);
+                    }
                 }
                 let x = self.geo(n, "x", vw).unwrap_or(0.0);
                 let y = self.geo(n, "y", vh).unwrap_or(0.0);
@@ -764,10 +827,14 @@ impl<'a> Builder<'a> {
                 // Make sure the referenced element exists in the tree even
                 // when it lives outside this <svg> (sprite sheets).
                 if !self.ids.contains_key(&href) {
-                    if let Some(target) = self.doc.element_by_id(&href) {
+                    if file {
+                        self.import(&href, depth, flow);
+                    } else if let Some(target) = self.doc.element_by_id(&href) {
                         if !self.doc.descendants(target).any(|d| d == n) {
                             let _ = self.build_node(target, depth + 1, false, flow);
                         }
+                    } else {
+                        self.missing.push(href.clone());
                     }
                 }
                 mk(Kind::Use { href, x, y, width, height }, Vec::new())
@@ -867,6 +934,19 @@ impl<'a> Builder<'a> {
                 let par = parse_aspect_ratio(self.attr(n, "preserveaspectratio"));
                 mk(Kind::Image { image, rect: Rect::new(x, y, w.max(0.0), h.max(0.0)), par }, Vec::new())
             }
+            // Its HTML is laid out by the embedder, which knows CSS boxes
+            // (nobody does for an SVG image: nothing is drawn).
+            "foreignobject" => {
+                self.styles?;
+                let x = self.geo(n, "x", vw).unwrap_or(0.0);
+                let y = self.geo(n, "y", vh).unwrap_or(0.0);
+                let w = self.geo(n, "width", vw).unwrap_or(0.0);
+                let h = self.geo(n, "height", vh).unwrap_or(0.0);
+                if !(w > 0.0 && h > 0.0 && w.is_finite() && h.is_finite()) {
+                    return None;
+                }
+                mk(Kind::Foreign { rect: Rect::new(x, y, w, h), picture: Default::default() }, Vec::new())
+            }
             "lineargradient" | "radialgradient" => {
                 let linear = tag == "lineargradient";
                 let g = self.build_gradient(n, linear, server_transform);
@@ -912,7 +992,7 @@ impl<'a> Builder<'a> {
                 return None;
             }
             // Never rendered / unsupported.
-            "title" | "desc" | "metadata" | "style" | "script" | "foreignobject"
+            "title" | "desc" | "metadata" | "style" | "script"
             | "font" | "font-face" | "animate" | "animatetransform" | "animatemotion" | "set" | "view" | "cursor" => {
                 return None;
             }
@@ -925,6 +1005,47 @@ impl<'a> Builder<'a> {
         let attr = |x: NodeId, name: &str| self.attr(x, name).map(str::to_string);
         let spec = |x: NodeId| self.specified(x);
         crate::filter::build_filter(self.doc, n, &attr, &spec, &decode_data_url, self.resources)
+    }
+
+    /// Build the clip paths, masks, gradients, patterns and markers this
+    /// drawing takes from another `<svg>` of the page (ids are the
+    /// document's, and design tools put shared definitions into one).
+    fn resolve_outside(&mut self) {
+        let mut i = 0;
+        // (Definitions built here are visited too: they may refer further.)
+        while i < self.nodes.len() && self.nodes.len() < 20_000 {
+            let node = &self.nodes[i];
+            let mut wanted: Vec<String> = Vec::new();
+            for paint in [&node.spec.fill, &node.spec.stroke].into_iter().flatten() {
+                if let crate::style::PaintSpec::Url(server) = paint {
+                    wanted.push(server.id.to_string());
+                }
+            }
+            if let Some(crate::style::ClipRef::Id(id)) = &node.spec.clip_path {
+                wanted.push(id.clone());
+            }
+            wanted.extend(node.spec.mask.as_deref().map(str::to_string));
+            match &node.kind {
+                Kind::Gradient(g) => wanted.extend(g.href.as_deref().map(str::to_string)),
+                Kind::Pattern(p) => wanted.extend(p.href.clone()),
+                _ => {}
+            }
+            for id in wanted {
+                if self.ids.contains_key(&id) {
+                    continue;
+                }
+                let Some(el) = self.doc.element_by_id(&id) else { continue };
+                let server = self.doc.tag(el).is_some_and(|t| {
+                    ["clippath", "mask", "lineargradient", "radialgradient", "pattern"].iter().any(|k| t.eq_ignore_ascii_case(k))
+                });
+                // Nothing in a `display: none` drawing is there to use.
+                let rendered = self.styles.is_none_or(|s| s.get(el).is_some());
+                if server && rendered && !self.built.contains_key(&el) {
+                    let _ = self.build_node(el, 1, false, TextFlow::default());
+                }
+            }
+            i += 1;
+        }
     }
 
     /// Build the `<filter>` elements referenced from outside this `<svg>`.
@@ -1510,7 +1631,7 @@ fn compute_bboxes(b: &mut Built) {
         let own = match &node.kind {
             Kind::Shape { path, .. } => path_bbox(path),
             Kind::Text(t) => t.approx_bbox(),
-            Kind::Image { rect, .. } => Some(*rect),
+            Kind::Image { rect, .. } | Kind::Foreign { rect, .. } => Some(*rect),
             Kind::Svg { rect, .. } => Some(*rect),
             Kind::Use { href, x, y, width, height } => {
                 let target = b.ids.get(href).copied();

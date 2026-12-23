@@ -328,6 +328,7 @@ pub(crate) fn fit_knots(cmds: &[Cmd], upem: f32, zones: &[Zone], scale: f32) -> 
             target[i] = Some(r + ((e.y - zy) * scale).round());
         }
     }
+    let zoned: Vec<bool> = target.iter().map(Option::is_some).collect();
     // Stems: a bottom edge and the next edge when it is a top, close enough.
     let max_stem = upem * 0.2;
     let mut i = 0;
@@ -349,6 +350,30 @@ pub(crate) fn fit_knots(cmds: &[Cmd], upem: f32, zones: &[Zone], scale: f32) -> 
             i += 2;
         } else {
             i += 1;
+        }
+    }
+    // White gaps stay open: with the edges below and above a gap rounded
+    // towards each other the dot of an `i` melts into its stem.
+    for i in 0..n.saturating_sub(1) {
+        let (Some(below), Some(above)) = (target[i], target[i + 1]) else { continue };
+        if edges[i].side != Side::Top || edges[i + 1].side != Side::Bottom {
+            continue;
+        }
+        let gap = ((edges[i + 1].y - edges[i].y) * scale).min(1.0);
+        let missing = below + gap - above;
+        if above - below >= gap * 0.55 {
+            continue;
+        }
+        let top = (i + 2 < n && edges[i + 2].side == Side::Top).then(|| target[i + 2]).flatten();
+        match top {
+            // The upper stroke gives way: whole when it is free, thinner
+            // when a zone holds its top.
+            Some(t) if zoned[i + 2] => target[i + 1] = Some((above + missing).min(t - 0.8).max(above)),
+            Some(t) => {
+                target[i + 1] = Some(above + missing);
+                target[i + 2] = Some(t + missing);
+            }
+            None => target[i + 1] = Some(above + missing),
         }
     }
     // Other edges (serifs, steps next to a stem) within a pixel of a fitted
@@ -687,6 +712,23 @@ mod tests {
         let r = rasterize(&bar, 0.01, 0.0, &knots);
         assert_eq!(r.height, 1, "{:?}", rows(&r));
         assert!(r.coverage[3] >= 200, "{}", r.coverage[3]);
+    }
+
+    #[test]
+    fn the_dot_of_an_i_keeps_its_distance() {
+        // Inter's `i`: a stem to the x-height, a dot whose top falls into
+        // the cap-height zone.
+        let mut i = rect(100.0, 0.0, 200.0, 546.0);
+        i.extend(rect(90.0, 620.0, 210.0, 745.0));
+        let zones = [Zone { y: 0.0, side: Side::Bottom }, Zone { y: 546.0, side: Side::Top }, Zone { y: 727.0, side: Side::Top }];
+        for px in 10..=20 {
+            let scale = px as f32 / 1000.0;
+            let knots = fit_knots(&i, 1000.0, &zones, scale);
+            let gap = fit_y(&knots, 620.0 * scale) - fit_y(&knots, 546.0 * scale);
+            assert!(gap >= (0.074 * px as f32).min(1.0) * 0.54, "{px} px: gap {gap}, knots {knots:?}");
+            let dot = fit_y(&knots, 745.0 * scale) - fit_y(&knots, 620.0 * scale);
+            assert!(dot >= 0.79, "{px} px: dot {dot}");
+        }
     }
 
     #[test]

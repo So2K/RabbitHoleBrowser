@@ -70,7 +70,10 @@ impl Turbulence {
         t
     }
 
-    fn noise2(&self, channel: usize, vec: [f64; 2], stitch: Option<&Stitch>) -> f64 {
+    /// The four channels' noise at `vec`: they share the lattice cell and
+    /// the interpolation weights, only the gradients differ.
+    #[inline]
+    fn noise2(&self, vec: [f64; 2], stitch: Option<&Stitch>) -> [f64; 4] {
         let s_curve = |t: f64| t * t * (3.0 - 2.0 * t);
         let lerp = |t: f64, a: f64, b: f64| a + t * (b - a);
         let t = vec[0] + PERLIN_N as f64;
@@ -106,21 +109,18 @@ impl Turbulence {
         let b11 = self.lattice[j + by1];
         let sx = s_curve(rx0);
         let sy = s_curve(ry0);
-        let g = &self.gradient[channel];
         let at = |q: [f64; 2], rx: f64, ry: f64| rx * q[0] + ry * q[1];
-        let u = at(g[b00], rx0, ry0);
-        let v = at(g[b10], rx1, ry0);
-        let a = lerp(sx, u, v);
-        let u = at(g[b01], rx0, ry1);
-        let v = at(g[b11], rx1, ry1);
-        let b = lerp(sx, u, v);
-        lerp(sy, a, b)
+        std::array::from_fn(|k| {
+            let g = &self.gradient[k];
+            let a = lerp(sx, at(g[b00], rx0, ry0), at(g[b10], rx1, ry0));
+            let b = lerp(sx, at(g[b01], rx0, ry1), at(g[b11], rx1, ry1));
+            lerp(sy, a, b)
+        })
     }
 
-    /// The noise value of `channel` at `point` (user space). `tile` is the
-    /// primitive subregion (x, y, w, h) for `stitchTiles="stitch"`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn turbulence(&self, channel: usize, point: [f64; 2], base_x: f64, base_y: f64, octaves: u32, fractal: bool, tile: Option<[f64; 4]>) -> f64 {
+    /// The noise value of the four channels at `point` (user space). `tile`
+    /// is the primitive subregion (x, y, w, h) for `stitchTiles="stitch"`.
+    pub fn turbulence(&self, point: [f64; 2], base_x: f64, base_y: f64, octaves: u32, fractal: bool, tile: Option<[f64; 4]>) -> [f64; 4] {
         let (mut bfx, mut bfy) = (base_x, base_y);
         let mut stitch = None;
         if let Some([tx, ty, tw, th]) = tile {
@@ -143,12 +143,14 @@ impl Turbulence {
                 wrap_y: (ty * bfy + PERLIN_N as f64 + height as f64) as i32,
             });
         }
-        let mut sum = 0.0;
+        let mut sum = [0.0; 4];
         let mut v = [point[0] * bfx, point[1] * bfy];
         let mut ratio = 1.0;
         for _ in 0..octaves {
-            let n = self.noise2(channel, v, stitch.as_ref());
-            sum += if fractal { n / ratio } else { n.abs() / ratio };
+            let n = self.noise2(v, stitch.as_ref());
+            for (s, n) in sum.iter_mut().zip(n) {
+                *s += if fractal { n / ratio } else { n.abs() / ratio };
+            }
             v = [v[0] * 2.0, v[1] * 2.0];
             ratio *= 2.0;
             if let Some(s) = stitch.as_mut() {
@@ -169,14 +171,14 @@ mod tests {
     #[test]
     fn turbulence_is_deterministic_and_bounded() {
         let t = Turbulence::new(0.0);
-        let a = t.turbulence(0, [10.5, 3.5], 0.05, 0.05, 2, false, None);
-        let b = Turbulence::new(0.0).turbulence(0, [10.5, 3.5], 0.05, 0.05, 2, false, None);
+        let a = t.turbulence([10.5, 3.5], 0.05, 0.05, 2, false, None);
+        let b = Turbulence::new(0.0).turbulence([10.5, 3.5], 0.05, 0.05, 2, false, None);
         assert_eq!(a, b);
         for i in 0..50 {
-            let v = t.turbulence(3, [i as f64 * 1.7, i as f64 * 0.3], 0.1, 0.1, 3, true, None);
-            assert!(v.abs() < 2.0);
+            let v = t.turbulence([i as f64 * 1.7, i as f64 * 0.3], 0.1, 0.1, 3, true, None);
+            assert!(v.iter().all(|v| v.abs() < 2.0));
         }
         // A zero frequency gives a constant.
-        assert_eq!(t.turbulence(1, [5.0, 5.0], 0.0, 0.0, 1, false, None), t.turbulence(1, [50.0, 9.0], 0.0, 0.0, 1, false, None));
+        assert_eq!(t.turbulence([5.0, 5.0], 0.0, 0.0, 1, false, None), t.turbulence([50.0, 9.0], 0.0, 0.0, 1, false, None));
     }
 }

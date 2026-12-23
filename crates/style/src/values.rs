@@ -1220,8 +1220,8 @@ fn lin_of(lv: &LengthValue) -> Option<Lin> {
         LengthValue::Ic(v) => l.ic = *v,
         LengthValue::Lh(v) => l.lh = *v,
         LengthValue::Calc(lin) => l = *lin,
-        LengthValue::Math(_, args) => l = *args.first()?,
-        LengthValue::Tree(_) | LengthValue::Auto => return None,
+        // (Comparisons need their units resolved first: the tree keeps them.)
+        LengthValue::Math(..) | LengthValue::Tree(_) | LengthValue::Auto => return None,
     }
     Some(l)
 }

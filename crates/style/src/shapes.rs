@@ -14,7 +14,7 @@ fn res(l: Length, base: f32) -> f32 {
 fn radii_in(radii: &[(Length, Length); 4], r: Rect, rb: Rect) -> Radii {
     let mut out = [(0.0, 0.0); 4];
     for i in 0..4 {
-        out[i] = (res(radii[i].0, rb.w).max(0.0), res(radii[i].1, rb.h).max(0.0));
+        out[i] = (res(radii[i].0, rb.w).clamp(0.0, 1e7), res(radii[i].1, rb.h).clamp(0.0, 1e7));
     }
     clamp_radii(r, out)
 }

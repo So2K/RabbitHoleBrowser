@@ -211,7 +211,7 @@ impl Hitter<'_> {
                     }
                 }
             }
-            Kind::Image { rect, .. } => {
+            Kind::Image { rect, .. } | Kind::Foreign { rect, .. } => {
                 let (fill, _) = hit_areas(props.pointer_events, props.visible, true, false);
                 if fill && self.local(&m).is_some_and(|p| rect.contains(p.x, p.y)) {
                     target.map(|t| self.record(t));

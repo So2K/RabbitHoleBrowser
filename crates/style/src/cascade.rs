@@ -7,7 +7,7 @@ use crate::props::{self, ApplyCtx};
 use crate::values::{self, ColorValue, LengthContext};
 use crate::{FontFace, FontSource, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use rabbithole_css::selector::{Compound, MatchState, Pseudo, Selector, SelectorMatcher, Specificity};
-use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted};
+use rabbithole_css::selector::{is_host_selector, is_part_selector, is_slotted_selector, matches_part, matches_slotted, slots_of};
 use rabbithole_css::{declaration_uses_attr as uses_attr, parse_declaration_list, parse_stylesheet, rollback_keyword, value_uses_custom_function as has_call, Declaration, FunctionRule, PseudoElement, Rollback, Rule, StyleRule, Token};
 use rabbithole_dom::{Document, NodeId};
 use std::collections::{HashMap, HashSet};
@@ -297,7 +297,7 @@ impl DocRuleFeatures {
                 } else {
                     self.tags.contains(&el.tag)
                 })
-            || (!self.attrs.is_empty() && el.attrs.iter().any(|(name, _)| self.attrs.contains(name)))
+            || (!self.attrs.is_empty() && el.attrs.iter().any(|(name, _)| self.attrs.contains(&*selector_name(name))))
     }
 }
 
@@ -458,7 +458,7 @@ impl RuleIndex {
         }
         if !self.by_attr.is_empty() {
             for (name, _) in &el.attrs {
-                if let Some(v) = self.by_attr.get(name) {
+                if let Some(v) = self.by_attr.get(&*selector_name(name)) {
                     out.extend_from_slice(v);
                 }
             }
@@ -1088,7 +1088,7 @@ pub(crate) fn compute_element<'a>(
     share: Option<&mut ShareCache>,
     candidates: &mut Vec<usize>,
     matched: &mut Vec<Matched<'a>>,
-    memo: Option<&mut Option<VarsMemo>>,
+    memo: Option<&mut Option<Rc<VarsMemo>>>,
 ) -> ElementOut {
     let (env, opts, scopes) = (cx.env, cx.opts, cx.scopes);
     let mut rules: Vec<(usize, u32)> = Vec::new();
@@ -1192,8 +1192,8 @@ pub(crate) fn compute_element<'a>(
             }
         }
     }
-    // `::slotted()` rules of the shadow tree this element is slotted into.
-    if let Some(slot) = doc.assigned_slot(node) {
+    // `::slotted()` rules of the shadow trees this element is slotted into.
+    for slot in slots_of(doc, node) {
         let ix = scopes.for_scope(doc.containing_shadow_root(slot));
         for &si in &ix.slotted {
             let r = &ix.rules[si];
@@ -1358,7 +1358,7 @@ pub(crate) struct VarsMemo {
 /// own `--*` declarations applied. When neither input changed since the
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
-fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
+fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
     custom_properties_registered(local, parent_vars, memo, functions, pseudo).0
 }
 
@@ -1367,7 +1367,112 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
 /// defaulted to their initial values. Also returns the registered
 /// properties the element declares, whose values still need computing
 /// against its own units ([`compute_registered`]).
-fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+    let shared = if functions.is_none() && !attrs_active() { SharedVars::key(local, parent_vars) } else { None };
+    let Some(key) = shared else { return custom_properties_uncached(local, parent_vars, memo, functions, pseudo) };
+    if let Some(hit) = SharedVars::get(&key, parent_vars) {
+        if let (Some(slot), Some(known)) = (memo, hit.memo) {
+            *slot = Some(known);
+        }
+        return (hit.vars, hit.pending);
+    }
+    let mut own_memo = None;
+    let slot = memo.unwrap_or(&mut own_memo);
+    let (vars, pending) = custom_properties_uncached(local, parent_vars, Some(&mut *slot), functions, pseudo);
+    SharedVars::put(key, SharedVarsEntry { parent: parent_vars.clone(), memo: slot.clone(), vars: vars.clone(), pending: pending.clone() });
+    (vars, pending)
+}
+
+/// The custom properties computed in the running pass, by the parent's map
+/// and the element's own `--*` declarations. Sheets that set the same long
+/// list on every element (`* { --a: ...; --b: ... }`, common in generated
+/// CSS) cost one computation per distinct parent map instead of one per
+/// element. Declarations are told apart by address, which holds while the
+/// pass borrows the sheets: [`SharedVars::scope`] drops the entries with it.
+#[derive(Default)]
+pub(crate) struct SharedVars {
+    passes: u32,
+    entries: HashMap<Vec<usize>, SharedVarsEntry>,
+}
+
+#[derive(Clone)]
+struct SharedVarsEntry {
+    /// Kept alive: its address is part of the key.
+    parent: Rc<Vars>,
+    memo: Option<Rc<VarsMemo>>,
+    vars: Rc<Vars>,
+    pending: Vec<String>,
+}
+
+rabbithole_tls::thread_local! {
+    static SHARED_VARS: std::cell::RefCell<SharedVars> = std::cell::RefCell::new(SharedVars::default());
+}
+
+/// A running pass (see [`SharedVars`]).
+pub(crate) struct SharedVarsScope(());
+
+impl Drop for SharedVarsScope {
+    fn drop(&mut self) {
+        SHARED_VARS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.passes -= 1;
+            c.entries.clear();
+        });
+    }
+}
+
+impl SharedVars {
+    /// Shorter lists are as cheap to compute as to look up.
+    const MIN_OWN: usize = 4;
+    const MAX_ENTRIES: usize = 2048;
+
+    pub(crate) fn scope() -> SharedVarsScope {
+        SHARED_VARS.with(|c| {
+            let mut c = c.borrow_mut();
+            c.passes += 1;
+            // (A pass over another document inside this one: other sheets.)
+            c.entries.clear();
+        });
+        SharedVarsScope(())
+    }
+
+    fn key(local: &[Matched], parent: &Rc<Vars>) -> Option<Vec<usize>> {
+        if SHARED_VARS.with(|c| c.borrow().passes) == 0 {
+            return None;
+        }
+        let mut key = Vec::new();
+        for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+            // Only rules' declarations keep their address (`style` attributes
+            // and hints are parsed for one element); the origin of an
+            // important value also depends on sampling.
+            if m.decl.important || matches!(m.order, 0 | u32::MAX) {
+                return None;
+            }
+            key.push(m.decl as *const Declaration as usize);
+        }
+        if key.len() < Self::MIN_OWN {
+            return None;
+        }
+        key.push(Rc::as_ptr(parent) as usize);
+        Some(key)
+    }
+
+    fn get(key: &[usize], parent: &Rc<Vars>) -> Option<SharedVarsEntry> {
+        SHARED_VARS.with(|c| c.borrow().entries.get(key).filter(|e| Rc::ptr_eq(&e.parent, parent)).cloned())
+    }
+
+    fn put(key: Vec<usize>, entry: SharedVarsEntry) {
+        SHARED_VARS.with(|c| {
+            let mut c = c.borrow_mut();
+            if c.entries.len() >= Self::MAX_ENTRIES {
+                c.entries.clear();
+            }
+            c.entries.insert(key, entry);
+        });
+    }
+}
+
+fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
     let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
     let registry = crate::registered::active();
     // CSS-wide keywords of unregistered custom properties: `initial` is the
@@ -1491,7 +1596,7 @@ fn compute_registered(vars: Rc<Vars>, pending: &[String], style: &ComputedStyle,
     Rc::new(out)
 }
 
-fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<VarsMemo>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
+fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
     let mut own = local.iter().filter(|m| m.decl.name.starts_with("--")).peekable();
     if own.peek().is_none() {
         return parent_vars.clone();
@@ -1588,11 +1693,11 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
         return Rc::new(computed);
     }
     if let Some(slot) = memo {
-        *slot = Some(VarsMemo {
+        *slot = Some(Rc::new(VarsMemo {
             parent: parent_vars.clone(),
             own: own.map(|m| (m.decl.name.clone(), m.decl.value.clone())).collect(),
             vars: vars.clone(),
-        });
+        }));
     }
     vars
 }
@@ -1661,7 +1766,7 @@ fn cascade_matched(
     opts: &StyleOptions,
     is_root: bool,
     slot: Option<PseudoElement>,
-    memo: Option<&mut Option<VarsMemo>>,
+    memo: Option<&mut Option<Rc<VarsMemo>>>,
     rollback: bool,
     functions: Option<&FunctionSite>,
 ) -> ElementOut {
@@ -2354,7 +2459,9 @@ fn apply_declarations(
     // (A child of a `display: contents` element is an item of the flex or
     // grid container that element sits in.)
     style.box_parent_display = if parent.display == Display::Contents { parent.box_parent_display } else { parent.display };
-    let in_flex_or_grid = !is_root && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
+    // (The inline children of a legacy `-webkit-box` stay inline: layout puts
+    // each run of them into one anonymous block.)
+    let in_flex_or_grid = !is_root && !(parent.webkit_box && parent.display != Display::Contents) && matches!(style.box_parent_display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid);
     if is_root || in_flex_or_grid || style.position == Position::Absolute || style.position == Position::Fixed || style.float != Float::None {
         let blockify = |display| match display {
             Display::Inline | Display::InlineBlock | Display::TableCell | Display::TableRow | Display::TableRowGroup
@@ -3445,6 +3552,57 @@ fn html_counter_integer(raw: &str) -> Option<i32> {
 
 /// Presentational hints of an element as CSS text (`None` when there are
 /// none); parsed through the cascade's declaration cache.
+/// The part of a formula's look that depends on its text (MathML Core
+/// §3.2): one-letter identifiers are italic, operators have space around.
+fn mathml_css(doc: &Document, node: NodeId, tag: &str) -> Option<String> {
+    let mut css = String::new();
+    match tag {
+        "mi" if doc.attr(node, "mathvariant").is_none() && doc.text_content(node).trim().chars().count() == 1 => css.push_str("font-style:italic;"),
+        "mo" => {
+            let text = doc.text_content(node);
+            let text = text.trim();
+            // Relations are set wider than the operators of arithmetic. A
+            // sign in front of its operand has no space.
+            let first = doc.parent(node).and_then(|p| doc.children(p).find(|&c| doc.element(c).is_some())) == Some(node);
+            let space = match text {
+                "=" | "<" | ">" | "≠" | "≤" | "≥" | "≈" | "≡" | "∼" | "≃" | "≅" | "∝" | "∈" | "∉" | "⊂" | "⊆" | "→" | "↦" | "⇒" | "⇔" | "←" | "≪" | "≫" | "≜" | ":=" => 0.28,
+                "+" | "-" | "−" | "±" | "×" | "⋅" | "·" | "∗" | "∘" | "⊗" | "⊕" | "⊙" | "∪" | "∩" | "∧" | "∨" => 0.22,
+                "," | ";" => {
+                    return Some("margin-right:0.17em;".into());
+                }
+                "∑" | "∏" | "∫" | "⋃" | "⋂" | "⨁" | "∮" => {
+                    return Some("font-size:1.4em;margin-right:0.1em;".into());
+                }
+                _ => return None,
+            };
+            if !first {
+                css.push_str(&format!("margin:0 {space}em;"));
+            }
+        }
+        "mspace" => {
+            let width = doc.attr(node, "width")?.trim();
+            // `em` lengths, the only common unit; the parser refuses the rest.
+            css.push_str(&format!("width:{};", width.split(';').next()?));
+        }
+        _ => {}
+    }
+    (!css.is_empty()).then_some(css)
+}
+
+/// The schemes of the first valid `<meta name="color-scheme">` (HTML
+/// §4.2.5.1), only the keywords `light`, `dark` and `only`.
+fn page_color_schemes(doc: &Document) -> Option<String> {
+    let head = doc.children(doc.html_element()?).find(|&n| doc.is_element(n, "head"))?;
+    doc.children(head).filter(|&n| doc.is_element(n, "meta")).find_map(|n| {
+        if !doc.attr(n, "name")?.trim().eq_ignore_ascii_case("color-scheme") {
+            return None;
+        }
+        let content = doc.attr(n, "content")?.to_ascii_lowercase();
+        let words: Vec<&str> = content.split_ascii_whitespace().collect();
+        (!words.is_empty() && words.iter().all(|w| matches!(*w, "light" | "dark" | "only" | "normal"))).then(|| words.join(" "))
+    })
+}
+
 fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
     let el = doc.element(node)?;
     let mut css = String::new();
@@ -3460,6 +3618,15 @@ fn presentational_css(doc: &Document, node: NodeId) -> Option<String> {
         let v = v.trim_end_matches("px");
         v.parse::<f32>().ok().map(|n| format!("{n}px"))
     };
+    if el.ns == rabbithole_dom::Namespace::MathMl {
+        return mathml_css(doc, node, tag);
+    }
+    // `<meta name="color-scheme">`: the page's own `color-scheme` wins.
+    if tag == "html" && doc.html_element() == Some(node) {
+        if let Some(schemes) = page_color_schemes(doc) {
+            css.push_str(&format!("color-scheme:{schemes};"));
+        }
+    }
     let nested_svg = tag == "svg" && doc.parent(node).and_then(|p| doc.element(p)).is_some_and(|p| p.ns == rabbithole_dom::Namespace::Svg);
     match tag {
         // Nested SVG attributes define a viewport, not a CSS box.
@@ -5224,6 +5391,12 @@ fn copy_font_generics(to: &mut ComputedStyle, from: &ComputedStyle) {
     }
 }
 
+pub(crate) fn is_generic_family(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" |
+        "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong")
+}
+
 fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
     let mut families = Vec::new();
     for family in values::split_commas(components) {
@@ -5241,13 +5414,12 @@ fn parse_font_families(components: &[&[Token]]) -> Option<Vec<FontFamilyName>> {
                     return None;
                 }
                 let name = words.join(" ");
-                let generic = |name: &str| matches!(name,
-                    "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" |
-                    "ui-serif" | "ui-sans-serif" | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong");
-                if words.len() > 1 && words.iter().any(|word| generic(&word.to_ascii_lowercase())) {
+                // `serif foo` is a generic followed by junk; a keyword later in the
+                // name is part of it (`Noto Color Emoji`, `Cambria Math`).
+                if words.len() > 1 && is_generic_family(words[0]) {
                     return None;
                 }
-                if generic(&name.to_ascii_lowercase()) { FontFamilyName::Generic(name) }
+                if is_generic_family(&name) { FontFamilyName::Generic(name) }
                 else { FontFamilyName::Named(name) }
             }
             _ => return None,
@@ -5516,6 +5688,11 @@ const SVG_INHERITED: &[&str] = &[
     "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "text-anchor", "paint-order", "clip-rule",
     "color-interpolation-filters", "color-interpolation",
 ];
+
+/// Is `name` an SVG property that descendants inherit?
+pub fn svg_inherited(name: &str) -> bool {
+    SVG_INHERITED.contains(&name)
+}
 
 /// SVG presentation properties kept for the SVG renderer.
 const SVG_PROPS: &[&str] = &[
@@ -7547,4 +7724,10 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
 /// Whether any rule of the index styles the pseudo-element `which`.
 pub(crate) fn index_has_pseudo(scopes: &ScopeIndex, which: PseudoElement) -> bool {
     std::iter::once(&scopes.doc).chain(scopes.shadow.iter()).any(|ix| ix.rules.iter().any(|r| r.selector.pseudo_element == Some(which)))
+}
+
+/// An attribute's name as selectors spell it: lower-cased (foreign elements
+/// keep `viewBox`).
+pub(crate) fn selector_name(name: &str) -> std::borrow::Cow<'_, str> {
+    if name.bytes().any(|b| b.is_ascii_uppercase()) { name.to_ascii_lowercase().into() } else { name.into() }
 }

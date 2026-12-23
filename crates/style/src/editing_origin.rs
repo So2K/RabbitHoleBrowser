@@ -55,7 +55,7 @@ fn winner(doc: &Document, node: NodeId, cx: &MatchCtx, component: &str) -> Optio
             }
         }
     }
-    if let Some(slot) = doc.assigned_slot(node) {
+    for slot in rabbithole_css::selector::slots_of(doc, node) {
         let ix = cx.scopes.for_scope(doc.containing_shadow_root(slot));
         for &i in &ix.slotted {
             let r = &ix.rules[i];

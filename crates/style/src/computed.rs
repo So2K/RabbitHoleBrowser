@@ -3794,7 +3794,8 @@ impl ComputedStyle {
         let mut r = [(0.0f32, 0.0f32); 4];
         for i in 0..4 {
             let (h, v) = self.border_radii[i];
-            r[i] = (h.resolve_or_zero(width).max(0.0), v.resolve_or_zero(height).max(0.0));
+            // (Finite: `calc(infinity * 1px)` is how Tailwind writes a pill.)
+            r[i] = (h.resolve_or_zero(width).clamp(0.0, 1e7), v.resolve_or_zero(height).clamp(0.0, 1e7));
         }
         let mut f: f32 = 1.0;
         if width > 0.0 {
