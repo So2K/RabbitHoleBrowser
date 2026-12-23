@@ -358,6 +358,13 @@ impl Page {
                 }
             });
         }
+        if let Some(host) = self.script.host.as_mut() {
+            // (Those on threads of their own share nothing with other heaps.)
+            for (id, (heap, gc)) in host.inspect_thread_workers(|_, realm| (realm.heap.census_with_sources(&mut HashSet::new()), realm.gc_pacing_report())) {
+                c.js.push((format!("{label}/worker{id}"), heap));
+                c.gc.push(gc);
+            }
+        }
         for (i, child) in self.frames.children.iter_mut().enumerate() {
             if let Some(p) = child.page.as_mut() {
                 p.census_into(c, format!("{label}/frame{i}"), heaps, styles, sources, images);

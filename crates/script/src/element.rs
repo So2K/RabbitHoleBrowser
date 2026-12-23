@@ -740,6 +740,20 @@ pub(crate) fn repoint_token_lists(realm: &mut Realm, wrapper: ObjectId, from: No
     }
 }
 
+fn indexed_get(realm: &Realm, data: &dyn std::any::Any, i: u32) -> Option<Value> {
+    match data.downcast_ref::<node::CollectionState>() {
+        Some(collection) => collection.item(realm, i),
+        None => tl_index(data, i),
+    }
+}
+
+fn indexed_count(data: &dyn std::any::Any) -> u32 {
+    match data.downcast_ref::<node::CollectionState>() {
+        Some(collection) => collection.known(),
+        None => tl_count(data),
+    }
+}
+
 fn tl_index(data: &dyn std::any::Any, i: u32) -> Option<Value> {
     let list = data.downcast_ref::<TokenList>()?;
     list.with_tokens(|tokens| tokens.get(i as usize).cloned().map(Value::String))
@@ -4530,7 +4544,7 @@ pub(crate) fn install(realm: &mut Realm) {
 
     // Misc support classes.
     let tl = define_class(realm, "DOMTokenList", None, illegal_ctor);
-    rabbithole_js::heap::set_indexed_host_hook(rabbithole_js::heap::IndexedHostHook { get: tl_index, len: tl_count });
+    rabbithole_js::heap::set_indexed_host_hook(rabbithole_js::heap::IndexedHostHook { get: indexed_get, len: indexed_count, refresh: node::refresh_item });
     realm.define_method(tl, "add", 1, tl_add);
     realm.define_method(tl, "remove", 1, tl_remove);
     realm.define_method(tl, "toggle", 1, tl_toggle);

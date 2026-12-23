@@ -25,27 +25,31 @@ pub struct TextRun {
     pub frag: usize,
 }
 
+fn fragment_runs(fragments: &[rabbithole_layout::tree::Fragment], out: &mut Vec<TextRun>) {
+    for f in fragments {
+        if let FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden, src, .. } = &f.kind {
+            if *hidden || text.is_empty() {
+                continue;
+            }
+            out.push(TextRun {
+                rect: f.rect,
+                baseline: f.baseline,
+                node: f.node,
+                text: text.clone(),
+                font: *font,
+                size: *size,
+                letter_spacing: *letter_spacing,
+                word_spacing: *word_spacing,
+                src: rabbithole_layout::tree::text_src(*src),
+                frag: f as *const rabbithole_layout::tree::Fragment as usize,
+            });
+        }
+    }
+}
+
 fn collect_runs(b: &LayoutBox, out: &mut Vec<TextRun>) {
     for line in &b.lines {
-        for f in &line.fragments {
-            if let FragmentKind::Text { text, font, size, letter_spacing, word_spacing, hidden, src, .. } = &f.kind {
-                if *hidden || text.is_empty() {
-                    continue;
-                }
-                out.push(TextRun {
-                    rect: f.rect,
-                    baseline: f.baseline,
-                    node: f.node,
-                    text: text.clone(),
-                    font: *font,
-                    size: *size,
-                    letter_spacing: *letter_spacing,
-                    word_spacing: *word_spacing,
-                    src: rabbithole_layout::tree::text_src(*src),
-                    frag: f as *const rabbithole_layout::tree::Fragment as usize,
-                });
-            }
-        }
+        fragment_runs(&line.fragments, out);
     }
     for c in &b.children {
         collect_runs(c, out);
@@ -183,21 +187,167 @@ impl Page {
         out
     }
 
-    /// Caret x position for a byte offset in the control's value (relative
-    /// to its border box), using the control's first text run.
-    pub fn caret_x(&self, fonts: &FontContext, control: NodeId, byte_idx: usize) -> Option<f32> {
-        let run = self.text_runs().into_iter().find(|r| r.node == Some(control))?;
-        let bx = self.rect_of(control)?.x;
-        let display_idx = if crate::forms::control_kind(&self.doc, control) == crate::forms::ControlKind::Password {
-            // Layout masks each source character with a bullet. Source byte
-            // offsets (e.g. 1 for ASCII) cannot index that three-byte glyph.
-            let value = self.doc.control_value(control).unwrap_or("");
-            let count = value[..boundary_before(value, byte_idx)].chars().count();
-            run.text.char_indices().nth(count).map_or(run.text.len(), |(idx, _)| idx)
+    /// The lines of a text control and the part of its value on each.
+    fn control_lines(&self, control: NodeId) -> Vec<ControlLine> {
+        let Some(b) = self.layout.box_of(&self.doc, control) else { return Vec::new() };
+        fn boxes<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
+            if !b.lines.is_empty() { out.push(b); }
+            for c in &b.children { boxes(c, out); }
+        }
+        let mut owners = Vec::new();
+        boxes(b, &mut owners);
+        let value = self.control_shown(control);
+        let mut out: Vec<ControlLine> = Vec::new();
+        let mut pos = 0usize;
+        for owner in owners {
+            for line in &owner.lines {
+                let mut runs = Vec::new();
+                fragment_runs(&line.fragments, &mut runs);
+                let mut rect = line.rect;
+                let mut placed: Vec<(usize, TextRun)> = Vec::new();
+                if value.is_empty() {
+                    // A placeholder: the caret goes before it.
+                    if let Some(first) = runs.into_iter().next() {
+                        rect = first.rect;
+                        placed.push((0, TextRun { text: "".into(), ..first }));
+                    }
+                    return vec![ControlLine { rect, start: 0, end: 0, runs: placed }];
+                }
+                let start_of_line = pos;
+                for run in runs {
+                    // White space the layout dropped at a wrap is skipped.
+                    let rest = &value[pos..];
+                    let at = rest.find(&*run.text).filter(|&at| rest[..at].chars().all(char::is_whitespace)).unwrap_or(0);
+                    let start = pos + at;
+                    pos = boundary_before(&value, start + run.text.len());
+                    rect = if placed.is_empty() { run.rect } else { rect.union(&run.rect) };
+                    placed.push((start, run));
+                }
+                let start = placed.first().map_or(start_of_line, |r| r.0);
+                out.push(ControlLine { rect, start, end: pos, runs: placed });
+                let spaces = value[pos..].len() - value[pos..].trim_start_matches([' ', '\t']).len();
+                if value[pos + spaces..].starts_with('\n') { pos += spaces + 1; }
+            }
+        }
+        // The empty line after a final line break has no box.
+        if value.ends_with('\n') && out.last().is_some_and(|l| l.start < value.len()) {
+            let last = &out[out.len() - 1];
+            let step = if out.len() > 1 { last.rect.y - out[out.len() - 2].rect.y } else { last.rect.h * 1.2 };
+            let rect = last.rect.translate(0.0, step);
+            out.push(ControlLine { rect, start: value.len(), end: value.len(), runs: Vec::new() });
+        }
+        out
+    }
+
+    /// The text a control shows for its value: password characters are bullets.
+    fn control_shown(&self, control: NodeId) -> String {
+        let value = self.control_text(control);
+        if crate::forms::control_kind(&self.doc, control) == crate::forms::ControlKind::Password {
+            "\u{2022}".repeat(value.chars().count())
         } else {
-            byte_idx
+            value
+        }
+    }
+
+    /// A byte offset in the value as one in the shown text, and back.
+    fn shown_offset(&self, control: NodeId, byte: usize, to_value: bool) -> usize {
+        let value = self.control_text(control);
+        if crate::forms::control_kind(&self.doc, control) != crate::forms::ControlKind::Password {
+            return boundary_before(&value, byte);
+        }
+        const BULLET: usize = '\u{2022}'.len_utf8();
+        if to_value {
+            value.char_indices().nth(byte / BULLET).map_or(value.len(), |(i, _)| i)
+        } else {
+            value[..boundary_before(&value, byte)].chars().count() * BULLET
+        }
+    }
+
+    /// The caret of a text control at a byte offset of its value: x, top and
+    /// height of the line, relative to the control's border box.
+    pub fn control_caret(&self, fonts: &FontContext, control: NodeId, byte: usize) -> Option<Rect> {
+        let lines = self.control_lines(control);
+        let at = self.shown_offset(control, byte, false);
+        let line = lines.iter().rev().find(|l| l.start <= at).or(lines.first())?;
+        let b = self.rect_of(control)?;
+        Some(Rect::new(line.x_of(fonts, at) - b.x, line.rect.y - b.y, 1.0, line.rect.h))
+    }
+
+    /// The selected parts of a text control's lines, relative to its border box.
+    pub fn control_selection_rects(&self, fonts: &FontContext, control: NodeId, from: usize, to: usize) -> Vec<Rect> {
+        let Some(b) = self.rect_of(control) else { return Vec::new() };
+        let (from, to) = (self.shown_offset(control, from, false), self.shown_offset(control, to, false));
+        let lines = self.control_lines(control);
+        lines.iter().enumerate().filter(|(_, l)| l.start < to && l.end >= from).map(|(i, l)| {
+            let x0 = l.x_of(fonts, from.max(l.start));
+            // A selected line break shows as a sliver after the text.
+            let broken = to > l.end && lines.get(i + 1).is_some();
+            let x1 = l.x_of(fonts, to.min(l.end)) + if broken { l.rect.h * 0.3 } else { 0.0 };
+            Rect::new(x0 - b.x, l.rect.y - b.y, (x1 - x0).max(1.0), l.rect.h)
+        }).collect()
+    }
+
+    /// The byte offset in the value nearest to a point relative to the
+    /// control's border box.
+    pub fn control_offset_at(&self, fonts: &FontContext, control: NodeId, x: f32, y: f32) -> Option<usize> {
+        let b = self.rect_of(control)?;
+        let lines = self.control_lines(control);
+        let (x, y) = (x + b.x, y + b.y);
+        // The first line that ends below the point (the gap between two
+        // lines belongs to the nearer one).
+        let i = lines.windows(2).position(|w| y < (w[0].rect.bottom() + w[1].rect.y) / 2.0).unwrap_or(lines.len().checked_sub(1)?);
+        Some(self.shown_offset(control, lines[i].offset_at(fonts, x), true))
+    }
+
+    /// Where the caret goes from `byte` by `lines` lines, keeping `x`
+    /// (relative to the border box); past the first or last line, to its end.
+    pub fn control_line_move(&self, fonts: &FontContext, control: NodeId, byte: usize, lines: isize, x: f32) -> Option<usize> {
+        let b = self.rect_of(control)?;
+        let all = self.control_lines(control);
+        let at = self.shown_offset(control, byte, false);
+        let now = all.iter().rposition(|l| l.start <= at).unwrap_or(0) as isize;
+        let target = now + lines;
+        let to = if target < 0 { 0 } else {
+            match all.get(target as usize) {
+                Some(l) => l.offset_at(fonts, x + b.x),
+                None => all.last()?.end,
+            }
         };
-        Some(run.rect.x - bx + x_at(fonts, &run, display_idx))
+        Some(self.shown_offset(control, to, true))
+    }
+
+    /// The value offsets where the line holding `byte` starts and ends.
+    pub fn control_line_bounds(&self, control: NodeId, byte: usize) -> Option<(usize, usize)> {
+        let all = self.control_lines(control);
+        let at = self.shown_offset(control, byte, false);
+        let l = all.iter().rev().find(|l| l.start <= at)?;
+        Some((self.shown_offset(control, l.start, true), self.shown_offset(control, l.end, true)))
+    }
+
+    /// Caret x position for a byte offset in the control's value (relative
+    /// to its border box).
+    pub fn caret_x(&self, fonts: &FontContext, control: NodeId, byte_idx: usize) -> Option<f32> {
+        self.control_caret(fonts, control, byte_idx).map(|r| r.x)
+    }
+}
+
+/// One line of a text control: its box and the part of the shown text on it.
+struct ControlLine {
+    rect: Rect,
+    start: usize,
+    end: usize,
+    runs: Vec<(usize, TextRun)>,
+}
+
+impl ControlLine {
+    fn x_of(&self, fonts: &FontContext, at: usize) -> f32 {
+        let Some((start, run)) = self.runs.iter().rev().find(|(s, _)| *s <= at).or(self.runs.first()) else { return self.rect.x };
+        run.rect.x + x_at(fonts, run, at.saturating_sub(*start))
+    }
+
+    fn offset_at(&self, fonts: &FontContext, x: f32) -> usize {
+        let Some((start, run)) = self.runs.iter().find(|(_, r)| x < r.rect.right()).or(self.runs.last()) else { return self.start };
+        start + index_at(fonts, run, x - run.rect.x)
     }
 }
 

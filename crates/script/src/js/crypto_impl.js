@@ -3,6 +3,7 @@
 // factory receiving the natives and the CryptoKey internal-slot accessors.
 (function (env) {
   'use strict';
+  const { Promise } = env; // the built-in one: pages (Zone.js) replace the global
   const { N, makeKey, record, random, isSubtle } = env;
   const g = globalThis;
   const err = (name, msg) => new g.DOMException(msg, name);

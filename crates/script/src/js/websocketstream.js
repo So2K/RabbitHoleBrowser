@@ -6,6 +6,7 @@
 // the send buffer.
 (function (bindings, exports) {
   'use strict';
+  const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
   const { g, defineProperty, WeakMap, setTimeout } = bindings;
   const WS = g.WebSocket, DOMExceptionC = g.DOMException, URLC = g.URL;
   const ReadableStreamC = g.ReadableStream, WritableStreamC = g.WritableStream, AbortSignalC = g.AbortSignal;

@@ -231,8 +231,9 @@ pub(super) fn specified_family(parts: &[&[rabbithole_css::Token]]) -> Option<Str
                     let [Token::Ident(n)] = w else { return None };
                     names.push(n.clone());
                 }
-                // (A generic keyword inside a longer name is not valid.)
-                if names.len() > 1 && names.iter().any(|n| GENERIC.contains(&n.to_ascii_lowercase().as_str())) {
+                // (A generic keyword followed by more is not valid; later in a
+                // name it is part of it: `BBC Reith Serif`.)
+                if names.len() > 1 && GENERIC.contains(&names[0].to_ascii_lowercase().as_str()) {
                     return None;
                 }
                 // (A keyword alone is not a family name; within a longer

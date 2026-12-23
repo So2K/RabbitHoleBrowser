@@ -85,7 +85,7 @@ fn node_list_from_values(realm: &mut Realm, values: Vec<Value>) -> Value {
     Value::Object(arr)
 }
 
-/// What a live HTMLCollection recomputes itself from.
+/// What a live HTMLCollection or NodeList recomputes itself from.
 pub(crate) enum CollectionQuery {
     /// "list of elements with class names" (all of them, in any order).
     ClassNames(Vec<String>),
@@ -95,6 +95,8 @@ pub(crate) enum CollectionQuery {
     TagNameNs(Option<String>, String),
     /// `Element.children`.
     Children,
+    /// `Node.childNodes`.
+    ChildNodes,
 }
 
 /// A live collection: the query, its root and the DOM state it was last
@@ -108,10 +110,37 @@ struct LiveCollection {
     names: RefCell<Vec<String>>,
 }
 
-/// Host data of an HTMLCollection object.
-struct HtmlCollectionState {
-    len: Cell<usize>,
+/// Host data of an HTMLCollection or a live NodeList. The items are index
+/// properties answered by `IndexedHostHook`: `list[i]` is current at every
+/// read, also through a list kept in a variable while the tree changes.
+pub(crate) struct CollectionState {
+    /// The array holding the wrappers (kept alive through a private property).
+    items: ObjectId,
+    /// How many of `items` are known to be right.
+    known: Cell<usize>,
+    /// The number of items, once counted.
+    len: Cell<Option<usize>>,
+    /// The nodes of `items` (`childNodes` only, which are found one by one).
+    nodes: RefCell<Vec<NodeId>>,
     live: Option<LiveCollection>,
+    /// The host state whose documents the root refers to.
+    home: *const RefCell<crate::host::HostState>,
+}
+
+impl CollectionState {
+    pub(crate) fn item(&self, realm: &Realm, i: u32) -> Option<Value> {
+        if i as usize >= self.known.get() {
+            return None;
+        }
+        match &realm.obj(self.items).kind {
+            rabbithole_js::ObjectKind::Array { elements, .. } => elements.get(i as usize).cloned(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn known(&self) -> u32 {
+        self.known.get() as u32
+    }
 }
 
 /// `length` of NodeList / HTMLCollection. Array-backed lists and the
@@ -124,15 +153,31 @@ fn collection_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
         return Ok(Value::Number(length as f64));
     }
     refresh_collection(realm, object);
-    if let Some(state) = realm.host_data::<HtmlCollectionState>(object) {
-        return Ok(Value::Number(state.len.get() as f64));
+    if let Some(state) = realm.host_data::<CollectionState>(object) {
+        let len = match (state.len.get(), &state.live) {
+            (Some(len), _) => len,
+            (None, Some(live)) => {
+                let position = parser_snapshot_position(live.root.doc);
+                let len = with_doc(live.root.doc, |doc| {
+                    if live.root.node < doc.node_count() { doc.children(live.root.node).filter(|&n| parser_node_is_visible(position, n)).count() } else { 0 }
+                });
+                state.len.set(Some(len));
+                len
+            }
+            (None, None) => state.known.get(),
+        };
+        return Ok(Value::Number(len as f64));
     }
     Err(realm.throw_type_error("Illegal invocation"))
 }
 
 fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
     let root = live.root;
+    if with_doc(root.doc, |doc| root.node >= doc.node_count()) {
+        return Vec::new();
+    }
     match &live.query {
+        CollectionQuery::ChildNodes => children_of(root),
         CollectionQuery::Children => {
             let mut kids = element_children_of(root);
             if let Some(position) = parser_snapshot_position(root.doc) {
@@ -206,29 +251,26 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
 
 fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
     let epoch = with_doc(live.root.doc, |doc| doc.epoch());
-    // Only `children` hides nodes the parser has not yet reached.
+    // Only the child lists hide nodes the parser has not yet reached.
     let cursor = match live.query {
-        CollectionQuery::Children => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
+        CollectionQuery::Children | CollectionQuery::ChildNodes => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
         _ => None,
     };
     (epoch, cursor)
 }
 
-/// Write `nodes` into `collection` as indexed and named own properties,
-/// replacing the `old_len` indices and `old_names` of the previous state.
-fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], old_len: usize, old_names: &[String]) -> Vec<String> {
+/// Write `nodes` into `collection` as its items and named own properties,
+/// replacing the `old_names` of the previous state.
+fn fill_collection(realm: &mut Realm, collection: ObjectId, items: ObjectId, nodes: &[NodeRef], old_names: &[String]) -> Vec<String> {
     for name in old_names {
         let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::str(name));
     }
-    for index in nodes.len()..old_len {
-        let _ = realm.delete_property(collection, &rabbithole_js::PropertyKey::index(index as u32));
-    }
     let mut named = Vec::new();
+    set_items(realm, items, 0, None);
     // Named access by id / name.
     for (index, n) in nodes.iter().enumerate() {
         let v = wrap(realm, *n);
-        let key = rabbithole_js::PropertyKey::index(index as u32);
-        realm.define_property(collection, key, v.clone(), rabbithole_js::ALL);
+        set_items(realm, items, index, Some(v.clone()));
         let names = with_doc(n.doc, |doc| {
             let mut out = Vec::new();
             if let Some(id) = doc.attr(n.node, "id") {
@@ -250,28 +292,136 @@ fn fill_collection(realm: &mut Realm, collection: ObjectId, nodes: &[NodeRef], o
     named
 }
 
+/// Cut the array `items` to `index` entries, then append `value`.
+fn set_items(realm: &mut Realm, items: ObjectId, index: usize, value: Option<Value>) {
+    if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(items).kind {
+        elements.truncate(index);
+        elements.extend(value);
+        *length = elements.len() as u32;
+    }
+}
+
+/// `IndexedHostHook::refresh`: item `item` of a collection (`None`: all of
+/// them) is about to be read.
+pub(crate) fn refresh_item(realm: &mut Realm, collection: ObjectId, item: Option<u32>) {
+    let Some(state) = realm.host_data::<CollectionState>(collection) else { return };
+    if state.live.is_none() {
+        return;
+    }
+    if state.home != Rc::as_ptr(&crate::host::state()) {
+        // Another realm's code reads the list: a native of the list's own
+        // realm runs with the documents its root refers to.
+        // (`item` may be the page's own function that reads the list again.)
+        thread_local!(static ASKING: Cell<bool> = const { Cell::new(false) });
+        if ASKING.replace(true) {
+            return;
+        }
+        let list = Value::Object(collection);
+        let last = match item {
+            Some(i) => Some(i as f64),
+            // All of them: up to the last one.
+            None => realm.get(list.clone(), "length".into()).ok().and_then(|n| realm.to_number(n).ok()).filter(|n| *n >= 1.0).map(|n| n - 1.0),
+        };
+        if let Some(i) = last {
+            if let Ok(method) = realm.get(list.clone(), "item".into()) {
+                let _ = realm.call(method, list, &[Value::Number(i)]);
+            }
+        }
+        ASKING.set(false);
+        return;
+    }
+    refresh_collection(realm, collection);
+    extend_child_list(realm, collection, item);
+}
+
+/// Find the items of a `childNodes` list up to `item`. After a change of the
+/// document the nodes found before are compared again on the way, so a loop
+/// that changes the tree and reads the start of the list stays cheap.
+fn extend_child_list(realm: &mut Realm, collection: ObjectId, item: Option<u32>) {
+    let Some(state) = realm.host_data::<CollectionState>(collection) else { return };
+    let Some(live) = state.live.as_ref().filter(|live| matches!(live.query, CollectionQuery::ChildNodes)) else { return };
+    let want = item.map_or(usize::MAX, |i| i as usize + 1);
+    let known = state.known.get();
+    if known >= want || state.len.get() == Some(known) {
+        return;
+    }
+    let (root, items) = (live.root, state.items);
+    let position = parser_snapshot_position(root.doc);
+    let mut nodes = state.nodes.borrow_mut();
+    let same = with_doc(root.doc, |doc| {
+        if root.node >= doc.node_count() {
+            nodes.clear();
+            return 0;
+        }
+        let mut next = match known.checked_sub(1) {
+            Some(last) => doc.next_sibling(nodes[last]),
+            None => doc.first_child(root.node),
+        };
+        let (mut index, mut same) = (known, known);
+        while index < want {
+            let Some(node) = next else {
+                nodes.truncate(index);
+                break;
+            };
+            next = doc.next_sibling(node);
+            if !parser_node_is_visible(position, node) {
+                continue;
+            }
+            if same == index && nodes.get(index) == Some(&node) {
+                same += 1;
+            } else {
+                nodes.truncate(index);
+                nodes.push(node);
+            }
+            index += 1;
+        }
+        same
+    });
+    // (Entries past `index` are kept for the next comparison.)
+    let found = nodes.len().min(want);
+    let fresh: Vec<NodeId> = nodes[same.min(found)..found].to_vec();
+    if nodes.len() < want {
+        state.len.set(Some(nodes.len()));
+    }
+    state.known.set(found);
+    drop(nodes);
+    if !fresh.is_empty() || found < want {
+        set_items(realm, items, same, None);
+    }
+    for (k, node) in fresh.into_iter().enumerate() {
+        let value = wrap(realm, NodeRef { doc: root.doc, node });
+        set_items(realm, items, same + k, Some(value));
+    }
+}
+
 /// Bring a live collection up to date with the DOM. A no-op for static
 /// collections, and for live ones whose document did not change since the
 /// last evaluation (one epoch comparison).
 ///
-/// Indexed and named own properties are plain data properties rewritten
-/// here, so `collection[i]` / `collection.name` read without going through
-/// `length`, `item()`, `namedItem()` or iteration see the state of the last
-/// refresh; the DOM operations that need the current list refresh first.
+/// Named own properties are plain data properties rewritten here, so
+/// `collection.name` read without going through an index, `length`,
+/// `item()`, `namedItem()` or iteration sees the state of the last refresh.
 pub(crate) fn refresh_collection(realm: &mut Realm, collection: ObjectId) {
-    let Some(state) = realm.host_data::<HtmlCollectionState>(collection) else { return };
+    let Some(state) = realm.host_data::<CollectionState>(collection) else { return };
     let Some(live) = &state.live else { return };
     let stamp = collection_stamp(live);
     if live.stamp.get() == stamp {
         return;
     }
+    if matches!(live.query, CollectionQuery::ChildNodes) {
+        live.stamp.set(stamp);
+        state.known.set(0);
+        state.len.set(None);
+        return;
+    }
     let nodes = collection_nodes(live);
-    let old_len = state.len.get();
     let old_names = live.names.replace(Vec::new());
-    let named = fill_collection(realm, collection, &nodes, old_len, &old_names);
-    let state = realm.host_data::<HtmlCollectionState>(collection).expect("collection state");
+    let items = state.items;
+    let named = fill_collection(realm, collection, items, &nodes, &old_names);
+    let state = realm.host_data::<CollectionState>(collection).expect("collection state");
     let live = state.live.as_ref().expect("live collection");
-    state.len.set(nodes.len());
+    state.len.set(Some(nodes.len()));
+    state.known.set(nodes.len());
     live.stamp.set(stamp);
     *live.names.borrow_mut() = named;
 }
@@ -289,16 +439,29 @@ pub(crate) fn live_html_collection(realm: &mut Realm, root: NodeRef, query: Coll
 }
 
 fn new_collection(realm: &mut Realm, nodes: &[NodeRef], live: Option<LiveCollection>) -> Value {
-    let p = proto("HTMLCollection");
-    // An HTMLCollection is a platform object with a prototype accessor,
-    // so its length is not subject to Array's non-configurable own slot.
-    let collection = realm.new_object_with_proto(Some(p));
-    realm.set_host_data(collection, Box::new(HtmlCollectionState { len: Cell::new(nodes.len()), live }));
-    let named = fill_collection(realm, collection, nodes, 0, &[]);
-    if let Some(live) = realm.host_data::<HtmlCollectionState>(collection).and_then(|s| s.live.as_ref()) {
+    let (collection, items) = collection_object(realm, "HTMLCollection", nodes.len(), live);
+    let named = fill_collection(realm, collection, items, nodes, &[]);
+    if let Some(live) = realm.host_data::<CollectionState>(collection).and_then(|s| s.live.as_ref()) {
         *live.names.borrow_mut() = named;
     }
     Value::Object(collection)
+}
+
+/// The object of a collection whose `len` items are filled in by the caller,
+/// and the array for them.
+fn collection_object(realm: &mut Realm, class: &'static str, len: usize, live: Option<LiveCollection>) -> (ObjectId, ObjectId) {
+    let p = proto(class);
+    // A platform object with a prototype accessor, so its length is not
+    // subject to Array's non-configurable own slot.
+    let collection = realm.new_object_with_proto(Some(p));
+    let _root = realm.root_object(collection);
+    let items = realm.new_array(Vec::new());
+    let host = crate::host::state();
+    let key = host.borrow().list_items;
+    realm.define_property(collection, rabbithole_js::PropertyKey::Symbol(key), Value::Object(items), 0);
+    let state = CollectionState { items, known: Cell::new(len), len: Cell::new(Some(len)), nodes: RefCell::new(Vec::new()), live, home: Rc::as_ptr(&host) };
+    realm.set_indexed_host_data(collection, Box::new(state));
+    (collection, items)
 }
 
 /// Parse a selector list (SyntaxError DOMException on failure).
@@ -1945,36 +2108,18 @@ fn n_parent_element(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn n_child_nodes(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "childNodes")?;
-    let epoch = with_doc(n.doc, |doc| doc.epoch());
-    let position = parser_snapshot_position(n.doc);
-    let cursor = position.map(|(cursor, _)| cursor);
-    let cached = cached_child_list(realm, n);
-    if let Some((arr, cached_epoch, cached_cursor)) = cached {
-        if cached_epoch == epoch && cached_cursor == cursor {
-            return Ok(Value::Object(arr));
-        }
+    if let Some(list) = cached_child_list(realm, n) {
+        return Ok(Value::Object(list));
     }
-    let kids = children_of(n);
-    let values: Vec<Value> = kids.into_iter()
-        .filter(|k| parser_node_is_visible(position, k.node))
-        .map(|k| wrap(realm, k)).collect();
-    let arr = match cached {
-        Some((arr, ..)) => {
-            // The same NodeList object, refreshed.
-            if let rabbithole_js::ObjectKind::Array { elements, length } = &mut realm.obj_mut(arr).kind {
-                *length = values.len() as u32;
-                *elements = values;
-            }
-            arr
-        }
-        None => {
-            let Some(arr) = node_list_from_values(realm, values).as_object() else { unreachable!() };
-            root_frame_wrapper(realm, n.doc, arr);
-            arr
-        }
-    };
-    state().borrow_mut().child_lists.insert(n, (arr, epoch, cursor));
-    Ok(Value::Object(arr))
+    let live = LiveCollection { root: n, query: CollectionQuery::ChildNodes, stamp: Cell::new((0, None)), names: RefCell::new(Vec::new()) };
+    live.stamp.set(collection_stamp(&live));
+    let (list, _) = collection_object(realm, "NodeList", 0, Some(live));
+    if let Some(state) = realm.host_data::<CollectionState>(list) {
+        state.len.set(None);
+    }
+    root_frame_wrapper(realm, n.doc, list);
+    state().borrow_mut().child_lists.insert(n, list);
+    Ok(Value::Object(list))
 }
 
 fn n_children(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {

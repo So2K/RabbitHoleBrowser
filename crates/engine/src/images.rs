@@ -627,6 +627,16 @@ enum Status {
     Failed,
 }
 
+/// Why an image request gave no picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImageFailure {
+    /// It answered with a document.
+    Document,
+    /// The ad blocker refused it.
+    Blocked,
+    Other,
+}
+
 #[derive(Debug, Clone)]
 struct Req {
     /// Absolute URL (cache key).
@@ -643,11 +653,23 @@ struct Req {
 /// Repeated script mutations may start another sync before the first finishes.
 const IMAGE_FETCH_LIMIT: usize = 6;
 
+/// What the `blob:` URLs among `urls` stand for now.
+fn blob_responses(page: &Page, urls: &[Url]) -> Mutex<HashMap<String, rabbithole_net::Response>> {
+    Mutex::new(urls.iter().filter(|u| u.scheme == "blob").filter_map(|u| {
+        let key = u.to_string();
+        crate::frames::blob_url_response(page, &key).map(|r| (key, r))
+    }).collect())
+}
+
 /// A source change captures its initiator, referrer policy and size hints
 /// immediately, even when it must wait for an earlier request to finish.
 struct ImageBatch {
     loader: crate::Loader,
     hints: HashMap<String, (f32, f32)>,
+    /// The bytes behind `blob:` URLs, read when the request starts: only the
+    /// page's thread sees the object URL store, and the page may revoke the
+    /// URL before a worker gets to it.
+    blobs: Mutex<HashMap<String, rabbithole_net::Response>>,
 }
 
 /// Keep the decoded image alive until the page handles the notification.
@@ -740,6 +762,8 @@ pub struct ImageState {
     detached: HashMap<NodeId, DetachedImage>,
     /// Favicon URL once requested.
     favicon_url: Option<String>,
+    /// Icon URLs that gave no picture.
+    favicon_failed: HashSet<String>,
     /// Decoded favicon (`<link rel=icon>` or `/favicon.ico`).
     pub favicon: Option<Arc<Image>>,
     /// Display variants being made on a background thread, by the address
@@ -801,6 +825,7 @@ impl Default for ImageState {
             animation_parked: false,
             clock: None,
             favicon_url: None,
+            favicon_failed: HashSet::new(),
             favicon: None,
             bg_pending: HashSet::new(),
             last_sync_scroll: (0.0, 0.0),
@@ -833,7 +858,8 @@ impl ImageState {
             let worker = std::thread::Builder::new().spawn(move || {
                 // Release the queue lock before any network or decode work.
                 while let Some((url, batch)) = queue.upgrade().and_then(|q| q.lock().unwrap().next()) {
-                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.hints);
+                    let blob = if url.scheme == "blob" { batch.blobs.lock().unwrap().remove(&url.to_string()) } else { None };
+                    let ready = batch.loader.fetch_image_on_worker(&url, &batch.hints, blob);
                     if tx.send(ready).is_err() {
                         break;
                     }
@@ -1083,6 +1109,19 @@ impl Page {
         self.image_state.favicon.clone()
     }
 
+    /// Fetch the sprite files drawings asked for (see [`Self::images_in_flight`]).
+    pub(crate) fn start_sprites(&mut self) {
+        let state = &mut self.image_state;
+        let tx = std::sync::Mutex::new(state.tx.clone());
+        let tx = Arc::new(tx);
+        self.svg_filters.start_sprites(|key| {
+            state.in_flight.insert(key.to_string());
+            state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
+        }, move |key| {
+            let _ = tx.lock().unwrap_or_else(|e| e.into_inner()).send((key, None));
+        });
+    }
+
     /// Images still being fetched in the background.
     pub fn images_in_flight(&self) -> usize {
         self.image_state.in_flight.len()
@@ -1305,7 +1344,8 @@ impl Engine {
                     continue;
                 }
             }
-            else if auto_defer && !lazy && !preload && is_auto_deferrable(&page.doc, n) && page.doc.is_connected(n) && !forced.contains(&n)
+            // (An object URL may be revoked long before the image is near.)
+            else if auto_defer && !lazy && !preload && url.scheme != "blob" && is_auto_deferrable(&page.doc, n) && page.doc.is_connected(n) && !forced.contains(&n)
                 && existing.is_none_or(|r| r.status == Status::Deferred) {
                 // No box: its place is not known, load it as before.
                 let near = page.layout.box_of(&page.doc, n).is_none()
@@ -1327,7 +1367,7 @@ impl Engine {
                     page.image_state.csp_violations.push((n, url.clone()));
                 }
                 if violations.iter().any(|v| !v.report_only) {
-                    changed |= install(page, n, Some(None), request, false);
+                    changed |= install(page, n, Some(None), request, ImageFailure::Other);
                     continue;
                 }
             }
@@ -1337,8 +1377,8 @@ impl Engine {
                     page.image_state.environment_reqs.insert(n, request);
                 }
                 Some(result) => {
-                    let document = self.loader.is_document_resource(&request.url);
-                    changed |= install(page, n, Some(result), request, document);
+                    let failure = self.loader.image_failure(&request.url);
+                    changed |= install(page, n, Some(result), request, failure);
                 }
                 None => {
                     if !page.image_state.in_flight.contains(&request.url) && !to_fetch.iter().any(|u| u.to_string() == request.url) {
@@ -1384,20 +1424,9 @@ impl Engine {
                 }
             }
         }
-        if page.image_state.favicon_url.is_none() && self.loader.load_images {
-            if let Some(u) = favicon_url(&page.doc, &page.base_url, &page.url) {
-                let key = u.to_string();
-                page.image_state.favicon_url = Some(key.clone());
-                match self.loader.cached_image(&key) {
-                    Some(r) => page.image_state.favicon = r,
-                    None => {
-                        if !page.image_state.in_flight.contains(&key) && !to_fetch.iter().any(|x| x.to_string() == key) {
-                            to_fetch.push(u);
-                        }
-                    }
-                }
-            } else {
-                page.image_state.favicon_url = Some(String::new());
+        if let Some(u) = self.next_favicon(page) {
+            if !to_fetch.contains(&u) {
+                to_fetch.push(u);
             }
         }
         to_fetch.retain(|url| page.image_state.in_flight.insert(url.to_string()));
@@ -1426,9 +1455,44 @@ impl Engine {
                 }
             }
             let loader = self.loader.bound_to(page);
-            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints });
+            let blobs = blob_responses(page, &to_fetch);
+            page.image_state.enqueue(to_fetch, ImageBatch { loader, hints, blobs });
         }
         changed
+    }
+
+    /// Take the page's icon from the cache, or return the address to load it
+    /// from. Asked again as the document grows (the `<link>` may be parsed or
+    /// added by a script after the first look) and when a load failed.
+    fn next_favicon(&self, page: &mut Page) -> Option<Url> {
+        if !self.loader.load_images {
+            return None;
+        }
+        for u in favicon_urls(&page.doc, &page.base_url, &page.url) {
+            let key = u.to_string();
+            if page.image_state.favicon_failed.contains(&key) {
+                continue;
+            }
+            if page.image_state.favicon_url.as_ref() == Some(&key) {
+                return None;
+            }
+            match self.loader.cached_image(&key) {
+                Some(None) => {
+                    page.image_state.favicon_failed.insert(key);
+                }
+                Some(icon) => {
+                    page.image_state.favicon_url = Some(key);
+                    page.image_state.favicon = icon;
+                    return None;
+                }
+                None => {
+                    let queued = page.image_state.in_flight.contains(&key);
+                    page.image_state.favicon_url = Some(key);
+                    return (!queued).then_some(u);
+                }
+            }
+        }
+        None
     }
 
     /// After scrolling: start lazy images (and background images) that came
@@ -1482,7 +1546,21 @@ impl Engine {
         }
         if let Some(f) = page.image_state.favicon_url.clone() {
             if done.contains_key(&f) {
-                page.image_state.favicon = self.loader.cached_image(&f).flatten();
+                match self.loader.cached_image(&f).flatten() {
+                    Some(icon) => page.image_state.favicon = Some(icon),
+                    // The next best one, down to `/favicon.ico`.
+                    None => {
+                        page.image_state.favicon_failed.insert(f);
+                        if let Some(u) = self.next_favicon(page) {
+                            page.image_state.in_flight.insert(u.to_string());
+                            page.image_state.next_poll.get_or_insert_with(|| Instant::now() + IMAGE_POLL_INTERVAL);
+                            let loader = self.loader.bound_to(page);
+                            let next = vec![u];
+                            let blobs = blob_responses(page, &next);
+                            page.image_state.enqueue(next, ImageBatch { loader, hints: HashMap::new(), blobs });
+                        }
+                    }
+                }
             }
         }
         let mut bg_changed = false;
@@ -1502,10 +1580,18 @@ impl Engine {
             .map(|(&node, request)| (node, request.clone()))
             .collect();
         let mut changed = bg_changed || variants;
+        // Icons of sprite files that arrived.
+        if done.keys().fold(false, |any, k| page.svg_filters.finish_sprite(k) || any) {
+            let waiting: Vec<NodeId> = page.incr.svg_missing.keys().copied().collect();
+            for root in waiting {
+                crate::incremental::redraw_inline_svg(page, root);
+            }
+            changed = true;
+        }
         for (node, request) in ready {
-            let document = self.loader.is_document_resource(&request.url);
+            let failure = self.loader.image_failure(&request.url);
             let removed = request.removed && self.can_drop_image_pixels(page) && !page.doc.is_connected(node);
-            changed |= install(page, node, self.loader.cached_image(&request.url), request, document);
+            changed |= install(page, node, self.loader.cached_image(&request.url), request, failure);
             if removed {
                 page.discard_detached_pixels(node);
             }
@@ -1517,7 +1603,7 @@ impl Engine {
         for (node, request) in ready {
             if let Some(Some(image)) = self.loader.cached_image(&request.url) {
                 page.image_state.environment_reqs.remove(&node);
-                changed |= install(page, node, Some(Some(image)), request, false);
+                changed |= install(page, node, Some(Some(image)), request, ImageFailure::Other);
             } else if let Some(req) = page.image_state.environment_reqs.get_mut(&node) {
                 req.status = Status::Failed;
             }
@@ -1941,11 +2027,13 @@ impl Engine {
     }
 }
 
-/// The page icon: the best `<link rel="icon">` (closest to 32px, SVG and
-/// ICO accepted), else `/favicon.ico` on http(s) pages.
-fn favicon_url(doc: &Document, base: &Url, page: &Url) -> Option<Url> {
-    let mut best: Option<(f32, Url)> = None;
-    for n in doc.descendants(Document::ROOT) {
+/// The addresses of the page icon, best first: every `<link rel="icon">` of
+/// the head (closest to 32px first, SVG and ICO accepted), then
+/// `/favicon.ico` on http(s) pages.
+fn favicon_urls(doc: &Document, base: &Url, page: &Url) -> Vec<Url> {
+    let mut found: Vec<(f32, Url)> = Vec::new();
+    let head = doc.children(Document::ROOT).flat_map(|r| doc.children(r)).find(|n| doc.element(*n).is_some_and(|e| e.tag == "head"));
+    for n in head.into_iter().flat_map(|h| doc.descendants(h)) {
         let Some(el) = doc.element(n) else { continue };
         if el.tag != "link" {
             continue;
@@ -1960,11 +2048,12 @@ fn favicon_url(doc: &Document, base: &Url, page: &Url) -> Option<Url> {
             .and_then(|s| s.split_ascii_whitespace().next().and_then(|d| d.split(['x', 'X']).next()).and_then(|w| w.parse::<f32>().ok()))
             .unwrap_or(if rel.contains("apple") { 180.0 } else { 32.0 });
         let score = (size - 32.0).abs() + if rel.contains("apple") { 100.0 } else { 0.0 };
-        if best.as_ref().map(|(b, _)| score < *b).unwrap_or(true) {
-            best = Some((score, u));
-        }
+        found.push((score, u));
     }
-    best.map(|(_, u)| u).or_else(|| page.is_http().then(|| page.join("/favicon.ico")).flatten())
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut urls: Vec<Url> = found.into_iter().map(|(_, u)| u).collect();
+    urls.extend(page.is_http().then(|| page.join("/favicon.ico")).flatten());
+    urls
 }
 
 /// Dangling markup mitigation for an image URL (not `data:` URLs, which
@@ -1978,10 +2067,10 @@ pub(crate) fn is_dangling_fetch(url: &str) -> bool {
 /// which an `<object>` shows as a nested browsing context (its content is
 /// not rendered here: a transparent 300×150 box, the default object size)
 /// instead of falling back to its children.
-fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut request: Req, document: bool) -> bool {
+fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut request: Req, failure: ImageFailure) -> bool {
     let decoded = result.flatten();
     let decoded = match decoded {
-        None if document && (page.doc.is_element(n, "object") || page.doc.is_element(n, "embed")) => Some(Arc::new(Image::new(1, 1, vec![0; 4]).with_natural_size(300, 150))),
+        None if failure == ImageFailure::Document && (page.doc.is_element(n, "object") || page.doc.is_element(n, "embed")) => Some(Arc::new(Image::new(1, 1, vec![0; 4]).with_natural_size(300, 150))),
         d => d,
     };
     let is_img = page.doc.is_element(n, "img") || page.doc.is_element(n, "input");
@@ -2002,7 +2091,7 @@ fn install(page: &mut Page, n: NodeId, result: Option<Option<Arc<Image>>>, mut r
             true
         }
         None if is_img => {
-            page.images.insert(n, Arc::new(Image::broken()));
+            page.images.insert(n, Arc::new(if failure == ImageFailure::Blocked { Image::blocked() } else { Image::broken() }));
             true
         }
         None => page.images.remove(&n).is_some(),
@@ -2019,7 +2108,7 @@ mod tests {
     fn failed_image_worker_start_releases_waiters_only_if_no_worker_remains() {
         let (tx, rx) = channel();
         let mut queue = ImageQueue { workers: 2, ..ImageQueue::default() };
-        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new() });
+        let batch = Arc::new(ImageBatch { loader: crate::Loader::default(), hints: HashMap::new(), blobs: Mutex::default() });
         let urls = ["https://example.test/a.png", "https://example.test/b.png"];
         for url in urls {
             queue.waiting.push_back((Url::parse_absolute(url).unwrap(), batch.clone()));

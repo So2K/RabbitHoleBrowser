@@ -314,11 +314,16 @@ fn worker_terminated_between_collection_slices_is_dropped() {
     // Garbage in the worker's heap, a collection under way when it ends.
     engine.eval_in_page(&mut page, "send('churn'); setTimeout(function () { w.terminate(); document.title = 'gone'; }, 30);");
     tick_until(&mut engine, &mut page, "terminate", &|p| title(p) == "gone");
-    for _ in 0..40 {
+    // (The worker's own thread frees its heap once the task under way ends.)
+    let end = Instant::now() + Duration::from_secs(20);
+    while LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed) != base + 1 && Instant::now() < end {
         let _ = engine.tick(&mut page);
         std::thread::sleep(Duration::from_millis(5));
+        teardown_finish();
     }
-    teardown_finish();
+    for _ in 0..40 {
+        let _ = engine.tick(&mut page);
+    }
     assert_eq!(LIVE_REALMS.load(std::sync::atomic::Ordering::Relaxed), base + 1, "only the page's realm is left");
     assert!(page.next_script_due().is_none(), "no tick is due for a terminated worker: {:?}", page.next_script_due());
     drop(page);

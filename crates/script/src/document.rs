@@ -232,7 +232,16 @@ fn d_get_element_by_id(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
 fn d_get_elements_by_name(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let d = this_doc(realm, &this)?;
     let name = arg_str(realm, args, 0)?;
-    let found: Vec<NodeRef> = with_doc(d, |doc| doc.descendants(Document::ROOT).filter(|&n| doc.attr(n, "name") == Some(name.as_str())).map(|n| NodeRef { doc: d, node: n }).collect());
+    // Consent and ad scripts ask for a missing name thousands of times.
+    let found: Vec<NodeRef> = with_doc(d, |doc| {
+        let mut nodes = match doc.attr_candidates("name", &name) {
+            Some(nodes) => nodes.to_vec(),
+            None => return doc.descendants(Document::ROOT).filter(|&n| doc.attr(n, "name") == Some(name.as_str())).map(|n| NodeRef { doc: d, node: n }).collect(),
+        };
+        nodes.retain(|&n| doc.attr(n, "name") == Some(name.as_str()));
+        doc.retain_descendants_in_order(Document::ROOT, &mut nodes);
+        nodes.into_iter().map(|n| NodeRef { doc: d, node: n }).collect()
+    });
     Ok(node::node_list(realm, found))
 }
 

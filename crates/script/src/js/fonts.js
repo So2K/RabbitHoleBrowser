@@ -6,6 +6,7 @@
 // for the style engine.
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   // A canonical array index string ("0", "17"; not "01"): a char loop,
   // not a regular expression (proxy traps run on every property access).
   const isIndexKey = (k) => {

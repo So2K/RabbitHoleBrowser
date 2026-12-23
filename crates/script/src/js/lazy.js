@@ -6,7 +6,7 @@
   const g = globalThis, N = g.__rhNative;
   const { defineProperty, getOwnPropertyDescriptor, create } = Object;
   const bindings = {
-    g, N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set,
+    g, N, Event, EventTarget, DOMException, Promise, Symbol, WeakMap, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
     HTMLImageElementC: g.HTMLImageElement, HTMLVideoElementC: g.HTMLVideoElement,

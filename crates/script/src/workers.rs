@@ -2,7 +2,9 @@
 //!
 //! A worker is a separate [`ScriptHost`] (its own realm, global object,
 //! timers and microtask queue) owned by the host that created it and run on
-//! the same thread: [`ScriptHost::pump_workers`] starts workers, carries
+//! the same thread, or a dedicated worker on a thread of its own when the
+//! embedder allows it (`worker_thread.rs`):
+//! [`ScriptHost::pump_workers`] starts workers, carries
 //! messages both ways (structured clones serialized to JSON, MessagePorts
 //! bridged by id) and runs each worker's timers, after the owner's own
 //! tasks. A worker's environment ([`WorkerEnv`]) has no DOM (an empty
@@ -27,6 +29,7 @@ use rabbithole_style::ComputedStyle;
 
 use crate::env::HostEnv;
 use crate::host::{arg, arg_str, state};
+use crate::worker_thread::{Blobs, Errors, FromWorker, ThreadWorker};
 use crate::ScriptHost;
 
 /// Most workers one realm may run at once.
@@ -60,12 +63,143 @@ pub(crate) struct WorkerInstance {
     shared: Option<String>,
     aliases: Vec<u32>,
     url: Url,
-    host: Box<ScriptHost>,
+    pub(crate) host: Box<ScriptHost>,
     doc: Document,
-    inbox: Vec<String>,
-    errors: Rc<RefCell<Vec<String>>>,
+    pub(crate) inbox: Vec<String>,
+    errors: Errors,
     /// When the collector last worked for this worker's heap (see `ScriptHost::gc_between_tasks`).
     gc_last: Option<std::time::Instant>,
+}
+
+/// How long a page takes in what its workers' threads sent, before its own
+/// timers, input and painting get their turn again.
+const DELIVERY_MS: u64 = 8;
+/// How long a memory report or trim waits for busy workers.
+const INSPECTION: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What one turn of a worker did.
+pub(crate) struct Turn {
+    /// Messages and errors for its owner.
+    pub out: Vec<String>,
+    pub progress: bool,
+    /// The worker called `close()`.
+    pub closing: bool,
+}
+
+/// A worker's fetched script and what its realm inherits: everything
+/// needed to start it, on any thread.
+pub(crate) struct WorkerSource {
+    id: u32,
+    shared: Option<String>,
+    aliases: Vec<u32>,
+    /// The script's URL as requested, and the final one.
+    source_url: String,
+    url: Url,
+    name: String,
+    module: bool,
+    inbox: Vec<String>,
+    source: String,
+    csp: Vec<rabbithole_net::csp::Policy>,
+    /// The creator's policies, for a module worker's graph.
+    graph_csp: Option<Vec<rabbithole_net::csp::Policy>>,
+    referrer_policy: rabbithole_net::ReferrerPolicy,
+    blobs: Blobs,
+}
+
+impl WorkerSource {
+    /// The event of a script that did not compile or whose module graph did
+    /// not load: the worker never starts and its creator gets a plain event.
+    pub(crate) fn failure(&self) -> String {
+        load_failure_message(&format!("Failed to load worker script at '{}'", self.source_url), &self.source_url)
+    }
+}
+
+impl WorkerInstance {
+    /// Create the worker's realm and run its script. `None`: it did not load.
+    /// Also returns what the creator's policy refused of a module graph.
+    pub(crate) fn load(env: &mut dyn HostEnv, start: WorkerSource) -> (Option<WorkerInstance>, Vec<(rabbithole_net::csp::Violation, Url)>) {
+        let WorkerSource { id, shared, aliases, source_url, url, name, module, inbox, source, csp, graph_csp, referrer_policy, blobs } = start;
+        let errors = Errors::default();
+        let mut doc = Document::new();
+        let mut wenv = WorkerEnv { outer: env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
+        let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
+        let graph_checked = graph_csp.is_some();
+        host.set_worker_csp(csp);
+        host.set_worker_referrer_policy(referrer_policy);
+        if graph_checked {
+            host.set_worker_graph_csp(graph_csp);
+        }
+        {
+            let mut own = host.state.borrow_mut();
+            own.workers.module = module;
+            for (url, blob) in blobs {
+                own.blob_urls.entry(url).or_insert(blob);
+            }
+        }
+        let loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);
+        let violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
+        host.run_jobs(&mut wenv);
+        let worker = loaded.then(|| WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
+        (worker, violations)
+    }
+
+    /// Deliver the inbox, run due timers and give the collector its share.
+    pub(crate) fn turn(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> Turn {
+        let w = self;
+        let inbox = std::mem::take(&mut w.inbox);
+        let mut progress = !inbox.is_empty();
+        let mut ran_task = !inbox.is_empty();
+        let mut out = Vec::new();
+        let closing;
+        {
+            let mut wenv = WorkerEnv { outer: env, doc: &mut w.doc, url: w.url.clone(), errors: w.errors.clone(), service_worker: None };
+            let host = &mut w.host;
+            for text in inbox {
+                host.enter(&mut wenv, |realm| {
+                    // Each delivered message is a task of the worker.
+                    realm.begin_task();
+                    let v = Value::str(&text);
+                    call_hook(realm, "__worker_receive", &[v]);
+                });
+            }
+            if host.next_due().map(|d| d <= now_ms).unwrap_or(false) || host.has_worker_work() {
+                let ran = host.run_timers(&mut wenv, now_ms);
+                progress |= ran;
+                ran_task |= ran;
+            }
+            let mut st = host.state.borrow_mut();
+            out.append(&mut st.workers.to_owner);
+            closing = st.workers.closing;
+        }
+        if !closing {
+            if ran_task {
+                w.host.gc_between_tasks(std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
+                w.gc_last = Some(std::time::Instant::now());
+            } else if w.host.gc_work_pending() {
+                // A cycle that has started goes on from the ordinary tick, not only
+                // from the page's idle time (a busy page has none): a slice of about a
+                // tenth of the time since the last one, between 1 and 8 ms. At most
+                // 8 ms is spent at a time (the longest pause); at 16 ms between ticks
+                // that is a share of about 10 % of the thread while the backlog lasts.
+                let now = std::time::Instant::now();
+                let since = w.gc_last.map_or(std::time::Duration::from_millis(16), |t| now.saturating_duration_since(t));
+                let budget = (since / 9).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(WORKER_GC_MAX_SLICE_MS));
+                w.host.gc_between_tasks(budget);
+                w.gc_last = Some(std::time::Instant::now());
+            }
+        }
+        for e in w.errors.borrow_mut().drain(..) {
+            // A shared worker's uncaught errors are reported at its
+            // global scope only, never at the SharedWorker objects.
+            if w.shared.is_some() {
+                continue;
+            }
+            let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
+            out.push(error_message(&msg, &w.url.to_string()));
+        }
+        progress |= !out.is_empty();
+        Turn { out, progress, closing }
+    }
 }
 
 struct WorkerStart {
@@ -412,7 +546,7 @@ impl ScriptHost {
 
     /// [`ScriptHost::collect_workers`], collecting each heap only once however many hosts of a page reach it.
     pub fn collect_workers_in(&mut self, heaps: &mut std::collections::HashSet<usize>) -> usize {
-        let mut freed = 0;
+        let mut freed = self.inspect_thread_workers(|_, realm| realm.gc_and_shrink()).into_iter().map(|(_, freed)| freed).sum();
         self.for_each_worker_realm(&mut |_, realm| {
             if realm.frames.is_empty() && realm.native_depth == 0 && realm.gc_block == 0 && heaps.insert(&realm.heap as *const _ as usize) {
                 freed += realm.gc_and_shrink();
@@ -421,8 +555,28 @@ impl ScriptHost {
         freed
     }
 
+    /// What `f` finds in the heaps of the workers that run on threads of
+    /// their own, with the workers' ids. A worker that is busy for too long
+    /// is left out.
+    pub fn inspect_thread_workers<T: Send + 'static>(&mut self, f: impl Fn(u32, &mut Realm) -> T + Clone + Send + 'static) -> Vec<(u32, T)> {
+        let asked: Vec<_> = self
+            .thread_workers
+            .iter_mut()
+            .map(|w| {
+                let (id, f) = (w.id, f.clone());
+                w.ask(move |host| {
+                    let mut found = vec![(id, f(id, host.realm()))];
+                    host.for_each_worker_realm(&mut |id, realm| found.push((id, f(id, realm))));
+                    found
+                })
+            })
+            .collect();
+        let until = std::time::Instant::now() + INSPECTION;
+        asked.iter().filter_map(|rx| rx.recv_timeout(until.saturating_duration_since(std::time::Instant::now())).ok()).flatten().collect()
+    }
+
     /// Call `f` with the id and realm of every dedicated or shared worker
-    /// this host runs, nested workers included (their heaps are no page's
+    /// this host runs on this thread, nested workers included (their heaps are no page's
     /// realms, so the memory report reaches them through here).
     pub fn for_each_worker_realm(&mut self, f: &mut dyn FnMut(u32, &mut Realm)) {
         for w in self.workers.iter_mut() {
@@ -435,6 +589,7 @@ impl ScriptHost {
     /// the workers' timers. Returns whether anything ran.
     pub fn pump_workers(&mut self, env: &mut dyn HostEnv, now_ms: f64) -> bool {
         let mut ran = false;
+        let deliver_until = std::time::Instant::now() + std::time::Duration::from_millis(DELIVERY_MS);
         for _round in 0..8 {
             let ops = std::mem::take(&mut self.state.borrow_mut().workers.ops);
             let mut progress = !ops.is_empty();
@@ -442,74 +597,29 @@ impl ScriptHost {
                 match op {
                     WorkerOp::Start { id, url, name, shared, module } => self.start_worker(env, id, &url, &name, shared, module),
                     WorkerOp::Send { id, text } => {
-                        if let Some(w) = self.workers.iter_mut().find(|w| w.id == id || w.aliases.contains(&id)) {
+                        if let Some(w) = self.thread_workers.iter_mut().find(|w| w.id == id) {
+                            w.send(text);
+                        } else if let Some(w) = self.workers.iter_mut().find(|w| w.id == id || w.aliases.contains(&id)) {
                             w.inbox.push(text);
                         } else if let Some(pending) = self.pending_workers.iter_mut().find(|w| w.start.id == id || w.start.aliases.contains(&id)) {
                             pending.start.inbox.push(text);
                         }
                     }
                     WorkerOp::Terminate { id } => {
+                        self.thread_workers.retain(|w| w.id != id);
                         self.workers.retain(|w| w.id != id || w.shared.is_some());
                         self.pending_workers.retain(|w| w.start.id != id || w.start.shared.is_some());
                     }
                 }
             }
             progress |= self.finish_pending_workers(env);
+            progress |= self.deliver_from_threads(env, deliver_until);
             // Run each worker: messages in, timers, messages out.
             let mut i = 0;
             while i < self.workers.len() {
                 let mut w = self.workers.remove(i);
-                let inbox = std::mem::take(&mut w.inbox);
-                progress |= !inbox.is_empty();
-                let mut ran_task = !inbox.is_empty();
-                let mut out = Vec::new();
-                let closing;
-                {
-                    let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut w.doc, url: w.url.clone(), errors: w.errors.clone(), service_worker: None };
-                    let host = &mut w.host;
-                    for text in inbox {
-                        host.enter(&mut wenv, |realm| {
-                            // Each delivered message is a task of the worker.
-                            realm.begin_task();
-                            let v = Value::str(&text);
-                            call_hook(realm, "__worker_receive", &[v]);
-                        });
-                    }
-                    if host.next_due().map(|d| d <= now_ms).unwrap_or(false) || host.has_worker_work() {
-                        let ran = host.run_timers(&mut wenv, now_ms);
-                        progress |= ran;
-                        ran_task |= ran;
-                    }
-                    let mut st = host.state.borrow_mut();
-                    out.append(&mut st.workers.to_owner);
-                    closing = st.workers.closing;
-                }
-                if !closing {
-                    if ran_task {
-                        w.host.gc_between_tasks(std::time::Duration::from_millis(WORKER_GC_SLICE_MS));
-                        w.gc_last = Some(std::time::Instant::now());
-                    } else if w.host.gc_work_pending() {
-                        // A cycle that has started goes on from the ordinary tick, not only
-                        // from the page's idle time (a busy page has none): a slice of about a
-                        // tenth of the time since the last one, between 1 and 8 ms. At most
-                        // 8 ms is spent at a time (the longest pause); at 16 ms between ticks
-                        // that is a share of about 10 % of the thread while the backlog lasts.
-                        let now = std::time::Instant::now();
-                        let since = w.gc_last.map_or(std::time::Duration::from_millis(16), |t| now.saturating_duration_since(t));
-                        let budget = (since / 9).clamp(std::time::Duration::from_millis(1), std::time::Duration::from_millis(WORKER_GC_MAX_SLICE_MS));
-                        w.host.gc_between_tasks(budget);
-                        w.gc_last = Some(std::time::Instant::now());
-                    }
-                }
-                for e in w.errors.borrow_mut().drain(..) {
-                    // A shared worker's uncaught errors are reported at its
-                    // global scope only, never at the SharedWorker objects.
-                    if w.shared.is_some() {
-                        continue;
-                    }
-                    let msg = e.strip_prefix("Uncaught ").unwrap_or(&e).to_string();
-                    out.push(error_message(&msg, &w.url.to_string()));
-                }
+                let Turn { out, progress: ran, closing } = w.turn(env, now_ms);
+                progress |= ran;
                 progress |= !out.is_empty();
                 let targets: Vec<u32> = std::iter::once(w.id).chain(w.aliases.iter().copied()).collect();
                 if !out.is_empty() {
@@ -534,6 +644,59 @@ impl ScriptHost {
             }
         }
         ran
+    }
+
+    /// Hand over what the workers' threads sent, for as long as the budget
+    /// lasts (the rest waits for the next tick, in order).
+    fn deliver_from_threads(&mut self, env: &mut dyn HostEnv, until: std::time::Instant) -> bool {
+        self.thread_workers.iter_mut().for_each(ThreadWorker::receive);
+        let mut progress = false;
+        // Fair: one message of each worker at a time.
+        loop {
+            let mut any = false;
+            let mut i = 0;
+            while i < self.thread_workers.len() {
+                let w = &mut self.thread_workers[i];
+                let id = w.id;
+                if w.arrived.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                if progress && std::time::Instant::now() >= until {
+                    return false; // (Nothing more this tick.)
+                }
+                (any, progress) = (true, true);
+                match w.arrived.pop_front() {
+                    Some(FromWorker::Message(text)) => self.enter(env, |realm| {
+                        realm.begin_task();
+                        call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&text)]);
+                    }),
+                    Some(FromWorker::Violations(list)) => self.report_graph_violations(env, &list),
+                    Some(FromWorker::Log(level, text)) => env.log(&level, &text),
+                    Some(FromWorker::Closed) | None => {
+                        self.thread_workers.remove(i);
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            if !any {
+                return progress;
+            }
+        }
+    }
+
+    /// The creator's policy refused part of a module graph: its violations
+    /// are reported to the creator whether or not the worker went on to load.
+    fn report_graph_violations(&mut self, env: &mut dyn HostEnv, violations: &[(rabbithole_net::csp::Violation, Url)]) {
+        if violations.is_empty() {
+            return;
+        }
+        self.enter(env, |realm| {
+            for (violation, blocked) in violations {
+                crate::csp::report_violation(realm, violation, blocked);
+            }
+        });
     }
 
     fn start_worker(&mut self, env: &mut dyn HostEnv, id: u32, url: &str, name: &str, shared: Option<String>, module: bool) {
@@ -562,7 +725,7 @@ impl ScriptHost {
                 return;
             }
         }
-        if self.workers.len() + self.pending_workers.len() >= MAX_WORKERS {
+        if self.workers.len() + self.pending_workers.len() + self.thread_workers.len() >= MAX_WORKERS {
             fail(self, env, "Too many workers".into());
             return;
         }
@@ -696,59 +859,32 @@ impl ScriptHost {
         } else {
             rabbithole_net::ReferrerPolicy::from_headers(&response.headers).unwrap_or_default()
         };
-        let errors = Rc::new(RefCell::new(Vec::new()));
-        let mut doc = Document::new();
-        let loaded;
-        let host = {
-            let mut wenv = WorkerEnv { outer: &mut *env, doc: &mut doc, url: url.clone(), errors: errors.clone(), service_worker: None };
-            let mut host = Box::new(ScriptHost::new_worker(&mut wenv, &name, shared.is_some(), id));
-            let graph_csp = (module && !creator_csp.is_empty()).then(|| creator_csp.clone());
-            let graph_checked = graph_csp.is_some();
-            host.set_worker_csp(crate::csp::worker_policies(&url, &response.headers, creator_csp));
-            host.set_worker_referrer_policy(referrer_policy);
-            if graph_checked {
-                host.set_worker_graph_csp(graph_csp);
-            }
-            if module {
-                host.state.borrow_mut().workers.module = true;
-            }
-            // The worker's realm can fetch the blob URLs its creator has made so
-            // far (script-sized ones; a later revocation is not seen).
-            {
-                let creator = self.state.borrow();
-                let mut own = host.state.borrow_mut();
-                for (url, (bytes, ty)) in creator.blob_urls.iter().filter(|(_, (bytes, _))| bytes.len() <= (1 << 20)) {
-                    own.blob_urls.entry(url.clone()).or_insert_with(|| (bytes.clone(), ty.clone()));
-                }
-            }
-            loaded = host.run_worker_entry(&mut wenv, &source, &source_url, module);
-            let graph_violations = if graph_checked { host.set_worker_graph_csp(None) } else { Vec::new() };
-            host.run_jobs(&mut wenv);
-            (host, graph_violations)
+        // The worker's realm can fetch the blob URLs its creator has made so
+        // far (script-sized ones; a later revocation is not seen).
+        let blobs = self.state.borrow().blob_urls.iter().filter(|(_, (bytes, _))| bytes.len() <= (1 << 20)).map(|(url, blob)| (url.clone(), blob.clone())).collect();
+        let graph_csp = (module && !creator_csp.is_empty()).then(|| creator_csp.clone());
+        let csp = crate::csp::worker_policies(&url, &response.headers, creator_csp);
+        let mut start = WorkerSource { id, shared, aliases, source_url, url, name, module, inbox, source, csp, graph_csp, referrer_policy, blobs };
+        let failure = start.failure();
+        let ids: Vec<u32> = std::iter::once(id).chain(start.aliases.iter().copied()).collect();
+        let started = if let Some(thread) = start.shared.is_none().then(|| env.worker_thread()).flatten() {
+            let inbox = std::mem::take(&mut start.inbox);
+            ThreadWorker::start(id, thread, start).map(|mut worker| {
+                inbox.into_iter().for_each(|text| worker.send(text));
+                self.thread_workers.push(worker);
+            })
+        } else {
+            let (worker, violations) = WorkerInstance::load(env, start);
+            self.report_graph_violations(env, &violations);
+            worker.map(|worker| self.workers.push(worker))
         };
-        let (host, graph_violations) = host;
-        // The creator's policy refused part of the module graph: its
-        // violations are reported to the creator whether or not the worker
-        // went on to load.
-        if !graph_violations.is_empty() {
+        if started.is_none() {
             self.enter(env, |realm| {
-                for (violation, blocked) in &graph_violations {
-                    crate::csp::report_violation(realm, violation, blocked);
-                }
-            });
-        }
-        if !loaded {
-            // The script did not compile or its module graph did not load:
-            // the worker never starts and its creator gets a plain event.
-            let failure = load_failure_message(&format!("Failed to load worker script at '{source_url}'"), &source_url);
-            self.enter(env, |realm| {
-                for id in std::iter::once(id).chain(aliases) {
+                for id in ids {
                     call_hook(realm, "__worker_deliver", &[Value::Number(id as f64), Value::str(&failure)]);
                 }
             });
-            return;
         }
-        self.workers.push(WorkerInstance { id, shared, aliases, url, host, doc, inbox, errors, gc_last: None });
     }
 
     /// Run a worker's entry script. `false`: it failed to compile or (for a
@@ -780,11 +916,12 @@ impl ScriptHost {
     /// Workers waiting to start or with messages to deliver.
     pub(crate) fn has_worker_work(&self) -> bool {
         !self.state.borrow().workers.ops.is_empty() || self.workers.iter().any(|w| !w.inbox.is_empty() || w.host.has_worker_work())
+            || self.thread_workers.iter().any(ThreadWorker::has_mail)
     }
 
     /// Earliest due time of the workers' timers.
     pub(crate) fn workers_next_due(&self) -> Option<f64> {
-        let startup_poll = (!self.pending_workers.is_empty()).then(|| self.state.borrow().last_tick + 10.0);
+        let startup_poll = (!self.pending_workers.is_empty() || self.thread_workers.iter().any(ThreadWorker::needs_polling)).then(|| self.state.borrow().last_tick + 10.0);
         // A worker collection under way needs ticks to go on (see `pump_workers`).
         let collecting = self.workers.iter().any(|w| w.host.gc_work_pending()).then(|| self.state.borrow().last_tick + 16.0);
         let startup_poll = match (startup_poll, collecting) {

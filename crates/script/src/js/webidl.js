@@ -5,6 +5,7 @@
 // define them non-enumerable; ECMAScript built-ins are left alone.
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   const g = globalThis;
   const ES = new Set(['Object', 'Function', 'Array', 'Number', 'Boolean', 'String', 'Symbol', 'Date', 'Promise', 'RegExp', 'Error', 'AggregateError',
     'EvalError', 'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'JSON', 'Math', 'Intl', 'ArrayBuffer', 'SharedArrayBuffer',

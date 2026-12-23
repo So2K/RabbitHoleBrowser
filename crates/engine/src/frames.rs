@@ -132,6 +132,24 @@ pub(crate) fn ancestors() -> Vec<*mut Page> {
     ANCESTORS.with(|a| a.borrow().iter().rev().copied().collect())
 }
 
+/// What a `blob:` URL stands for. Object URLs live in the store of the realm
+/// that made them: this page's or an ancestor's.
+pub(crate) fn blob_url_response(page: &Page, url: &str) -> Option<rabbithole_net::Response> {
+    page.script.host.as_ref().and_then(|h| h.blob_url_response(url)).or_else(|| ancestor_blob_url_response(url, &origin_of(page)))
+}
+
+/// An object URL of an ancestor with the same `origin`: others cannot use it.
+fn ancestor_blob_url_response(url: &str, origin: &str) -> Option<rabbithole_net::Response> {
+    ancestors().into_iter().find_map(|a| {
+        // SAFETY: ancestor pages outlive this call (see AncestorGuard).
+        let a = unsafe { &*a };
+        if origin_of(a) != origin || matches!(origin, "" | "null") {
+            return None;
+        }
+        a.script.host.as_ref().and_then(|h| h.blob_url_response(url))
+    })
+}
+
 /// A pending lazy navigation has not replaced the child's initial document.
 pub(crate) fn initial_lazy_navigation_pending(frame: u64) -> bool {
     ancestors().into_iter().any(|parent| {
@@ -1604,6 +1622,7 @@ impl Engine {
             self.create_blank_frame(page, node);
         }
         let mut first_waiting: Option<NodeId> = None;
+        let own_origin = origin_of(page);
         for i in 0..page.frames.children.len() {
             let node = page.frames.children[i].node;
             let size = page.frame_content_rect(node).map(|r| (r.w.max(0.0), r.h.max(0.0)));
@@ -1719,20 +1738,8 @@ impl Engine {
                         });
                     }
                     FrameSource::Url(url) if url.scheme == "blob" => {
-                        // Object URLs live in the creating realm's blob URL
-                        // store (this page's or an ancestor's).
                         let key = url.to_string();
-                        let mut resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
-                        if resp.is_none() {
-                            for a in crate::frames::ancestors() {
-                                // SAFETY: ancestor pages outlive this call (see AncestorGuard).
-                                let a = unsafe { &*a };
-                                resp = a.script.host.as_ref().and_then(|h| h.blob_url_response(&key));
-                                if resp.is_some() {
-                                    break;
-                                }
-                            }
-                        }
+                        let resp = page.script.host.as_ref().and_then(|h| h.blob_url_response(&key)).or_else(|| ancestor_blob_url_response(&key, &own_origin));
                         c.start_load(self, move |_| {
                             FrameFetch::document(loaded_frame_document(match resp {
                                 Some(r) => Ok(Loaded::Page(loader.load_response(r, vp))),
@@ -2498,7 +2505,11 @@ impl Engine {
         let ancestor_origins = if popup { Vec::new() } else { ancestor_origins_of(page) };
         let ctx = FrameContext { id, depth: page.frame_depth + 1, name, origin: frame_document_origin(page, node, id, inherit_origin, origin_sandboxed), scripts_disabled, forms_disabled: !escapes && (sandbox.forms_disabled || frame_forms_disabled(page, node)), origin_sandboxed, sandbox_flags: if escapes { 0 } else { frame_sandbox_flags(page, node) }, hidden, ancestor_origins, inherited_policy: if inherit_origin || loaded.url.scheme == "blob" { self.inherited_policy(page) } else { None }, inherited_csp: inherited_csp_of(page) };
         self.frame_context.replace(Some(ctx));
-        let mut child = self.build_page_unscripted(loaded, vp);
+        // (The first images of the child may be its parent's `blob:` URLs.)
+        let mut child = {
+            let _ancestor = AncestorGuard::push(page);
+            self.build_page_unscripted(loaded, vp)
+        };
         self.frame_context.replace(None);
         if child.url.scheme == "about" && child.url.path == "blank"
             && child.base_url == child.url && child.doc.fallback_base.is_none() {

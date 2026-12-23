@@ -1,6 +1,7 @@
 // WebRTC signaling values, peer negotiation and SCTP data channels.
 (function (bindings, exports) {
   'use strict';
+  const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
   const { N, Event, EventTarget, DOMException, Symbol, WeakMap, Map, Set, setTimeout: schedule, clearTimeout: cancel, defineProperty } = bindings;
   function dictionary(value) {
     if (value == null) return {};

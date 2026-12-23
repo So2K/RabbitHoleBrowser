@@ -7,6 +7,7 @@
 // product of the GainNodes on its path to the destination.
 (function (bindings, exports) {
   'use strict';
+  const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
   const { g, N, Event, EventTarget, Symbol, Set, setTimeout, clearTimeout, queueMicrotask, defineProperty } = bindings;
   const define = (name, value) => defineProperty(exports, name, { value, writable: true, configurable: true });
   const tag = (C, name) => defineProperty(C.prototype, Symbol.toStringTag, { value: name, configurable: true });

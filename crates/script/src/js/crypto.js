@@ -4,6 +4,7 @@
 // serialization needs them. CryptoKey and SubtleCrypto are [SecureContext].
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   const g = globalThis;
   const N = g.__rhNative, codec = g.__rhClone;
   const native = g.crypto;
@@ -50,7 +51,7 @@
   }
 
   let impl = null;
-  const api = () => impl || (impl = N.cryptoImpl()({ N, makeKey, record, random: nativeRandom, isSubtle: (v) => v === subtle }));
+  const api = () => impl || (impl = N.cryptoImpl()({ N, Promise, makeKey, record, random: nativeRandom, isSubtle: (v) => v === subtle }));
 
   // ----------------------------------------------------------- SubtleCrypto
   class SubtleCrypto {

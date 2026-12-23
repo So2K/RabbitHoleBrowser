@@ -8,6 +8,7 @@
 // operation fails, a string `"Name: message"` naming the DOMException to use.
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   const g = globalThis;
   if (typeof g.ViewTransition === 'function') return;
   const { setTimeout, clearTimeout } = g;

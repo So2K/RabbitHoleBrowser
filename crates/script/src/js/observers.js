@@ -489,16 +489,28 @@
     for (let m; (m = re.exec(f));) take(m[1], false);
     return out;
   }
-  function coveredByShadow(doc, el, rc) {
+  // The elements of a document that cast shadows, found again at most twice
+  // a second: a page with such an observer is looked at on every frame, and
+  // the styles of all its elements cost far more than the check itself.
+  const casters = new WeakMap();
+  function shadowCasters(doc) {
+    const now = g.performance.now();
+    const known = casters.get(doc);
+    if (known && now - known.at < 500) return known.list;
     const all = doc.querySelectorAll('*');
     const n = Math.min(all.length, 4000);
+    const list = [];
     for (let i = 0; i < n; i++) {
-      const e = all[i];
-      if (e === el || contains(e, el) || contains(el, e)) continue;
-      const cs = csOf(e);
-      if (!cs || invisible(e)) continue;
-      const shadows = shadowReach(cs);
-      if (!shadows) continue;
+      const cs = csOf(all[i]);
+      const shadows = cs && shadowReach(cs);
+      if (shadows) list.push([all[i], shadows]);
+    }
+    casters.set(doc, { at: now, list });
+    return list;
+  }
+  function coveredByShadow(doc, el, rc) {
+    for (const [e, shadows] of shadowCasters(doc)) {
+      if (e === el || contains(e, el) || contains(el, e) || invisible(e)) continue;
       const br = e.getBoundingClientRect();
       for (const s of shadows) {
         // The shadow is the element's box moved by the offset and grown by blur/spread.

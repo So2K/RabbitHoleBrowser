@@ -21,6 +21,7 @@ mod geometry;
 pub use frames::{allows_embedded_headers, allows_frame_target, remote_frame_color, RemoteAnchor, RemoteMatte, MatteThrough, MatteBuilder, MattePixels, RemoteFrame, RemoteMessage, RemoteSibling, MAX_REMOTE_MESSAGE, REMOTE_FRAME_REDIRECT};
 mod home;
 mod service_worker_navigation;
+mod worker_env;
 mod storage_broker;
 pub use service_worker_navigation::PendingServiceWorkerNavigation;
 pub mod images;
@@ -57,7 +58,7 @@ use rabbithole_dom::{Document, NodeId};
 use rabbithole_gfx::{Canvas, Color, FontContext, Image, Rect};
 use rabbithole_layout::{DisplayList, LayoutContext, LayoutTree, ScrollInfo};
 use rabbithole_layout::tree::clamp_scroll;
-use rabbithole_net::{decode_text, Destination, FetchError, Fetcher, Response, Url};
+use rabbithole_net::{decode_text, CredentialsMode, Destination, FetchError, Fetcher, RequestMode, Response, Url};
 use rabbithole_style::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -140,6 +141,8 @@ struct Caches {
     /// instead of an image: an `<object>` showing one is a nested browsing
     /// context, not a failed load (no fallback content).
     documents: HashSet<String>,
+    /// Image URLs the ad blocker refused.
+    blocked_images: HashSet<String>,
     fonts: HashMap<String, Option<Arc<Vec<u8>>>>,
 }
 
@@ -280,6 +283,10 @@ impl Page {
                 m.js_live_objects += live;
                 m.js_slots += slots;
                 m.thread_bytes = m.thread_bytes.max(bytes);
+            }
+            for (_, (live, slots)) in host.inspect_thread_workers(|_, realm| { let (live, slots, _) = realm.heap_report(); (live, slots) }) {
+                m.js_live_objects += live;
+                m.js_slots += slots;
             }
             host.for_each_worker_realm(&mut |_, realm| {
                 if heaps.insert(&realm.heap as *const _ as usize) {
@@ -1493,7 +1500,8 @@ impl Loader {
             }
             let Some(choice) = images::select_image(doc, n, viewport, self.device_pixel_ratio, self.load_scripts, None).filter(|c| !images::is_dangling_fetch(&c.url)) else { continue };
             let Some(url) = base.join(&choice.url) else { continue };
-            if url.scheme == "javascript" {
+            // (Only the page's own thread can look up `blob:`, see `sync_images`.)
+            if matches!(url.scheme.as_str(), "javascript" | "blob") {
                 continue;
             }
             wanted.push((n, url, choice.density));
@@ -1505,7 +1513,7 @@ impl Loader {
             }
         }
         let urls: Vec<Url> = wanted.iter().map(|(_, u, _)| u.clone()).collect();
-        let caches = self.fetch_images_with_hints(&urls, None);
+        let caches = self.fetch_images_with_hints(&urls, None, None);
         wanted
             .into_iter()
             .filter_map(|(n, u, d)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (n, images::apply_density(img, d))))
@@ -1533,9 +1541,16 @@ impl Loader {
         }
     }
 
-    /// Did `url` (fetched as an image) turn out to be a document?
-    pub(crate) fn is_document_resource(&self, url: &str) -> bool {
-        self.caches.lock().unwrap().documents.contains(url)
+    /// Why `url` (fetched as an image) gave no picture.
+    pub(crate) fn image_failure(&self, url: &str) -> images::ImageFailure {
+        let caches = self.caches.lock().unwrap();
+        if caches.documents.contains(url) {
+            images::ImageFailure::Document
+        } else if caches.blocked_images.contains(url) {
+            images::ImageFailure::Blocked
+        } else {
+            images::ImageFailure::Other
+        }
     }
 
     fn load_background_images(&self, styles: &StyledTree) -> Vec<(String, Arc<Image>)> {
@@ -1553,10 +1568,10 @@ impl Loader {
         let pairs: Vec<(String, Url)> = keys
             .into_iter()
             .filter_map(|k| Url::parse_absolute(&k).map(|u| (k, u)))
-            .filter(|(_, u)| u.scheme != "javascript")
+            .filter(|(_, u)| !matches!(u.scheme.as_str(), "javascript" | "blob"))
             .collect();
         let urls: Vec<Url> = pairs.iter().map(|(_, u)| u.clone()).collect();
-        let caches = self.fetch_images_with_hints(&urls, None);
+        let caches = self.fetch_images_with_hints(&urls, None, None);
         pairs
             .into_iter()
             .filter_map(|(k, u)| caches.images.get(&u.to_string()).cloned().flatten().map(|img| (k, img)))
@@ -1566,16 +1581,17 @@ impl Loader {
     /// The page queue has already scheduled this URL on a background worker.
     /// Use the same thread for the request and its decode, including any
     /// size hint that reduces the decoded image before it reaches the cache.
-    fn fetch_image_on_worker(&self, url: &Url, hints: &HashMap<String, (f32, f32)>) -> (String, Option<Arc<Image>>) {
+    /// `blob` is what a `blob:` URL stands for; nothing is requested then.
+    fn fetch_image_on_worker(&self, url: &Url, hints: &HashMap<String, (f32, f32)>, blob: Option<Response>) -> (String, Option<Arc<Image>>) {
         let key = url.to_string();
-        let caches = self.fetch_images_with_hints(std::slice::from_ref(url), Some(hints));
+        let caches = self.fetch_images_with_hints(std::slice::from_ref(url), Some(hints), blob);
         let image = caches.images.get(&key).cloned().flatten();
         (key, image)
     }
 
     /// Hand off the locked cache on both hits and insertion so a forced trim
     /// cannot evict an image before the caller takes its reference.
-    fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>) -> std::sync::MutexGuard<'_, Caches> {
+    fn fetch_images_with_hints(&self, urls: &[Url], worker_hints: Option<&HashMap<String, (f32, f32)>>, blob: Option<Response>) -> std::sync::MutexGuard<'_, Caches> {
         let mut to_fetch: Vec<Url> = Vec::new();
         let mut hits = Vec::new();
         {
@@ -1603,7 +1619,9 @@ impl Loader {
         let debug = std::env::var("RH_DEBUG_FETCH").is_ok();
         let t0 = std::time::Instant::now();
         let on_worker = worker_hints.is_some() && to_fetch.len() == 1;
-        let results = if on_worker {
+        let results = if let Some(blob) = blob.filter(|_| on_worker) {
+            vec![Ok(blob)]
+        } else if on_worker {
             let url = &to_fetch[0];
             let mut request = Request::get(url.clone()).with_dest(Destination::Image).with_referrer_policy(self.subresource_policy(url));
             request.referer = self.initiator.clone();
@@ -1620,6 +1638,7 @@ impl Loader {
                 }
             }
         }
+        let blocked: Vec<String> = to_fetch.iter().zip(&results).filter(|(_, r)| matches!(r, Err(FetchError::Blocked(_)))).map(|(u, _)| u.to_string()).collect();
         // Decode without holding the cache lock (the UI thread
         // polls the cache while background loads run).
         let jobs: Vec<(Url, Option<Response>)> = to_fetch.into_iter().zip(results).map(|(u, r)| (u, r.ok().filter(|resp| resp.status < 400))).collect();
@@ -1655,6 +1674,7 @@ impl Loader {
         };
         let mut caches = self.caches.lock().unwrap();
         drop(hits);
+        caches.blocked_images.extend(blocked);
         for (k, img) in decoded {
             if img.is_none() {
                 let doc_type = jobs.iter().find(|(u, _)| u.to_string() == k).and_then(|(_, r)| r.as_ref()).map(|r| {
@@ -1693,6 +1713,7 @@ impl Loader {
         let mut caches = self.caches.lock().unwrap();
         caches.images.clear();
         caches.image_age.clear();
+        caches.blocked_images.clear();
     }
 
     /// Drop every cached image no live page holds (all of them with
@@ -1967,14 +1988,29 @@ impl Loader {
         if !to_fetch.is_empty() {
             let mut fetcher = self.fetcher.clone();
             fetcher.max_body = 8 * 1024 * 1024;
-            let results = fetcher.fetch_many_with_policy(&to_fetch, 6, Destination::Font, self.initiator.as_ref(), &|u| self.subresource_policy(u));
+            // A cross-origin font is a CORS request on the wire too: as an
+            // opaque one a browser process refuses it when its type is wrong
+            // (Google Fonts serves icon fonts as text/html).
+            let client = self.initiator.as_ref().filter(|i| i.is_http());
+            let cors = |u: &Url| client.is_some_and(|c| u.is_http() && u.origin() != c.origin());
+            let requests: Vec<_> = to_fetch.iter().map(|u| {
+                let mut r = rabbithole_net::Request::get(u.clone()).with_dest(Destination::Font).with_referrer_policy(self.subresource_policy(u));
+                r.referer = self.initiator.clone();
+                if cors(u) {
+                    let credentials = if credentialed.contains(&u.to_string()) { CredentialsMode::Include } else { CredentialsMode::SameOrigin };
+                    r = r.with_mode(RequestMode::Cors, credentials);
+                }
+                r
+            }).collect();
+            let results = fetcher.request_many(&requests, 6);
             let mut caches = self.caches.lock().unwrap();
             // Fonts are fetched in CORS mode (CSS Fonts 4 §4.9): a
             // cross-origin font needs the server's permission.
             let origin = self.initiator.as_ref().map(|u| u.origin());
             let cors_ok = |u: &Url, resp: &rabbithole_net::Response| -> bool {
                 let Some(origin) = &origin else { return true };
-                if u.origin() == *origin || u.scheme == "data" {
+                // A CORS request that was answered has been checked.
+                if cors(u) || u.origin() == *origin || u.scheme == "data" {
                     return true;
                 }
                 let header = |name: &str| resp.headers.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string());
@@ -2190,6 +2226,9 @@ pub struct Engine {
     pub local_storage: Arc<Mutex<LocalStorage>>,
     /// Monotonic clock origin for timers / `performance.now()`.
     pub start: std::time::Instant,
+    /// Wakes the thread of this engine when a page's worker thread sent
+    /// something (without it, pages poll while their workers are active).
+    pub worker_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Device pixels per CSS pixel (see [`Engine::set_device_pixel_ratio`]).
     pub device_pixel_ratio: f32,
     /// The whole display in CSS pixels, when the embedder knows it (see [`Engine::set_screen_size`]).
@@ -2440,6 +2479,7 @@ impl Engine {
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
+            worker_waker: None,
             device_pixel_ratio: 1.0,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
@@ -2469,6 +2509,7 @@ impl Engine {
             local_storage: Arc::new(Mutex::new(LocalStorage::default())),
             indexed_db: Default::default(),
             start: std::time::Instant::now(),
+            worker_waker: None,
             device_pixel_ratio: 1.0,
             screen_size: None,
             dialog_policy: scripting::DialogPolicy::default(),
@@ -2570,7 +2611,7 @@ impl Engine {
                 }
                 let Some(href) = el.attr("href") else { continue };
                 if !resolved.contains_key(href) {
-                    resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.without_fragment().to_string()));
+                    resolved.insert(href.to_string(), page.base_url.join(href.trim()).map(|u| u.to_string()));
                 }
                 let target = &resolved[href];
                 if target.as_ref().is_some_and(|t| visited.contains(t)) {
@@ -2742,7 +2783,9 @@ impl Engine {
         if blocked_embed {
             loaded = self.loader.load_html("<!doctype html><body></body>", Url::parse("data:text/html,").expect("data URL"), viewport);
         }
-        self.visited.borrow_mut().insert(loaded.url.without_fragment().to_string());
+        // With its fragment: a link to another part of a page that was seen
+        // is not a visited link.
+        self.visited.borrow_mut().insert(loaded.url.to_string());
         let fonts = Rc::new(self.fonts.document_scope());
         let mut registered = HashSet::new();
         let mut initial_web_fonts = Vec::new();
@@ -3424,7 +3467,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         loader, page_url: url, inherited_origin: frame_origin.as_deref(), document: url,
         base: base_url, referrer_policy: *referrer_policy, cache: svg_filters,
     };
-    let (rendered, trees, pending) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs);
+    let (rendered, trees, pending, missing) = (&mut incr.inline_svgs, &mut incr.svg_trees, &mut incr.pending_svgs, &mut incr.svg_missing);
     let mut roots = Vec::new();
     let candidates: Vec<NodeId> = match only {
         None => doc.shadow_including_descendants(Document::ROOT),
@@ -3445,6 +3488,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         }
         let Some(tree) = build_inline_svg(doc, styles, n, None, Some(&filters)) else { continue };
         rendered.insert(n);
+        present::note_missing(missing, n, &tree);
         let Some(st) = styles.get(n) else { continue };
         let document = doc.parent(n) == Some(Document::ROOT) && doc.svg_root() == Some(n);
         let (w, h) = if document {
@@ -3484,6 +3528,7 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
         images.insert(n, p.placeholder.clone());
         pending.push(p);
     }
+    page.start_sprites();
 }
 
 /// The SVG renderer's tree of the inline `<svg>` root `n` (`viewport`:
@@ -3491,8 +3536,11 @@ fn rasterize_inline_svgs(page: &mut Page, loader: &Loader, only: Option<&[NodeId
 pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, viewport: Option<(f32, f32)>, resources: Option<&dyn rabbithole_svg::FilterResources>) -> Option<rabbithole_svg::SvgTree> {
     let style_of = |node: NodeId, prop: &str| -> Option<String> {
         let s = styles.get(node)?;
+        // A `<use>` passes its own inherited values to the target: what the
+        // target merely inherits where it stands must not count as set.
+        let parent = if node == n { None } else { doc.parent(node).and_then(|p| styles.get(p)) };
         match prop {
-            "color" => Some(css_color(s.color)),
+            "color" => parent.is_none_or(|p| p.color != s.color).then(|| css_color(s.color)),
             "opacity" if s.opacity < 1.0 => Some(format!("{}", s.opacity)),
             "display" if s.display.is_none() => Some("none".into()),
             "visibility" if s.visibility == rabbithole_style::Visibility::Hidden => Some("hidden".into()),
@@ -3532,10 +3580,57 @@ pub(crate) fn build_inline_svg(doc: &Document, styles: &StyledTree, n: NodeId, v
                 }
                 .to_string()
             }),
-            _ => s.svg_props.iter().find(|(n, _)| n == prop).map(|(_, v)| rabbithole_svg::tokens_to_string(v).trim().to_string()),
+            _ => {
+                let Some(own) = s.svg_props.iter().find(|(n, _)| n == prop) else {
+                    return if node == n { svg_prop_from_ancestors(doc, styles, n, prop) } else { None };
+                };
+                let inherits = prop.starts_with("fill") || prop.starts_with("stroke") || prop.starts_with("marker")
+                    || matches!(prop, "clip-rule" | "paint-order" | "text-anchor");
+                // (The attribute would win over an equal declaration.)
+                if inherits && doc.attr(node, prop).is_none() && parent.is_some_and(|p| p.svg_props.iter().any(|q| q == own)) {
+                    return None;
+                }
+                Some(rabbithole_svg::tokens_to_string(&own.1).trim().to_string())
+            }
         }
     };
     rabbithole_svg::SvgTree::from_styled_dom(doc, n, styles, &style_of, viewport, resources)
+}
+
+/// The value of an inherited SVG property that the root `n` of an inline
+/// drawing takes from its ancestors: `fill` on a button colors the icon in
+/// it. Elements keep only their declared SVG properties, so the nearest
+/// ancestor with a declaration has the value. (The renderer inherits inside
+/// the drawing itself.)
+fn svg_prop_from_ancestors(doc: &Document, styles: &StyledTree, n: NodeId, prop: &str) -> Option<String> {
+    if !rabbithole_style::cascade::svg_inherited(prop) {
+        return None;
+    }
+    // `fill="inherit"`: the parent's value, like no declaration at all.
+    let defers = |v: &str| ["inherit", "unset"].iter().any(|k| v.trim().eq_ignore_ascii_case(k));
+    // Setting `fill` also resets its color layer.
+    let paint = rabbithole_style::cascade::svg_paint_for_color(prop);
+    let mut node = n;
+    loop {
+        let style = styles.get(node)?;
+        let declared = |name: &str| style.svg_props.iter().find(|(k, _)| k == name).map(|(_, v)| v);
+        if let Some(value) = declared(prop) {
+            return Some(rabbithole_svg::tokens_to_string(value).trim().to_string());
+        }
+        if paint.is_some_and(|p| declared(p).is_some()) {
+            return None;
+        }
+        if doc.element(node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg) {
+            // Presentation attributes; the renderer reads the root's own.
+            if paint.is_some_and(|p| doc.attr(node, p).is_some()) {
+                return None;
+            }
+            if let Some(value) = doc.attr(node, prop).filter(|v| !defers(v)) {
+                return (node != n).then(|| value.to_string());
+            }
+        }
+        node = doc.flat_parent(node)?;
+    }
 }
 
 /// A length for the SVG renderer's transform parser: `Npx`, `N%` or
@@ -4181,6 +4276,8 @@ fn sheet_has_dynamic_rules(sheet: &Stylesheet) -> bool {
 /// has none (CSS 2.1 §14.2).
 fn canvas_background(doc: &Document, styles: &StyledTree) -> Color {
     let root = doc.html_element().and_then(|html| styles.get(html));
+    // A dark page without a background of its own is not on white.
+    let unset = if root.is_some_and(|s| s.color_scheme_dark) { Color::rgb(18, 18, 18) } else { Color::TRANSPARENT };
     if let Some(s) = root {
         // A root with `display: none` renders nothing.
         if s.display == rabbithole_style::Display::None {
@@ -4190,7 +4287,7 @@ fn canvas_background(doc: &Document, styles: &StyledTree) -> Color {
             return s.background_color;
         }
         if s.background_image.is_some() || s.background_layers.iter().any(|l| !matches!(l.image, rabbithole_style::BackgroundImage::None)) {
-            return Color::TRANSPARENT;
+            return unset;
         }
     }
     // The body's background propagates unless the root or the body has
@@ -4202,7 +4299,7 @@ fn canvas_background(doc: &Document, styles: &StyledTree) -> Color {
             }
         }
     }
-    Color::TRANSPARENT
+    unset
 }
 
 fn escape_html(s: &str) -> String {

@@ -1772,6 +1772,28 @@ fn streams_readable_writable_transform() {
     assert_eq!(out, vec!["read a b true true", "pipe XY", "tee 1,2,3,10,20,30", "zip hello hello hello true", "gzip 31 139 true hello hello hello s! cl cl true", "ws 3 3 true", "byob 1,2 false"]);
 }
 
+/// Zone.js (every Angular site) replaces `Promise` with a class of its own.
+#[test]
+fn built_in_apis_survive_a_replaced_promise() {
+    let out = logs_of("<body></body>", r#"
+        const Native = Promise;
+        globalThis.Promise = class Fake {
+            constructor(f) { this.list = []; f(v => {}, e => {}); }
+            then() { return this; }
+            static resolve() { return new Fake(() => {}); }
+            static reject() { return new Fake(() => {}); }
+        };
+        (async () => {
+            console.log(await new Response('body').text());
+            const r = new Response('stream').body.getReader();
+            console.log((await r.read()).value.length, r.closed instanceof Native);
+            console.log((await crypto.subtle.digest('SHA-256', new Uint8Array(1))).byteLength);
+            console.log(document.fonts.ready instanceof Native);
+        })().catch(e => console.log('ERR ' + e.stack));
+    "#);
+    assert_eq!(out, ["body", "6 true", "32", "true"]);
+}
+
 #[test]
 fn aborted_network_response_consumers_reject_before_the_next_microtask() {
     use std::io::{BufRead, BufReader, Write};
@@ -5708,6 +5730,23 @@ fn csp_style_attribute_set_by_script_is_refused_and_reported() {
     assert_eq!(out, "'style-src-attr style-src-attr inline,color: red,0,1,blue'");
 }
 
+/// A handler attribute sees the names of its element, of the element's form
+/// and of the document before those of the window.
+#[test]
+fn inline_event_handlers_see_their_element_form_and_document() {
+    let out = result_of("<!doctype html><form id=f><input id=i name=field value=v></form><a id=a>x</a>", r#"
+        window.id = 'window';
+        window.log = [];
+        const i = document.getElementById('i'), a = document.getElementById('a');
+        i.setAttribute('onclick', "log.push(id, value, field === this, typeof getElementById, event.type, typeof arguments[1])");
+        a.setAttribute('onclick', "'use strict'; log.push(id, typeof e); return false");
+        i.click();
+        a.click();
+        window.result = log.join() + '|' + i.onclick.toString().slice(0, 15);
+    "#);
+    assert_eq!(out, "'i,v,true,function,click,undefined,a,undefined|function(event)'");
+}
+
 /// Inline event handler attributes are governed by `script-src-attr`: an
 /// inline handler is not compiled under `script-src 'self'` (reported once,
 /// with a sample under `'report-sample'`), a nonce never allows one and
@@ -6733,4 +6772,121 @@ fn indexeddb_transactions_yield_without_nesting_web_timers() {
         if !host.run_timers(&mut env, now) { break; }
     }
     assert_eq!(run(&mut env, &mut host, status), ["20 true"]);
+}
+
+#[test]
+fn a_list_kept_in_a_variable_follows_the_tree() {
+    let (mut env, mut host) = setup("<div id=a><b class=x></b>t<i class=x></i><!--c--><u></u></div><div id=z></div>");
+    let out = run(&mut env, &mut host, r#"
+        const a = document.getElementById('a'), z = document.getElementById('z');
+        const kids = a.childNodes, elements = a.children, marked = document.getElementsByClassName('x');
+        console.log(kids.length, kids[4].nodeName, kids[5], elements.length, marked.length, Array.isArray(kids), kids === a.childNodes);
+        console.log([...kids].map(n => n.nodeName).join(), Object.keys(kids).join(), 4 in kids, 5 in kids);
+        // Reading only the index, as sites do.
+        let n = 0;
+        while (marked[0] && ++n < 100) marked[0].className = '';
+        console.log(n, marked.length);
+        a.insertBefore(document.createElement('s'), kids[1]);
+        console.log(kids[1].nodeName, kids[2].nodeName, kids.length, elements[1].nodeName);
+        const f = document.createDocumentFragment();
+        for (n = 0; kids.length && n < 100; n++) f.appendChild(kids[0]);
+        console.log(n, kids.length, kids[0], elements[0], f.childNodes.length);
+        z.appendChild(f);
+        console.log(z.childNodes.length, z.childNodes.item(1).nodeName, Object.getOwnPropertyDescriptor(z.childNodes, 1).value.nodeName);
+        z.childNodes.forEach(k => { n = k; });
+        console.log(n.nodeName, z.childNodes[5] === n, Array.prototype.slice.call(z.childNodes, 4).length);
+        z.removeChild(z.childNodes[2]);
+        console.log([].map.call(z.childNodes, k => k.nodeName).join());
+    "#);
+    assert_eq!(out, [
+        "5 U undefined 3 2 false true",
+        "B,#text,I,#comment,U 0,1,2,3,4 true false",
+        "2 0",
+        "S #text 6 S",
+        "6 0 undefined undefined 6",
+        "6 S S",
+        "U true 2",
+        "B,S,I,#comment,U",
+    ]);
+    assert!(env.errors().is_empty(), "{:?}", env.errors());
+}
+
+#[test]
+fn elements_by_name_follow_changes() {
+    let (mut env, mut host) = setup("<p name=a id=1></p><div><i name=b id=2></i><i name=a id=3></i></div>");
+    let out = run(&mut env, &mut host, r#"
+        const ids = n => Array.from(document.getElementsByName(n), e => e.id).join();
+        console.log(ids('a'), ids('zz') === '');
+        document.getElementById('2').setAttribute('name', 'a');
+        const loose = document.createElement('b'); loose.setAttribute('name', 'a');
+        console.log(ids('a'));
+        document.getElementById('1').remove();
+        console.log(ids('a'));
+    "#);
+    assert_eq!(out, ["1,3 true", "1,2,3", "2,3"]);
+}
+
+/// Numbers no page should pass, and each of these once stopped the browser
+/// or asked for gigabytes.
+#[test]
+fn canvas_drawing_survives_extreme_numbers() {
+    let out = logs_of("<canvas id=c width=40 height=30></canvas>", r#"
+        const x = c.getContext('2d');
+        x.font = '20px sans-serif';
+        for (const w of [3, 4000, 2e5, 1e10, 1e300]) { x.lineWidth = w; x.strokeText('A', 10, 20); }
+        x.fillText('A', 1e12, -1e12);
+        const img = document.createElement('canvas'); img.width = img.height = 10;
+        const i = img.getContext('2d'); i.fillStyle = '#f00'; i.fillRect(0, 0, 10, 10); i.fillStyle = '#00f'; i.fillRect(5, 0, 1, 10);
+        x.setTransform(1e308, 0, 0, 1e-306, 0, 0);
+        x.drawImage(img, 0, 0, 1000, 10, -1e-307, 0, 1e-307, 1e308);
+        for (const turn of [0, 0.5]) {
+            x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, 40, 30); x.rotate(turn);
+            x.drawImage(img, 5, 0, 1e-16, 10, 0, 0, 100, 100);
+        }
+        x.setTransform(1, 0, 0, 1, 0, 0); x.clearRect(0, 0, 40, 30);
+        x.drawImage(img, 5, 0, 1e-9, 10, 0, 0, 40, 30);
+        console.log([...x.getImageData(20, 15, 1, 1).data].join());
+    "#);
+    assert_eq!(out, ["0,0,255,255"]);
+}
+
+/// Angular's router changes the address only once the new page is ready.
+#[test]
+fn precommit_handlers_run_before_the_address_changes() {
+    let out = logs_of("<body></body>", r#"
+        const at = () => location.pathname + location.search;
+        const start = at();
+        let mode = 'redirect';
+        navigation.addEventListener('navigate', e => e.intercept({
+            async precommitHandler(c) {
+                console.log('before', at() === start || at());
+                await null;
+                if (mode === 'redirect') { c.redirect('/?b', { state: 7 }); c.addHandler(() => console.log('added', at())); }
+                if (mode === 'fail') throw new Error('no');
+                if (mode === 'hang') await new Promise(() => {});
+            },
+            handler: () => console.log('handler', at()),
+        }));
+        navigation.addEventListener('navigateerror', e => console.log('error', e.error.name));
+        (async () => {
+            const n = navigation.navigate('/?a');
+            console.log(navigation.transition !== null);
+            await n.finished;
+            console.log(at(), navigation.currentEntry.getState(), navigation.transition);
+            mode = 'fail';
+            await navigation.navigate('/?c').committed.catch(e => console.log('rejected', e.message, at()));
+            mode = 'hang';
+            const hung = navigation.navigate('/?d');
+            mode = '';
+            const last = navigation.navigate('/?e');
+            await hung.finished.catch(e => console.log('rejected', e.name));
+            await last.finished;
+            console.log(at(), navigation.transition);
+        })().catch(e => console.log('ERR ' + e.stack));
+    "#);
+    assert_eq!(out, [
+        "before true", "true", "handler /?b", "added /?b", "/?b 7 null",
+        "before /?b", "error Error", "rejected no /?b",
+        "before /?b", "error AbortError", "before /?b", "rejected AbortError", "handler /?e", "/?e null",
+    ]);
 }

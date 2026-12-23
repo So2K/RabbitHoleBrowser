@@ -1054,11 +1054,14 @@ pub struct Object {
 /// at every access (live), as read-only, enumerable, configurable own
 /// properties that cannot be defined, written or deleted; `len` bounds
 /// them for key enumeration. Every other key, and every other object,
-/// takes the ordinary paths.
+/// takes the ordinary paths. `refresh` runs first where the realm can be
+/// changed, and brings the object up to date with what it reflects: item
+/// `Some(i)`, or all of them.
 #[derive(Clone, Copy)]
 pub struct IndexedHostHook {
-    pub get: fn(&dyn Any, u32) -> Option<Value>,
+    pub get: fn(&crate::Realm, &dyn Any, u32) -> Option<Value>,
     pub len: fn(&dyn Any) -> u32,
+    pub refresh: fn(&mut crate::Realm, ObjectId, Option<u32>),
 }
 
 static INDEXED_HOST_HOOK: std::sync::OnceLock<IndexedHostHook> = std::sync::OnceLock::new();
@@ -1068,12 +1071,22 @@ pub fn set_indexed_host_hook(hook: IndexedHostHook) {
     let _ = INDEXED_HOST_HOOK.set(hook);
 }
 
+impl crate::Realm {
+    /// Bring indexed host object `id` up to date (see [`IndexedHostHook`]).
+    #[cold]
+    pub(crate) fn refresh_indexed(&mut self, id: ObjectId, item: Option<u32>) {
+        if let Some(hook) = INDEXED_HOST_HOOK.get() {
+            (hook.refresh)(self, id, item);
+        }
+    }
+}
+
 impl Object {
     /// Item `i` of an indexed host object (None: no such own property).
     #[cold]
-    pub fn indexed_item(&self, i: u32) -> Option<Value> {
+    pub fn indexed_item(&self, realm: &crate::Realm, i: u32) -> Option<Value> {
         match (&self.kind, INDEXED_HOST_HOOK.get()) {
-            (ObjectKind::Host(d), Some(h)) if self.indexed() => (h.get)(&**d, i),
+            (ObjectKind::Host(d), Some(h)) if self.indexed() => (h.get)(realm, &**d, i),
             _ => None,
         }
     }

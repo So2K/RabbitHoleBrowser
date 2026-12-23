@@ -46,11 +46,11 @@ pub use live::SharedRange;
 pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
-pub use media::{set_autoplay_allowed, set_page_hidden};
+pub use media::{set_autoplay_allowed, set_page_hidden, set_silent_autoplay};
 #[cfg(target_os = "android")]
 pub use rabbithole_media::disable_avc_in_isolated_renderer;
-/// H.264 decoded by the browser for the isolated Android renderer.
-#[cfg(target_os = "android")]
+/// H.264 decoded outside the renderer (Android and Windows).
+#[cfg(any(target_os = "android", windows))]
 pub use rabbithole_media::android_avc;
 pub use rabbithole_media::video_stats::FrameTiming;
 pub use rabbithole_media::player::VideoReader;
@@ -67,7 +67,7 @@ mod canvas2d;
 mod webcrypto;
 pub use webcrypto::{integrity_matches, sha256_hex};
 pub use csp::digest_base64;
-mod webgl;
+pub mod webgl;
 mod natives;
 pub use natives::cssom_counts;
 mod webanim;
@@ -85,7 +85,9 @@ mod csp;
 mod reporting;
 mod windows;
 pub use windows::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+mod worker_thread;
 mod workers;
+pub use worker_thread::WorkerThread;
 mod console;
 pub use console::{ConsoleEvaluation, ConsolePoll};
 pub use rabbithole_js::realm::WallDeadlineGuard as ConsoleDeadline;
@@ -547,6 +549,8 @@ pub struct ScriptHost {
     /// Dedicated / shared workers this realm started (see [`workers`]).
     workers: Vec<workers::WorkerInstance>,
     pending_workers: Vec<workers::PendingWorker>,
+    /// Dedicated workers on threads of their own.
+    thread_workers: Vec<worker_thread::ThreadWorker>,
     service_workers: Option<ServiceWorkerRegistry>,
 }
 
@@ -644,6 +648,7 @@ impl ScriptHost {
             frame_roots_key: realm.new_private_symbol(rabbithole_js::JsStr::new("BridgeDocument.roots")),
             aria_references: Default::default(),
             child_lists: HashMap::default(),
+            list_items: realm.new_private_symbol(rabbithole_js::JsStr::new("Collection.items")),
             protos: HashMap::default(),
             frame_proxies: None,
             frame_proxy_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("WindowProxy.lifetime")),
@@ -777,7 +782,7 @@ impl ScriptHost {
                 template_frames: RefCell::new(Default::default()),
             });
         }
-        let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), service_workers: service_registry };
+        let mut host = ScriptHost { agent, index, serial, frame, state, workers: Vec::new(), pending_workers: Vec::new(), thread_workers: Vec::new(), service_workers: service_registry };
         // A worker's heap gets one more cycle after a big burst (see `Realm::gc_followup_pending`).
         host.agent.realm_mut().gc_followup_enabled = is_worker;
         {
@@ -1607,7 +1612,7 @@ impl ScriptHost {
             }
             ran
         });
-        let workers = !self.workers.is_empty() || !self.pending_workers.is_empty() || self.has_worker_work();
+        let workers = !self.workers.is_empty() || !self.thread_workers.is_empty() || !self.pending_workers.is_empty() || self.has_worker_work();
         let ran_workers = workers && self.pump_workers(env, now_ms);
         let ran_service_workers = self.pump_service_workers(env, now_ms);
         own | ran_workers | ran_service_workers

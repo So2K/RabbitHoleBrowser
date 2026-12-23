@@ -3012,3 +3012,41 @@ fn image_functions_the_style_crate_does_not_render_stay_valid_background_images(
     let js = "const u = document.getElementById('t'); u.style.backgroundImage = ''; u.style.backgroundImage = 'foo(bar)'; u.style.backgroundImage === ''";
     assert_eq!(eval(&e, &mut page, js), "true");
 }
+
+#[test]
+fn slotted_rules_reach_an_element_through_a_forwarded_slot() {
+    let (e, mut page) = load("<!doctype html><x-out id=o><b id=t>text</b></x-out>");
+    let js = r#"
+        const outer = o.attachShadow({mode: 'open'});
+        outer.innerHTML = '<x-in><slot></slot></x-in>';
+        const inner = outer.firstChild.attachShadow({mode: 'open'});
+        inner.innerHTML = '<style>.w{--g:3} .w ::slotted(b){flex:var(--g) 0 calc(50% - 1px);width:77px}</style><div class=w><slot></slot></div>';
+        getComputedStyle(t).flex + ' ' + getComputedStyle(t).getPropertyValue('--g')
+    "#;
+    assert_eq!(eval(&e, &mut page, js), "3 0 calc(50% - 1px) 3");
+}
+
+#[test]
+fn a_font_name_may_end_in_a_generic_keyword() {
+    let (e, mut page) = load("<!doctype html><p id=t style='font-family:BBC Reith Serif,serif'></p>");
+    assert_eq!(eval(&e, &mut page, "t.style.fontFamily"), "BBC Reith Serif, serif");
+    // A generic name first is not a family name.
+    assert_eq!(eval(&e, &mut page, "t.style.fontFamily = 'serif Foo'; t.style.fontFamily"), "BBC Reith Serif, serif");
+}
+
+#[test]
+fn a_link_to_another_part_of_the_page_is_not_visited() {
+    let (e, mut page) = load("<!doctype html><a id=a href='#part'>part</a><a id=b href='/'>page</a>");
+    e.restyle(&mut page);
+    let id = |name: &str| page.doc.descendants(0).find(|&n| page.doc.attr(n, "id") == Some(name)).unwrap();
+    assert!(!page.state.visited.contains(&id("a")));
+    assert!(page.state.visited.contains(&id("b")));
+}
+
+#[test]
+fn a_formula_shows_its_boxes_and_not_its_source() {
+    let (e, mut page) = load(r#"<!doctype html><math><semantics><mrow><mfrac id=f><mi id=x>x</mi><mn>2</mn></mfrac><mi id=l>log</mi></mrow>
+        <annotation id=a encoding="application/x-tex">\frac{x}{2}</annotation></semantics></math>"#);
+    let js = "const y = i => document.getElementById(i).getBoundingClientRect(); [getComputedStyle(a).display, getComputedStyle(x).fontStyle, getComputedStyle(l).fontStyle, y('x').bottom <= document.querySelector('mn').getBoundingClientRect().top + 1, y('f').width < 40].join(' ')";
+    assert_eq!(eval(&e, &mut page, js), "none italic normal true true");
+}

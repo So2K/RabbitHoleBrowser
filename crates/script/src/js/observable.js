@@ -3,6 +3,7 @@
 // EventTarget.prototype.when().
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.

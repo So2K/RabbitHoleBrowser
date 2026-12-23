@@ -104,8 +104,10 @@ impl Drop for Disk {
     fn drop(&mut self) {
         // Only the final registry owner drops the disk backend. Closing its
         // file alone can leave a lock behind while a duplicate OS handle
-        // exists, e.g. during concurrent process creation. Unlock now and
+        // exists, e.g. during concurrent process creation. Unlock now (the
+        // files complete: the next owner reads them) and
         // keep the normal close as the fallback if the OS reports an error.
+        rabbithole_net::storage_io::flush();
         let _ = self.lock.unlock();
     }
 }
@@ -163,11 +165,13 @@ impl Disk {
         if self.segments.uses_manifest(&self.path(key)) {
             return self.save_segments(key, data);
         }
-        rabbithole_net::storage_io::atomic_write(&self.path(key), |file| {
-            let mut out = BufWriter::with_capacity(8 * 1024, file);
-            write_snapshot(&mut out, key, data)?;
+        let (path, key, data) = (self.path(key), key.clone(), data.clone());
+        rabbithole_net::storage_io::write_behind(path, move |file| {
+            let mut out = BufWriter::with_capacity(64 * 1024, file);
+            write_snapshot(&mut out, &key, &data)?;
             out.flush()
-        })
+        });
+        Ok(())
     }
 }
 

@@ -382,6 +382,7 @@ impl LocalStorage {
     }
 
     pub fn load(path: std::path::PathBuf) -> LocalStorage {
+        rabbithole_net::storage_io::flush();
         let mut ls = LocalStorage { path: Some(path.clone()), ..Default::default() };
         if let Ok(text) = std::fs::read_to_string(&path) {
             ls.read_contents(&text);
@@ -429,7 +430,8 @@ impl LocalStorage {
                 out.push_str(&format!("{}\t{}\t{}\n", o, escape(k), escape(v)));
             }
         }
-        rabbithole_net::storage_io::atomic_write(path, |file| file.write_all(out.as_bytes()))
+        rabbithole_net::storage_io::write_behind(path.to_path_buf(), move |file| file.write_all(out.as_bytes()));
+        Ok(())
     }
 
     /// Restore a saved session while retaining this storage area's persistence.
@@ -438,6 +440,7 @@ impl LocalStorage {
             // A brokered renderer has no file access; the browser restores its own data.
             return Ok(());
         }
+        rabbithole_net::storage_io::flush();
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -477,7 +480,7 @@ impl LocalStorage {
         self.data.get(origin).map(|m| m.keys().cloned().collect()).unwrap_or_default()
     }
 
-    fn usage_bytes(&mut self, origin: &str) -> usize {
+    pub(crate) fn usage_bytes(&mut self, origin: &str) -> usize {
         self.ensure(origin);
         self.data.get(origin).map_or(0, |area| {
             area.iter().map(|(key, value)| (storage_units(key) + storage_units(value)) * 2).sum()
@@ -1302,6 +1305,9 @@ impl HostEnv for EngineEnv<'_> {
     }
     fn media_fetcher(&mut self) -> Option<rabbithole_net::Fetcher> {
         Some(self.engine.loader.fetcher.clone())
+    }
+    fn worker_thread(&mut self) -> Option<rabbithole_script::WorkerThread> {
+        crate::worker_env::thread(self.engine, self.page)
     }
     fn open_websocket(&mut self, url: Url, protocols: Vec<String>) -> Option<Result<rabbithole_net::WebSocket, String>> {
         Some(rabbithole_net::WebSocket::connect(&self.engine.loader.fetcher, &url, &protocols, Some(&self.page.url), None))

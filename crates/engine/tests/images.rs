@@ -52,6 +52,51 @@ fn script_set_src_loads_and_fires_load() {
 }
 
 #[test]
+fn object_urls_load_in_images_and_backgrounds() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = r##"<body><img id=i><div id=b style="width:9px;height:9px"></div><script>
+        const PNG = Uint8Array.from(atob('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVQI12NgYGAAAAAEAAEnNCcKAAAAAElFTkSuQmCC'), c => c.charCodeAt(0));
+        const url = () => URL.createObjectURL(new Blob([PNG], { type: 'image/png' }));
+        const log = [], note = s => { log.push(s); document.title = log.sort().join(' '); };
+        const i = document.getElementById('i');
+        i.onload = () => note('element' + i.naturalWidth);
+        i.src = url();
+        // The usual pattern: revoked as soon as the picture is there.
+        const d = new Image(), u = url();
+        d.onload = () => {
+            URL.revokeObjectURL(u);
+            const g = document.createElement('canvas').getContext('2d');
+            g.drawImage(d, 0, 0);
+            note('detached' + g.getImageData(0, 0, 1, 1).data[3]);
+        };
+        d.src = u;
+        const e = new Image(), w = url();
+        e.src = w;
+        e.decode().then(() => note('decoded'), () => note('rejected'));
+        // Nothing stands behind this one.
+        const gone = new Image(), v = url();
+        URL.revokeObjectURL(v);
+        gone.onerror = () => note('gone');
+        gone.src = v;
+        document.getElementById('b').style.backgroundImage = 'url(' + url() + ')';
+        // The document of a frame may show its parent's.
+        const f = document.createElement('iframe');
+        window.framed = n => note('framed' + n);
+        f.srcdoc = `<img src="${url()}" onload="parent.framed(naturalWidth)" onerror="parent.framed('?')">`;
+        document.body.append(f);
+    </script></body>"##;
+    let mut page = engine.load_html(html, Url::parse("http://127.0.0.1:9/").unwrap(), VP); // (a frame of a file is of another origin)
+    // (The images of a frame are not among the page's own in flight.)
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while page.title.split(' ').count() < 5 && std::time::Instant::now() < deadline {
+        settle(&engine, &mut page);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(page.title, "decoded detached255 element1 framed1 gone");
+    assert!(page.background_images.iter().any(|(k, i)| k.starts_with("blob:") && i.width == 1), "no background");
+}
+
+#[test]
 fn window_load_follows_eager_image_load_without_prefetch() {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.loader.prefetch_images = false;

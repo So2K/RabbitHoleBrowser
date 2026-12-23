@@ -10,6 +10,51 @@ use std::{cell::RefCell, collections::HashMap, sync::Arc};
 pub(crate) struct Cache {
     images: RefCell<HashMap<String, Option<FilterImage>>>,
     documents: RefCell<HashMap<String, Option<Arc<SvgTree>>>>,
+    /// Files `<use>` elements take icons from. They load in the
+    /// background (`None`: not here yet, or failed): a page must not wait
+    /// for its icons.
+    sprites: RefCell<HashMap<String, Option<Arc<rabbithole_dom::Document>>>>,
+    sprite_requests: RefCell<Vec<SpriteRequest>>,
+    sprite_bodies: Arc<std::sync::Mutex<HashMap<String, String>>>,
+}
+
+struct SpriteRequest {
+    key: String,
+    fetcher: rabbithole_net::Fetcher,
+    request: Request,
+    origin: String,
+}
+
+/// Marks sprite files among the page's background image loads.
+const SPRITE: &str = "sprite:";
+
+impl Cache {
+    /// Start the requests drawings made since the last call; each answer is
+    /// announced through `done` under the key given to `started`.
+    pub(crate) fn start_sprites(&self, mut started: impl FnMut(&str), done: impl Fn(String) + Clone + Send + 'static) {
+        for r in self.sprite_requests.borrow_mut().drain(..) {
+            let key = format!("{SPRITE}{}", r.key);
+            started(&key);
+            let (bodies, done) = (self.sprite_bodies.clone(), done.clone());
+            std::thread::spawn(move || {
+                let response = r.fetcher.request(&r.request).ok();
+                if let Some(response) = response.filter(|x| (200..300).contains(&x.status) && x.url.origin() == r.origin && x.content_type == "image/svg+xml") {
+                    let text = decode_text(&response.body, response.charset.as_deref());
+                    bodies.lock().unwrap_or_else(|e| e.into_inner()).insert(r.key, text.to_string());
+                }
+                done(key);
+            });
+        }
+    }
+
+    /// The load `key` ended; true when it was a sprite file and is usable.
+    pub(crate) fn finish_sprite(&self, key: &str) -> bool {
+        let Some(url) = key.strip_prefix(SPRITE) else { return false };
+        let body = self.sprite_bodies.lock().unwrap_or_else(|e| e.into_inner()).remove(url);
+        let Some(doc) = body.and_then(|text| rabbithole_svg::sprite_document(&text)) else { return false };
+        self.sprites.borrow_mut().insert(url.to_string(), Some(Arc::new(doc)));
+        true
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -34,6 +79,12 @@ impl<'a> Resolver<'a> {
     }
 
     fn fetch(&self, url: &Url) -> Option<Response> {
+        let (fetcher, request, origin) = self.request(url)?;
+        let response = fetcher.request(&request).ok()?;
+        ((200..300).contains(&response.status) && response.url.origin() == origin).then_some(response)
+    }
+
+    fn request(&self, url: &Url) -> Option<(rabbithole_net::Fetcher, Request, String)> {
         if !self.loader.load_images || !url.is_http() {
             return None;
         }
@@ -49,8 +100,7 @@ impl<'a> Resolver<'a> {
         request.initiator = Some(Url::parse_absolute(&origin)?);
         let mut fetcher = self.loader.fetcher.clone();
         fetcher.max_body = 32 * 1024 * 1024;
-        let response = fetcher.request(&request).ok()?;
-        ((200..300).contains(&response.status) && response.url.origin() == origin).then_some(response)
+        Some((fetcher, request, origin))
     }
 
     fn at_document<'b>(&'b self, url: &'b Url) -> Resolver<'b> {
@@ -113,6 +163,23 @@ impl FilterResources for Resolver<'_> {
         }
         let document = self.load_document(&url)?;
         Some((document.imported_filter(id)?, document))
+    }
+
+    fn sprite(&self, url: &str) -> Option<(Arc<rabbithole_dom::Document>, String)> {
+        let url = self.base.join(url.trim())?;
+        let id = url.fragment.clone().filter(|id| !id.is_empty())?;
+        let key = url.without_fragment().to_string();
+        if let Some(known) = self.cache.sprites.borrow().get(&key) {
+            return known.clone().map(|doc| (doc, id));
+        }
+        if self.cache.sprites.borrow().len() >= self.loader.max_background_images {
+            return None;
+        }
+        self.cache.sprites.borrow_mut().insert(key.clone(), None);
+        if let Some((fetcher, request, origin)) = self.request(&url) {
+            self.cache.sprite_requests.borrow_mut().push(SpriteRequest { key, fetcher, request, origin });
+        }
+        None
     }
 
     fn local_filter_id(&self, url: &str) -> Option<String> {

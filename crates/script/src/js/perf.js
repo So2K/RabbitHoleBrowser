@@ -2,6 +2,7 @@
 // Timing / Resource Timing / Paint Timing / requestIdleCallback.
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   // Internal state keys shared by the realms of the agent (see agentSymbol).
   const agentSymbol = (name) => (globalThis.__rhNative && globalThis.__rhNative.agentSymbol) ? globalThis.__rhNative.agentSymbol(name) : Symbol(name);
   // The engine's own timers, bound now: internal tasks (port messages,

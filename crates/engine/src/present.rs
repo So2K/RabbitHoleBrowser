@@ -138,6 +138,14 @@ impl PendingSvg {
                 if w > 0.0 && h > 0.0 { kind = SvgRaster::for_viewport(w, h, b.style.effective_zoom); }
             }
         }
+        // `preserveAspectRatio` places the viewBox in a box of another
+        // shape: a raster of the natural shape would be stretched over it.
+        if matches!(kind, SvgRaster::Fixed(..)) {
+            if let Some(b) = page.layout.box_of(&page.doc, self.node).filter(|b| other_shape(b, &tree, &self.placeholder)) {
+                kind = SvgRaster::for_viewport(b.content_rect.w, b.content_rect.h, b.style.effective_zoom);
+            }
+        }
+        draw_foreign_objects(page, &tree, (self.placeholder.width, self.placeholder.height), kind);
         let offsets = |source, shown: &[&str], range| crate::svg_selection::offsets(&page.doc, source, shown, range);
         let selection = page.incr.svg_selection.as_ref().and_then(|roots| roots.get(&self.node))
             .map(|sources| rabbithole_svg::TextSelection { sources, offsets: &offsets });
@@ -161,6 +169,64 @@ impl PendingSvg {
 
     fn visible(&self, page: &Page) -> bool {
         page.styles.get(self.node).is_some() && page.doc.is_connected(self.node)
+    }
+}
+
+/// Does the box `b` show the drawing `tree` in another shape than its raster
+/// `image` has? (More than rounding to whole pixels explains.)
+fn other_shape(b: &rabbithole_layout::LayoutBox, tree: &rabbithole_svg::SvgTree, image: &Image) -> bool {
+    let (w, h) = (b.content_rect.w, b.content_rect.h);
+    let (iw, ih) = (image.width as f32, image.height as f32);
+    tree.intrinsic_size().2.is_some()
+        && w >= 1.0 && h >= 1.0
+        && b.style.object_fit == rabbithole_style::ObjectFit::Fill
+        && (w * ih - h * iw).abs() > 1.5 * (w + h).max(iw + ih)
+}
+
+/// Draw the HTML of the drawing's `<foreignObject>` elements (text labels of
+/// diagrams, CSS gradients of exported icons) into pictures it paints.
+/// `output`: the size in pixels of the drawing's raster.
+fn draw_foreign_objects(page: &Page, tree: &rabbithole_svg::SvgTree, output: (u32, u32), kind: SvgRaster) {
+    let objects = tree.foreign_objects();
+    if objects.is_empty() {
+        return;
+    }
+    let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+    // Pixels per user unit of the drawing.
+    let (iw, ih, vb) = tree.intrinsic_size();
+    let user = vb.map(|v| (v.w, v.h)).or(kind.viewport()).or(iw.zip(ih)).unwrap_or((output.0 as f32, output.1 as f32));
+    let density = (output.0 as f32 / user.0.max(1e-3)).max(output.1 as f32 / user.1.max(1e-3));
+    // Nothing shows more detail than twice the whole drawing's.
+    let most = (2 * output.0.max(output.1)).clamp(64, 2048) as f32;
+    for (node, rect) in objects {
+        // (CSS lengths of the content are zoomed already; the box is not.)
+        let zoom = page.styles.get(node).map_or(1.0, |s| s.effective_zoom);
+        let usable = |v: f32| v > 0.0 && v < 1e7;
+        if !usable(zoom) || !usable(rect.w * zoom) || !usable(rect.h * zoom) {
+            continue;
+        }
+        let ctx = rabbithole_layout::LayoutContext {
+            doc: &page.doc, styles: &page.styles, fonts: &page.fonts, images: &page.images,
+            background_images: &page.background_images, viewport_width: rect.w * zoom,
+            viewport_height: rect.h * zoom, scroll_offsets: &page.scroll_offsets, page_scroll: (0.0, 0.0),
+        };
+        let layout = rabbithole_layout::layout_fragment(&ctx, node);
+        let list = rabbithole_layout::build_display_list(&layout, &ctx);
+        // Labels may be larger than the box made for them.
+        let visible = page.styles.get(node).is_some_and(|s| s.overflow_x == rabbithole_style::Overflow::Visible);
+        let (w, h) = if visible {
+            (layout.width.clamp(rect.w * zoom, rect.w * zoom * 4.0 + 64.0), layout.height.clamp(rect.h * zoom, rect.h * zoom * 4.0 + 64.0))
+        } else {
+            (rect.w * zoom, rect.h * zoom)
+        };
+        let scale = (density / zoom).clamp(1e-3, 8.0).min(most / w.max(h));
+        let (pw, ph) = ((w * scale).ceil().max(1.0), (h * scale).ceil().max(1.0));
+        let picture = rabbithole_svg::rasterize_transparent(pw as u32, ph as u32, |canvas| {
+            canvas.push_transform([pw / w, 0.0, 0.0, ph / h, 0.0, 0.0]);
+            rabbithole_layout::paint(&list, canvas, &page.fonts, 0.0, 0.0);
+            canvas.pop_transform();
+        });
+        tree.set_foreign_picture(node, picture, Rect::new(rect.x, rect.y, w / zoom, h / zoom));
     }
 }
 
@@ -193,6 +259,17 @@ pub(crate) fn prune_pending_svgs(page: &mut Page) {
     // (Roots whose image is gone are rasterized again or no longer shown.)
     incr.svg_trees.retain(|n, _| images.contains_key(n));
     incr.inline_svgs.retain(|n| images.contains_key(n));
+    incr.svg_missing.retain(|n, _| images.contains_key(n));
+}
+
+/// Remember which `<use>` references of the drawing `node` still miss their
+/// target.
+pub(crate) fn note_missing(missing: &mut std::collections::HashMap<NodeId, Vec<String>>, node: NodeId, tree: &rabbithole_svg::SvgTree) {
+    if !tree.missing().is_empty() {
+        missing.insert(node, tree.missing().to_vec());
+    } else if !missing.is_empty() {
+        missing.remove(&node);
+    }
 }
 
 impl Page {
@@ -517,9 +594,13 @@ impl Engine {
     fn queue_resized_svgs(&self, page: &mut Page) {
         let mut resized = Vec::new();
         for (&node, svg) in &page.incr.svg_trees {
-            let SvgRaster::Viewport(..) = svg.kind else { continue };
             let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
-            if svg.kind.resized(b.content_rect, b.style.effective_zoom).is_some() {
+            let changed = match (svg.kind, &svg.tree, page.images.get(&node)) {
+                (SvgRaster::Viewport(..), ..) => svg.kind.resized(b.content_rect, b.style.effective_zoom).is_some(),
+                (SvgRaster::Fixed(..), Some(tree), Some(image)) => other_shape(b, tree, image),
+                _ => false,
+            };
+            if changed {
                 resized.push((node, svg.kind));
             }
         }
@@ -572,6 +653,7 @@ impl Engine {
                 continue;
             }
             let Some((tree, kind, img)) = p.render(self, page) else { continue };
+            note_missing(&mut page.incr.svg_missing, p.node, &tree);
             if let Some(svg) = page.incr.svg_trees.get_mut(&p.node) {
                 svg.tree = Some(tree.clone());
                 svg.kind = kind;
@@ -583,6 +665,7 @@ impl Engine {
             swaps.push((p.placeholder, img));
         }
         page.incr.pending_svgs = keep;
+        page.start_sprites();
         if !swaps.is_empty() { page.invalidate_video_foreground(); }
         self.install_rasters(page, &swaps);
     }

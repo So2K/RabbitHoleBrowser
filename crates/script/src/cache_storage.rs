@@ -72,6 +72,13 @@ struct Destination {
     _lock: File,
 }
 
+impl Drop for Destination {
+    fn drop(&mut self) {
+        // The next owner of the lock reads the file.
+        rabbithole_net::storage_io::flush();
+    }
+}
+
 #[derive(Clone, Default)]
 struct Data {
     limits: CacheStorageLimits,
@@ -290,13 +297,13 @@ impl Data {
 }
 
 impl Store {
-    /// A named change is visible to other tabs only after the snapshot is
-    /// committed. The staging map shares unmodified records and body bytes.
+    /// A named change is visible to other tabs once its snapshot is queued
+    /// for the disk. The staging map shares unmodified records and body bytes.
     fn update<T>(&mut self, durable: bool, update: impl FnOnce(&mut Data) -> Result<T, WriteError>) -> Result<T, WriteError> {
         if let Some(destination) = self.destination.as_ref().filter(|_| durable) {
             let mut staged = self.data.clone();
             let result = update(&mut staged)?;
-            disk::write(&destination.path, &staged).map_err(WriteError::Storage)?;
+            disk::write(&destination.path, &staged);
             self.data = staged;
             Ok(result)
         } else {
@@ -335,6 +342,7 @@ impl CacheStorage {
         lock_name.push(".lock");
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path.with_file_name(lock_name))?;
         lock.try_lock().map_err(io::Error::from)?;
+        rabbithole_net::storage_io::flush();
         let data = disk::read(&path)?;
         let shared = Arc::new(Mutex::new(Store { data, destination: Some(Destination { path: path.clone(), _lock: lock }) }));
         open.insert(path, Arc::downgrade(&shared));
@@ -358,7 +366,7 @@ impl CacheStorage {
         let mut store = self.local()?;
         let empty = Data { limits: store.data.limits, next_id: store.data.next_id, ..Data::default() };
         if let Some(destination) = &store.destination {
-            disk::write(&destination.path, &empty)?;
+            disk::write(&destination.path, &empty);
         }
         store.data = empty;
         Ok(())

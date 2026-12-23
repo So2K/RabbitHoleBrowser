@@ -461,6 +461,35 @@ fn composite(d: &mut [u8], s: [f32; 4], cov: f32, op: &str) {
     d[3] = (oa * 255.0 + 0.5) as u8;
 }
 
+/// [`composite`] for `source-over`, the operator nearly everything is drawn
+/// with: `c` over `d` with alpha `sa`.
+#[inline(always)]
+fn over(d: &mut [u8], c: [f32; 3], sa: f32) {
+    if sa <= 0.0 {
+        return;
+    }
+    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+    if sa >= 1.0 || d[3] == 0 {
+        for k in 0..3 {
+            d[k] = byte(c[k]);
+        }
+        d[3] = byte(sa);
+        return;
+    }
+    if d[3] == 255 {
+        for k in 0..3 {
+            d[k] = ((c[k] * 255.0 * sa + d[k] as f32 * (1.0 - sa)).clamp(0.0, 255.0) + 0.5) as u8;
+        }
+        return;
+    }
+    let da = d[3] as f32 / 255.0 * (1.0 - sa);
+    let oa = (sa + da).min(1.0);
+    for k in 0..3 {
+        d[k] = byte((c[k] * sa + d[k] as f32 / 255.0 * da) / oa);
+    }
+    d[3] = byte(oa);
+}
+
 /// Ops that affect pixels outside the source shape (where coverage is 0).
 fn unbounded(op: &str) -> bool {
     matches!(op, "source-in" | "source-out" | "destination-in" | "destination-atop" | "copy")
@@ -543,6 +572,31 @@ fn paint_mask(s: &mut Surface, mask: &Mask, src: &Src, p: &DrawParams) {
     }
     let ub = unbounded(&p.op);
     let (x0, y0, x1, y1) = if ub { (0, 0, w, h) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(h)) };
+    if p.op == "source-over" {
+        if x0 >= x1 {
+            return;
+        }
+        let solid = if let Src::Solid(c) = src { Some(*c) } else { None };
+        for y in y0..y1 {
+            let row = (y * w) as usize;
+            let (a, b) = (row + x0 as usize, row + x1 as usize);
+            let at = ((y - mask.y0) as usize) * mask.width as usize + (x0 - mask.x0) as usize;
+            let covs = &mask.data[at..at + (b - a)];
+            let clip = p.clip.as_ref().map(|c| &c[a..b]);
+            for (k, d) in s.rgba[a * 4..b * 4].chunks_exact_mut(4).enumerate() {
+                let mut cov = covs[k] as f32 / 255.0;
+                if let Some(c) = clip {
+                    cov *= c[k] as f32 / 255.0;
+                }
+                if cov <= 0.0 {
+                    continue;
+                }
+                let c = solid.unwrap_or_else(|| src.at(x0 + k as i32, y));
+                over(d, [c[0], c[1], c[2]], c[3] * p.alpha * cov);
+            }
+        }
+        return;
+    }
     for y in y0..y1 {
         for x in x0..x1 {
             let i = (y * w + x) as usize;
@@ -688,7 +742,6 @@ fn draw(s: &mut Surface, op: Op) {
             let poly = Polylines { contours: vec![rabbithole_gfx::path::Contour { points: pts, closed: true }] };
             let mask = rasterize(&poly, FillRule::NonZero, limit(s));
             let inv = invert(m);
-            let img = Rc::new(data);
             let (sx, sy, sw, sh) = (sr[0], sr[1], sr[2], sr[3]);
             // Map device → user → image space.
             let full = {
@@ -697,7 +750,7 @@ fn draw(s: &mut Surface, op: Op) {
                 let ay = sh / dh;
                 [inv[0] * ax, inv[1] * ay, inv[2] * ax, inv[3] * ay, (inv[4] - dx) * ax + sx, (inv[5] - dy) * ay + sy]
             };
-            let src = ImageSrc { inv: full, w: iw, h: ih, rgba: img, smooth, bounds: (sx, sy, sx + sw, sy + sh) };
+            let src = ImageSrc { inv: full, w: iw, h: ih, rgba: data, smooth, bounds: (sx, sy, sx + sw, sy + sh) };
             let ub = unbounded(&p.op);
             // The image's shadow: its alpha over the destination quad
             // (including parts outside the canvas that cast it inside).
@@ -718,6 +771,10 @@ fn draw(s: &mut Surface, op: Op) {
             }
             let w = s.width as i32;
             let (x0, y0, x1, y1) = if ub { (0, 0, w, s.height as i32) } else { (mask.x0.max(0), mask.y0.max(0), (mask.x0 + mask.width as i32).min(w), (mask.y0 + mask.height as i32).min(s.height as i32)) };
+            if p.op == "source-over" {
+                src.draw_over(&mut s.rgba, w as usize, (x0, y0, x1, y1), &mask, p.clip.as_ref().map(|c| c.as_slice()), p.alpha);
+                return;
+            }
             for y in y0..y1 {
                 for x in x0..x1 {
                     let i = (y * w + x) as usize;
@@ -742,8 +799,22 @@ fn draw(s: &mut Surface, op: Op) {
             let p = p.resolve(s);
             let w = s.width as i32;
             let h = s.height as i32;
-            let mut mask_data: HashMap<(i32, i32), u8> = HashMap::new();
+            // The box of all glyphs, with room for the outline.
+            // (An outline wider than the canvas covers it either way.)
+            let stroke = stroke.map(|r| r.min(w.max(h).max(1)));
+            let pad = stroke.unwrap_or(0);
             let mut bb = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+            for (bm, left, top) in glyphs.iter().filter(|g| g.0.width > 0 && g.0.height > 0) {
+                let end = |at: i32, len: usize| at.saturating_add(len as i32 - 1).saturating_add(pad);
+                bb = (bb.0.min(left.saturating_sub(pad)), bb.1.min(top.saturating_sub(pad)), bb.2.max(end(*left, bm.width as usize)), bb.3.max(end(*top, bm.height as usize)));
+            }
+            // An outline reaches into the canvas from glyphs just outside it.
+            bb = (bb.0.max(-pad), bb.1.max(-pad), bb.2.min(w - 1 + pad), bb.3.min(h - 1 + pad));
+            if bb.0 > bb.2 || bb.1 > bb.3 {
+                return;
+            }
+            let (mw, mh) = ((bb.2 - bb.0 + 1) as u32, (bb.3 - bb.1 + 1) as u32);
+            let mut data = vec![0u8; mw as usize * mh as usize];
             for (bm, left, top) in &glyphs {
                 for yy in 0..bm.height as i32 {
                     for xx in 0..bm.width as i32 {
@@ -751,47 +822,62 @@ fn draw(s: &mut Surface, op: Op) {
                         if cov == 0 {
                             continue;
                         }
-                        let (px, py) = (left + xx, top + yy);
-                        if px < 0 || py < 0 || px >= w || py >= h {
+                        let (px, py) = (left.saturating_add(xx), top.saturating_add(yy));
+                        if px < bb.0 || py < bb.1 || px > bb.2 || py > bb.3 {
                             continue;
                         }
-                        let e = mask_data.entry((px, py)).or_insert(0);
+                        let e = &mut data[(py - bb.1) as usize * mw as usize + (px - bb.0) as usize];
                         *e = (*e).max(cov);
-                        bb = (bb.0.min(px), bb.1.min(py), bb.2.max(px), bb.3.max(py));
                     }
                 }
             }
-            if mask_data.is_empty() {
-                return;
-            }
-            let (mw, mh) = ((bb.2 - bb.0 + 1) as u32, (bb.3 - bb.1 + 1) as u32);
-            let mut data = vec![0u8; (mw * mh) as usize];
-            for ((px, py), c) in mask_data {
-                data[((py - bb.1) as u32 * mw + (px - bb.0) as u32) as usize] = c;
-            }
             if let Some(r) = stroke {
                 // strokeText: outline = dilated coverage minus the glyph interior.
-                let mut out = vec![0u8; data.len()];
-                for yy in 0..mh as i32 {
-                    for xx in 0..mw as i32 {
-                        let mut mx = 0u8;
-                        for ddy in -r..=r {
-                            for ddx in -r..=r {
-                                let (sx, sy) = (xx + ddx, yy + ddy);
-                                if sx >= 0 && sy >= 0 && sx < mw as i32 && sy < mh as i32 {
-                                    mx = mx.max(data[(sy as u32 * mw + sx as u32) as usize]);
-                                }
-                            }
-                        }
-                        let inner = data[(yy as u32 * mw + xx as u32) as usize];
-                        out[(yy as u32 * mw + xx as u32) as usize] = mx.saturating_sub(inner / 2);
-                    }
+                let mut out = data.clone();
+                dilate(&mut out, mw as usize, r as usize);
+                for (o, inner) in out.iter_mut().zip(&data) {
+                    *o = o.saturating_sub(inner / 2);
                 }
                 data = out;
             }
             let mask = Mask { x0: bb.0, y0: bb.1, width: mw, height: mh, data };
             paint_mask(s, &mask, &src, &p);
         }
+    }
+}
+
+/// Every byte of the picture `data`, `width` wide, becomes the largest one at
+/// most `r` columns and rows away.
+fn dilate(data: &mut [u8], width: usize, r: usize) {
+    // The largest of a window that slides over `line`: the candidates still
+    // ahead of a larger one, in falling order.
+    fn slide(line: &[u8], r: usize, best: &mut std::collections::VecDeque<usize>, mut put: impl FnMut(usize, u8)) {
+        best.clear();
+        for i in 0..line.len() + r {
+            if let Some(&v) = line.get(i) {
+                while best.back().is_some_and(|&b| line[b] <= v) {
+                    best.pop_back();
+                }
+                best.push_back(i);
+            }
+            let Some(at) = i.checked_sub(r) else { continue };
+            while best.front().is_some_and(|&b| b + r < at) {
+                best.pop_front();
+            }
+            put(at, best.front().map_or(0, |&b| line[b]));
+        }
+    }
+    let mut best = std::collections::VecDeque::new();
+    let mut line = Vec::new();
+    for row in data.chunks_exact_mut(width) {
+        line.clear();
+        line.extend_from_slice(row);
+        slide(&line, r, &mut best, |i, v| row[i] = v);
+    }
+    for x in 0..width {
+        line.clear();
+        line.extend(data.iter().skip(x).step_by(width));
+        slide(&line, r, &mut best, |i, v| data[i * width + x] = v);
     }
 }
 
@@ -811,7 +897,10 @@ fn canvas_new(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
 
 fn with_surface<R>(realm: &mut Realm, id: &Value, f: impl FnOnce(&mut Realm, &mut Surface) -> JsResult<R>) -> JsResult<R> {
     let id = realm.to_number(id.clone())? as u32;
-    let surface = store(|st| st.surfaces.remove(&id));
+    let surface = store(|st| {
+        crate::webgl::sync_surface(st, id);
+        st.surfaces.remove(&id)
+    });
     let Some(mut s) = surface else { return Err(realm.throw_type_error("canvas surface is gone")) };
     let r = f(realm, &mut s);
     store(|st| st.surfaces.insert(id, s));
@@ -990,16 +1079,124 @@ struct ImageSrc {
     inv: [f64; 6],
     w: i64,
     h: i64,
-    rgba: Rc<Vec<u8>>,
+    rgba: Vec<u8>,
     smooth: bool,
     bounds: (f64, f64, f64, f64),
 }
 
+/// Fewest pixels of an image worth drawing on several threads.
+const PARALLEL_PIXELS: usize = 1 << 18;
+
 impl ImageSrc {
+    /// The first and last texel an index may name on one axis (at least one,
+    /// however thin the source rectangle is).
+    fn texels(lo: f64, hi: f64, n: i64) -> (i64, i64) {
+        let first = (lo.floor() as i64).clamp(0, n - 1);
+        (first, (hi.ceil() as i64).saturating_sub(1).clamp(first, n - 1))
+    }
+
+    /// Draw the pixels `x0..x1`, `y0..y1` of a surface `w` wide with
+    /// `source-over`, through `mask` and `clip`.
+    fn draw_over(&self, rgba: &mut [u8], w: usize, (x0, y0, x1, y1): (i32, i32, i32, i32), mask: &Mask, clip: Option<&[u8]>, alpha: f32) {
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let area = (x1 - x0) as usize * (y1 - y0) as usize;
+        let threads = if area < PARALLEL_PIXELS { 1 } else { std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 4) };
+        let rows = ((y1 - y0) as usize).div_ceil(threads);
+        let region = &mut rgba[y0 as usize * w * 4..y1 as usize * w * 4];
+        let part = |k: usize, dst: &mut [u8]| self.draw_rows(dst, w, (x0, x1), y0 + (k * rows) as i32, mask, clip, alpha);
+        if threads == 1 {
+            return part(0, region);
+        }
+        std::thread::scope(|scope| {
+            for (k, dst) in region.chunks_mut(rows * w * 4).enumerate() {
+                let part = &part;
+                scope.spawn(move || part(k, dst));
+            }
+        });
+    }
+
+    /// [`ImageSrc::draw_over`] for the whole rows `dst`, the first one `top`.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_rows(&self, dst: &mut [u8], w: usize, (x0, x1): (i32, i32), top: i32, mask: &Mask, clip: Option<&[u8]>, alpha: f32) {
+        let upright = self.inv[1] == 0.0 && self.inv[2] == 0.0;
+        // Upright images (nearly all): the texels of a column are the same on
+        // every row, (left, right, weight of the right one).
+        let axis = |scale: f64, offset: f64, lo: i64, hi: i64, at: i32| -> (usize, usize, f32) {
+            let u = scale * (at as f64 + 0.5) + offset;
+            if !self.smooth {
+                let t = (u.floor() as i64).clamp(lo, hi) as usize;
+                return (t, t, 0.0);
+            }
+            let f = u - 0.5;
+            let i = f.floor();
+            if !i.is_finite() {
+                let t = (i as i64).clamp(lo, hi) as usize;
+                return (t, t, 0.0);
+            }
+            ((i as i64).clamp(lo, hi) as usize, (i as i64).saturating_add(1).clamp(lo, hi) as usize, (f - i) as f32)
+        };
+        let (cl, ch) = Self::texels(self.bounds.0, self.bounds.2, self.w);
+        let (rl, rh) = Self::texels(self.bounds.1, self.bounds.3, self.h);
+        let columns: Vec<_> = if upright { (x0..x1).map(|x| axis(self.inv[0], self.inv[4], cl, ch, x)).collect() } else { Vec::new() };
+        let stride = self.w as usize * 4;
+        for (k, line) in dst.chunks_exact_mut(w * 4).enumerate() {
+            let y = top + k as i32;
+            let at = ((y - mask.y0) as usize) * mask.width as usize + (x0 - mask.x0) as usize;
+            let covs = &mask.data[at..at + (x1 - x0) as usize];
+            let clip = clip.map(|c| &c[y as usize * w + x0 as usize..y as usize * w + x1 as usize]);
+            let (r0, r1, ty) = if upright { axis(self.inv[3], self.inv[5], rl, rh, y) } else { (0, 0, 0.0) };
+            let (row0, row1) = (r0 * stride, r1 * stride);
+            for (i, d) in line[x0 as usize * 4..x1 as usize * 4].chunks_exact_mut(4).enumerate() {
+                let mut cov = covs[i] as f32 / 255.0;
+                if let Some(c) = clip {
+                    cov *= c[i] as f32 / 255.0;
+                }
+                if cov <= 0.0 {
+                    continue;
+                }
+                if !upright {
+                    let c = self.at(x0 + i as i32, y);
+                    over(d, [c[0], c[1], c[2]], c[3] * alpha * cov);
+                    continue;
+                }
+                let (c0, c1, tx) = columns[i];
+                let texel = |row: usize, c: usize| -> [u8; 4] { self.rgba[row + c * 4..row + c * 4 + 4].try_into().expect("four bytes") };
+                let a = texel(row0, c0);
+                if tx == 0.0 && ty == 0.0 {
+                    if a[3] == 255 && cov >= 1.0 && alpha >= 1.0 {
+                        d.copy_from_slice(&a);
+                    } else {
+                        over(d, [0, 1, 2].map(|k| a[k] as f32 / 255.0), a[3] as f32 / 255.0 * alpha * cov);
+                    }
+                    continue;
+                }
+                // Bilinear in premultiplied space.
+                let four = [(a, (1.0 - tx) * (1.0 - ty)), (texel(row0, c1), tx * (1.0 - ty)), (texel(row1, c0), (1.0 - tx) * ty), (texel(row1, c1), tx * ty)];
+                let mut acc = [0.0f32; 4];
+                for (t, weight) in four {
+                    let a = t[3] as f32 * (1.0 / 255.0) * weight;
+                    for k in 0..3 {
+                        acc[k] += t[k] as f32 * a;
+                    }
+                    acc[3] += a;
+                }
+                if acc[3] > 0.0 {
+                    let un = 1.0 / (acc[3] * 255.0);
+                    // (All four opaque: the weights add up to one but for rounding.)
+                    let sa = if acc[3] > 0.9999 { 1.0 } else { acc[3] };
+                    over(d, [acc[0] * un, acc[1] * un, acc[2] * un], sa * alpha * cov);
+                }
+            }
+        }
+    }
+
     fn texel(&self, x: i64, y: i64) -> [f32; 4] {
         let (x0, y0, x1, y1) = self.bounds;
-        let x = x.clamp((x0.floor() as i64).max(0), (x1.ceil() as i64 - 1).min(self.w - 1));
-        let y = y.clamp((y0.floor() as i64).max(0), (y1.ceil() as i64 - 1).min(self.h - 1));
+        let (cl, ch) = Self::texels(x0, x1, self.w);
+        let (rl, rh) = Self::texels(y0, y1, self.h);
+        let (x, y) = (x.clamp(cl, ch), y.clamp(rl, rh));
         let i = ((y * self.w + x) * 4) as usize;
         let r = &self.rgba;
         [r[i] as f32 / 255.0, r[i + 1] as f32 / 255.0, r[i + 2] as f32 / 255.0, r[i + 3] as f32 / 255.0]
@@ -1015,7 +1212,7 @@ impl ImageSrc {
         let (tx, ty) = ((fu - x0 as f64) as f32, (fv - y0 as f64) as f32);
         let mut acc = [0.0f32; 4];
         for (dx, dy, wgt) in [(0, 0, (1.0 - tx) * (1.0 - ty)), (1, 0, tx * (1.0 - ty)), (0, 1, (1.0 - tx) * ty), (1, 1, tx * ty)] {
-            let t = self.texel(x0 + dx, y0 + dy);
+            let t = self.texel(x0.saturating_add(dx), y0.saturating_add(dy));
             for k in 0..3 {
                 acc[k] += t[k] * t[3] * wgt;
             }
@@ -1320,6 +1517,7 @@ fn pixels_to_srgb(px: &mut [u8], space: &str) {
 /// height, straight RGBA), or None (no such surface, or empty).
 pub(crate) fn surface_pixels(id: u32) -> Option<(u32, u32, Vec<u8>)> {
     store(|st| {
+        crate::webgl::sync_surface(st, id);
         let s = st.surfaces.get_mut(&id)?;
         s.flush();
         (s.width > 0 && s.height > 0).then(|| (s.width, s.height, s.rgba.clone()))
@@ -1375,4 +1573,106 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "canvasPresent", 2, canvas_present);
     realm.define_method(o, "canvasEncode", 3, canvas_encode);
     realm.define_method(o, "decodeImage", 1, decode_image);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_outline_grows_by_its_radius_in_every_direction() {
+        let (w, h) = (23usize, 11usize);
+        let data: Vec<u8> = (0..w * h).map(|i| if i * 7919 % 13 == 0 { (i * 31 % 255) as u8 } else { 0 }).collect();
+        for r in [0usize, 1, 2, 5, 40] {
+            let mut got = data.clone();
+            dilate(&mut got, w, r);
+            for (i, &v) in got.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let near = (0..w * h).filter(|j| (j % w).abs_diff(x) <= r && (j / w).abs_diff(y) <= r).map(|j| data[j]).max();
+                assert_eq!(Some(v), near, "{x},{y} radius {r}");
+            }
+        }
+    }
+
+    /// Reproducible bytes without a dependency.
+    fn noise(seed: &mut u32) -> u8 {
+        *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (*seed >> 24) as u8
+    }
+
+    fn close(a: &[u8], b: &[u8], what: &str) {
+        for (i, (x, y)) in a.iter().zip(b).enumerate() {
+            assert!(x.abs_diff(*y) <= 1, "{what}: byte {i} is {x}, not {y}");
+        }
+    }
+
+    #[test]
+    fn the_short_source_over_agrees_with_the_general_operator() {
+        let mut seed = 7;
+        for round in 0..20_000 {
+            let mut d: [u8; 4] = std::array::from_fn(|_| noise(&mut seed));
+            d[3] = [0, 255, d[3]][round % 3];
+            if d[3] == 0 {
+                d = [0; 4];
+            }
+            let c: [f32; 4] = std::array::from_fn(|_| noise(&mut seed) as f32 / 255.0);
+            let cov = [1.0, noise(&mut seed) as f32 / 255.0][round / 3 % 2];
+            // (Colours under a nearly transparent pixel are only a rounding.)
+            if (d[3] as f32 / 255.0) + c[3] * cov < 0.05 {
+                continue;
+            }
+            let mut general = d;
+            composite(&mut general, c, cov, "source-over");
+            let start = d;
+            over(&mut d, [c[0], c[1], c[2]], c[3] * cov);
+            close(&d, &general, &format!("{c:?} x {cov} over {start:?}"));
+        }
+    }
+
+    #[test]
+    fn images_drawn_by_rows_look_like_images_drawn_by_pixels() {
+        let mut seed = 3;
+        let (iw, ih) = (23i64, 17i64);
+        for (case, inv) in [
+            [1.0, 0.0, 0.0, 1.0, -3.0, -2.0],
+            [0.4, 0.0, 0.0, 0.7, -1.3, 0.2],
+            [2.3, 0.0, 0.0, 1.9, 0.0, 0.5],
+            [0.5, 0.1, -0.1, 0.5, 1.0, 2.0],
+        ].into_iter().enumerate() {
+            for smooth in [true, false] {
+                let rgba: Vec<u8> = (0..iw * ih * 4).map(|i| if i % 4 == 3 && case != 1 { 255 } else { noise(&mut seed) }).collect();
+                let src = ImageSrc { inv, w: iw, h: ih, rgba, smooth, bounds: (1.0, 0.0, 20.5, ih as f64) };
+                let (w, h) = (40usize, 30usize);
+                let mask = Mask { x0: 2, y0: 1, width: 36, height: 28, data: (0..36 * 28).map(|_| if noise(&mut seed) < 200 { 255 } else { noise(&mut seed) }).collect() };
+                let mut fast = vec![255u8; w * h * 4];
+                let mut slow = fast.clone();
+                src.draw_over(&mut fast, w, (2, 1, 38, 29), &mask, None, 0.9);
+                for y in 1..29 {
+                    for x in 2..38 {
+                        let mut c = src.at(x, y);
+                        c[3] *= 0.9;
+                        let i = (y as usize * w + x as usize) * 4;
+                        composite(&mut slow[i..i + 4], c, mask.get(x, y) as f32 / 255.0, "source-over");
+                    }
+                }
+                close(&fast, &slow, &format!("case {case}, smooth {smooth}"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_image_drawn_on_several_threads_has_no_seams() {
+        let (iw, ih) = (64i64, 64i64);
+        let rgba: Vec<u8> = (0..ih).flat_map(|y| (0..iw).flat_map(move |x| [(x * 4) as u8, (y * 4) as u8, 9, 255])).collect();
+        let (w, h) = (700usize, 700usize);
+        let k = 64.0 / 700.0;
+        let src = ImageSrc { inv: [k, 0.0, 0.0, k, 0.0, 0.0], w: iw, h: ih, rgba, smooth: true, bounds: (0.0, 0.0, 64.0, 64.0) };
+        let mask = Mask { x0: 0, y0: 0, width: 700, height: 700, data: vec![255; 700 * 700] };
+        let mut out = vec![0u8; w * h * 4];
+        src.draw_over(&mut out, w, (0, 0, 700, 700), &mask, None, 1.0);
+        for y in 1..h {
+            let (a, b) = (out[((y - 1) * w + 350) * 4 + 1], out[(y * w + 350) * 4 + 1]);
+            assert!(b >= a && b - a <= 1, "row {y}: {a} then {b}");
+        }
+    }
 }

@@ -62,18 +62,23 @@
     const nativeArgs = { __proto__: null, 0: s.surface.id, 1: command, length: args.length + 2 };
     for (let i = 0; i < args.length; ++i) nativeArgs[i + 2] = args[i];
     const result = invoke(N.webglCall, N, nativeArgs);
-    if (result.error) flag(s, result.error);
+    // The graphics card, or the process that drew with it, is gone.
+    if (result.error === GL.CONTEXT_LOST_WEBGL) lose(s, 'The graphics process ended');
+    else if (result.error) flag(s, result.error);
     return result;
   };
+  function lose(s, statusMessage) {
+    N.webglLose(s.surface.id);
+    s.lost = true; s.surface.lost = true;
+    s.errors = [GL.CONTEXT_LOST_WEBGL];
+    queueMicrotask(() => s.canvas.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage })));
+  }
   function resize(s, width, height) {
     if (s.lost) return;
     const result = N.webglResize(s.surface.id, width, height);
     s.logicalWidth = width; s.logicalHeight = height;
     if (result.error) {
-      N.webglLose(s.surface.id);
-      s.lost = true; s.surface.lost = true;
-      s.errors = [GL.CONTEXT_LOST_WEBGL];
-      queueMicrotask(() => s.canvas.dispatchEvent(new WebGLContextEvent('webglcontextlost', { cancelable: true, statusMessage: 'Drawing buffer allocation failed' })));
+      lose(s, 'Drawing buffer allocation failed');
     }
   }
   function syncSize(s) {

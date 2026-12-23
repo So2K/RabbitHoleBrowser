@@ -5,6 +5,7 @@
 // of the native media pipeline (`__rhNative.media*`, `ms*`, `sb*`).
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   // A canonical array index string ("0", "17"; not "01"): a char loop,
   // not a regular expression (proxy traps run on every property access).
   const isIndexKey = (k) => {
@@ -558,13 +559,22 @@
   // -------------------------------------------------------- autoplay policy
   // Video does not start by itself: without a tap (the element's own, or the
   // page's transient activation around the call) play() is refused and the
-  // `autoplay` attribute is ignored, unless the site is allowed to autoplay.
+  // `autoplay` attribute is ignored, unless the site is allowed to autoplay or
+  // the video is silent and the browser lets those start.
+  const silent = (el, s) => isMuted(el, s) || s.volume === 0;
   function mayStartVideo(el, s) {
-    if (el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed()) return true;
+    if (el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed(silent(el, s))) return true;
     const ua = g.navigator && g.navigator.userActivation;
     return !!(ua && ua.isActive);
   }
-  const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed();
+  const autoplayPermitted = (el, s) => el.localName !== 'video' || s.userGranted || N.mediaAutoplayAllowed(silent(el, s));
+  // A video that could start only because it was silent stops when the page
+  // turns its sound on without the user having done anything.
+  function soundTurnedOn(el, s) {
+    if (el.localName !== 'video' || s.paused || silent(el, s) || s.userGranted || N.mediaAutoplayAllowed(false)) return;
+    const ua = g.navigator && g.navigator.userActivation;
+    if (!(ua && ua.hasBeenActive)) el.pause();
+  }
   function allowedToPlay(el, s) {
     if (!mayStartVideo(el, s)) { s.blockedPlay = true; if (el.localName === 'video') blockedVideos.add(el); syncUi(el, s); return false; }
     if (isMuted(el, s) || s.volume === 0) return true;
@@ -598,6 +608,7 @@
     s.volume = v;
     if (s.id) N.mediaVolume(s.id, v, isMuted(this, s) ? 1 : 0);
     fireQueued(this, 'volumechange');
+    soundTurnedOn(this, s);
     wake();
   });
   acc(ME, 'muted', function () { return isMuted(this, st(this)); }, function (v) {
@@ -607,6 +618,7 @@
     s.muted = v;
     if (s.id) N.mediaVolume(s.id, s.volume, v ? 1 : 0);
     fireQueued(this, 'volumechange');
+    soundTurnedOn(this, s);
     wake();
   });
   acc(ME, 'defaultMuted', function () { return this.hasAttribute('muted'); }, function (v) { this.toggleAttribute('muted', !!v); });

@@ -4,6 +4,7 @@
 // Evaluated after platform.js, in windows and workers alike.
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;

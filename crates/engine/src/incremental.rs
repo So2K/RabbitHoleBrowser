@@ -97,6 +97,9 @@ pub struct IncrementalState {
     /// The tree each rasterized inline `<svg>` root shows (`true`: drawn
     /// as an image of its laid-out size), for hit testing.
     pub(crate) svg_trees: HashMap<NodeId, crate::present::InlineSvg>,
+    /// Drawings with `<use>` references that lead nowhere yet: sprites are
+    /// often inserted, or loaded from a file, after the icons using them.
+    pub(crate) svg_missing: HashMap<NodeId, Vec<String>>,
     /// Only present while author selection ink affects inline SVG text.
     pub(crate) svg_selection: Option<Box<crate::svg_selection::Selections>>,
     /// Inline `<svg>` roots rasterized when the page is presented.
@@ -779,6 +782,17 @@ impl Engine {
                 if !incr.inline_svgs.is_empty() {
                     let doc = &page.doc;
                     restyled.extend(out.changes.iter().map(|c| c.node).filter(|&n| in_svg(doc, n)));
+                    // Drawings inherit `fill`, `stroke`... from the elements
+                    // around them, whose styles alone change.
+                    let paint_changed = |c: &rabbithole_style::StyleChange| {
+                        c.old.as_ref().map_or(&[][..], |s| &s.svg_props[..]) != c.new.as_ref().map_or(&[][..], |s| &s.svg_props[..])
+                    };
+                    let sources: HashSet<NodeId> = out.changes.iter().filter(|c| paint_changed(c)).map(|c| c.node).filter(|&n| !in_svg(doc, n)).collect();
+                    if !sources.is_empty() {
+                        restyled.extend(incr.inline_svgs.iter().copied().filter(|&t| {
+                            std::iter::successors(Some(t), |&n| doc.flat_parent(n)).any(|n| sources.contains(&n))
+                        }));
+                    }
                 }
                 if !incr.unloaded_families.is_empty() {
                     let unloaded = &incr.unloaded_families;
@@ -899,6 +913,23 @@ impl Engine {
                 }
                 for &n in &restyled {
                     consider(n, false);
+                }
+            }
+            // The target of a `<use>` appeared.
+            if !page.incr.svg_missing.is_empty() && log.entries.iter().any(|m| match m {
+                Mutation::Children { .. } | Mutation::Node { .. } => true,
+                Mutation::Attr { name, .. } => name == "id",
+                Mutation::Text { .. } => false,
+            }) {
+                let wanted: HashSet<&str> = page.incr.svg_missing.values().flatten().map(String::as_str).collect();
+                let found: HashSet<&str> = doc.descendants(Document::ROOT).into_iter()
+                    .filter_map(|n| doc.element(n)?.id()).filter(|id| wanted.contains(id)).collect();
+                if !found.is_empty() {
+                    for (&t, ids) in &page.incr.svg_missing {
+                        if rendered.contains(&t) && !redraw.contains(&t) && ids.iter().any(|id| found.contains(id.as_str())) {
+                            redraw.push(t);
+                        }
+                    }
                 }
             }
             redraw.retain(|t| !stale.contains(t));

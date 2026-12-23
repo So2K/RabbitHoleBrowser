@@ -1161,6 +1161,12 @@ impl ServiceWorkerRegistry {
         url.is_http() && s.matching(url).and_then(|id| s.registrations[&id].active).is_some_and(|id| matches!(s.workers[&id].state, "activating" | "activated"))
     }
 
+    /// Whether any worker of the site at `url` answers requests: of any site
+    /// for a document without an address of its own (`about:blank`).
+    pub fn active_for_site(&self, url: &Url) -> bool {
+        self.0.borrow().registrations.values().any(|r| r.active.is_some() && (!url.is_http() || r.scope.origin() == url.origin()))
+    }
+
     /// Start a controlled top-level GET without blocking the owning realm thread.
     pub fn begin_navigation(&self, request: Request, timeout: std::time::Duration) -> Result<Option<ServiceWorkerNavigationHandle>, String> {
         if request.method != "GET" || request.body.is_some() || !self.controls_navigation(&request.url) { return Ok(None); }

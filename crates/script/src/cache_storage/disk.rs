@@ -2,7 +2,7 @@
 //! all Service Worker state are session-only.
 
 use super::{CacheEntry, CacheStorageLimits, Data};
-use rabbithole_net::storage_io::atomic_write;
+use rabbithole_net::storage_io::write_behind;
 use ring::digest::{Context, SHA256};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -40,8 +40,10 @@ impl<W: Write> Output<W> {
     }
 }
 
-pub(super) fn write(path: &Path, data: &Data) -> io::Result<()> {
-    atomic_write(path, |file| {
+/// (The records are shared, so the copy costs no body bytes.)
+pub(super) fn write(path: &Path, data: &Data) {
+    let data = data.clone();
+    write_behind(path.to_path_buf(), move |file| {
         let mut output = Output { stream: BufWriter::new(file), room: MAX_FILE_BYTES - CHECKSUM_BYTES, digest: Context::new(&SHA256) };
         output.bytes(MAGIC)?;
         for limit in [data.limits.max_total_bytes, data.limits.max_origin_bytes, data.limits.max_entries, data.limits.max_caches] {
@@ -64,7 +66,7 @@ pub(super) fn write(path: &Path, data: &Data) -> io::Result<()> {
         }
         output.stream.write_all(output.digest.finish().as_ref())?;
         output.stream.flush()
-    })
+    });
 }
 
 struct Input<R> {

@@ -132,18 +132,21 @@ fn cache_storage_clear_origin_preserves_other_origins_and_does_not_reuse_live_id
 }
 
 #[test]
-fn cache_storage_write_failure_rolls_back_and_corruption_does_not_reset_data() {
+fn cache_storage_survives_a_write_failure_and_corruption_does_not_reset_data() {
     let scratch = Scratch::new();
     let path = scratch.path();
     let saved = scratch.0.join("valid.storage");
     let store = CacheStorage::open(&path).unwrap();
     let id = store.open_cache(FIRST.into(), "saved".into()).unwrap();
     let (revision, _) = store.query(id, FIRST, "", false, false).unwrap();
+    rabbithole_net::storage_io::flush();
     fs::rename(&path, &saved).unwrap();
     fs::create_dir(&path).unwrap();
-    assert!(matches!(store.replace(id, FIRST, revision, &[], vec![entry("late", b"fail")]), Err(WriteError::Storage(_))));
-    assert!(matches!(renderer(&store).replace(id, FIRST, revision, &[], vec![broker_entry()]), Err(WriteError::Storage(_))));
-    assert!(keys(&store, id, FIRST).is_empty());
+    // The disk is written behind the page's back: the session keeps the
+    // record, the old snapshot stays whole.
+    store.replace(id, FIRST, revision, &[], vec![entry("late", b"kept")]).unwrap();
+    rabbithole_net::storage_io::flush();
+    assert_eq!(keys(&store, id, FIRST).len(), 1);
     fs::remove_dir(&path).unwrap();
     fs::rename(saved, &path).unwrap();
     drop(store);
@@ -259,6 +262,7 @@ fn cache_storage_broker_rejects_bad_batches_without_changing_the_snapshot() {
     let id = a.open_cache(FIRST.into(), "assets".into()).unwrap();
     let good = broker_entry();
     assert!(a.replace(id, FIRST, 0, &[], vec![good.clone()]).unwrap());
+    rabbithole_net::storage_io::flush();
     let saved = fs::read(scratch.path()).unwrap();
     assert!(a.find(SECOND, "assets").unwrap().is_none());
     assert!(a.query(id, SECOND, "", false, true).is_err());
@@ -279,6 +283,7 @@ fn cache_storage_broker_rejects_bad_batches_without_changing_the_snapshot() {
     let huge = CacheEntry { body: vec![0; 4096].into(), ..good.clone() };
     assert!(matches!(a.replace(id, FIRST, 1, &[], vec![huge]), Err(WriteError::Quota)));
     assert_eq!(a.query(id, FIRST, "", false, false).unwrap().0, 1);
+    rabbithole_net::storage_io::flush();
     assert_eq!(fs::read(scratch.path()).unwrap(), saved);
 }
 

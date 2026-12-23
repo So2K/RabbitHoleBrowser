@@ -4,6 +4,7 @@
 // intercept(), NavigationTransition, NavigationActivation, ...).
 (function () {
   'use strict';
+  const { Promise } = globalThis; // the built-in one: pages (Zone.js) replace the global
   // The engine's own timers, bound now: internal tasks (port messages,
   // idle callbacks, observer deliveries, ...) must not go through a page's
   // replacement of these globals, which may wrap, delay or drop them.
@@ -136,8 +137,17 @@
   tag(NavigationActivation, 'NavigationActivation');
   class NavigationPrecommitController {
     constructor() { ILLEGAL(); }
-    redirect(url, options = {}) { this[S].redirect = { url: new URL(url, document.baseURI).href, options }; }
-    addHandler(h) { this[S].handlers.push(h); }
+    redirect(url, options = {}) {
+      if (this[S].done) throw domError("Failed to execute 'redirect' on 'NavigationPrecommitController': The navigation was committed already.", 'InvalidStateError');
+      let to;
+      try { to = new URL(url, document.baseURI); } catch (e) { throw domError(`Failed to execute 'redirect' on 'NavigationPrecommitController': Invalid URL '${url}'.`, 'SyntaxError'); }
+      if (to.origin !== location.origin) throw domError("Failed to execute 'redirect' on 'NavigationPrecommitController': The URL is of another origin.", 'SecurityError');
+      this[S].redirect({ url: to.href, options });
+    }
+    addHandler(h) {
+      if (this[S].done) throw domError("Failed to execute 'addHandler' on 'NavigationPrecommitController': The navigation was committed already.", 'InvalidStateError');
+      this[S].handlers.push(h);
+    }
   }
   tag(NavigationPrecommitController, 'NavigationPrecommitController');
   class NavigateEvent extends g.Event {
@@ -159,7 +169,7 @@
     get sourceElement() { return this[S].sourceElement; }
     intercept(options = {}) {
       if (!this[S].canIntercept) throw domError("Failed to execute 'intercept' on 'NavigateEvent': A navigation with URL '" + this[S].destination.url + "' cannot be intercepted.", 'SecurityError');
-      if (!this.isTrustedNavigate) void 0;
+      if (typeof options.precommitHandler === 'function' && !this.cancelable) throw domError("Failed to execute 'intercept' on 'NavigateEvent': A precommit handler needs a cancelable event.", 'InvalidStateError');
       this[S].intercepted = true;
       if (typeof options.handler === 'function') this[S].handlers.push(options.handler);
       if (typeof options.precommitHandler === 'function') this[S].precommit.push(options.precommitHandler);
@@ -181,6 +191,8 @@
   tag(NavigationCurrentEntryChangeEvent, 'NavigationCurrentEntryChangeEvent');
 
   let transition = null;
+  // Ends the intercepted navigation that still runs.
+  let abortOngoing = null;
   class Navigation extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
     entries() { return entries.slice(); }
@@ -237,6 +249,7 @@
     const committed = new Promise((a, b) => { resolveCommit = a; rejectCommit = b; });
     const finished = new Promise((a, b) => { resolveFinish = a; rejectFinish = b; });
     committed.catch(() => {}); finished.catch(() => {});
+    if (abortOngoing) abortOngoing();
     const from = entries[index];
     if (!navigation.dispatchEvent(ev)) {
       const e = domError('Navigation was aborted', 'AbortError');
@@ -246,22 +259,46 @@
       return { committed, finished };
     }
     if (ev[S].intercepted || (same && ev.hashChange)) {
-      transition = make(NavigationTransition, { type, from, to: dest, finished, committed });
-      if (commitSameDoc) {
-        // Same-document commit through history.
-        if (type === 'replace') H.replaceState.call(hist, null, '', url); else if (type === 'push') H.pushState.call(hist, null, '', url);
-        if (state !== undefined) entries[index][S].navState = g.structuredClone(state);
-      }
-      resolveCommit(entries[index]);
-      Promise.all(ev[S].handlers.map((h) => { try { return h(); } catch (e) { return Promise.reject(e); } })).then(() => {
-        transition = null;
-        navigation.dispatchEvent(new Event('navigatesuccess'));
-        resolveFinish(entries[index]);
-      }, (e) => {
-        transition = null;
+      const own = transition = make(NavigationTransition, { type, from, to: dest, finished, committed });
+      let over = false;
+      const end = () => { over = true; if (transition === own) transition = null; if (abortOngoing === abort) abortOngoing = null; };
+      const fail = (e) => {
+        if (over) return;
+        end();
+        if (!controller.signal.aborted) controller.abort(e);
         navigation.dispatchEvent(new g.ErrorEvent('navigateerror', { error: e, message: String(e && e.message || e) }));
-        rejectFinish(e);
-      });
+        rejectCommit(e); rejectFinish(e);
+      };
+      const abort = () => fail(domError('Navigation was aborted', 'AbortError'));
+      abortOngoing = abort;
+      const all = (list, arg) => Promise.all(list.map((h) => { try { return h(arg); } catch (e) { return Promise.reject(e); } }));
+      const commit = () => {
+        if (commitSameDoc) {
+          // Same-document commit through history.
+          if (type === 'replace') H.replaceState.call(hist, null, '', url); else if (type === 'push') H.pushState.call(hist, null, '', url);
+          if (state !== undefined) entries[index][S].navState = g.structuredClone(state);
+        }
+        resolveCommit(entries[index]);
+        all(ev[S].handlers).then(() => {
+          if (over) return;
+          end();
+          navigation.dispatchEvent(new Event('navigatesuccess'));
+          resolveFinish(entries[index]);
+        }, fail);
+      };
+      if (!ev[S].precommit.length) { commit(); return { committed, finished }; }
+      // The address changes once these are done, and they may change it.
+      const precommit = { handlers: ev[S].handlers, done: false, redirect(to) {
+        url = dest[S].url = to.url;
+        const o = to.options || {};
+        if (o.history === 'push' || o.history === 'replace') type = own[S].type = o.history;
+        if ('state' in o) state = dest[S].state = o.state;
+        if ('info' in o) ev[S].info = o.info;
+      } };
+      all(ev[S].precommit, make(NavigationPrecommitController, precommit)).then(() => {
+        precommit.done = true;
+        if (!over) commit();
+      }, (e) => { precommit.done = true; fail(e); });
       return { committed, finished };
     }
     // Cross-document.

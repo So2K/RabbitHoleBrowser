@@ -84,7 +84,7 @@ impl Realm {
             ObjectKind::Host(_) if obj.indexed() => {
                 // Index keys are never stored: in range, the item.
                 if let Some(i) = key.as_array_index() {
-                    return obj.indexed_item(i).map(|v| Property::data(v, ENUMERABLE | CONFIGURABLE));
+                    return obj.indexed_item(self, i).map(|v| Property::data(v, ENUMERABLE | CONFIGURABLE));
                 }
             }
             _ => {}
@@ -207,8 +207,11 @@ impl Realm {
                         };
                     }
                     if obj.indexed() {
-                        if let Some(v) = key.as_array_index().and_then(|i| obj.indexed_item(i)) {
-                            return Ok(v);
+                        if let Some(i) = key.as_array_index() {
+                            self.refresh_indexed(cur, Some(i));
+                            if let Some(v) = self.obj(cur).indexed_item(self, i) {
+                                return Ok(v);
+                            }
                         }
                     }
                 }
@@ -517,7 +520,8 @@ impl Realm {
         }
         if self.obj(id).indexed() {
             if let Some(i) = key.as_array_index() {
-                return Ok(self.obj(id).indexed_item(i).is_none());
+                self.refresh_indexed(id, Some(i));
+                return Ok(self.obj(id).indexed_item(self, i).is_none());
             }
         }
         self.unlazy(id);
@@ -579,6 +583,11 @@ impl Realm {
                 }
             }
             self.unlazy_for(c, key);
+            if self.obj(c).indexed() {
+                if let Some(i) = key.as_array_index() {
+                    self.refresh_indexed(c, Some(i));
+                }
+            }
             if self.has_own_property(c, key) {
                 return Ok(true);
             }
@@ -596,6 +605,9 @@ impl Realm {
             return self.proxy_own_keys(id);
         }
         self.unlazy(id);
+        if self.obj(id).indexed() {
+            self.refresh_indexed(id, None);
+        }
         let obj = self.obj(id);
         let mut out = Vec::new();
         match &obj.kind {
@@ -692,6 +704,11 @@ impl Realm {
             _ => {}
         }
         self.unlazy_for(id, key);
+        if self.obj(id).indexed() {
+            if let Some(i) = key.as_array_index() {
+                self.refresh_indexed(id, Some(i));
+            }
+        }
         Ok(self.get_own_property(id, key))
     }
 

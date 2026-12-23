@@ -173,6 +173,8 @@ rabbithole_tls::thread_local! {
     /// Video may start without a tap on this page (the site is on the
     /// autoplay allow list).
     static AUTOPLAY_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Video without sound may start without a tap.
+    static SILENT_AUTOPLAY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The embedder tells the script thread whether the current page may
@@ -182,10 +184,17 @@ pub fn set_autoplay_allowed(allowed: bool) {
     AUTOPLAY_ALLOWED.with(|a| a.set(allowed));
 }
 
-/// `mediaAutoplayAllowed()`: video may start without user activation
-/// (`RH_AUTOPLAY=1`, headless runs, or an allowed site).
-fn media_autoplay_allowed(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    Ok(Value::Bool(AUTOPLAY_ALLOWED.with(|a| a.get()) || std::env::var("RH_AUTOPLAY").is_ok_and(|v| v == "1")))
+/// The embedder lets muted video start by itself on every page.
+pub fn set_silent_autoplay(allowed: bool) {
+    SILENT_AUTOPLAY.with(|a| a.set(allowed));
+}
+
+/// `mediaAutoplayAllowed(silent)`: video, or only a silent one, may start
+/// without user activation (`RH_AUTOPLAY=1`, headless runs, an allowed site,
+/// or the setting for silent video).
+fn media_autoplay_allowed(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let silent = args.first().is_some_and(|a| realm.to_boolean(a));
+    Ok(Value::Bool((silent && SILENT_AUTOPLAY.with(|a| a.get())) || AUTOPLAY_ALLOWED.with(|a| a.get()) || std::env::var("RH_AUTOPLAY").is_ok_and(|v| v == "1")))
 }
 
 /// The embedder tells the script thread whether its tab is visible. Muted

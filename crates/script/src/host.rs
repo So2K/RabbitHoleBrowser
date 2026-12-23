@@ -108,10 +108,11 @@ pub struct HostState {
     pub(crate) frame_roots: HashMap<u32, FrameRoots>,
     pub(crate) frame_roots_key: rabbithole_js::SymbolId,
     pub(crate) aria_references: crate::aria::ExplicitReferences,
-    /// `childNodes` lists by parent, with the document epoch they were
-    /// filled at (one NodeList per node, refreshed in place when the
-    /// document changed: `el.childNodes === el.childNodes`).
-    pub child_lists: HashMap<NodeRef, (ObjectId, u64, Option<NodeId>)>,
+    /// `childNodes` lists by parent (one live NodeList per node:
+    /// `el.childNodes === el.childNodes`).
+    pub child_lists: HashMap<NodeRef, ObjectId>,
+    /// Private key under which a collection holds the array of its items.
+    pub(crate) list_items: rabbithole_js::SymbolId,
     pub protos: HashMap<&'static str, ObjectId>,
     pub(crate) frame_proxies: Option<crate::frames::BridgeObjectCache>,
     pub(crate) frame_proxy_lifetime: rabbithole_js::SymbolId,
@@ -1080,7 +1081,7 @@ pub(crate) fn unroot_listener(realm: &mut Realm, target: TargetKey, cb: &Value) 
     unroot_value(realm, cb);
 }
 
-pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(ObjectId, u64, Option<NodeId>)> {
+pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<ObjectId> {
     let st = state();
     let st = st.borrow();
     let cached = st.child_lists.get(&n).copied()?;
@@ -1090,8 +1091,8 @@ pub(crate) fn cached_child_list(realm: &mut Realm, n: NodeRef) -> Option<(Object
     let roots = st.frame_roots.get(&n.doc)?;
     let key = rabbithole_js::PropertyKey::Symbol(st.frame_roots_key);
     roots.marker.upgrade()?;
-    realm.heap.upgrade_weak(cached.0)?;
-    let edge = realm.get_own_property(cached.0, &key)?;
+    realm.heap.upgrade_weak(cached)?;
+    let edge = realm.get_own_property(cached, &key)?;
     (edge.value.as_object() == Some(roots.array)).then_some(cached)
 }
 

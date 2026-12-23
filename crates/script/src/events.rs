@@ -2115,12 +2115,20 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
         state().borrow_mut().inline_handlers.insert((n, ty.to_string()), Value::Null);
         return None;
     }
-    let src = if window_error {
-        format!("(function(event, source, lineno, colno, error) {{\n{body}\n}})")
-    } else {
-        format!("(function(event) {{\n{body}\n}})")
-    };
-    match realm.eval(&src, "inline-handler") {
+    // The names of a handler are looked up in the element, its form and the
+    // document before the window (HTML, "getting the current value of the
+    // event handler").
+    let parameters = if window_error { "event, source, lineno, colno, error" } else { "event" };
+    // (Names no document or form control has: the inner two are looked up in
+    // the outer ones.)
+    let src = format!("(function($rh_document, $rh_form, $rh_element) {{ with ($rh_document) with ($rh_form) with ($rh_element) return function({parameters}) {{\n{body}\n}} }})");
+    let compiled = realm.eval(&src, "inline-handler").and_then(|make| {
+        let document = wrap(realm, NodeRef { doc: n.doc, node: rabbithole_dom::Document::ROOT });
+        let form = with_doc(n.doc, |doc| doc.form_owner(n.node)).map_or(document.clone(), |f| wrap(realm, NodeRef { doc: n.doc, node: f }));
+        let element = wrap(realm, n);
+        realm.call(make, Value::Undefined, &[document, form, element])
+    });
+    match compiled {
         Ok(f) => {
             root_listener(realm, key, &f);
             state().borrow_mut().inline_handlers.insert((n, ty.to_string()), f.clone());

@@ -530,7 +530,7 @@ fn hidden_tab_parks_a_muted_video_and_resumes_it_with_the_page_still_playing() {
         for (const e of ['pause', 'play', 'emptied']) v.addEventListener(e, () => log.push(e));
         v.src = URL.createObjectURL(new Blob([MP4], { type: 'video/mp4' }));
     "#);
-    let _ = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3", "1");
+    let _ = pump(&mut env, &mut host, 30.0, "!v.paused && v.readyState >= 3 && log.includes('play')", "1");
     assert_eq!(pump(&mut env, &mut host, 0.0, "true", "String(v.paused)").trim_matches('\''), "false");
     run(&mut env, &mut host, "log.length = 0;");
     crate::set_page_hidden(true);
@@ -680,4 +680,21 @@ fn only_audible_media_exempts_a_hidden_document_from_throttling() {
     run(&mut env, &mut host, "a.pause();");
     let _ = pump(&mut env, &mut host, 1.0, "false", "1");
     assert!(host.throttling(), "paused media does not exempt it");
+}
+
+#[test]
+fn a_silent_video_starts_by_itself_until_the_page_turns_its_sound_on() {
+    let (mut env, mut host) = blocked_video_setup();
+    crate::set_silent_autoplay(true);
+    run(&mut env, &mut host, "v.play().then(() => log.push('resolved'), (e) => log.push('rejected:' + e.name));");
+    let out = pump(&mut env, &mut host, 5.0, "log.includes('resolved')", "[v.paused, log.join('+')].join('|')");
+    assert!(out.contains("false|") && out.contains("resolved"), "{out}");
+    run(&mut env, &mut host, "v.muted = false;");
+    let out = pump(&mut env, &mut host, 5.0, "log.includes('pause')", "String(v.paused)");
+    assert_eq!(out.trim_matches('\''), "true");
+    // With sound from the start it is refused as before.
+    run(&mut env, &mut host, "log.length = 0; v.play().catch((e) => log.push('rejected:' + e.name));");
+    let out = pump(&mut env, &mut host, 5.0, "log.length > 0", "log.join('+')");
+    crate::set_silent_autoplay(false);
+    assert_eq!(out.trim_matches('\''), "rejected:NotAllowedError");
 }

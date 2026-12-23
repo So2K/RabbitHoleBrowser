@@ -406,7 +406,7 @@ fn indexed_db_stale_writer_cannot_replace_a_recreated_database() {
 }
 
 #[test]
-fn indexed_db_failed_delta_keeps_the_file_and_revision_retryable() {
+fn indexed_db_survives_a_disk_that_refuses_a_write() {
     use rabbithole_engine::{IdbChange, IdbChangeReply};
     let shared = shared();
     let mut remote = brokered(&shared.broker);
@@ -419,6 +419,7 @@ fn indexed_db_failed_delta_keeps_the_file_and_revision_retryable() {
     else { panic!("expected a snapshot"); };
 
     let dir = shared.dir.join("indexed-db");
+    rabbithole_net::storage_io::flush();
     let filename = idb_files(&dir).into_keys().next().unwrap();
     let file = dir.join(filename);
     let backup = dir.join("original.backup");
@@ -438,16 +439,20 @@ fn indexed_db_failed_delta_keeps_the_file_and_revision_retryable() {
     "#);
     wait(&remote, &mut p, "!!db");
     remote.eval_in_page(&mut p, "write()");
-    wait(&remote, &mut p, "outcome === 'UnknownError'");
-    assert_eq!(shared.registry.snapshots(ORIGIN_A)[0].1, original);
+    // Pages do not wait for the disk (Chrome's "relaxed" durability): the
+    // change counts, and the old file is whole.
+    wait(&remote, &mut p, "outcome === 'complete'");
+    rabbithole_net::storage_io::flush();
+    assert_ne!(shared.registry.snapshots(ORIGIN_A)[0].1, original);
     assert_eq!(std::fs::read(&backup).unwrap(), original);
-    assert!(matches!(shared.broker.idb_change(ORIGIN_A, name, revision, IdbChange::Check).unwrap(),
-        IdbChangeReply::Applied { revision: current, .. } if current == revision));
+    assert!(matches!(shared.broker.idb_change(ORIGIN_A, name, revision, IdbChange::Check).unwrap(), IdbChangeReply::Stale { .. }));
 
     std::fs::remove_dir(&file).unwrap();
     std::fs::rename(backup, &file).unwrap();
+    // The next change brings the file up to date.
     remote.eval_in_page(&mut p, "write()");
     wait(&remote, &mut p, "outcome === 'complete'");
+    rabbithole_net::storage_io::flush();
     assert_ne!(std::fs::read(file).unwrap(), original);
 }
 
@@ -500,6 +505,7 @@ fn brokered_and_direct_engines_share_local_storage_immediately() {
     // The data is the App's own object; a save point (or flush) persists it.
     assert_eq!(shared.local.lock().unwrap().get(ORIGIN_A, "from-remote").as_deref(), Some("2"));
     shared.local.lock().unwrap().save().unwrap();
+    rabbithole_net::storage_io::flush();
     assert!(std::fs::read_to_string(shared.dir.join("localstorage.txt")).unwrap().contains("from-remote"));
 }
 

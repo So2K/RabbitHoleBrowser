@@ -59,9 +59,11 @@ impl FileStorageBroker {
         self.idb_session.disconnect();
     }
 
-    /// Write any `localStorage` change that is not on disk yet.
+    /// Write any change that is not on disk yet, and wait for the disk.
     pub fn flush(&self) -> io::Result<()> {
-        self.local.lock().unwrap().save()
+        self.local.lock().unwrap().save()?;
+        rabbithole_net::storage_io::flush();
+        Ok(())
     }
 }
 

@@ -85,6 +85,29 @@
   // The legacy prefixed constructor Chromium keeps next to the standard one.
   if (g.RTCPeerConnection && !('webkitRTCPeerConnection' in g)) hidden(g, 'webkitRTCPeerConnection', g.RTCPeerConnection);
 
+  // The legacy quota objects Chromium still has: players ask them how much
+  // they may buffer (and private-mode checks how much there is).
+  if (g.Navigator && N.storageEstimate && !('webkitTemporaryStorage' in g.Navigator.prototype)) {
+    class DeprecatedStorageQuota {
+      constructor() { throw new TypeError('Illegal constructor'); }
+      queryUsageAndQuota(done, failed) {
+        if (typeof done !== 'function') throw new TypeError("Failed to execute 'queryUsageAndQuota' on 'DeprecatedStorageQuota': parameter 1 is not of type 'Function'.");
+        setTimeout(() => {
+          let e;
+          try { e = N.storageEstimate(); } catch (err) { if (typeof failed === 'function') failed(err); return; }
+          done(e.usage || 0, e.quota || 0);
+        }, 0);
+      }
+      requestQuota(bytes, done, failed) {
+        this.queryUsageAndQuota((_, quota) => { if (typeof done === 'function') done(Math.min(Number(bytes) || 0, quota)); }, failed);
+      }
+    }
+    for (const name of ['webkitTemporaryStorage', 'webkitPersistentStorage']) {
+      const quota = Object.create(DeprecatedStorageQuota.prototype);
+      Object.defineProperty(g.Navigator.prototype, name, { get: N.named(function () { return quota; }, 'get ' + name), set: undefined, configurable: true, enumerable: true });
+    }
+  }
+
   // ------------------------------------------- Navigator.prototype member order
   // Chromium's property order (Web IDL order of its Navigator mixins):
   // scripts fingerprint Object.getOwnPropertyNames(Navigator.prototype).

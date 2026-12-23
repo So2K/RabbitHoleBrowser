@@ -5,6 +5,7 @@
 // cursors, key ranges, requests and events.
 (function (bindings, exports) {
   'use strict';
+  const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
   // Internal state keys shared by the realms of the agent (see agentSymbol).
   // (Loaded lazily, after __rhNative left the global: the bindings carry it.)
   const agentSymbol = (name) => (bindings.N && bindings.N.agentSymbol) ? bindings.N.agentSymbol(name) : Symbol(name);

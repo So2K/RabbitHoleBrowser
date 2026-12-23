@@ -14,6 +14,7 @@
 // call into __hooks.
 (function (bindings, exports) {
   'use strict';
+  const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
   // The engine's own timers and the interfaces as they were at startup:
   // a page may replace or remove the globals before the first use.
   const { g, N, setTimeout, queueMicrotask, defineProperty, getOwnPropertyDescriptor, Symbol, Map, Set, WeakMap, cloneCodec } = bindings;

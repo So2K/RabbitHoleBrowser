@@ -61,3 +61,34 @@ fn caret_clamps_stale_and_interior_unicode_offsets() {
     }
     assert!(page.caret_x(&page.fonts, secret, usize::MAX).unwrap() > after_first);
 }
+
+#[test]
+fn a_multi_line_field_places_its_caret_line_by_line() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    engine.scripting = false;
+    let mut page = engine.load_html(
+        "<!doctype html><style>textarea{font:20px/30px sans-serif;width:200px;height:300px;padding:0;border:0}</style><textarea id=t></textarea>",
+        Url::parse("https://example.test/").unwrap(),
+        Viewport { width: 640., height: 360. },
+    );
+    let t = page.doc.element_by_id("t").unwrap();
+    let value = "one\n\nthree and more words that wrap\nlast\n";
+    page.set_control_text(t, value);
+    engine.restyle(&mut page);
+    let caret = |at: usize| page.control_caret(&page.fonts, t, at).unwrap();
+    let line = |at: usize| ((caret(at).y + caret(at).h / 2.0) / 30.0) as usize;
+    assert_eq!((line(0), line(3), line(4), line(5)), (0, 0, 1, 2));
+    let last = value.find("last").unwrap();
+    assert!(line(last) >= 4, "the long line wraps: {}", line(last));
+    assert_eq!(line(value.len()), line(last) + 1, "the empty line after the last break");
+    assert!((caret(4).x - caret(0).x).abs() < 0.01);
+    // A click goes to the line under it and arrows move between lines.
+    assert_eq!(page.control_offset_at(&page.fonts, t, 0.0, 45.0), Some(4));
+    assert_eq!(page.control_offset_at(&page.fonts, t, 0.0, 75.0), Some(5));
+    assert_eq!(page.control_offset_at(&page.fonts, t, 190.0, 15.0), Some(3));
+    assert_eq!(page.control_line_move(&page.fonts, t, 0, 1, 0.0), Some(4));
+    assert_eq!(page.control_line_move(&page.fonts, t, 5, -2, caret(1).x), Some(1));
+    assert_eq!(page.control_line_move(&page.fonts, t, 1, -1, 0.0), Some(0));
+    assert_eq!(page.control_line_bounds(t, last + 2), Some((last, last + 4)));
+    assert_eq!(page.control_selection_rects(&page.fonts, t, 0, 7).len(), 3);
+}
