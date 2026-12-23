@@ -23,10 +23,15 @@ use the operating system for H.264 and ship without an H.264 decoder.
   compact YUV for the renderer to convert (see "H.264 across processes" in
   [the multiprocess notes](multiprocess.md)). The thread control keeps the
   in-process decoder. See [the Android checks](android-preview.md).
-- In the Windows multiprocess build, Win32k lockdown can prevent OLE32 or
-  Media Foundation from loading inside the renderer. The H.264 probe and
-  platform AAC fallback then report no decoder. VP9, AV1 and the software
-  audio decoders remain available. The browser does not relax the sandbox.
+- In the Windows multiprocess build, Win32k lockdown keeps Media Foundation
+  out of the renderer, and the browser does not relax that sandbox. H.264 is
+  decoded in a separate sandboxed process instead, one per stream, over the
+  same messages Android uses (see "H.264 across processes" in
+  [the multiprocess notes](multiprocess.md)). The platform AAC fallback is
+  still unavailable there; the software audio decoders are used.
+- Video without sound may start by itself (the `silent_autoplay` setting, on
+  by default on Windows). Sound needs a click or a key press first: a page that
+  unmutes a video that started by itself, without either, pauses it.
 - `canPlayType` reports VP9 and AV1 as playable. The player may defer a
   typed WebM source in favor of a later native H.264 source. If that source
   fails to open, the deferred source remains available. A direct file's

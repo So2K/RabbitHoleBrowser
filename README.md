@@ -11,6 +11,10 @@
 [![CI](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
+> **This is a fork, paused since 2026-12-23 and free to take over.** What was
+> added, what is still broken and how to build it:
+> [docs/fork-status.md](docs/fork-status.md).
+
 **A web browser written from scratch in Rust.** Its own HTML, CSS, layout,
 JavaScript and WebAssembly engines and its own software rasterizer. No
 Chromium, WebKit, Gecko or system webview. It runs as a desktop browser on
@@ -114,7 +118,8 @@ A Cargo workspace; each stage is its own crate.
 | `crates/style` | UA stylesheet, cascade, computed values, restyle |
 | `crates/layout` | Box tree, block/inline/flex/grid/table layout, display list |
 | `crates/gfx` | Software rasterizer, fonts, image decoding, canvas 2D |
-| `crates/webgl` | Experimental software WebGL |
+| `crates/webgl` | Experimental WebGL: checks and the software renderer |
+| `crates/angle` | WebGL on the graphics card, through ANGLE (Windows) |
 | `crates/svg` | SVG parsing and rendering |
 | `crates/net` | URL, HTTP/2 and HTTP/1.1, cache, cookies, CORS, WebSocket |
 | `crates/js` | JavaScript engine: parser, interpreter, GC, builtins, JIT front-end |
@@ -243,13 +248,14 @@ every visible difference, is in [docs/compare.md](docs/compare.md).
   that file alone. To include sibling scripts, images or styles, open a dedicated
   folder containing only the intended files and follow the page link from
   its listing. Links and special files can be refused.
-- WebGL1 and WebGL2 are experimental software implementations: no
+- WebGL1 and WebGL2 are experimental and drawn in software except on
+  Windows with ANGLE's libraries: no
   multisampling (`antialias` is always false), no compressed textures, no
   WebGPU, and Three.js compatibility is not established. See
   [docs/webgl.md](docs/webgl.md).
-- Linux has no H.264 decoder. On Windows the sandbox can prevent the system
-  H.264 decoder from loading. In that case the standard build can play
-  VP9 or AV1 alternatives when provided. The [software AVC experiment](docs/media.md#windows-avc-experiment)
+- Linux has no H.264 decoder. On Windows the sandboxed renderers cannot load
+  the system decoder, so each H.264 stream is decoded in a small sandboxed
+  process of its own. The [software AVC experiment](docs/media.md#windows-avc-experiment)
   is excluded from distribution builds. HE-AAC plays as its AAC-LC core (no SBR/PS).
 - A script task (timer, listener, microtask checkpoint, script) has a budget
   of 30 s of script CPU time, not counting forced layout or synchronous
@@ -339,8 +345,9 @@ functionality. The main ones are `winit` and `softbuffer` (window and pixels),
 `image` family (media and images), `str0m` (ICE, DTLS, SRTP) and `sctp-proto`
 (data channels, vendored in `vendor/sctp-proto` with a small patch).
 
-Third-party code is limited to libraries; no code from other browser engines is
-used. The one ported algorithm is the HTML editing reference implementation
+Third-party code is limited to libraries. On Windows, Chromium's ANGLE
+(BSD-3-Clause) draws WebGL when its libraries lie next to the program; no other
+code from browser engines is used. The one ported algorithm is the HTML editing reference implementation
 from web-platform-tests (BSD-3-Clause) in
 `crates/script/src/js/editing_spec.js`. An embedded IANA tz database (public
 domain) backs time zones. See [third-party notices](THIRD_PARTY_NOTICES).

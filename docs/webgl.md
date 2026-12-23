@@ -1,11 +1,11 @@
-# Experimental software WebGL1 and WebGL2
+# Experimental WebGL1 and WebGL2
 
 RabbitHole exposes `canvas.getContext('webgl')`, its `experimental-webgl` alias,
 and `getContext('webgl2')`. They use RabbitHole's own Rust shader compiler and
 interpreter, homogeneous clipper and rasterizer in `crates/webgl`. JavaScript
 commands produce actual drawing-buffer pixels, present through canvas and support
-`readPixels`. No GPU driver, external shader compiler or embedded browser engine
-is involved.
+`readPixels`. On Windows the checked commands can be drawn by the graphics card
+instead (see [below](#on-the-graphics-card-windows)).
 
 WebGL is experimental. It is not a conformant implementation, and a successful
 context creation does not mean an arbitrary WebGL application runs. Three.js
@@ -40,6 +40,67 @@ attachment i and `gl_FragColor` goes to every selected buffer. Tests:
 `webgl_draw_buffers_extension_exposes_constants_parameters_and_multiple_render_targets`
 (script) and `crates/webgl/tests/draw_buffers_ext.rs` (backend). The other
 extensions have no test of their own.
+
+## On the graphics card (Windows)
+
+`libEGL.dll` and `libGLESv2.dll` next to the program (ANGLE, from Chromium, BSD
+licence) make pages draw with the graphics card; without them, with `RH_GL=0`
+and on other systems the software renderer below draws. The libraries are not
+in the repository.
+
+1. The page's own `Context` stays, as a *shadow* (`Context::set_shadow`): it
+   checks every command, keeps the state and answers questions, but holds no
+   pixels. Errors are therefore the same with both renderers.
+2. `Recording` writes down each command that succeeded as an `Order`
+   (`execute.rs`, `command.rs`). Object names are the page's; uniform locations
+   and block bindings go by name.
+3. The orders travel over a pipe to the graphics process
+   (`app/src/gui/ipc/windows/gl_process.rs`, see
+   [multiprocess.md](multiprocess.md#utility-processes)), where
+   `crates/angle` runs them. Only a question (a finished frame, `readPixels`)
+   makes the page wait.
+4. If that process ends, the contexts of the renderer get `webglcontextlost`.
+   A new process is started for the next context, at most three times.
+
+Frames come back over the pipe and are composited like any canvas. There is no
+multisampling yet, and a lost context is not restored.
+
+`crates/angle/tests/both_renderers.rs` runs the same commands on both renderers
+and compares the pictures (`RH_ANGLE` names the folder with the libraries).
+
+## The software renderer
+
+### A draw
+
+1. `raster.rs` checks the state, removes repeated indices and runs the vertex
+   shader for 16 vertices at a time. Triangles outside the view volume are
+   dropped; only those crossing the near or far plane are clipped, the sides
+   are left to the pixel bounds.
+2. `triangles.rs` fills triangles in blocks of 8×2 pixels (four quads). A big
+   draw is cut into bands of 32 rows handled by several threads. Every band
+   sees the triangles in draw order, so the result does not depend on how many
+   threads there are.
+3. Points and lines still go pixel by pixel in `raster.rs`.
+
+Nothing is written to the framebuffer until the whole draw has been checked:
+a draw that ends in an error leaves the picture as it was.
+
+### Shaders
+
+`glsl/` compiles GLSL to a small register program. `glsl/exec.rs` runs it for
+one invocation; `glsl/batch.rs` runs it for 16 at once, with a mask of live
+lanes. Where lanes take different branches, each group runs in turn.
+Derivatives (`dFdx`, `fwidth`, the choice of a mipmap level) are differences
+inside a quad, so pixels outside the triangle are shaded too when a neighbour
+in their quad is covered; they are never stored.
+
+The block loops are compiled a second time for AVX2 and picked at run time.
+
+### Textures
+
+A level keeps RGBA8 bytes when its format has at most eight bits a channel, and
+four 32-bit cells a texel otherwise. Drawing into a plain RGBA8 texture borrows
+its bytes instead of copying them.
 
 ## Evidence convention
 

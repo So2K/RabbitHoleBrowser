@@ -355,8 +355,8 @@ as a top-level paint or complete the benchmark probe.
 ### Utility processes
 
 Ambiguous opaque responses can start a short-lived sandboxed parser
-[through the network broker](#network-broker-milestone-2). A separate GPU
-or media process remains future work. The browser opens one audio output
+[through the network broker](#network-broker-milestone-2). A separate
+audio process remains future work. The browser opens one audio output
 per renderer that requests one.
 
 ## IPC
@@ -544,6 +544,37 @@ path; only the decoder object differs (`app/src/gui/ipc/android/avc.rs`,
   fallback, so an AAC stream Symphonia refuses is unsupported there.
 - A timeout (8 s to open, 5 s per access unit) marks the decoder failed and
   the element reports a decode error.
+
+**H.264 across processes (Windows).** Win32k lockdown keeps Media Foundation
+out of the renderers. The broker and messages above are the same, but the
+browser does not run the system decoder itself: it starts one decoder process
+per stream (`app/src/gui/ipc/windows/avc_process.rs`). That process has the
+sandbox of a renderer (empty LPAC, filtered token, one-process job, no dynamic
+code) and a memory ceiling; only the Win32k lockdown is off, because the
+decoder needs USER32. It gets nothing but the pipe to the browser, which
+checks the size and layout of every picture before the renderer sees it. A
+crash in the system decoder ends that video only.
+
+**WebGL (Windows).** A renderer that makes its first WebGL context asks for a
+graphics process (`GraphicsOpen`; `app/src/gui/ipc/windows/gl_process.rs`). The
+browser starts it and hands the renderer the other end of its pipe; neither of
+the two may send the other handles. The process has the sandbox of a renderer
+(LPAC, filtered token, one-process job) and a memory ceiling, with three
+differences: USER32 may load, the driver may generate code, and it holds the
+one capability `registryRead`, without which Direct3D finds no driver. ANGLE's
+two libraries get an access entry that lets sandboxed processes read them.
+A page that takes over its renderer can send this process any stream of orders;
+ANGLE checks each call again, as it does in Chromium.
+
+**Dedicated workers** run on threads of their own inside the renderer
+(`crates/script/src/worker_thread.rs`), so a busy worker does not hold up its
+page. Shared workers, workers of workers and workers of pages with a
+controlling service worker stay on their owner's thread.
+
+**Storage** (`crates/net/src/storage_io.rs`) is written to the disk behind the
+page's back: a transaction is complete once the browser holds it, the newest
+snapshot of a file replaces one still waiting, and the queue is emptied before
+the browser ends. A power cut can lose the last writes but not tear a file.
 
 **Remaining gaps of video and audio.**
 
@@ -894,8 +925,9 @@ for the launch checks. Thread mode has no renderer sandbox on any platform.
   with `MEDIA_ERR_SRC_NOT_SUPPORTED` (no crash; a test covers it). Linux has no
   H.264 decoder in any mode. VP9 and AV1 (pure Rust decoders) play in the
   sandbox on both platforms.
-- On Windows, Win32k lockdown can prevent Media Foundation from loading.
-  H.264 and the platform AAC fallback can be unavailable. The optional
+- On Windows, Win32k lockdown keeps Media Foundation out of the renderer.
+  H.264 is decoded in a process of its own (see "H.264 across processes
+  (Windows)" above); the platform AAC fallback is unavailable. The optional
   [AVC experiment](media.md#windows-avc-experiment) requires a separate
   build feature and explicit runtime opt-in after sandbox verification.
 - Direct sockets are refused. WebRTC has no UDP broker.
