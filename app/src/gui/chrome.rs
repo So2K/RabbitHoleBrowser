@@ -1101,10 +1101,13 @@ impl PageScrollbar {
     }
 }
 
+/// The page's own scrollbar: a grey that shows on light and dark pages.
+pub const PAGE_THUMB: Color = Color::rgba(0x80, 0x80, 0x80, 170);
+
 /// Vertical scrollbar for the page area.
 pub fn draw_scrollbar(sheet: &mut Sheet, area: Rect, s: f32, content_h: f32, viewport_h: f32, scroll_y: f32) {
     if let Some(bar) = PageScrollbar::new(area, s, content_h, viewport_h, scroll_y) {
-        sheet.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, pal().scroll_thumb);
+        sheet.fill_rounded_rect(bar.thumb, bar.thumb.w / 2.0, PAGE_THUMB);
     }
 }
 

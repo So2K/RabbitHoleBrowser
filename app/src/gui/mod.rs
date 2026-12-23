@@ -2484,7 +2484,14 @@ impl App {
                 return;
             }
             #[cfg(windows)]
-            { self.sky_at = Instant::now(); }
+            {
+                self.sky_at = Instant::now();
+                // (Now and then the whole picture, to learn if the window is seen.)
+                if !self.moving() && self.unpainted < 40 && self.screen.moving() && self.screen.go_on() {
+                    self.keep_moving();
+                    return;
+                }
+            }
             self.request_redraw();
         }
     }

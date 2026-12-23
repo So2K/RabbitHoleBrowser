@@ -263,7 +263,7 @@ impl App {
         drop(compose);
         let chrome = self.chrome();
         let backdrop = if self.on_start_page() { super::themes::scene() } else { None };
-        let blur = if self.settings.motion_blur && !self.on_screen { self.motion.blur_radius(chrome.s) } else { 0 };
+        let blur = if self.settings.motion_blur { self.motion.blur_radius(chrome.s) } else { 0 };
         let present = perf::timer(Counter::PresentNs);
         let shown = self.screen.present(hwnd, &super::screen::Picture {
             sheet: &self.sheet,
@@ -368,7 +368,7 @@ impl App {
         if let Some(t) = self.tabs.get(idx) {
             self.motion.scrolled(t.id, t.scroll.1, view);
         }
-        let blur = if self.settings.motion_blur { self.motion.blur_radius(chrome.s) } else { 0 };
+        let blur = if self.settings.motion_blur && !self.on_screen { self.motion.blur_radius(chrome.s) } else { 0 };
         let painting = std::time::Instant::now();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
             Some((frame, scroll)) if gpu => {
@@ -424,7 +424,7 @@ impl App {
         let st = scrollstats::start();
         // With the GPU the thumb is drawn here too: it shows only inside the patches,
         // where the CPU order (page, thumb, overlays) must hold.
-        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || !patches.is_empty()) {
+        if let Some(tab) = self.tabs.get(self.active).filter(|_| !gpu || self.on_screen || !patches.is_empty()) {
             let vp = self.css_viewport();
             draw_scrollbar(&mut self.sheet, area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1);
         }

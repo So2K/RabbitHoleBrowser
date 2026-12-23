@@ -6,7 +6,7 @@
 use super::patch;
 use super::scene::{cpu_plan, plan, Clearances, CpuReason, IRect, PatchInfo, SceneConfig, SceneInput, ScenePlan, ThumbSpec};
 use super::tile_cache::CacheConfig;
-use crate::gui::chrome::{pal, PageScrollbar};
+use crate::gui::chrome::{PageScrollbar, PAGE_THUMB};
 use crate::gui::content::clip_ints;
 use crate::gui::App;
 use std::collections::BTreeMap;
@@ -253,7 +253,7 @@ impl App {
         let set = self.patch_set(area, area_px, scale, &overlays);
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let tab = self.tabs.get(self.active)?;
-        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).filter(|_| !self.on_screen).map(|b| ThumbSpec { rect: b.thumb, color: pal().scroll_thumb });
+        let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).filter(|_| !self.on_screen).map(|b| ThumbSpec { rect: b.thumb, color: PAGE_THUMB });
         let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;

@@ -148,6 +148,8 @@ struct Gpu {
     old: Option<Sheetful>,
     /// The page of the last picture, to draw it again when it leaves.
     last_page: Vec<Quad>,
+    /// All of the last picture, to draw it again when only the background moves.
+    last: Vec<Quad>,
     last_frame: Option<Frame>,
 }
 
@@ -255,7 +257,7 @@ impl Gpu {
             context.RSSetState(&need(raster)?);
             let glyphs = Atlas::new(&device, 1024, DXGI_FORMAT_R8_UNORM)?;
             let sprites = Atlas::new(&device, 512, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            Ok(Gpu { device, context, output, size, constants, quads: None, glyphs, sprites, tiles: None, cache: TileCache::new(cache_config()), painted: None, rows: Rows::default(), page: None, old: None, last_page: Vec::new(), last_frame: None })
+            Ok(Gpu { device, context, output, size, constants, quads: None, glyphs, sprites, tiles: None, cache: TileCache::new(cache_config()), painted: None, rows: Rows::default(), page: None, old: None, last_page: Vec::new(), last: Vec::new(), last_frame: None })
         }
     }
 
@@ -266,6 +268,7 @@ impl Gpu {
         (self.painted, self.page, self.old) = (None, None, None);
         self.rows.forget();
         self.last_page.clear();
+        self.last.clear();
         if let Some(o) = &mut self.output {
             // SAFETY: nothing refers to the buffers any more.
             unsafe {
@@ -499,6 +502,7 @@ impl Gpu {
         };
         quads.extend(ui);
         self.draw(target, &frame, &quads)?;
+        self.last = quads;
         self.last_frame = Some(frame);
         // Large textures nothing used for a while go.
         let old = |s: &Option<Sheetful>| s.as_ref().is_some_and(|s| s.used.elapsed() > KEEP);
@@ -845,6 +849,27 @@ impl Screen {
                 false
             }
         }
+    }
+
+    /// Show the last picture with the background a moment later. False: the
+    /// whole picture has to be made.
+    pub fn go_on(&mut self) -> bool {
+        self.sky.step(true);
+        let s = &self.sky;
+        let Some(gpu) = self.gpu.as_mut().filter(|g| !g.last.is_empty()) else { return false };
+        let Some(mut frame) = gpu.last_frame.filter(|f| f.backdrop != 0 && f.blur == 0.0) else { return false };
+        frame.pointer = [s.pointer[0] - frame.area[0], s.pointer[1] - frame.area[1]];
+        (frame.light, frame.fade, frame.time) = (s.light, s.fade, s.time);
+        let quads = std::mem::take(&mut gpu.last);
+        let shown = gpu.target().and_then(|t| gpu.draw(&t, &frame, &quads)).and_then(|()| {
+            let o = gpu.output.as_ref().ok_or(E_FAIL)?;
+            // SAFETY: the swap chain is live.
+            unsafe { o.swap.Present(0, DXGI_PRESENT(0)).ok() }
+        });
+        gpu.last = quads;
+        gpu.last_frame = Some(frame);
+        // (A lost device comes up again in `present`.)
+        shown.is_ok()
     }
 
     /// The page on show is about to be replaced. False: it cannot fade.
