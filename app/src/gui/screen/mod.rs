@@ -56,6 +56,9 @@ pub struct Picture<'a> {
     pub area: Rect,
     /// Device px per logical px.
     pub scale: f32,
+    /// What shows where nothing is drawn.
+    pub behind: Color,
+    /// Radius of the scroll's blur, px (only with `scene`).
     pub blur: usize,
     /// How much of the page before is left.
     pub fading: Option<f32>,
@@ -145,12 +148,15 @@ struct Gpu {
     painted: Option<Sheetful>,
     rows: Rows,
     page: Option<Sheetful>,
-    old: Option<Sheetful>,
+    /// The page before, and its place.
+    old: Option<(Sheetful, Rect)>,
     /// The page of the last picture, to draw it again when it leaves.
     last_page: Vec<Quad>,
+    last_area: Rect,
     /// All of the last picture, to draw it again when only the background moves.
     last: Vec<Quad>,
     last_frame: Option<Frame>,
+    behind: Color,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -257,7 +263,7 @@ impl Gpu {
             context.RSSetState(&need(raster)?);
             let glyphs = Atlas::new(&device, 1024, DXGI_FORMAT_R8_UNORM)?;
             let sprites = Atlas::new(&device, 512, DXGI_FORMAT_B8G8R8A8_UNORM)?;
-            Ok(Gpu { device, context, output, size, constants, quads: None, glyphs, sprites, tiles: None, cache: TileCache::new(cache_config()), painted: None, rows: Rows::default(), page: None, old: None, last_page: Vec::new(), last: Vec::new(), last_frame: None })
+            Ok(Gpu { device, context, output, size, constants, quads: None, glyphs, sprites, tiles: None, cache: TileCache::new(cache_config()), painted: None, rows: Rows::default(), page: None, old: None, last_page: Vec::new(), last_area: Rect::default(), last: Vec::new(), last_frame: None, behind: Color::BLACK })
         }
     }
 
@@ -317,28 +323,28 @@ impl Gpu {
         Ok(())
     }
 
-    /// The page as quads; its new tiles go up.
-    fn page_quads(&mut self, pic: &Picture) -> Result<Vec<Quad>> {
+    /// The page as quads, and how many of them scroll with it; its new tiles go up.
+    fn page_quads(&mut self, pic: &Picture) -> Result<(Vec<Quad>, usize)> {
         let a = pic.area;
         let area = IRect::new(a.x.floor() as i32, a.y.floor() as i32, (a.right().ceil() - a.x.floor()) as i32, (a.bottom().ceil() - a.y.floor()) as i32);
         let Some(job) = pic.scene else {
             self.upload_canvas(pic.canvas, None, pic.blur > 0)?;
             let r = [area.x as f32, area.y as f32, area.w as f32, area.h as f32];
-            return Ok(vec![Quad { rect: r, p: [r[0], r[1], 0.0, 0.0], other: [255; 4], kind: [kind::PAINTED, 0], ..Default::default() }]);
+            return Ok((vec![Quad { rect: r, p: [r[0], r[1], 0.0, 0.0], other: [255; 4], kind: [kind::PAINTED, 0], ..Default::default() }], 1));
         };
         if !job.patches.is_empty() {
             self.upload_canvas(pic.canvas, Some(&job.patches), false)?;
         }
         let mut cache = std::mem::replace(&mut self.cache, TileCache::new(cache_config()));
-        let mut pass = Pass { gpu: self, area, quads: Vec::new(), error: None };
+        let mut pass = Pass { gpu: self, area, quads: Vec::new(), base: 0, error: None };
         let done = execute(&mut cache, &job.plan, job.epoch, &mut pass);
-        let (quads, error) = (pass.quads, pass.error);
+        let (quads, base, error) = (pass.quads, pass.base, pass.error);
         self.cache = cache;
         if let Some(e) = error {
             return Err(e);
         }
         done.map_err(|e| windows::core::Error::new(E_FAIL, format!("{e:?}")))?;
-        Ok(quads)
+        Ok((quads, base))
     }
 
     /// The interface as quads; `None` when an atlas ran full on the way.
@@ -429,14 +435,20 @@ impl Gpu {
     /// `image` at the size of `r`, on whole pixels.
     fn sprite(&mut self, image: &Arc<Image>, r: Rect) -> Option<Quad> {
         let (w, h) = ((r.w.round() as u32).clamp(1, 256), (r.h.round() as u32).clamp(1, 256));
-        // (The entry holds the image, so its address stays its own.)
-        let key = (Arc::as_ptr(image) as usize, w, h);
+        // (The entry holds the image, so the address of its pixels stays its own.)
+        let key = (image.pixels().as_ptr() as usize, w, h);
         let (spot, _) = match self.sprites.get(&key) {
             Some(k) => k,
             None => self.sprites.put(&self.context, key, (w, h), &shrink(image, w, h), image.clone())?,
         };
         let rect = [r.x.round(), r.y.round(), w as f32, h as f32];
         Some(Quad { rect, p: [spot.x as f32, spot.y as f32, 0.0, 0.0], other: [255; 4], kind: [kind::SPRITE, 0], ..Default::default() })
+    }
+
+    fn wipe(&self, target: &ID3D11RenderTargetView, c: Color) {
+        let c = [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0];
+        // SAFETY: a live target of this device.
+        unsafe { self.context.ClearRenderTargetView(target, &c) }
     }
 
     /// Draw `quads` over what `target` holds.
@@ -465,8 +477,8 @@ impl Gpu {
             // What is drawn into cannot be read: first off, then on.
             c.PSSetShaderResources(0, Some(&[const { None }; 6]));
             c.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            let own = |s: &Option<Sheetful>| s.as_ref().filter(|s| s.target.as_ref() != Some(target)).map(|s| s.view.clone());
-            c.PSSetShaderResources(0, Some(&[Some(self.glyphs.view.clone()), Some(self.sprites.view.clone()), self.tiles.as_ref().map(|t| t.1.clone()), own(&self.painted), own(&self.page), own(&self.old)]));
+            let own = |s: Option<&Sheetful>| s.filter(|s| s.target.as_ref() != Some(target)).map(|s| s.view.clone());
+            c.PSSetShaderResources(0, Some(&[Some(self.glyphs.view.clone()), Some(self.sprites.view.clone()), self.tiles.as_ref().map(|t| t.1.clone()), own(self.painted.as_ref()), own(self.page.as_ref()), own(self.old.as_ref().map(|o| &o.0))]));
             c.DrawInstanced(4, quads.len() as u32, 0, 0);
         }
         Ok(())
@@ -474,37 +486,50 @@ impl Gpu {
 
     /// Draw the whole picture into `target`.
     fn picture(&mut self, target: &ID3D11RenderTargetView, pic: &Picture, frame: Frame) -> Result<()> {
-        let mut quads = self.page_quads(pic)?;
-        if pic.blur > 0 {
+        let (mut quads, base) = self.page_quads(pic)?;
+        self.last_page.clone_from(&quads);
+        self.last_area = pic.area;
+        if pic.blur > 0 && base > 0 {
             if self.page.is_none() {
                 self.page = Some(self.sheetful(true)?);
             }
             let page = self.page.as_mut().expect("made above");
             page.used = Instant::now();
             let to = need(page.target.clone())?;
-            self.draw(&to, &frame, &quads)?;
-            self.last_page = std::mem::take(&mut quads);
-            quads.push(whole(pic.area, kind::BLURRED, 1.0));
-        } else {
-            self.last_page.clone_from(&quads);
+            self.wipe(&to, pic.behind);
+            self.draw(&to, &frame, &quads[..base])?;
+            // What does not scroll stays sharp over it.
+            quads.splice(..base, [whole(pic.area, kind::BLURRED, 1.0)]);
         }
-        if let (Some(k), true) = (pic.fading, self.old.is_some()) {
-            quads.push(whole(pic.area, kind::OLD, k));
+        if let (Some(k), Some((_, was))) = (pic.fading, &self.old) {
+            quads.push(whole(was.intersect(&pic.area), kind::OLD, k));
         }
-        let ui = match self.sheet_quads(pic.sheet, pic.fonts) {
-            Some(q) => q,
-            None => {
-                // One texture is full of things no longer shown.
-                self.glyphs.clear();
-                self.sprites.clear();
-                self.sheet_quads(pic.sheet, pic.fonts).unwrap_or_default()
+        // (Icons of pages long closed are not held for ever.)
+        if self.sprites.len() > 200 {
+            self.sprites.clear();
+        }
+        let mut ui = self.sheet_quads(pic.sheet, pic.fonts);
+        if ui.is_none() {
+            // A texture is full, likely of things no longer shown.
+            self.glyphs.clear();
+            self.sprites.clear();
+            ui = self.sheet_quads(pic.sheet, pic.fonts);
+        }
+        while ui.is_none() {
+            let (a, b) = (self.glyphs.grow(&self.device)?, self.sprites.grow(&self.device)?);
+            if !a && !b {
+                return Err(E_FAIL.into());
             }
-        };
+            ui = self.sheet_quads(pic.sheet, pic.fonts);
+        }
+        let ui = ui.unwrap_or_default();
         quads.extend(ui);
+        self.wipe(target, pic.behind);
         self.draw(target, &frame, &quads)?;
         self.last = quads;
+        self.behind = pic.behind;
         self.last_frame = Some(frame);
-        // Large textures nothing used for a while go.
+        // Large textures the last picture did not need go after a while.
         let old = |s: &Option<Sheetful>| s.as_ref().is_some_and(|s| s.used.elapsed() > KEEP);
         if old(&self.painted) {
             self.painted = None;
@@ -522,9 +547,10 @@ impl Gpu {
     fn keep_page(&mut self) -> Result<bool> {
         let Some(frame) = self.last_frame.filter(|_| !self.last_page.is_empty()) else { return Ok(false) };
         let old = self.sheetful(true)?;
+        let area = self.last_area;
         let quads = std::mem::take(&mut self.last_page);
         self.draw(&need(old.target.clone())?, &frame, &quads)?;
-        self.old = Some(old);
+        self.old = Some((old, area));
         Ok(true)
     }
 
@@ -609,6 +635,8 @@ struct Pass<'a> {
     gpu: &'a mut Gpu,
     area: IRect,
     quads: Vec<Quad>,
+    /// The first quads are the page's own ground, under all layers.
+    base: usize,
     error: Option<windows::core::Error>,
 }
 
@@ -672,6 +700,9 @@ impl SceneBackend for Pass<'_> {
                 q.clip = [x.origin.0 as f32, x.origin.1 as f32, x.cell.0 as f32, x.cell.1 as f32];
             }
             self.quads.push(q);
+        }
+        if (b.target, b.blend) == (Target::Array, Blend::Opaque) {
+            self.base = self.quads.len();
         }
     }
 
@@ -769,7 +800,7 @@ impl Sky {
     }
 
     fn moving(&self) -> bool {
-        self.last.is_some() && (self.speed > 0.0 || self.fade < 1.0 || !self.away && self.touched.elapsed() < REST)
+        self.last.is_some() && (self.speed > 0.0 || self.fade < 1.0 || self.away && self.light > 0.0 || !self.away && self.touched.elapsed() < REST)
     }
 }
 
@@ -861,7 +892,10 @@ impl Screen {
         frame.pointer = [s.pointer[0] - frame.area[0], s.pointer[1] - frame.area[1]];
         (frame.light, frame.fade, frame.time) = (s.light, s.fade, s.time);
         let quads = std::mem::take(&mut gpu.last);
-        let shown = gpu.target().and_then(|t| gpu.draw(&t, &frame, &quads)).and_then(|()| {
+        let shown = gpu.target().and_then(|t| {
+            gpu.wipe(&t, gpu.behind);
+            gpu.draw(&t, &frame, &quads)
+        }).and_then(|()| {
             let o = gpu.output.as_ref().ok_or(E_FAIL)?;
             // SAFETY: the swap chain is live.
             unsafe { o.swap.Present(0, DXGI_PRESENT(0)).ok() }
@@ -966,7 +1000,7 @@ mod tests {
     }
 
     fn picture<'a>(sheet: &'a Sheet, fonts: &'a FontContext, canvas: &'a Canvas) -> Picture<'a> {
-        Picture { sheet, fonts, canvas, scene: None, area: Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), scale: 1.0, blur: 0, fading: None, backdrop: None }
+        Picture { sheet, fonts, canvas, scene: None, area: Rect::new(0.0, 0.0, SIZE.0 as f32, SIZE.1 as f32), scale: 1.0, behind: Color::BLACK, blur: 0, fading: None, backdrop: None }
     }
 
     /// The largest and the mean difference of a channel in `r`.

@@ -2415,7 +2415,7 @@ impl App {
 
     /// The page on show is about to be replaced: let it fade out.
     fn begin_crossfade(&mut self) {
-        if !self.motion.enabled || self.crossfade.is_some() {
+        if !self.motion.enabled || self.crossfade.is_some() || self.hidden || self.window_size().width == 0 {
             return;
         }
         #[cfg(windows)]
@@ -2424,7 +2424,12 @@ impl App {
             self.crossfade = Some(motion::Crossfade { shot: motion::Shot::take(&[], 1, (0.0, 0.0, 0.0, 0.0)), start: Instant::now() });
             return;
         }
-        if self.canvas.data.is_empty() || self.rows.lost() {
+        if self.canvas.data.is_empty() {
+            return;
+        }
+        // The canvas is not what the window shows.
+        #[cfg(windows)]
+        if self.rows.lost() {
             return;
         }
         let a = self.chrome().page_area();
@@ -4028,7 +4033,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = position;
                 #[cfg(windows)]
-                self.screen.pointer(Some((position.x as f32, position.y as f32)));
+                {
+                    self.screen.pointer(Some((position.x as f32, position.y as f32)));
+                    self.keep_moving();
+                }
                 self.handle_cursor_moved();
             }
             WindowEvent::CursorLeft { .. } => {
@@ -4061,12 +4069,18 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             WindowEvent::Focused(true) => {
                 #[cfg(windows)]
-                self.screen.active(true);
+                {
+                    self.screen.active(true);
+                    self.keep_moving();
+                }
                 if let Some(tab) = self.tab() { tab.embeds.resume_input(); }
             }
             WindowEvent::Focused(false) => {
                 #[cfg(windows)]
-                self.screen.active(false);
+                {
+                    self.screen.active(false);
+                    self.keep_moving();
+                }
                 #[cfg(target_os = "android")]
                 self.cancel_touch();
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]

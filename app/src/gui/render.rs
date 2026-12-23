@@ -102,9 +102,14 @@ impl App {
                 self.presenter.set_scene(None);
             }
         }
-        // Desktop: the GL surface of the window, when the GPU presenter is on.
+        // Desktop: the GL surface of the window, when the GPU presenter is on
+        // (one window cannot have two: not while `screen` may come back).
+        #[cfg(windows)]
+        let gl = self.gpu_desktop.wanted() && !self.screen.wanted();
+        #[cfg(not(any(windows, target_os = "android")))]
+        let gl = self.gpu_desktop.wanted();
         #[cfg(not(target_os = "android"))]
-        if self.gpu_desktop.wanted() {
+        if gl {
             if let Some(window) = self.window.clone() {
                 let bg = self.window_bg(on_gpu);
                 let size = (w as usize, h as usize);
@@ -263,7 +268,8 @@ impl App {
         drop(compose);
         let chrome = self.chrome();
         let backdrop = if self.on_start_page() { super::themes::scene() } else { None };
-        let blur = if self.settings.motion_blur { self.motion.blur_radius(chrome.s) } else { 0 };
+        // (On the canvas it is blurred already, all but what does not scroll.)
+        let blur = if self.settings.motion_blur && scene.is_some() { self.motion.blur_radius(chrome.s) } else { 0 };
         let present = perf::timer(Counter::PresentNs);
         let shown = self.screen.present(hwnd, &super::screen::Picture {
             sheet: &self.sheet,
@@ -272,6 +278,7 @@ impl App {
             scene: scene.as_ref(),
             area: chrome.page_area(),
             scale: chrome.s,
+            behind: chrome::pal().chrome_bg,
             blur,
             fading: self.crossfade.as_ref().and_then(|c| c.left(std::time::Instant::now())),
             backdrop,
@@ -356,7 +363,7 @@ impl App {
         let area = chrome.page_area();
         let st = scrollstats::start();
         let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
-        let kept = std::mem::take(&mut self.chrome_fresh) && covered && !gpu;
+        let kept = std::mem::take(&mut self.chrome_fresh) && covered && !gpu && !self.on_screen;
         // (The video card needs only the page from the canvas.)
         if !kept && !self.on_screen {
             clear_outside_page(&mut self.canvas, area, pal().chrome_bg, covered || gpu);
@@ -368,7 +375,7 @@ impl App {
         if let Some(t) = self.tabs.get(idx) {
             self.motion.scrolled(t.id, t.scroll.1, view);
         }
-        let blur = if self.settings.motion_blur && !self.on_screen { self.motion.blur_radius(chrome.s) } else { 0 };
+        let blur = if self.settings.motion_blur && !gpu { self.motion.blur_radius(chrome.s) } else { 0 };
         let painting = std::time::Instant::now();
         let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
             Some((frame, scroll)) if gpu => {
@@ -377,7 +384,7 @@ impl App {
             }
             _ if gpu => None,
             Some((frame, scroll)) => frame.present_moving(&mut self.canvas, area, scroll, scale, blur),
-            None => { self.sheet.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
+            None => { self.canvas.fill_rect(area, chrome::unpainted_page_bg(pal(), cfg!(target_os = "android"))); None }
         };
         if blur > 0 {
             self.motion.blurred(painting.elapsed());

@@ -25,6 +25,11 @@ under [known limitations](../README.md#known-limitations).
 - Own software rasterizer: anti-aliased paths and strokes, gradients, shadows,
   per-corner radii, 2D/3D-flattened transforms, filters and `backdrop-filter`,
   masks, opacity layers, the top layer for modal dialogs.
+- On Windows the window is drawn by the video card (Direct3D 11): the page from
+  its tiles, the interface from a list of shapes, letters from one texture.
+  `RH_GPU=0`, a lost device or no device leaves it to the processor. Text is
+  smoothed in greys, never in colour, and is rastered for the exact pixels of
+  the display.
 - Text shaping with OpenType features (ligatures, kerning, Arabic joining,
   right-to-left runs), color emoji (COLR/CPAL, CBDT, sbix), web fonts
   (TTF/OTF/WOFF/WOFF2), system font discovery.
@@ -95,3 +100,5 @@ under [known limitations](../README.md#known-limitations).
   RabbitHole has no app bundle and cannot be registered as the `http` handler
   there. On Android the app excludes itself and falls back to a chooser when no
   other default browser is set.
+- YouTube: sponsored parts are skipped by the times of the public SponsorBlock
+  database.

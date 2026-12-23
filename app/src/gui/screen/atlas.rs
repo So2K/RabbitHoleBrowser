@@ -53,6 +53,7 @@ impl Shelves {
 }
 
 pub struct Atlas<K, V> {
+    format: DXGI_FORMAT,
     texture: ID3D11Texture2D,
     pub view: ID3D11ShaderResourceView,
     shelves: Shelves,
@@ -62,7 +63,7 @@ pub struct Atlas<K, V> {
 impl<K: Hash + Eq, V: Clone> Atlas<K, V> {
     pub fn new(device: &ID3D11Device, side: u32, format: DXGI_FORMAT) -> Result<Self> {
         let (texture, view) = super::texture(device, (side, side, 1), format, false)?;
-        Ok(Atlas { texture, view, shelves: Shelves::new(side), known: HashMap::new() })
+        Ok(Atlas { format, texture, view, shelves: Shelves::new(side), known: HashMap::new() })
     }
 
     pub fn get(&self, key: &K) -> Option<(Spot, V)> {
@@ -75,6 +76,20 @@ impl<K: Hash + Eq, V: Clone> Atlas<K, V> {
         super::write(context, &self.texture, 0, (spot.x, spot.y, w, h), data, w as usize);
         self.known.insert(key, (spot, value.clone()));
         Some((spot, value))
+    }
+
+    pub fn len(&self) -> usize {
+        self.known.len()
+    }
+
+    /// Start again in a texture twice as large. False: it is as large as it gets.
+    pub fn grow(&mut self, device: &ID3D11Device) -> Result<bool> {
+        let side = self.shelves.side * 2;
+        if side > 4096 {
+            return Ok(false);
+        }
+        *self = Self::new(device, side, self.format)?;
+        Ok(true)
     }
 
     pub fn clear(&mut self) {
