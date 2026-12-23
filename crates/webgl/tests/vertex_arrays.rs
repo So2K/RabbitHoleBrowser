@@ -187,3 +187,16 @@ fn primitive_restart_splits_point_and_line_draws() {
         assert_eq!(c.read_pixels(1, 2, 1, 1).unwrap(), [0, 0, 0, 0], "mode {mode:#x}");
     }
 }
+#[test]
+fn webgl1_has_vertex_arrays_with_the_extension_only() {
+    let mut c = Context::new(4, 4).unwrap();
+    assert_eq!(c.create_vertex_array(), Err(Error::InvalidOperation));
+    c.enable_extension("OES_vertex_array_object");
+    let a = c.create_vertex_array().unwrap();
+    c.bind_vertex_array(a).unwrap();
+    assert!(c.is_vertex_array(a));
+    let b = elements(&mut c, &[0, 1, 2]);
+    c.bind_vertex_array(0).unwrap();
+    c.delete_buffer(b).unwrap();
+    c.delete_vertex_array(a).unwrap();
+}

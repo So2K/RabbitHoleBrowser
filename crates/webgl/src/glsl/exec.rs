@@ -1,4 +1,5 @@
 //! Interpreter for [`ir::Program`].
+use super::batch::{Lanes, Lookup, LANES};
 use super::builtins::{self, Builtin, Tex};
 use super::ir::*;
 use super::types::{Base, SamplerDim, Scalar, Type};
@@ -10,8 +11,20 @@ pub(crate) trait Textures {
     /// level or `None` for implicit (base level plus `bias`).
     #[allow(clippy::too_many_arguments)]
     fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4];
-    /// Screen-space derivatives (d/dx, d/dy) of the value `v` computed at instruction `site`
-    /// for the current fragment; zero outside fragment shading.
+    /// [`Self::sample`] for the lanes of `mask`.
+    fn sample_lanes(&self, l: &Lookup, mask: &Lanes) -> [Lanes; 4] {
+        let mut out = [Lanes::ZERO; 4];
+        for i in (0..LANES).filter(|i| mask.0[*i] != 0) {
+            let at = |v: &[[f32; LANES]; 3]| v.map(|c| c[i]);
+            let v = self.sample(l.unit, l.dim, at(&l.coord), l.lod.map(|v| v[i]), l.bias[i], l.offset.map(|c| c.0[i] as i32), l.compare.map(|v| v[i]), l.grad.as_ref().map(|(x, y)| (at(x), at(y))));
+            for c in 0..4 {
+                out[c].0[i] = v[c];
+            }
+        }
+        out
+    }
+    /// Screen-space derivatives (d/dx, d/dy) of the value `v` computed at instruction `site`;
+    /// zero for a lone invocation (triangles run in quads, see [`super::batch`]).
     fn derivative(&self, _site: u32, _v: [f32; 4]) -> ([f32; 4], [f32; 4]) {
         ([0.0; 4], [0.0; 4])
     }
@@ -47,7 +60,7 @@ fn fb(v: f32) -> u32 {
     v.to_bits()
 }
 
-fn conv(c: u32, from: Scalar, to: Scalar) -> u32 {
+pub(super) fn conv(c: u32, from: Scalar, to: Scalar) -> u32 {
     if from == to {
         return c;
     }
@@ -70,7 +83,8 @@ fn conv(c: u32, from: Scalar, to: Scalar) -> u32 {
     }
 }
 
-fn arith(op: AOp, k: Scalar, x: u32, y: u32) -> u32 {
+#[inline(always)]
+pub(super) fn arith(op: AOp, k: Scalar, x: u32, y: u32) -> u32 {
     match k {
         Scalar::Float => {
             let (a, b) = (f(x), f(y));

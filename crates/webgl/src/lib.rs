@@ -1,18 +1,24 @@
 //! Experimental, dependency-free software WebGL rendering. See README.md
 //! for the supported GLSL subset and explicit implementation limits.
 mod blend;
+mod command;
+mod execute;
 mod format;
 mod framebuffer;
 pub mod gl;
 mod preprocessor;
 mod raster;
+mod triangles;
 mod glsl;
 mod program;
+pub mod pixels;
 mod texture;
 mod vertex_array;
 use glsl::types::{Scalar, Type};
 use program::Executable;
 use std::collections::BTreeMap;
+pub use command::{Ask, Command, Init, Order, Wire};
+pub use execute::{Entry, Recording, Reply};
 pub use texture::{Unpack, MAX_TEXTURE_UNITS};
 
 pub const MAX_DIMENSION: u32 = 4096;
@@ -66,7 +72,8 @@ struct ShaderObject {
 #[derive(Clone, Debug, Default)]
 struct Program {
     attached: Vec<u32>,
-    executable: Option<Executable>,
+    /// (Shared with a draw in progress; the uniforms change in place otherwise.)
+    executable: Option<std::sync::Arc<Executable>>,
     log: String,
     deleted: bool,
     bindings: BTreeMap<String, u32>,
@@ -135,8 +142,13 @@ pub struct ActiveInfo {
 /// lower-left origin and returns rows from bottom to top.
 #[derive(Debug)]
 pub struct Context {
-    width: u32,
-    height: u32,
+    fill: Fill,
+    /// Draws whose triangles are not in the images yet (see [`Context::set_deferred`]).
+    pending: Vec<triangles::Pass>,
+    pending_bytes: usize,
+    deferred: bool,
+    /// See [`Context::set_shadow`].
+    shadow: bool,
     rgba: Vec<u8>,
     depth: Vec<f32>,
     /// Default framebuffer stencil (empty without a stencil channel).
@@ -145,33 +157,19 @@ pub struct Context {
     extra_colors: Vec<Option<Vec<u8>>>,
     /// Integer/float draw images by draw buffer, while drawing to a framebuffer.
     wide_colors: [Option<framebuffer::WideImage>; framebuffer::MAX_COLOR_ATTACHMENTS],
-    /// Depth precision of the current depth image (16, 24 or 32).
-    depth_bits: u8,
     stencil_channel: bool,
-    stencil_test: bool,
-    /// Per face (front, back): func, ref, value mask, fail, zfail, zpass, write mask.
-    stencil_ops: [[u32; 7]; 2],
     clear_stencil: i32,
     viewport: [i64; 4],
     scissor: [i64; 4],
     scissor_enabled: bool,
     clear_color: [f32; 4],
     clear_depth: f32,
-    color_mask: [bool; 4],
-    alpha_channel: bool,
     default_depth_channel: bool,
     default_read_color: bool,
     default_draw_color: bool,
-    blend: blend::BlendState,
-    depth_mask: bool,
-    depth_test: bool,
-    depth_func: u32,
     front_face: u32,
     cull: bool,
     cull_mode: u32,
-    polygon_offset: bool,
-    polygon_offset_values: (f32, f32),
-    depth_range: (f32, f32),
     context_version: u32,
     /// Transform feedback objects; 0 is the default one.
     feedbacks: BTreeMap<u32, Feedback>,
@@ -201,11 +199,7 @@ pub struct Context {
     attributes: [Attribute; MAX_VERTEX_ATTRIBS as usize],
     buffer_bytes: usize,
     textures: BTreeMap<u32, texture::Texture>,
-    bound_textures: [u32; MAX_TEXTURE_UNITS as usize],
-    /// Cube map, 3D and 2D array bindings per unit.
-    bound_other: [[u32; 3]; MAX_TEXTURE_UNITS as usize],
     samplers: BTreeMap<u32, texture::Params>,
-    bound_samplers: [u32; MAX_TEXTURE_UNITS as usize],
     active_texture_unit: usize,
     texture_bytes: usize,
     framebuffers: BTreeMap<u32, framebuffer::Framebuffer>,
@@ -214,7 +208,43 @@ pub struct Context {
     read_framebuffer: u32,
     renderbuffer_binding: u32,
     renderbuffer_bytes: usize,
-    drawing_to_texture: bool,
+}
+/// The state that decides what a shaded fragment does to the images. Every
+/// waiting draw has its own copy.
+#[derive(Clone, Debug)]
+pub struct Fill {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) drawing_to_texture: bool,
+    pub(crate) alpha_channel: bool,
+    /// Depth precision of the current depth image (16, 24 or 32).
+    pub(crate) depth_bits: u8,
+    pub(crate) stencil_test: bool,
+    /// Per face (front, back): func, ref, value mask, fail, zfail, zpass, write mask.
+    pub(crate) stencil_ops: [[u32; 7]; 2],
+    pub(crate) color_mask: [bool; 4],
+    pub(crate) blend: blend::BlendState,
+    pub(crate) depth_mask: bool,
+    pub(crate) depth_test: bool,
+    pub(crate) depth_func: u32,
+    pub(crate) polygon_offset: bool,
+    pub(crate) polygon_offset_values: (f32, f32),
+    pub(crate) depth_range: (f32, f32),
+    pub(crate) bound_textures: [u32; MAX_TEXTURE_UNITS as usize],
+    /// Cube map, 3D and 2D array bindings per unit.
+    pub(crate) bound_other: [[u32; 3]; MAX_TEXTURE_UNITS as usize],
+    pub(crate) bound_samplers: [u32; MAX_TEXTURE_UNITS as usize],
+}
+impl std::ops::Deref for Context {
+    type Target = Fill;
+    fn deref(&self) -> &Fill {
+        &self.fill
+    }
+}
+impl std::ops::DerefMut for Context {
+    fn deref_mut(&mut self) -> &mut Fill {
+        &mut self.fill
+    }
 }
 fn filled<T: Clone>(n: usize, v: T) -> Result<Vec<T>> {
     let mut out = Vec::new();
@@ -245,38 +275,48 @@ impl Context {
     pub fn new(width: u32, height: u32) -> Result<Self> {
         let n = dimensions(width, height)?;
         Ok(Self {
-            width,
-            height,
+            fill: Fill {
+                width,
+                height,
+                drawing_to_texture: false,
+                alpha_channel: true,
+                depth_bits: 32,
+                stencil_test: false,
+                stencil_ops: [[gl::ALWAYS, 0, u32::MAX, gl::KEEP, gl::KEEP, gl::KEEP, u32::MAX]; 2],
+                color_mask: [true; 4],
+                blend: blend::BlendState::default(),
+                depth_mask: true,
+                depth_test: false,
+                depth_func: gl::LESS,
+                polygon_offset: false,
+                polygon_offset_values: (0.0, 0.0),
+                depth_range: (0.0, 1.0),
+                bound_textures: [0; MAX_TEXTURE_UNITS as usize],
+                bound_other: [[0; 3]; MAX_TEXTURE_UNITS as usize],
+                bound_samplers: [0; MAX_TEXTURE_UNITS as usize],
+            },
+            pending: Vec::new(),
+            pending_bytes: 0,
+            deferred: false,
+            shadow: false,
             rgba: filled(n * 4, 0)?,
             depth: filled(n, 1.)?,
             stencil: Vec::new(),
             extra_colors: vec![None, None, None],
             wide_colors: Default::default(),
-            depth_bits: 32,
             stencil_channel: false,
-            stencil_test: false,
-            stencil_ops: [[gl::ALWAYS, 0, u32::MAX, gl::KEEP, gl::KEEP, gl::KEEP, u32::MAX]; 2],
             clear_stencil: 0,
             viewport: [0, 0, width as i64, height as i64],
             scissor: [0, 0, width as i64, height as i64],
             scissor_enabled: false,
             clear_color: [0.; 4],
             clear_depth: 1.,
-            color_mask: [true; 4],
-            alpha_channel: true,
             default_depth_channel: true,
             default_read_color: true,
             default_draw_color: true,
-            blend: blend::BlendState::default(),
-            depth_mask: true,
-            depth_test: false,
-            depth_func: gl::LESS,
             front_face: gl::CCW,
             cull: false,
             cull_mode: gl::BACK,
-            polygon_offset: false,
-            polygon_offset_values: (0.0, 0.0),
-            depth_range: (0.0, 1.0),
             context_version: 1,
             feedbacks: BTreeMap::from([(0, Feedback::default())]),
             current_feedback: 0,
@@ -301,10 +341,7 @@ impl Context {
             attributes: [Attribute::default(); MAX_VERTEX_ATTRIBS as usize],
             buffer_bytes: 0,
             textures: BTreeMap::new(),
-            bound_textures: [0; MAX_TEXTURE_UNITS as usize],
-            bound_other: [[0; 3]; MAX_TEXTURE_UNITS as usize],
             samplers: BTreeMap::new(),
-            bound_samplers: [0; MAX_TEXTURE_UNITS as usize],
             active_texture_unit: 0,
             texture_bytes: 0,
             framebuffers: BTreeMap::new(),
@@ -313,7 +350,6 @@ impl Context {
             read_framebuffer: 0,
             renderbuffer_binding: 0,
             renderbuffer_bytes: 0,
-            drawing_to_texture: false,
         })
     }
     /// Backend-only shader language ceiling, not a WebGL version or context.
@@ -334,6 +370,25 @@ impl Context {
     pub(crate) fn has_ext(&self, name: &str) -> bool {
         self.extensions.contains(name)
     }
+    /// Lets draws to the canvas wait and be filled together, which is much
+    /// faster. The caller must then call [`Self::flush`] before anything that
+    /// reads or replaces an image, a texture or a sampler object.
+    pub fn set_deferred(&mut self, on: bool) {
+        self.flush();
+        self.deferred = on;
+    }
+    /// Only checks commands and keeps the state they change: no image is ever
+    /// drawn, decoded or copied. For a context whose pixels are made elsewhere
+    /// (`rabbithole-angle`), which must be sent every command that succeeds.
+    /// To be set before the first command.
+    pub fn set_shadow(&mut self, on: bool) {
+        self.shadow = on;
+        if on {
+            self.rgba = Vec::new();
+            self.depth = Vec::new();
+            self.stencil = Vec::new();
+        }
+    }
     pub fn samples_passed(&self) -> u64 {
         self.samples_passed
     }
@@ -346,6 +401,10 @@ impl Context {
     /// Clear the replacement drawing buffer, preserving GL state and resources.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<()> {
         let n = dimensions(width, height)?;
+        if self.shadow {
+            (self.width, self.height) = (width, height);
+            return Ok(());
+        }
         let rgba = filled(n * 4, 0)?;
         let depth = filled(n, 1.)?;
         self.rgba = rgba;
@@ -428,6 +487,8 @@ impl Context {
         }
         pass
     }
+}
+impl Fill {
     /// Stencil test of one fragment over the stored value `cur`: whether it
     /// passed, and the value to store when the operation writes one.
     pub(crate) fn stencil_step(&self, cur: u8, front: bool, depth: Option<bool>) -> (bool, Option<u8>) {
@@ -463,6 +524,8 @@ impl Context {
         };
         (pass, Some(((cur & !writemask) | (new & writemask)) as u8))
     }
+}
+impl Context {
     pub fn enable_cull_face(&mut self, on: bool) {
         self.cull = on;
     }
@@ -511,6 +574,9 @@ impl Context {
         {
             return Err(Error::InvalidOperation);
         }
+        if self.shadow {
+            return self.check_draw_framebuffer();
+        }
         self.with_draw_framebuffer(|ctx| ctx.clear_current(mask))
     }
     /// clearBuffer{fv,iv,uiv}(COLOR, i): fills draw buffer `i` with values of `kind`
@@ -528,7 +594,7 @@ impl Context {
             if kind != 0 {
                 format::mask_layout(&mut texel, fmt.layout, 0, 1);
             }
-            let w = self.width as i64;
+            let w = self.fill.width as i64;
             for y in r[1]..r[3] {
                 for x in r[0]..r[2] {
                     let at = (y * w + x) as usize;
@@ -566,6 +632,49 @@ impl Context {
             col[3] = 255;
         }
         let r = self.clip_rect(false);
+        // Whole rows at once; what is left needs a look at every pixel.
+        let mut mask = mask;
+        if mask & gl::COLOR_BUFFER_BIT != 0 && self.color_mask == [true; 4] {
+            mask &= !gl::COLOR_BUFFER_BIT;
+            for y in r[1]..r[3] {
+                let (a, b) = (self.pixel_index(r[0], y), self.pixel_index(r[2], y));
+                for img in [&mut self.rgba].into_iter().chain(self.extra_colors.iter_mut().flatten()) {
+                    if let Some(row) = img.get_mut(a * 4..b * 4) {
+                        row.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&col));
+                    }
+                }
+                for img in self.wide_colors.iter_mut().flatten() {
+                    let texel = framebuffer::color_texel(self.clear_color, &img.fmt);
+                    if let Some(row) = img.texels.get_mut(a..b) {
+                        row.fill(texel);
+                    }
+                }
+            }
+        }
+        if mask & gl::DEPTH_BUFFER_BIT != 0 {
+            mask &= !gl::DEPTH_BUFFER_BIT;
+            if self.depth_mask {
+                for y in r[1]..r[3] {
+                    let (a, b) = (self.pixel_index(r[0], y), self.pixel_index(r[2], y));
+                    if let Some(row) = self.depth.get_mut(a..b) {
+                        row.fill(depth);
+                    }
+                }
+            }
+        }
+        if mask & gl::STENCIL_BUFFER_BIT != 0 && self.stencil_ops[0][6] & 255 == 255 {
+            mask &= !gl::STENCIL_BUFFER_BIT;
+            let v = (self.clear_stencil as u32 & 255) as u8;
+            for y in r[1]..r[3] {
+                let (a, b) = (self.pixel_index(r[0], y), self.pixel_index(r[2], y));
+                if let Some(row) = self.stencil.get_mut(a..b) {
+                    row.fill(v);
+                }
+            }
+        }
+        if mask == 0 {
+            return Ok(());
+        }
         let has_wide = self.wide_colors.iter().any(|w| w.is_some());
         for y in r[1]..r[3] {
             for x in r[0]..r[2] {
@@ -583,15 +692,12 @@ impl Context {
                         for img in self.wide_colors.iter_mut().flatten() {
                             let texel = framebuffer::color_texel(self.clear_color, &img.fmt);
                             for k in 0..4 {
-                                if self.color_mask[k] {
+                                if self.fill.color_mask[k] {
                                     img.texels[i][k] = texel[k];
                                 }
                             }
                         }
                     }
-                }
-                if mask & gl::DEPTH_BUFFER_BIT != 0 && self.depth_mask {
-                    self.depth[i] = depth;
                 }
                 if mask & gl::STENCIL_BUFFER_BIT != 0 && i < self.stencil.len() {
                     let w = self.stencil_ops[0][6] & 255;
@@ -618,6 +724,9 @@ impl Context {
             return Err(Error::InvalidFramebufferOperation);
         }
         let n = dimensions(w, h)?;
+        if self.shadow {
+            return Ok(Vec::new());
+        }
         let (width, height, _, texels) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
         let mut out = filled(n * 16, 0)?;
         for j in 0..h as i64 {
@@ -636,6 +745,9 @@ impl Context {
     }
     pub fn read_pixels(&self, x: i32, y: i32, w: u32, h: u32) -> Result<Vec<u8>> {
         let n = dimensions(w, h)?;
+        if self.shadow {
+            return self.check_read_buffer().map(|_| Vec::new());
+        }
         let (width, height, pixels, bottom_up) = self.read_buffer()?;
         let mut out = filled(n * 4, 0)?;
         for j in 0..h as i64 {
@@ -823,7 +935,7 @@ impl Context {
         let p = self.programs.get_mut(&id).unwrap();
         match result {
             Ok(e) => {
-                p.executable = Some(e);
+                p.executable = Some(std::sync::Arc::new(e));
                 p.log.clear();
             }
             Err(e) => {
@@ -938,7 +1050,7 @@ impl Context {
         Ok(())
     }
     fn executable(&self, id: u32) -> Result<&Executable> {
-        self.programs.get(&id).and_then(|p| p.executable.as_ref()).ok_or(Error::InvalidOperation)
+        self.programs.get(&id).and_then(|p| p.executable.as_deref()).ok_or(Error::InvalidOperation)
     }
     pub fn get_attrib_location(&self, id: u32, name: &str) -> Result<i32> {
         Ok(self.executable(id)?.attribute_location(name))
@@ -986,7 +1098,7 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let current = self.current_program;
-        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).map(std::sync::Arc::make_mut).ok_or(Error::InvalidOperation)?;
         let (slot, elem) = e.slot(location).ok_or(Error::InvalidOperation)?;
         let ty = slot.ty.clone();
         let array = slot.size > 1;
@@ -1059,7 +1171,7 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let current = self.current_program;
-        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let e = self.programs.get_mut(&current).and_then(|p| p.executable.as_mut()).map(std::sync::Arc::make_mut).ok_or(Error::InvalidOperation)?;
         let (slot, _) = e.slot(location).ok_or(Error::InvalidOperation)?;
         if slot.ty != Type::matrix(cols, rows) || (slot.size == 1 && values.len() != n) {
             return Err(Error::InvalidOperation);
@@ -1269,6 +1381,11 @@ impl Context {
         })
     }
     /// Bytes visible through uniform buffer binding `index`.
+    fn uniform_range_len(&self, index: u32) -> Option<usize> {
+        let &(id, offset, size) = self.uniform_bindings.get(index as usize)?;
+        let len = self.buffers.get(&id)?.bytes.len();
+        if size == 0 { len } else { (offset + size).min(len) }.checked_sub(offset)
+    }
     pub(crate) fn uniform_range(&self, index: u32) -> Option<Vec<u8>> {
         let &(id, offset, size) = self.uniform_bindings.get(index as usize)?;
         let bytes = &self.buffers.get(&id)?.bytes;
@@ -1302,7 +1419,7 @@ impl Context {
         if binding >= 24 {
             return Err(Error::InvalidValue);
         }
-        let e = self.programs.get_mut(&program).and_then(|p| p.executable.as_mut()).ok_or(Error::InvalidOperation)?;
+        let e = self.programs.get_mut(&program).and_then(|p| p.executable.as_mut()).map(std::sync::Arc::make_mut).ok_or(Error::InvalidOperation)?;
         e.blocks.get_mut(index as usize).ok_or(Error::InvalidValue)?.binding = binding;
         Ok(())
     }
@@ -1406,11 +1523,17 @@ impl Context {
                 if !matches!((target, kind), (Normalized | Float, 0) | (Int, 1) | (Uint, 2)) {
                     return Err(Error::InvalidOperation);
                 }
+                if self.shadow {
+                    return self.check_draw_framebuffer();
+                }
                 self.with_draw_framebuffer(|ctx| ctx.clear_color_buffer(drawbuffer as usize, v, kind))
             }
             gl::DEPTH | gl::STENCIL | gl::DEPTH_STENCIL => {
                 if drawbuffer != 0 {
                     return Err(Error::InvalidValue);
+                }
+                if self.shadow {
+                    return self.check_draw_framebuffer();
                 }
                 let saved = (self.clear_depth, self.clear_stencil);
                 let mut mask = 0;
@@ -1584,6 +1707,9 @@ impl Context {
             return Err(Error::OutOfMemory);
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
+        if self.shadow {
+            return self.check_draw(mode, end.checked_sub(1).filter(|_| count > 0), instances);
+        }
         let indices: Vec<u32> = (first..end).collect();
         self.draw_instances(mode, &indices, instances)
     }
@@ -1606,6 +1732,9 @@ impl Context {
             return Err(Error::OutOfMemory);
         }
         let end = first.checked_add(count).ok_or(Error::InvalidValue)?;
+        if self.shadow {
+            return self.check_draw(mode, end.checked_sub(1).filter(|_| count > 0), 1);
+        }
         let indices: Vec<u32> = (first..end).collect();
         self.draw(mode, &indices)
     }
@@ -1639,6 +1768,11 @@ impl Context {
             .checked_add(count as usize * size)
             .ok_or(Error::InvalidOperation)?;
         let src = b.get(offset..end).ok_or(Error::InvalidOperation)?;
+        if self.shadow {
+            let restart = if self.context_version == 2 { u32::MAX >> (32 - 8 * size) } else { 0 };
+            let highest = highest_index(src, size, (self.context_version == 2).then_some(restart));
+            return self.check_draw(mode, highest, instances);
+        }
         let indices: Vec<u32> = if size == 1 {
             src.iter().map(|v| *v as u32).collect()
         } else if size == 2 {
@@ -1796,6 +1930,38 @@ impl Context {
             }
         }
     }
+    /// [`Self::write_attribute`] for several vertices, each `(index, instance)`.
+    fn write_attributes(&self, a: &program::Attribute, vertices: &[(u32, u32)], mem: &mut [glsl::batch::Lanes]) {
+        let columns = match a.ty.base {
+            glsl::types::Base::Matrix(c, _) => c as u32,
+            _ => 1,
+        };
+        let rows = a.ty.cells() / columns as usize;
+        if a.ty.scalar_kind() != Some(Scalar::Float) {
+            let mut one = vec![0; mem.len()];
+            for (i, (vertex, instance)) in vertices.iter().enumerate() {
+                self.write_attribute(a, *vertex, *instance, &mut one);
+                for c in a.addr as usize..a.addr as usize + a.ty.cells() {
+                    mem[c].0[i] = one[c];
+                }
+            }
+            return;
+        }
+        for c in 0..columns {
+            let input = &self.attributes[(a.location + c) as usize];
+            let at = a.addr as usize + c as usize * rows;
+            let bytes = input.enabled.then(|| &self.buffers[&input.buffer].bytes[..]);
+            for (i, (vertex, instance)) in vertices.iter().enumerate() {
+                let v = match bytes {
+                    Some(b) => input.floats(b, if input.divisor == 0 { *vertex } else { *instance / input.divisor }),
+                    None => self.attribute_constants[(a.location + c) as usize],
+                };
+                for r in 0..rows {
+                    mem[at + r].0[i] = v[r].to_bits();
+                }
+            }
+        }
+    }
     /// Integer vertex input: raw values from an integer pointer, the integer
     /// current value, or float data converted.
     fn attribute_ints(&self, index: u32, vertex: u32, instance: u32) -> [u32; 4] {
@@ -1827,23 +1993,22 @@ impl Context {
         self.attribute_floats(index, vertex, instance).map(|f| f as i32 as u32)
     }
     fn attribute_floats(&self, index: u32, vertex: u32, instance: u32) -> [f32; 4] {
-        let a = self.attributes[index as usize];
-        let mut v = self.attribute_constants[index as usize];
-        if a.enabled {
-            v = [0., 0., 0., 1.];
+        let a = &self.attributes[index as usize];
+        if !a.enabled {
+            return self.attribute_constants[index as usize];
+        }
+        a.floats(&self.buffers[&a.buffer].bytes, if a.divisor == 0 { vertex } else { instance / a.divisor })
+    }
+}
+impl Attribute {
+    /// Element `element` of the array in `b`, as floats.
+    fn floats(&self, b: &[u8], element: u32) -> [f32; 4] {
+        let a = self;
+        let mut v = [0., 0., 0., 1.];
+        {
             let unit = scalar_size(a.kind).unwrap();
-            let stride = if a.stride == 0 {
-                attribute_bytes(a.kind, a.size).unwrap()
-            } else {
-                a.stride as usize
-            };
-            let element = if a.divisor == 0 {
-                vertex
-            } else {
-                instance / a.divisor
-            };
+            let stride = if a.stride == 0 { attribute_bytes(a.kind, a.size).unwrap() } else { a.stride as usize };
             let offset = a.offset + element as usize * stride;
-            let b = &self.buffers[&a.buffer].bytes;
             if packed_kind(a.kind) {
                 let word = u32::from_le_bytes(b[offset..offset + 4].try_into().unwrap());
                 return unpack_2_10_10_10(word, a.kind == PACKED_INT, a.normalized);
@@ -1899,6 +2064,8 @@ impl Context {
         v
     }
 }
+impl Context {
+}
 /// INT_2_10_10_10_REV and UNSIGNED_INT_2_10_10_10_REV (WebGL 2): four components in one 32-bit word.
 const PACKED_INT: u32 = 0x8D9F;
 fn packed_kind(kind: u32) -> bool {
@@ -1931,6 +2098,20 @@ fn scalar_size(kind: u32) -> Result<usize> {
         gl::SHORT | gl::UNSIGNED_SHORT | gl::HALF_FLOAT => Ok(2),
         gl::INT | gl::UNSIGNED_INT => Ok(4),
         _ => Err(Error::InvalidEnum),
+    }
+}
+/// The highest vertex an index buffer names (`restart` names none).
+fn highest_index(src: &[u8], size: usize, restart: Option<u32>) -> Option<u32> {
+    fn most(indices: impl Iterator<Item = u32>, restart: Option<u32>) -> Option<u32> {
+        // (One more than the index, so that nothing is zero: this loop is hot.)
+        let skip = restart.map_or(u64::MAX, u64::from);
+        let most = indices.fold(0u64, |most, i| if u64::from(i) == skip { most } else { most.max(u64::from(i) + 1) });
+        most.checked_sub(1).map(|i| i as u32)
+    }
+    match size {
+        1 => most(src.iter().map(|v| u32::from(*v)), restart),
+        2 => most(src.chunks_exact(2).map(|v| u32::from(u16::from_le_bytes([v[0], v[1]]))), restart),
+        _ => most(src.chunks_exact(4).map(|v| u32::from_le_bytes([v[0], v[1], v[2], v[3]])), restart),
     }
 }
 fn validate_mode(mode: u32) -> Result<()> {

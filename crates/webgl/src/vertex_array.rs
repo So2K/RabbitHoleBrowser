@@ -26,15 +26,16 @@ impl Context {
     pub fn context_version(&self) -> u32 {
         self.context_version
     }
-    fn require_webgl2(&self) -> Result<()> {
-        if self.context_version == 2 {
+    /// WebGL 2, or WebGL 1 with the extension that has the same calls.
+    fn require_vertex_arrays(&self) -> Result<()> {
+        if self.context_version == 2 || self.has_ext("OES_vertex_array_object") {
             Ok(())
         } else {
             Err(Error::InvalidOperation)
         }
     }
     pub fn create_vertex_array(&mut self) -> Result<u32> {
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         if self.vertex_arrays.len() >= 4097 {
             return Err(Error::OutOfMemory);
         }
@@ -46,7 +47,7 @@ impl Context {
         Ok(id)
     }
     pub fn bind_vertex_array(&mut self, id: u32) -> Result<()> {
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         let mut next = *self.vertex_arrays.get(&id).ok_or(Error::InvalidOperation)?;
         self.vertex_arrays.insert(
             self.current_vertex_array,
@@ -71,10 +72,10 @@ impl Context {
         self.current_vertex_array
     }
     pub fn is_vertex_array(&self, id: u32) -> bool {
-        self.context_version == 2 && id != 0 && self.vertex_arrays.get(&id).is_some_and(|v| v.bound)
+        id != 0 && self.vertex_arrays.get(&id).is_some_and(|v| v.bound)
     }
     pub fn delete_vertex_array(&mut self, id: u32) -> Result<()> {
-        self.require_webgl2()?;
+        self.require_vertex_arrays()?;
         if id == 0 {
             return Ok(());
         }

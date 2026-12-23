@@ -243,7 +243,7 @@ pub(crate) fn pixel_bytes(format: u32, ty: u32) -> usize {
 }
 
 /// Client pixel → (r, g, b, a) as f64 for float data, or raw integers.
-fn read_pixel(src: &[u8], format: u32, ty: u32) -> [f64; 4] {
+pub(crate) fn read_pixel(src: &[u8], format: u32, ty: u32) -> [f64; 4] {
     let n = pixel_bytes(format, ty);
     let channels = match ty {
         gl::UNSIGNED_SHORT_5_6_5 | gl::UNSIGNED_SHORT_4_4_4_4 | gl::UNSIGNED_SHORT_5_5_5_1 | gl::UNSIGNED_INT_2_10_10_10_REV

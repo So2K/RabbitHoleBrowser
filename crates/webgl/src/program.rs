@@ -95,12 +95,25 @@ pub(crate) struct UniformBlock {
     pub instances: u32,
 }
 
+/// What filling triangles needs of a program.
+#[derive(Debug)]
+pub(crate) struct Shading {
+    pub fragment: std::sync::Arc<Compiled>,
+    pub varyings: std::sync::Arc<Vec<Varying>>,
+    pub color: Option<(u32, Scalar)>,
+    pub extra_outputs: Vec<(usize, u32)>,
+    pub frag_depth: Option<u32>,
+    pub frag_coord: Option<u32>,
+    pub front_facing: Option<u32>,
+    pub point_coord: Option<u32>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct Executable {
-    pub vertex: Compiled,
-    pub fragment: Compiled,
+    pub vertex: std::sync::Arc<Compiled>,
+    pub fragment: std::sync::Arc<Compiled>,
     pub attributes: Vec<Attribute>,
-    pub varyings: Vec<Varying>,
+    pub varyings: std::sync::Arc<Vec<Varying>>,
     pub uniforms: Vec<UniformSlot>,
     pub blocks: Vec<UniformBlock>,
     /// Captured vertex outputs, in transformFeedbackVaryings order.
@@ -501,10 +514,10 @@ pub(crate) fn link(vertex: Compiled, fragment: Compiled, bindings: &BTreeMap<Str
         point_coord: bu(&fragment, "gl_PointCoord"),
         vertex_id: bu(&vertex, "gl_VertexID"),
         instance_id: bu(&vertex, "gl_InstanceID"),
-        vertex,
-        fragment,
+        vertex: std::sync::Arc::new(vertex),
+        fragment: std::sync::Arc::new(fragment),
         attributes,
-        varyings,
+        varyings: std::sync::Arc::new(varyings),
         uniforms: slots,
         blocks,
         feedback: Vec::new(),
@@ -518,6 +531,18 @@ fn precision_matters(t: &Type) -> bool {
 }
 
 impl Executable {
+    pub fn shading(&self) -> Shading {
+        Shading {
+            fragment: self.fragment.clone(),
+            varyings: self.varyings.clone(),
+            color: self.color,
+            extra_outputs: self.extra_outputs.clone(),
+            frag_depth: self.frag_depth,
+            frag_coord: self.frag_coord,
+            front_facing: self.front_facing,
+            point_coord: self.point_coord,
+        }
+    }
     pub fn attribute_location(&self, name: &str) -> i32 {
         self.attributes.iter().find(|a| a.name == name).map_or(-1, |a| a.location as i32)
     }

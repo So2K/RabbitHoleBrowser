@@ -4,6 +4,7 @@
 //! Every variable and temporary has a static cell address (GLSL has no
 //! recursion), so an invocation is a straight run over one memory image.
 pub(crate) mod ast;
+pub(crate) mod batch;
 pub(crate) mod builtins;
 pub(crate) mod codegen;
 pub(crate) mod exec;
@@ -113,9 +114,16 @@ impl Compiled {
         self.program.init.clone()
     }
     pub fn run(&self, mem: &mut [u32], tex: &dyn Textures) -> Outcome {
-        exec::run(&self.program, mem, tex, 5_000_000)
+        exec::run(&self.program, mem, tex, BUDGET)
+    }
+    /// Runs the invocations of `mask` together (see [`batch`]).
+    pub fn run_lanes(&self, mem: &mut [batch::Lanes], tex: &dyn Textures, mask: &batch::Lanes) -> batch::Finished {
+        batch::run(&self.program, mem, tex, BUDGET, mask, !self.vertex)
     }
 }
+
+/// Instructions an invocation may take.
+const BUDGET: u64 = 5_000_000;
 
 /// Folds a constant expression by compiling and running it.
 fn fold(vars: &[Var], e: &ast::Expr) -> Option<Vec<u32>> {

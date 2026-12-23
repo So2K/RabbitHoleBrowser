@@ -1,12 +1,11 @@
 //! Texture objects (GLES 3.0 §3.8): 2D, cube map, 3D and 2D array textures
 //! with mipmap levels in any WebGL format, and sampling for shaders.
 //!
-//! Every level keeps canonical texels (see [`crate::format`]). A level-0
-//! RGBA8 2D texture also keeps a byte mirror in `pixels`, which framebuffers
-//! render into; rendering marks the texels stale and they are rebuilt.
+//! Levels hold canonical texels (see [`crate::format`]), as bytes where those say it all.
 use super::*;
 use crate::format::{self, Format, Kind, Layout};
 use crate::glsl::types::SamplerDim;
+use crate::glsl::batch::{Lanes, Lookup, LANES};
 
 pub const MAX_TEXTURE_UNITS: u32 = 16;
 const MAX_TEXTURE_BYTES: usize = 256 * 1024 * 1024;
@@ -20,7 +19,73 @@ pub(super) struct Level {
     pub h: u32,
     pub d: u32,
     pub fmt: Format,
-    pub texels: Vec<[u32; 4]>,
+    texels: Texels,
+}
+
+#[derive(Clone, Debug)]
+enum Texels {
+    /// RGBA8 of formats with up to eight bits a channel: a quarter of the
+    /// memory, and framebuffers draw into them as they are.
+    Bytes(Vec<u8>),
+    Wide(Vec<[u32; 4]>),
+}
+
+/// The value of an eight-bit channel.
+static UNORM8: [f32; 256] = {
+    let mut table = [0.0; 256];
+    let mut i = 0;
+    while i < 256 {
+        table[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    table
+};
+
+impl Level {
+    fn new(w: u32, h: u32, d: u32, fmt: Format, texels: Vec<[u32; 4]>) -> Level {
+        let bytes = fmt.kind == Kind::Float && !fmt.float && !fmt.signed && !fmt.srgb && fmt.bits.iter().all(|b| matches!(b, 0 | 8));
+        let texels = if bytes { Texels::Bytes(texels.iter().flat_map(to_bytes).collect()) } else { Texels::Wide(texels) };
+        Level { w, h, d, fmt, texels }
+    }
+    /// The canonical texel at `at` (zero while a framebuffer has the image).
+    #[inline(always)]
+    pub fn texel(&self, at: usize) -> [u32; 4] {
+        match &self.texels {
+            Texels::Bytes(b) => match b.get(at * 4..at * 4 + 4) {
+                Some(p) => [UNORM8[p[0] as usize].to_bits(), UNORM8[p[1] as usize].to_bits(), UNORM8[p[2] as usize].to_bits(), UNORM8[p[3] as usize].to_bits()],
+                None => [0; 4],
+            },
+            Texels::Wide(t) => t.get(at).copied().unwrap_or_default(),
+        }
+    }
+    pub fn set(&mut self, at: usize, texel: [u32; 4]) {
+        match &mut self.texels {
+            Texels::Bytes(b) => {
+                if let Some(p) = b.get_mut(at * 4..at * 4 + 4) {
+                    p.copy_from_slice(&to_bytes(&texel));
+                }
+            }
+            Texels::Wide(t) => {
+                if let Some(t) = t.get_mut(at) {
+                    *t = texel;
+                }
+            }
+        }
+    }
+    fn byte_size(&self) -> usize {
+        self.w as usize * self.h as usize * self.d as usize * if matches!(self.texels, Texels::Bytes(_)) { 4 } else { 16 }
+    }
+    /// The image itself, when it is plain RGBA8 of a single layer.
+    pub fn rgba8(&mut self) -> Option<&mut Vec<u8>> {
+        match &mut self.texels {
+            Texels::Bytes(b) if self.d == 1 && self.fmt.bits == [8; 4] && self.fmt.layout == Layout::Rgba => Some(b),
+            _ => None,
+        }
+    }
+}
+
+fn to_bytes(texel: &[u32; 4]) -> [u8; 4] {
+    texel.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
 /// Pixel-store state for uploads (WebGL 1 §5.14.8, WebGL 2 §5.36).
@@ -51,7 +116,7 @@ fn check_unpack_rect(w: u32, h: u32, three: bool, unpack: &Unpack) -> Result<()>
 }
 impl Unpack {
     /// IMAGE_HEIGHT and SKIP_IMAGES only apply to 3D and array uploads.
-    fn for_target(&self, three: bool) -> Unpack {
+    pub(crate) fn for_target(&self, three: bool) -> Unpack {
         if three { *self } else { Unpack { image_height: 0, skip_images: 0, ..*self } }
     }
 }
@@ -67,10 +132,6 @@ pub(super) struct Texture {
     pub(super) target: u32,
     /// `faces[face][level]`; cube maps have six faces.
     pub(super) faces: Vec<Vec<Option<Level>>>,
-    /// Render surface mirror of 2D level 0 (RGBA8), used by framebuffers.
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) pixels: Vec<u8>,
     pub(super) deleted: bool,
     pub(super) bound: bool,
     pub(super) min: u32,
@@ -92,9 +153,6 @@ impl Default for Texture {
         Self {
             target: 0,
             faces: vec![Vec::new()],
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
             deleted: false,
             bound: false,
             min: gl::NEAREST_MIPMAP_LINEAR,
@@ -142,37 +200,7 @@ impl Texture {
         self.faces.get(face)?.get(level as usize)?.as_ref()
     }
     pub(super) fn bytes(&self) -> usize {
-        self.faces.iter().flatten().flatten().map(|l| l.texels.len() * 16).sum::<usize>() + self.pixels.len()
-    }
-    /// Rebuilds the byte mirror of level 0 for framebuffers.
-    fn refresh_surface(&mut self) {
-        let Some(l) = self.level(0, 0).cloned() else {
-            self.pixels.clear();
-            self.width = 0;
-            self.height = 0;
-            return;
-        };
-        self.width = l.w;
-        self.height = l.h;
-        let rgba8 = self.target == gl::TEXTURE_2D && l.fmt.kind == Kind::Float && !l.fmt.float && !l.fmt.signed && l.fmt.layout == Layout::Rgba && l.fmt.bits == [8; 4];
-        if !rgba8 {
-            self.pixels.clear();
-            return;
-        }
-        self.pixels = l.texels.iter().flat_map(|t| t.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
-    }
-    pub(super) fn refresh_surface_public(&mut self) {
-        self.refresh_surface();
-    }
-    /// Copies rendered bytes back into level 0 texels.
-    pub(super) fn pull_surface(&mut self) {
-        let pixels = std::mem::take(&mut self.pixels);
-        if let Some(Some(l)) = self.faces.get_mut(0).and_then(|f| f.get_mut(0)) {
-            for (t, p) in l.texels.iter_mut().zip(pixels.chunks_exact(4)) {
-                *t = [0, 1, 2, 3].map(|i| (p[i] as f32 / 255.0).to_bits());
-            }
-        }
-        self.pixels = pixels;
+        self.faces.iter().flatten().flatten().map(Level::byte_size).sum::<usize>()
     }
     fn effective_max_level(&self) -> u32 {
         if self.immutable_levels > 0 {
@@ -248,15 +276,16 @@ fn target_slot(target: u32) -> Option<usize> {
 }
 
 /// Bytes a client image of w×h×d occupies under `unpack` (GLES 3.0 §3.7.2).
-fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (usize, usize, usize, usize) {
+pub(crate) fn image_layout(w: u32, h: u32, d: u32, format: u32, ty: u32, u: &Unpack) -> (usize, usize, usize, usize) {
     let bpp = format::pixel_bytes(format, ty);
     let row_pixels = if u.row_length > 0 { u.row_length } else { w } as usize;
     let a = u.alignment.max(1) as usize;
+    // (A damaged stream may ask for sizes past the end of a `usize`.)
     let row = (row_pixels * bpp).div_ceil(a) * a;
     let rows = if u.image_height > 0 { u.image_height } else { h } as usize;
-    let image = row * rows;
-    let start = u.skip_images as usize * image + u.skip_rows as usize * row + u.skip_pixels as usize * bpp;
-    let needed = if w == 0 || h == 0 || d == 0 { 0 } else { start + (d as usize - 1) * image + (h as usize - 1) * row + w as usize * bpp };
+    let image = row.saturating_mul(rows);
+    let start = (u.skip_images as usize).saturating_mul(image).saturating_add((u.skip_rows as usize).saturating_mul(row)).saturating_add(u.skip_pixels as usize * bpp);
+    let needed = if w == 0 || h == 0 || d == 0 { 0 } else { start.saturating_add((d as usize - 1).saturating_mul(image)).saturating_add((h as usize - 1).saturating_mul(row)).saturating_add(w as usize * bpp) };
     (bpp, row, image, needed.max(start))
 }
 
@@ -331,6 +360,8 @@ impl Context {
         }
         Ok(())
     }
+}
+impl Fill {
     fn unit_texture(&self, unit: usize, slot: usize) -> u32 {
         if slot == 0 {
             self.bound_textures.get(unit).copied().unwrap_or(0)
@@ -338,9 +369,11 @@ impl Context {
             self.bound_other.get(unit).map_or(0, |b| b[slot - 1])
         }
     }
+}
+impl Context {
     /// Sampling parameters on `unit`: the bound sampler object's, else the texture's.
-    pub(super) fn unit_params(&self, unit: u32, t: &Texture) -> Params {
-        match self.bound_samplers.get(unit as usize).and_then(|id| self.samplers.get(id)) {
+    pub(super) fn unit_params(&self, fill: &Fill, unit: u32, t: &Texture) -> Params {
+        match fill.bound_samplers.get(unit as usize).and_then(|id| self.samplers.get(id)) {
             Some(sampler) => *sampler,
             None => t.params(),
         }
@@ -397,7 +430,7 @@ impl Context {
             return Err(Error::InvalidOperation);
         }
         let texels = self.decode(w, h, d, format, ty, &fmt, data, &unpack.for_target(three))?;
-        self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
+        self.store_level(id, face, level as u32, Level::new(w, h, d, fmt, texels))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -410,11 +443,14 @@ impl Context {
             Kind::Float => format::from_rgba([0.0; 4], fmt),
             _ => [0; 4],
         };
-        let mut out = filled(n, zero)?;
+        let mut out = filled(if self.shadow { 0 } else { n }, zero)?;
         let Some(data) = data else { return Ok(out) };
         let (bpp, row, image, needed) = image_layout(w, h, d, format, ty, unpack);
         if data.len() < needed {
             return Err(Error::InvalidOperation);
+        }
+        if self.shadow {
+            return Ok(out);
         }
         let start = unpack.skip_images as usize * image + unpack.skip_rows as usize * row + unpack.skip_pixels as usize * bpp;
         for z in 0..d as usize {
@@ -447,7 +483,6 @@ impl Context {
             levels.resize(level as usize + 1, None);
         }
         levels[level as usize] = Some(l);
-        t.refresh_surface();
         let new = t.bytes();
         self.texture_bytes = self.texture_bytes.saturating_sub(old) + new;
         if self.texture_bytes > MAX_TEXTURE_BYTES {
@@ -494,13 +529,16 @@ impl Context {
             return Err(Error::InvalidValue);
         }
         let texels = self.decode_rgba8(w, h, d, &fmt, rgba, &unpack)?;
-        self.store_level(id, face, level as u32, Level { w, h, d, fmt, texels })
+        self.store_level(id, face, level as u32, Level::new(w, h, d, fmt, texels))
     }
 
     fn decode_rgba8(&self, w: u32, h: u32, d: u32, fmt: &Format, rgba: &[u8], unpack: &Unpack) -> Result<Vec<[u32; 4]>> {
         let n = w as usize * h as usize * d as usize;
         if rgba.len() < n * 4 {
             return Err(Error::InvalidOperation);
+        }
+        if self.shadow {
+            return Ok(Vec::new());
         }
         let mut out = filled(n, [0u32; 4])?;
         for z in 0..d as usize {
@@ -561,12 +599,12 @@ impl Context {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn sub_target(&self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> Result<(u32, usize, Level)> {
+    fn sub_target(&self, target: u32, level: i32, x: i32, y: i32, z: i32, w: i32, h: i32, d: i32) -> Result<(u32, usize, &Level)> {
         let (id, face) = self.bound_texture(target)?;
         if level < 0 || x < 0 || y < 0 || z < 0 || w < 0 || h < 0 || d < 0 {
             return Err(Error::InvalidValue);
         }
-        let l = self.textures[&id].level(face, level as u32).cloned().ok_or(Error::InvalidOperation)?;
+        let l = self.textures[&id].level(face, level as u32).ok_or(Error::InvalidOperation)?;
         if x as u64 + w as u64 > l.w as u64 || y as u64 + h as u64 > l.h as u64 || z as u64 + d.max(1) as u64 > l.d as u64 {
             return Err(Error::InvalidValue);
         }
@@ -574,17 +612,19 @@ impl Context {
     }
 
     fn write_region(&mut self, id: u32, face: usize, level: u32, at: [i32; 3], size: [u32; 3], texels: &[[u32; 4]]) {
+        if self.shadow {
+            return;
+        }
         let t = self.textures.get_mut(&id).unwrap();
         let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) else { return };
         for z in 0..size[2] as usize {
             for y in 0..size[1] as usize {
                 for x in 0..size[0] as usize {
                     let dst = ((at[2] as usize + z) * l.h as usize + at[1] as usize + y) * l.w as usize + at[0] as usize + x;
-                    l.texels[dst] = texels[(z * size[1] as usize + y) * size[0] as usize + x];
+                    l.set(dst, texels[(z * size[1] as usize + y) * size[0] as usize + x]);
                 }
             }
         }
-        t.refresh_surface();
     }
 
     /// texStorage2D/3D (WebGL 2): immutable storage for `levels` levels.
@@ -616,7 +656,7 @@ impl Context {
         for level in 0..levels as u32 {
             for face in 0..faces {
                 let texels = self.decode(w, h, d, 0, 0, &fmt, None, &Unpack::default())?;
-                self.store_level(id, face, level, Level { w, h, d, fmt, texels })?;
+                self.store_level(id, face, level, Level::new(w, h, d, fmt, texels))?;
             }
             w = (w / 2).max(1);
             h = (h / 2).max(1);
@@ -640,7 +680,7 @@ impl Context {
     }
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_image_2d(&mut self, target: u32, level: i32, internal: u32, x: i32, y: i32, w: i32, h: i32, border: i32) -> Result<()> {
-        self.read_buffer()?;
+        self.check_read_buffer()?;
         if level < 0 || w < 0 || h < 0 || border != 0 {
             return Err(Error::InvalidValue);
         }
@@ -662,7 +702,7 @@ impl Context {
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
             // Integer and float read buffers copy texels into a matching format.
             let texels = self.copy_wide_texels(&fmt, x, y, w as u32, h as u32, None)?;
-            return self.store_level(id, face, level as u32, Level { w: w as u32, h: h as u32, d: 1, fmt, texels });
+            return self.store_level(id, face, level as u32, Level::new(w as u32, h as u32, 1, fmt, texels));
         }
         if fmt.kind != Kind::Float || fmt.float {
             return Err(Error::InvalidOperation);
@@ -680,6 +720,9 @@ impl Context {
             }
         }
         let (w, h) = (w as u32, h as u32);
+        if self.shadow {
+            return self.store_level(id, face, level as u32, Level::new(w, h, 1, fmt, Vec::new()));
+        }
         let (fw, fh, img) = self.read_framebuffer_image()?;
         let pixel = |px: i64, py: i64| -> [u8; 4] {
             if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 { return [0; 4]; }
@@ -693,16 +736,16 @@ impl Context {
                 texels[(j * w + i) as usize] = format::from_framebuffer_rgba(format::rgba8_to_float(&p), &fmt);
             }
         }
-        self.store_level(id, face, level as u32, Level { w, h, d: 1, fmt, texels })
+        self.store_level(id, face, level as u32, Level::new(w, h, 1, fmt, texels))
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn copy_tex_sub_image(&mut self, target: u32, level: i32, xoff: i32, yoff: i32, zoff: i32, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
-        self.read_buffer()?;
+        self.check_read_buffer()?;
         let (id, face, l) = self.sub_target(target, level, xoff, yoff, zoff, w, h, 1)?;
         if self.read_buffer_kind() != framebuffer::BufferKind::Normalized {
             let at = |i: u32, j: u32| ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
-            let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| l.texels[at(i, j)]))?;
+            let texels = self.copy_wide_texels(&l.fmt, x, y, w as u32, h as u32, Some(&|i, j| l.texel(at(i, j))))?;
             self.write_region(id, face, level as u32, [xoff, yoff, zoff], [w as u32, h as u32, 1], &texels);
             return Ok(());
         }
@@ -714,6 +757,9 @@ impl Context {
             if (0..4).any(|i| need[i] && !have[i]) {
                 return Err(Error::InvalidOperation);
             }
+        }
+        if self.shadow {
+            return Ok(());
         }
         let (w, h) = (w as u32, h as u32);
         let (fw, fh, img) = self.read_framebuffer_image()?;
@@ -729,7 +775,7 @@ impl Context {
                 if px < 0 || py < 0 || px >= fw as i64 || py >= fh as i64 {
                     // Texels whose source lies outside the read framebuffer keep their contents.
                     let at = ((zoff as usize * l.h as usize + yoff as usize + j as usize) * l.w as usize) + xoff as usize + i as usize;
-                    texels.push(l.texels[at]);
+                    texels.push(l.texel(at));
                     continue;
                 }
                 texels.push(format::from_framebuffer_rgba(format::rgba8_to_float(&pixel(px, py)), &l.fmt));
@@ -743,7 +789,11 @@ impl Context {
     /// (ES 3.0 §3.8.5: integer to integer of the same signedness, float to float).
     /// Texels outside the read buffer keep `keep` (sub-image copies) or are zero.
     fn copy_wide_texels(&self, fmt: &Format, x: i32, y: i32, w: u32, h: u32, keep: Option<&dyn Fn(u32, u32) -> [u32; 4]>) -> Result<Vec<[u32; 4]>> {
-        let (sw, sh, sfmt, src) = self.read_wide_image().ok_or(Error::InvalidOperation)?;
+        let (sw, sh, sfmt, src) = if self.shadow {
+            (0, 0, self.read_color_format().ok_or(Error::InvalidOperation)?, Vec::new())
+        } else {
+            self.read_wide_image().ok_or(Error::InvalidOperation)?
+        };
         let compatible = match sfmt.kind {
             Kind::Int | Kind::Uint => fmt.kind == sfmt.kind,
             _ => fmt.kind == Kind::Float && fmt.float,
@@ -751,6 +801,9 @@ impl Context {
         let (need, have) = (channels(fmt.layout), channels(sfmt.layout));
         if !compatible || (0..4).any(|c| need[c] && (!have[c] || fmt.bits[c] != sfmt.bits[c])) {
             return Err(Error::InvalidOperation);
+        }
+        if self.shadow {
+            return Ok(Vec::new());
         }
         let mut out = filled(w as usize * h as usize, [0u32; 4])?;
         for j in 0..h {
@@ -811,7 +864,7 @@ impl Context {
             while (cur.w > 1 || cur.h > 1 || (three && cur.d > 1)) && level < last {
                 let (w, h, d) = ((cur.w / 2).max(1), (cur.h / 2).max(1), if three { (cur.d / 2).max(1) } else { cur.d });
                 let mut texels = Vec::with_capacity((w * h * d) as usize);
-                for z in 0..d {
+                for z in 0..if self.shadow { 0 } else { d } {
                     for y in 0..h {
                         for x in 0..w {
                             let mut sum = [0f32; 4];
@@ -823,7 +876,7 @@ impl Context {
                                 }
                                 for sy in [y * 2, (y * 2 + 1).min(cur.h - 1)] {
                                     for sx in [x * 2, (x * 2 + 1).min(cur.w - 1)] {
-                                        let t = cur.texels[((sz * cur.h + sy) * cur.w + sx) as usize];
+                                        let t = cur.texel(((sz * cur.h + sy) * cur.w + sx) as usize);
                                         for c in 0..4 {
                                             sum[c] += f32::from_bits(t[c]);
                                         }
@@ -836,7 +889,7 @@ impl Context {
                     }
                 }
                 level += 1;
-                let next = Level { w, h, d, fmt: cur.fmt, texels };
+                let next = Level::new(w, h, d, cur.fmt, texels);
                 self.store_level(id, face, level, next.clone())?;
                 cur = next;
             }
@@ -953,7 +1006,7 @@ impl Context {
     }
     pub fn texture_dimensions(&self, id: u32) -> Result<(u32, u32)> {
         let t = self.textures.get(&id).ok_or(Error::InvalidValue)?;
-        Ok((t.width, t.height))
+        Ok(t.level(0, 0).map_or((0, 0), |l| (l.w, l.h)))
     }
     pub fn delete_texture(&mut self, id: u32) -> Result<()> {
         if id == 0 {
@@ -964,7 +1017,7 @@ impl Context {
             return Ok(());
         }
         t.deleted = true;
-        for bound in self.bound_textures.iter_mut().chain(self.bound_other.iter_mut().flatten()) {
+        for bound in self.fill.bound_textures.iter_mut().chain(self.fill.bound_other.iter_mut().flatten()) {
             if *bound == id {
                 *bound = 0;
             }
@@ -989,8 +1042,8 @@ impl Context {
         Ok(())
     }
     /// Size of level `lod` of the texture a sampler of `dim` reads on `unit`.
-    pub(super) fn unit_level_size(&self, unit: u32, dim: SamplerDim, lod: i32) -> [i32; 3] {
-        let id = self.unit_texture(unit as usize, dim_slot(dim));
+    pub(super) fn unit_level_size(&self, fill: &Fill, unit: u32, dim: SamplerDim, lod: i32) -> [i32; 3] {
+        let id = fill.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return [0; 3] };
         let level = t.base_level as i32 + lod;
         if level < 0 {
@@ -999,10 +1052,10 @@ impl Context {
         t.level(0, level as u32).map_or([0; 3], |l| [l.w as i32, l.h as i32, l.d as i32])
     }
     /// texelFetch: no filtering or wrapping; out of range reads zero.
-    pub(super) fn fetch(&self, unit: u32, dim: SamplerDim, p: [i32; 3], lod: i32) -> [u32; 4] {
-        let id = self.unit_texture(unit as usize, dim_slot(dim));
+    pub(super) fn fetch(&self, fill: &Fill, unit: u32, dim: SamplerDim, p: [i32; 3], lod: i32) -> [u32; 4] {
+        let id = fill.unit_texture(unit as usize, dim_slot(dim));
         let Some(t) = self.textures.get(&id) else { return [0; 4] };
-        if !t.complete(&self.unit_params(unit, t), !self.webgl2()) {
+        if !t.complete(&self.unit_params(fill, unit, t), !self.webgl2()) {
             return [0; 4];
         }
         let level = t.base_level as i32 + lod;
@@ -1010,22 +1063,98 @@ impl Context {
         if p[0] < 0 || p[1] < 0 || p[2] < 0 || p[0] >= l.w as i32 || p[1] >= l.h as i32 || p[2] >= l.d as i32 {
             return [0; 4];
         }
-        decode_texel(l, l.texels[((p[2] as u32 * l.h + p[1] as u32) * l.w + p[0] as u32) as usize])
+        decode_texel(l, l.texel(((p[2] as u32 * l.h + p[1] as u32) * l.w + p[0] as u32) as usize))
     }
 
-    /// Filtered lookup for a sampler of `dim` on `unit`.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn sample(&self, unit: u32, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
-        let black = [0, 0, 0, 1f32.to_bits()];
-        let id = self.unit_texture(unit as usize, dim_slot(dim));
-        let Some(t) = self.textures.get(&id) else { return black };
-        let p = self.unit_params(unit, t);
+    /// What sampling `unit` reads.
+    pub(super) fn sampled(&self, fill: &Fill, unit: u32, dim: SamplerDim) -> Sampled<'_> {
+        let id = fill.unit_texture(unit as usize, dim_slot(dim));
+        let Some(t) = self.textures.get(&id) else { return Sampled::Nothing(BLACK) };
+        let p = self.unit_params(fill, unit, t);
         if !t.complete(&p, !self.webgl2()) {
-            return match t.level(0, t.base_level).map(|l| l.fmt.kind) {
+            return Sampled::Nothing(match t.level(0, t.base_level).map(|l| l.fmt.kind) {
                 Some(Kind::Int | Kind::Uint) => [0, 0, 0, 1],
-                _ => black,
-            };
+                _ => BLACK,
+            });
         }
+        Sampled::Texture(t, p)
+    }
+}
+
+const BLACK: [u32; 4] = [0, 0, 0, 1f32.to_bits()];
+
+/// The texture and parameters behind a sampler, or the color an incomplete one gives.
+#[derive(Clone, Copy)]
+pub(super) enum Sampled<'a> {
+    Nothing([u32; 4]),
+    Texture(&'a Texture, Params),
+}
+
+/// Rounds down (`x` is within the bounds the callers clamp to).
+#[inline(always)]
+fn floor_int(x: f32) -> i32 {
+    let i = x as i32;
+    i - (i as f32 > x) as i32
+}
+
+/// `sample_level` of a plain 2D level: one weighted sum of four texels.
+#[inline(always)]
+fn bilinear(l: &Level, wrap: (u32, u32), s: f32, t: f32) -> [f32; 4] {
+    let lim = |x: f32| x.clamp(-1.0e8, 1.0e8);
+    let (fu, fv) = (lim(s * l.w as f32) - 0.5, lim(t * l.h as f32) - 0.5);
+    let (x0, y0) = (floor_int(fu), floor_int(fv));
+    let (a, b) = (fu - x0 as f32, fv - y0 as f32);
+    let pair = |i: i32, size: u32, wrap: u32| -> (usize, usize) {
+        if i >= 0 && i + 1 < size as i32 {
+            (i as usize, i as usize + 1)
+        } else {
+            (wrap_coord(i as i64, size, wrap) as usize, wrap_coord(i as i64 + 1, size, wrap) as usize)
+        }
+    };
+    let (xa, xb) = pair(x0, l.w, wrap.0);
+    let (ya, yb) = pair(y0, l.h, wrap.1);
+    let w = l.w as usize;
+    let at = |x: usize, y: usize| l.texel(y * w + x).map(f32::from_bits);
+    let (p, q, r, s) = (at(xa, ya), at(xb, ya), at(xa, yb), at(xb, yb));
+    let k = [(1.0 - a) * (1.0 - b), a * (1.0 - b), (1.0 - a) * b, a * b];
+    std::array::from_fn(|c| p[c] * k[0] + q[c] * k[1] + r[c] * k[2] + s[c] * k[3])
+}
+
+impl Sampled<'_> {
+    /// [`Self::sample`] for the lanes of `mask`.
+    pub(super) fn sample_lanes(&self, l: &Lookup, mask: &Lanes) -> [Lanes; 4] {
+        let mut out = [Lanes::ZERO; 4];
+        let mut set = |i: usize, v: [u32; 4]| {
+            for c in 0..4 {
+                out[c].0[i] = v[c];
+            }
+        };
+        let lanes = (0..LANES).filter(|i| mask.0[*i] != 0);
+        // The usual case: a flat image without mipmaps, smoothed alike near and far.
+        if let Sampled::Texture(t, p) = self {
+            let plain = l.dim == SamplerDim::D2 && l.compare.is_none() && l.offset == [Lanes::ZERO; 3] && p.min == gl::LINEAR && p.mag == gl::LINEAR;
+            if let Some(level) = t.level(0, t.base_level).filter(|b| plain && b.fmt.kind == Kind::Float && !b.fmt.srgb) {
+                for i in lanes {
+                    let (s, t) = (l.coord[0][i], l.coord[1][i]);
+                    set(i, if s.is_nan() || t.is_nan() { BLACK } else { bilinear(level, (p.wrap_s, p.wrap_t), s, t).map(f32::to_bits) });
+                }
+                return out;
+            }
+        }
+        for i in lanes {
+            let at = |v: &[[f32; LANES]; 3]| v.map(|c| c[i]);
+            set(i, self.sample(l.dim, at(&l.coord), l.lod.map(|v| v[i]), l.bias[i], l.offset.map(|c| c.0[i] as i32), l.compare.map(|v| v[i]), l.grad.as_ref().map(|(x, y)| (at(x), at(y)))));
+        }
+        out
+    }
+    /// Filtered lookup, see [`crate::glsl::Textures::sample`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sample(&self, dim: SamplerDim, coord: [f32; 3], lod: Option<f32>, bias: f32, offset: [i32; 3], compare: Option<f32>, grad: Option<([f32; 3], [f32; 3])>) -> [u32; 4] {
+        let (t, p) = match self {
+            Sampled::Nothing(v) => return *v,
+            Sampled::Texture(t, p) => (*t, *p),
+        };
+        let black = BLACK;
         if coord.iter().any(|v| v.is_nan()) {
             return black;
         }
@@ -1078,6 +1207,9 @@ impl Context {
         }
         out.map(f32::to_bits)
     }
+}
+
+impl Context {
     /// Legacy WebGL 1 typed-array upload.
     #[allow(clippy::too_many_arguments)]
     pub fn tex_image_2d(&mut self, target: u32, level: i32, internal_format: u32, width: u32, height: u32, border: i32, format: u32, kind: u32, pixels: Option<&[u8]>) -> Result<()> {
@@ -1086,12 +1218,6 @@ impl Context {
     #[allow(clippy::too_many_arguments)]
     pub fn tex_sub_image_2d(&mut self, target: u32, level: i32, x: i32, y: i32, width: u32, height: u32, format: u32, kind: u32, pixels: &[u8]) -> Result<()> {
         self.tex_sub_image(target, level, x, y, 0, width as i32, height as i32, 1, format, kind, pixels, &Unpack { alignment: 1, ..Unpack::default() })
-    }
-    /// Rebuilds the texels of a texture that was rendered into.
-    pub(super) fn pull_texture_surface(&mut self, id: u32) {
-        if let Some(t) = self.textures.get_mut(&id) {
-            t.pull_surface();
-        }
     }
 }
 
@@ -1177,7 +1303,7 @@ fn sample_level(t: &Params, l: &Level, dim: SamplerDim, uv: [f32; 3], filter: u3
     let fetch = |x: i64, y: i64, z: i64| -> [u32; 4] {
         let (x, y) = (wrap_coord(x, l.w, wrap_s), wrap_coord(y, l.h, wrap_t));
         let z = if dim == SamplerDim::D3 { wrap_coord(z, l.d, t.wrap_r) } else { layer };
-        let texel = decode_texel(l, l.texels[((z * l.h + y) * l.w + x) as usize]);
+        let texel = decode_texel(l, l.texel(((z * l.h + y) * l.w + x) as usize));
         if shadow {
             let v = compare_depth(t.compare_func, compare.unwrap().clamp(0.0, 1.0), f32::from_bits(texel[0]));
             return [v.to_bits(), 0, 0, 1f32.to_bits()];

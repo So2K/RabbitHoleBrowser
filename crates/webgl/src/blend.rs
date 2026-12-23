@@ -1,8 +1,9 @@
 //! WebGL1 blend equations and factors, following GLES 2.0 section 4.1.6
 //! and WebGL1's additional constant-color/constant-alpha restriction.
+use super::glsl::batch::{Floats, LANES};
 use super::*;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct BlendState {
     enabled: bool,
     factors: [u32; 4], // source RGB, destination RGB, source alpha, destination alpha
@@ -118,6 +119,43 @@ impl Context {
     }
 }
 impl BlendState {
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+    /// [`Self::apply`] with blending on, for every lane.
+    #[inline(always)]
+    pub(crate) fn apply_lanes(&self, source: &[Floats; 4], destination: &[Floats; 4]) -> [Floats; 4] {
+        // `alpha` for a factor made of alpha, `color` for one of the channel; optionally one minus it.
+        let factor = |f: u32, c: usize| -> Floats {
+            let one_minus = |v: Floats| v.map(|v| 1. - v);
+            match f {
+                gl::ZERO => [0.; LANES],
+                gl::ONE => [1.; LANES],
+                gl::SRC_COLOR => source[c],
+                gl::ONE_MINUS_SRC_COLOR => one_minus(source[c]),
+                gl::DST_COLOR => destination[c],
+                gl::ONE_MINUS_DST_COLOR => one_minus(destination[c]),
+                gl::SRC_ALPHA => source[3],
+                gl::ONE_MINUS_SRC_ALPHA => one_minus(source[3]),
+                gl::DST_ALPHA => destination[3],
+                gl::ONE_MINUS_DST_ALPHA => one_minus(destination[3]),
+                _ => std::array::from_fn(|i| self.factor(f, c, source.map(|s| s[i]), destination.map(|d| d[i]))),
+            }
+        };
+        std::array::from_fn(|c| {
+            let slot = if c == 3 { 2 } else { 0 };
+            let (s, d) = (&source[c], &destination[c]);
+            let (sf, df) = (factor(self.factors[slot], c), factor(self.factors[slot + 1], c));
+            let unit = |v: f32| v.max(0.).min(1.);
+            match self.equations[usize::from(c == 3)] {
+                gl::FUNC_SUBTRACT => std::array::from_fn(|i| unit(s[i] * sf[i] - d[i] * df[i])),
+                gl::FUNC_REVERSE_SUBTRACT => std::array::from_fn(|i| unit(d[i] * df[i] - s[i] * sf[i])),
+                0x8007 => std::array::from_fn(|i| s[i].min(d[i])),
+                0x8008 => std::array::from_fn(|i| s[i].max(d[i])),
+                _ => std::array::from_fn(|i| unit(s[i] * sf[i] + d[i] * df[i])),
+            }
+        })
+    }
     pub(crate) fn apply(&self, source: [f32; 4], destination: [f32; 4]) -> [f32; 4] {
         self.apply_to(source, destination, true)
     }

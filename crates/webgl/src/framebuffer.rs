@@ -67,16 +67,18 @@ pub(super) struct Renderbuffer {
     depth: Vec<f32>,
     stencil: Vec<u8>,
     samples: u32,
+    /// Bytes counted for its images.
+    size: usize,
     deleted: bool,
 }
 impl Default for Renderbuffer {
     fn default() -> Self {
-        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), wide: Vec::new(), depth: Vec::new(), stencil: Vec::new(), samples: 0, deleted: false }
+        Self { width: 0, height: 0, format: gl::RGBA4, color: Vec::new(), wide: Vec::new(), depth: Vec::new(), stencil: Vec::new(), size: 0, samples: 0, deleted: false }
     }
 }
 impl Renderbuffer {
     fn bytes(&self) -> usize {
-        self.color.len() + self.wide.len() * 16 + self.depth.len() * 4 + self.stencil.len()
+        self.size
     }
 }
 
@@ -249,7 +251,7 @@ impl Context {
             Attach::Texture { id, face, level, layer } => {
                 let l = self.textures.get(&id)?.level(face, level)?;
                 let plane = (l.w * l.h) as usize;
-                l.texels.get(layer as usize * plane..(layer as usize + 1) * plane).map(|t| t.to_vec())
+                (layer < l.d).then(|| (layer as usize * plane..(layer as usize + 1) * plane).map(|i| l.texel(i)).collect())
             }
             Attach::None => None,
         }
@@ -267,13 +269,12 @@ impl Context {
                 if let Some(t) = self.textures.get_mut(&id) {
                     if let Some(Some(l)) = t.faces.get_mut(face).and_then(|f| f.get_mut(level as usize)) {
                         let plane = (l.w * l.h) as usize;
-                        if let Some(dst) = l.texels.get_mut(layer as usize * plane..(layer as usize + 1) * plane) {
-                            if dst.len() == texels.len() {
-                                dst.copy_from_slice(texels);
+                        if texels.len() == plane {
+                            for (i, t) in texels.iter().enumerate() {
+                                l.set(layer as usize * plane + i, *t);
                             }
                         }
                     }
-                    t.refresh_surface_public();
                 }
             }
             Attach::None => {}
@@ -323,14 +324,31 @@ impl Context {
                 let l = self.textures.get(&id)?.level(face, level)?;
                 let plane = (l.w * l.h) as usize;
                 let start = layer as usize * plane;
-                let bytes = l.texels.get(start..start + plane)?.iter().flat_map(|t| t.map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+                if layer >= l.d {
+                    return None;
+                }
+                let bytes = (start..start + plane).flat_map(|i| l.texel(i).map(|c| (f32::from_bits(c).clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
                 Some(Image { width: l.w, height: l.h, bytes })
             }
             Attach::None => None,
         }
     }
+    /// [`Self::read_color`] for drawing; [`Self::write_color`] must follow. A
+    /// plain RGBA8 image is lent instead of copied.
+    fn take_color(&mut self, a: Attach) -> Option<Vec<u8>> {
+        if let Attach::Texture { id, face, level, layer: 0 } = a {
+            let l = self.textures.get_mut(&id).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)).and_then(|l| l.as_mut());
+            if let Some(l) = l {
+                let size = l.w as usize * l.h as usize * 4;
+                if let Some(image) = l.rgba8().filter(|image| image.len() == size) {
+                    return Some(std::mem::take(image));
+                }
+            }
+        }
+        self.read_color(a).map(|image| image.bytes)
+    }
     /// Writes RGBA8 bytes (GL orientation) back into a color attachment, quantized to its format.
-    fn write_color(&mut self, a: Attach, bytes: &[u8]) {
+    fn write_color(&mut self, a: Attach, bytes: Vec<u8>) {
         match a {
             Attach::Renderbuffer(id) => {
                 if let Some(r) = self.renderbuffers.get_mut(&id) {
@@ -348,11 +366,14 @@ impl Context {
                         let plane = (l.w * l.h) as usize;
                         let start = layer as usize * plane;
                         let fmt = l.fmt;
-                        for (t, p) in l.texels[start..start + plane].iter_mut().zip(bytes.chunks_exact(4)) {
-                            *t = format::from_rgba(format::rgba8_to_float(p), &fmt);
+                        if let Some(image) = l.rgba8() {
+                            *image = bytes;
+                            return;
+                        }
+                        for (i, p) in bytes.chunks_exact(4).enumerate().take(plane) {
+                            l.set(start + i, format::from_rgba(format::rgba8_to_float(p), &fmt));
                         }
                     }
-                    t.refresh_surface_public();
                 }
             }
             Attach::None => {}
@@ -367,7 +388,7 @@ impl Context {
                 .and_then(|t| t.level(face, level))
                 .map(|l| {
                     let plane = (l.w * l.h) as usize;
-                    l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter().map(|t| f32::from_bits(t[0])).collect()
+                    (0..plane).map(|i| f32::from_bits(l.texel(layer as usize * plane + i)[0])).collect()
                 })
                 .unwrap_or_default(),
             Attach::None => Vec::new(),
@@ -383,8 +404,9 @@ impl Context {
             Attach::Texture { id, face, level, layer } => {
                 if let Some(Some(l)) = self.textures.get_mut(&id).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
                     let plane = (l.w * l.h) as usize;
-                    for (t, d) in l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter_mut().zip(depth) {
-                        t[0] = d.to_bits();
+                    for (i, d) in depth.into_iter().enumerate().take(plane) {
+                        let at = layer as usize * plane + i;
+                        l.set(at, [d.to_bits(), l.texel(at)[1], 0, 0]);
                     }
                 }
             }
@@ -400,7 +422,7 @@ impl Context {
                 .and_then(|t| t.level(face, level))
                 .map(|l| {
                     let plane = (l.w * l.h) as usize;
-                    l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter().map(|t| t[1] as u8).collect()
+                    (0..plane).map(|i| l.texel(layer as usize * plane + i)[1] as u8).collect()
                 })
                 .unwrap_or_default(),
             Attach::None => Vec::new(),
@@ -416,8 +438,9 @@ impl Context {
             Attach::Texture { id, face, level, layer } => {
                 if let Some(Some(l)) = self.textures.get_mut(&id).and_then(|t| t.faces.get_mut(face)).and_then(|f| f.get_mut(level as usize)) {
                     let plane = (l.w * l.h) as usize;
-                    for (t, s) in l.texels[layer as usize * plane..(layer as usize + 1) * plane].iter_mut().zip(stencil) {
-                        t[1] = s as u32;
+                    for (i, s) in stencil.into_iter().enumerate().take(plane) {
+                        let at = layer as usize * plane + i;
+                        l.set(at, [l.texel(at)[0], s as u32, 0, 0]);
                     }
                 }
             }
@@ -520,7 +543,7 @@ impl Context {
                 return Err(Error::InvalidOperation);
             }
         }
-        if (!color && !depth) || spans.contains(&0) {
+        if (!color && !depth) || spans.contains(&0) || self.shadow {
             return Ok(());
         }
         let src_img = if color {
@@ -840,6 +863,8 @@ impl Context {
         rb.height = height;
         rb.format = format;
         rb.samples = samples;
+        rb.size = bytes;
+        let n = if self.shadow { 0 } else { n };
         rb.color = if color { [0u8, 0, 0, if bits[3] == 0 { 255 } else { 0 }].repeat(n) } else { Vec::new() };
         rb.wide = match wide {
             Some(f) => vec![if matches!(f.kind, Kind::Int | Kind::Uint) { [0, 0, 0, 0] } else { format::from_rgba([0.0; 4], &f) }; n],
@@ -1187,6 +1212,14 @@ impl Context {
     pub fn reads_default_framebuffer(&self) -> bool {
         self.read_framebuffer == 0
     }
+    /// What [`Self::read_buffer`] refuses.
+    pub(super) fn check_read_buffer(&self) -> Result<()> {
+        if self.framebuffer_status(self.read_framebuffer) != gl::FRAMEBUFFER_COMPLETE {
+            return Err(Error::InvalidFramebufferOperation);
+        }
+        let readable = if self.read_framebuffer == 0 { self.default_read_color } else { self.read_attachment(self.read_framebuffer).is_some() };
+        if readable { Ok(()) } else { Err(Error::InvalidOperation) }
+    }
     /// The color image readPixels/copyTex read: (width, height, RGBA8 bytes, bottom-up).
     pub(super) fn read_buffer(&self) -> Result<(u32, u32, Cow<'_, [u8]>, bool)> {
         if self.framebuffer_status(self.read_framebuffer) != gl::FRAMEBUFFER_COMPLETE {
@@ -1202,15 +1235,12 @@ impl Context {
         let img = self.read_color(a).ok_or(Error::InvalidOperation)?;
         Ok((img.width, img.height, Cow::Owned(img.bytes), true))
     }
-    /// Textures currently attached for drawing (sampling them is a feedback loop).
-    pub(super) fn draw_color_texture(&self) -> Option<u32> {
-        let f = self.framebuffers.get(&self.draw_framebuffer)?;
-        f.colors.iter().find_map(|a| a.texture())
-    }
     pub(super) fn draw_textures(&self) -> Vec<u32> {
         let Some(f) = self.framebuffers.get(&self.draw_framebuffer) else { return Vec::new() };
         f.colors.iter().chain([&f.depth, &f.stencil]).filter_map(|a| a.texture()).collect()
     }
+}
+impl Fill {
     pub(super) fn pixel_index(&self, x: i64, y: i64) -> usize {
         let row = if self.drawing_to_texture { y } else { self.height as i64 - 1 - y };
         (row * self.width as i64 + x) as usize
@@ -1221,6 +1251,14 @@ impl Context {
             24 => (clamp(value) * 16777215.).round() / 16777215.,
             _ => value,
         }
+    }
+}
+impl Context {
+    pub(super) fn check_draw_framebuffer(&self) -> Result<()> {
+        if self.draw_framebuffer != 0 && self.framebuffer_status(self.draw_framebuffer) != gl::FRAMEBUFFER_COMPLETE {
+            return Err(Error::InvalidFramebufferOperation);
+        }
+        Ok(())
     }
     /// Makes the draw framebuffer's images current for the operation.
     pub(super) fn with_draw_framebuffer<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -1244,6 +1282,7 @@ impl Context {
         self.with_draw_framebuffer_raw(op)
     }
     fn with_draw_framebuffer_raw<T>(&mut self, op: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        self.flush();
         let fbid = self.draw_framebuffer;
         if fbid == 0 {
             return op(self);
@@ -1252,7 +1291,8 @@ impl Context {
         let (colors, depth_a, stencil_a, draw_buffers) = (f.colors, f.depth, f.stencil, f.draw_buffers);
         let size = colors.iter().chain([&depth_a, &stencil_a]).find_map(|a| self.attach_size(*a)).unwrap_or((0, 0));
         // Images for each draw buffer that selects an attached color image.
-        let mut images: Vec<Option<(Attach, Vec<u8>)>> = Vec::new();
+        let mut attached: [Option<Attach>; MAX_COLOR_ATTACHMENTS] = [None; MAX_COLOR_ATTACHMENTS];
+        let mut images: Vec<Option<Vec<u8>>> = Vec::new();
         // Integer and float images are drawn as texels instead of RGBA8 bytes.
         let mut wide: [Option<WideImage>; MAX_COLOR_ATTACHMENTS] = Default::default();
         let mut wide_attach = [Attach::None; MAX_COLOR_ATTACHMENTS];
@@ -1265,11 +1305,12 @@ impl Context {
                 images.push(None);
                 continue;
             }
-            images.push(if selected { self.read_color(a).map(|img| (a, img.bytes)) } else { None });
+            images.push(if selected { self.take_color(a) } else { None });
+            attached[i] = images[i].is_some().then_some(a);
         }
         let n = size.0 as usize * size.1 as usize;
-        let primary = images[0].as_ref().map(|(_, b)| b.clone());
-        let mut extra: Vec<Option<Vec<u8>>> = images[1..].iter().map(|i| i.as_ref().map(|(_, b)| b.clone())).collect();
+        let primary = images.remove(0);
+        let mut extra = images;
         let depth = if depth_a.is_none() { Vec::new() } else { self.take_depth(depth_a) };
         let depth_bits = match depth_a {
             Attach::Renderbuffer(id) => self.renderbuffers.get(&id).and_then(|r| renderbuffer_bits(r.format)).map_or(24, |b| b[4]),
@@ -1277,7 +1318,7 @@ impl Context {
             Attach::None => 32,
         };
         let stencil = if stencil_a.is_none() { Vec::new() } else if stencil_a == depth_a && matches!(stencil_a, Attach::Texture { .. }) { self.take_stencil(stencil_a) } else { self.take_stencil(stencil_a) };
-        let old_rgba = std::mem::replace(&mut self.rgba, primary.clone().unwrap_or_else(|| vec![0; n * 4]));
+        let old_rgba = std::mem::replace(&mut self.rgba, primary.unwrap_or_else(|| vec![0; n * 4]));
         let old_depth = std::mem::replace(&mut self.depth, depth);
         let old_stencil = std::mem::replace(&mut self.stencil, stencil);
         std::mem::swap(&mut self.extra_colors, &mut extra);
@@ -1292,7 +1333,7 @@ impl Context {
         self.depth_bits = depth_bits;
         // Without any color image nothing is written (draw buffer 0 may be NONE while
         // later ones still take outputs).
-        if primary.is_none() && self.extra_colors.iter().all(|e| e.is_none()) && self.wide_colors.iter().all(|w| w.is_none()) {
+        if attached[0].is_none() && self.extra_colors.iter().all(|e| e.is_none()) && self.wide_colors.iter().all(|w| w.is_none()) {
             self.color_mask = [false; 4];
         }
         self.drawing_to_texture = true;
@@ -1311,12 +1352,12 @@ impl Context {
                 self.write_wide(wide_attach[i], &image.texels);
             }
         }
-        if let Some(a) = images[0].as_ref().map(|(a, _)| *a) {
-            self.write_color(a, &rgba);
+        if let Some(a) = attached[0] {
+            self.write_color(a, rgba);
         }
         for (i, img) in extra.into_iter().enumerate() {
-            if let (Some(bytes), Some(a)) = (img, images[i + 1].as_ref().map(|(a, _)| *a)) {
-                self.write_color(a, &bytes);
+            if let (Some(bytes), Some(a)) = (img, attached[i + 1]) {
+                self.write_color(a, bytes);
             }
         }
         if !depth_a.is_none() {
