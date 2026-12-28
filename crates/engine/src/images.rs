@@ -2230,7 +2230,7 @@ impl Engine {
 
 /// The addresses of the page icon, best first: every `<link rel="icon">` of
 /// the head (closest to 32px first, SVG and ICO accepted), then
-/// `/favicon.ico` on http(s) pages.
+/// `/favicon.ico` on http(s) pages, unless the page has its icon inline.
 fn favicon_urls(doc: &Document, base: &Url, page: &Url) -> Vec<Url> {
     let mut found: Vec<(f32, Url)> = Vec::new();
     let head = doc.children(Document::ROOT).flat_map(|r| doc.children(r)).find(|n| doc.element(*n).is_some_and(|e| e.tag == "head"));
@@ -2253,7 +2253,10 @@ fn favicon_urls(doc: &Document, base: &Url, page: &Url) -> Vec<Url> {
     }
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut urls: Vec<Url> = found.into_iter().map(|(_, u)| u).collect();
-    urls.extend(page.is_http().then(|| page.join("/favicon.ico")).flatten());
+    // (`href="data:,"` is how a page says that it has no icon.)
+    if !urls.iter().any(|u| u.scheme == "data") {
+        urls.extend(page.is_http().then(|| page.join("/favicon.ico")).flatten());
+    }
     urls
 }
 

@@ -50,6 +50,7 @@ fn webgl_local_demo_renders_triangle_and_texture() {
         },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let triangle = page.doc.element_by_id("triangle").unwrap();
     let texture = page.doc.element_by_id("texture").unwrap();
     let first = page

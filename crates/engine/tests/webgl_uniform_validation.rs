@@ -11,6 +11,7 @@ fn uniform_validation_keeps_both_canvas_images_red_after_rejected_updates() {
         Viewport { width: 640., height: 480. },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let console = page.take_console();
     assert!(!console.iter().any(|(level, _)| level == "error"), "{console:?}");
     assert_eq!(console.iter().filter(|(_, text)| text.ends_with("uniform validation ok")).count(), 2, "{console:?}");

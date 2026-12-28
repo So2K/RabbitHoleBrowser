@@ -11,6 +11,7 @@ fn matrix_uniform_updates_reach_both_page_canvases_without_cross_context_changes
         Viewport { width: 640., height: 480. },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page.take_console().into_iter().filter(|(level, _)| level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
     for id in ["matrix1", "matrix2"] {

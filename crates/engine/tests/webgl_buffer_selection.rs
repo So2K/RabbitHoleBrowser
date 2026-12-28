@@ -6,6 +6,7 @@ fn draw_buffer_selection_reaches_page_pixels_without_presenting_disabled_writes(
     engine.loader.load_images = false;
     let mut page = engine.load_html(include_str!("../../../tests/pages/webgl-buffer-selection.html"), Url::parse("https://example.test/").unwrap(), Viewport { width: 200., height: 200. });
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page.take_console().into_iter().filter(|(level, _)| level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
     let pixels = page.images.get(&page.doc.element_by_id("visible").unwrap()).unwrap().pixels();

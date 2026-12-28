@@ -15,6 +15,7 @@ fn render_to_texture_is_visible_and_offscreen_targets_do_not_replace_canvas() {
         },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page
         .take_console()
         .into_iter()

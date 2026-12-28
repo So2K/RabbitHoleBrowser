@@ -10,6 +10,7 @@ fn preprocessed_shader_results_are_visible_in_webgl1_and_webgl2_canvases() {
         Viewport { width: 16., height: 12. },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page.take_console().into_iter().filter(|(level, _)| level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
     for id in ["gl1", "gl2"] {

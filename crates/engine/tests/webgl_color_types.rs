@@ -5,6 +5,7 @@ fn boolean_vector_masks_and_constant_helpers_are_visible_on_both_canvases() {
     let mut engine=Engine::new_bundled_fonts_only();engine.loader.load_images=false;
     let mut page=engine.load_html(include_str!("../../../tests/pages/webgl-color-types.html"),Url::parse("https://example.test/").unwrap(),Viewport{width:16.,height:12.});
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors:Vec<_>=page.take_console().into_iter().filter(|(level,_)|level=="error").collect();assert!(errors.is_empty(),"{errors:?}");
     let frame=engine.snapshot(&page);
     for id in ["gl1","gl2"] {

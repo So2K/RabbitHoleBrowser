@@ -12,6 +12,7 @@ fn bilinear_texture_and_alpha_blending_reach_page_pixels() {
         Viewport { width: 640., height: 540. },
     );
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page.take_console().into_iter()
         .filter(|(level, _)| level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");

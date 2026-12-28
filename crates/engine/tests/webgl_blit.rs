@@ -6,6 +6,7 @@ fn framebuffer_blits_reach_page_pixels_and_leave_offscreen_canvases_untouched() 
     let mut engine=Engine::new_bundled_fonts_only();engine.loader.load_images=false;
     let mut page=engine.load_html(include_str!("../../../tests/pages/webgl-blit.html"),Url::parse("https://example.test/").unwrap(),Viewport{width:320.,height:240.});
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors:Vec<_>=page.take_console().into_iter().filter(|(level,_)|level=="error").collect();assert!(errors.is_empty(),"{errors:?}");
     let scene=page.images.get(&page.doc.element_by_id("scene").unwrap()).unwrap().pixels();
     let at=|x:usize,y:usize|&scene[(y*4+x)*4..(y*4+x)*4+4];

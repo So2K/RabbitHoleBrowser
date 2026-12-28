@@ -3988,7 +3988,15 @@ impl Worker {
         }
         if let Some(n) = Self::ring_node(self.focus, self.edit.as_ref().map(|e| e.node), page) {
             if let Some(r) = page.rect_of(n).and_then(|r| place(Some(n), r)) {
-                canvas.stroke_rect(Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0), [2.0; 4], [ACCENT; 4], [0; 4], 3.0);
+                // On a page with frames of other processes the ring stays
+                // inside its element: over the edge of a frame next to it, it
+                // would pass for something covering that frame, and what is
+                // typed into a control there is dropped.
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                let out = if self.remote.has_children() { 0.0 } else { 2.0 };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                let out = 2.0;
+                canvas.stroke_rect(Rect::new(r.x - out, r.y - out, r.w + 2.0 * out, r.h + 2.0 * out), [2.0; 4], [ACCENT; 4], [0; 4], 3.0);
             }
         }
         if let Some(edit) = &self.edit {

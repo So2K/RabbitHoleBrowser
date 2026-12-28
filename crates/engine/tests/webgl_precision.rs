@@ -6,6 +6,7 @@ fn versioned_precision_headers_and_validation_present_real_canvas_pixels() {
     engine.loader.load_images = false;
     let mut page = engine.load_html(include_str!("../../../tests/pages/webgl-precision-validation.html"), Url::parse("https://example.test/").unwrap(), Viewport { width: 16., height: 12. });
     engine.restyle(&mut page);
+    engine.present_everything(&mut page);
     let errors: Vec<_> = page.take_console().into_iter().filter(|(level, _)| level == "error").collect();
     assert!(errors.is_empty(), "{errors:?}");
     let frame = engine.snapshot(&page);
