@@ -25,7 +25,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rabbithole_engine::net::{BrokeredResponse, BrokeredSocket, CookieBroker, CookieContext, FetchError, NetworkBroker, RedirectCheck, Request, Response, SocketWriter, Url};
 use rabbithole_engine::script::{AudioOutput, IndexedDbRegistry, WindowHost, WindowInfo, WindowOpenRequest};
@@ -43,7 +43,7 @@ use crate::gui::content::Pixels;
 use super::shm::SharedBuffer;
 use super::transport::Channel;
 use super::wire::{from_bytes, to_bytes, Encode, Writer};
-use crate::gui::browsing_context::{BlankOrigin, ContextBackend, WindowBinding};
+use crate::gui::browsing_context::{ContextBackend, WindowBinding};
 use crate::gui::content::{now_ms, spawn_worker_thread, ContentConfig, DownloadHook, Frame, FromContent, Inbox, Sink, ToContent, VideoLayer};
 
 #[cfg(target_os = "android")]
@@ -118,6 +118,20 @@ pub(super) struct Rpc {
     // None once the reader exits. Registration and disconnect share this
     // lock so a concurrent caller can never wait on a closed channel.
     waiting: Mutex<Option<HashMap<u64, SyncSender<RpcReply>>>>,
+    /// Counts what makes answers to `document.cookie` out of date: the
+    /// browser's word that its cookies changed, and writes of this process.
+    cookie_changes: AtomicU64,
+    cookie_read: Mutex<Option<CookieRead>>,
+}
+
+/// The last answer to `document.cookie`.
+struct CookieRead {
+    url: Url,
+    text: String,
+    /// [`Rpc::cookie_changes`] when it was asked for.
+    changes: u64,
+    /// When the first cookie in it expires.
+    until: Option<Instant>,
 }
 
 struct RpcReader<'a>(&'a Rpc);
@@ -160,6 +174,29 @@ impl Rpc {
             calls.remove(&id);
         }
         reply
+    }
+
+    /// `document.cookie` for `url`. Scripts read it in loops, and every
+    /// question stops the page until the browser answered: an answer holds
+    /// until the browser takes it back ([`ToRenderer::CookiesChanged`]),
+    /// this process writes a cookie, or one of the cookies expires.
+    fn script_cookies(&self, url: &Url) -> String {
+        let changes = self.cookie_changes.load(Ordering::SeqCst);
+        let at = Instant::now();
+        if let Some(r) = lock(&self.cookie_read).as_ref() {
+            if r.changes == changes && r.url == *url && r.until.is_none_or(|t| at < t) {
+                return r.text.clone();
+            }
+        }
+        let RpcReply::Cookies { text, lasts } = self.call(0, 0, RpcCall::CookieScript { url: url.clone() }) else { return String::new() };
+        // (A change since the question has moved the count on.)
+        let until = lasts.map(|s| at + Duration::from_secs(s.min(1 << 30)));
+        *lock(&self.cookie_read) = Some(CookieRead { url: url.clone(), text: text.clone(), changes, until });
+        text
+    }
+
+    fn cookies_changed(&self) {
+        self.cookie_changes.fetch_add(1, Ordering::SeqCst);
     }
 
     /// Run `call` in the browser without waiting. Calls are processed in
@@ -443,13 +480,11 @@ impl CookieBroker for RemoteCookieBroker {
     }
     fn store_response_cookies(&self, _url: &Url, _ctx: &CookieContext, _set_cookie_values: &[String]) {}
     fn script_cookies(&self, url: &Url) -> String {
-        match self.0.call(0, 0, RpcCall::CookieScript { url: url.clone() }) {
-            RpcReply::Text(Some(text)) => text,
-            _ => String::new(),
-        }
+        self.0.script_cookies(url)
     }
     fn store_script_cookie(&self, url: &Url, value: &str) {
         self.0.notify(0, 0, RpcCall::CookieStoreScript { url: url.clone(), value: value.to_string() });
+        self.0.cookies_changed();
     }
 }
 
@@ -475,6 +510,62 @@ impl rabbithole_engine::script::CacheBroker for RemoteStorageBroker {
             RpcReply::Cache(reply) => reply,
             _ => CacheReply::Denied,
         }
+    }
+}
+
+/// The calling tab's `sessionStorage`, which the browser holds: it outlives
+/// this document and this process.
+struct RemoteSessionStorage {
+    rpc: Arc<Rpc>,
+    tab: u64,
+    epoch: u64,
+    /// What the browser's last answer still allows to add, for which origin,
+    /// and when it was asked for.
+    room: Mutex<(usize, Option<(String, Instant)>)>,
+}
+
+/// How long the browser's answer on the room for session storage counts:
+/// other tabs use the same total.
+const ROOM_AGE: Duration = Duration::from_secs(1);
+
+impl StorageBroker for RemoteSessionStorage {
+    fn local_load(&self, origin: &str) -> Vec<(String, String)> {
+        match self.rpc.call(self.tab, self.epoch, RpcCall::SessionLoad { origin: origin.to_string() }) {
+            RpcReply::Entries(entries) => entries,
+            _ => Vec::new(),
+        }
+    }
+    fn local_set(&self, origin: &str, key: &str, value: Option<&str>) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::SessionSet { origin: origin.to_string(), key: key.to_string(), value: value.map(str::to_string) });
+    }
+    fn local_clear(&self, origin: &str) {
+        self.rpc.notify(self.tab, self.epoch, RpcCall::SessionClear { origin: origin.to_string() });
+    }
+    fn local_over_limit(&self, origin: &str, growth: usize) -> bool {
+        let mut room = self.room.lock().unwrap_or_else(|e| e.into_inner());
+        if growth > room.0 || room.1.as_ref().is_none_or(|(of, at)| of != origin || at.elapsed() > ROOM_AGE) {
+            // The writes before this call are counted in the answer, and the
+            // browser keeps the room for longer than it is used here.
+            let asked = Instant::now();
+            *room = match self.rpc.call(self.tab, self.epoch, RpcCall::SessionRoom { origin: origin.to_string(), growth: growth as u64 }) {
+                RpcReply::Id(granted) => (granted.unwrap_or(0) as usize, Some((origin.to_string(), asked))),
+                // The process is going away: the write reaches nobody.
+                _ => return false,
+            };
+        }
+        let over = growth > room.0;
+        if !over { room.0 -= growth; }
+        over
+    }
+    // Session storage has no databases.
+    fn idb_load(&self, _origin: &str) -> Vec<(String, Vec<u8>)> {
+        Vec::new()
+    }
+    fn idb_save(&self, _origin: &str, _name: &str, _snapshot: Vec<u8>) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+    fn idb_delete(&self, _origin: &str, _name: &str) -> io::Result<()> {
+        Err(io::ErrorKind::Unsupported.into())
     }
 }
 
@@ -747,6 +838,7 @@ impl NetworkBroker for RemoteNetworkBroker {
             content_length: head.content_length,
             kind: head.kind,
             url_list: head.url_list,
+            opaque: head.opaque,
             raw_head: None,
             body: Box::new(RemoteBody { net: self.net.clone(), id, stream, current: Vec::new(), pos: 0, unacked: 0 }),
             abort,
@@ -760,14 +852,14 @@ impl NetworkBroker for RemoteNetworkBroker {
         }
     }
 
-    fn websocket_connect(&self, url: &Url, protocols: &[String], initiator: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, url: &Url, protocols: &[String], client: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         let id = self.net.next_id();
         let socket = Arc::new(Socket { state: Mutex::new(SocketState::default()), cv: Condvar::new() });
         lock(&self.net.sockets).insert(id, socket.clone());
         if let Some((tab, epoch)) = self.tab {
             self.net.out.send(&ToBrowser::NetTab { id, tab, epoch });
         }
-        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: initiator.cloned() });
+        self.net.out.send(&ToBrowser::WsConnect { id, url: url.clone(), protocols: protocols.to_vec(), initiator: client.clone() });
         let opened = {
             let deadline = std::time::Instant::now() + WS_OPEN_TIMEOUT;
             let mut state = lock(&socket.state);
@@ -996,11 +1088,11 @@ impl ContextBackend for RemoteContexts {
     fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
         matches!(self.0.call(tab, epoch, RpcCall::Acknowledge { id, ticket }), RpcReply::Bool(true))
     }
-    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, seed }), RpcReply::Bool(true))
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::PrepareBlank { id, ticket }), RpcReply::Bool(true))
     }
-    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool {
-        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, key: expected.to_string() }), RpcReply::Bool(true))
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool {
+        matches!(self.0.call(tab, epoch, RpcCall::AllowJavascript { id, ticket }), RpcReply::Bool(true))
     }
     fn host(&self, _id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost> {
         Arc::new(RemoteWindowHost { rpc: self.0.clone(), tab, epoch })
@@ -1575,7 +1667,11 @@ struct TabCtx {
     #[cfg(target_os = "macos")]
     tile_credits: FrameCredits,
     busy: Arc<AtomicU64>,
+    /// Stops the tab's scripts when the tab is closed.
+    stop: rabbithole_js::StopSignal,
     last_busy: AtomicU64,
+    /// The last task reported again because the tab hangs in it.
+    last_hang: AtomicU64,
     video: Arc<VideoState>,
 }
 
@@ -1655,6 +1751,7 @@ impl Proc {
             loader,
             settings: config.settings,
             local_storage: base.local_storage.clone(),
+            session_storage: Arc::new(Mutex::new(LocalStorage::with_broker(Arc::new(RemoteSessionStorage { rpc: self.rpc.clone(), tab, epoch, room: Mutex::default() })))),
             indexed_db: base.indexed_db.clone(),
             cache_storage: base.cache_storage.clone(),
             next_download_id: base.next_download_id.clone(),
@@ -1667,11 +1764,12 @@ impl Proc {
         };
         let (tx, rx) = channel();
         let busy = Arc::new(AtomicU64::new(0));
-        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), last_busy: AtomicU64::new(0), video: VideoState::new() });
+        let stop = rabbithole_js::StopSignal::default();
+        let ctx = Arc::new(TabCtx { inbox: tx.clone(), #[cfg(any(target_os = "linux", target_os = "android", windows))] pool: Mutex::new(Pool::default()), tiles: Default::default(), #[cfg(target_os = "macos")] frame_credits: FrameCredits::new(BUFFER_FRAME), #[cfg(target_os = "macos")] tile_credits: FrameCredits::new(super::protocol::BUFFER_TILES), busy: busy.clone(), stop: stop.clone(), last_busy: AtomicU64::new(0), last_hang: AtomicU64::new(0), video: VideoState::new() });
         lock(&self.tabs).insert((tab, epoch), ctx.clone());
         let sink = self.sink_for(ctx);
         let this = self.clone();
-        let spawned = spawn_worker_thread(tab, epoch, content, sink.clone(), rx, tx, busy, move || this.tab_ended(tab, epoch));
+        let spawned = spawn_worker_thread(tab, epoch, content, sink.clone(), rx, tx, busy, stop, move || this.tab_ended(tab, epoch));
         if let Err(e) = spawned {
             lock(&self.tabs).remove(&(tab, epoch));
             sink(tab, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
@@ -1698,6 +1796,7 @@ impl Proc {
     /// channel itself when no tab is left (EOF ends `run`).
     fn tab_ended(&self, tab: u64, epoch: u64) {
         lock(&self.tabs).remove(&(tab, epoch));
+        self.out.send(&ToBrowser::Unloaded { tab, epoch });
     }
 
     fn to_tab(&self, tab: u64, epoch: u64, msg: ToContent) {
@@ -1714,7 +1813,13 @@ impl Proc {
                     self.out.send(&ToBrowser::FreeBuffer { tab, epoch, kind: BUFFER_FRAME, stream: 0, buffer });
                 }
             }
+            if matches!(msg, ToContent::Shutdown) {
+                ctx.stop.stop_after(crate::gui::content::CLOSE_GRACE);
+            }
             let _ = ctx.inbox.send(Inbox::Ui(msg));
+        } else if matches!(msg, ToContent::Shutdown) {
+            // Its thread ended before: nothing is left to wait for.
+            self.out.send(&ToBrowser::Unloaded { tab, epoch });
         }
     }
 }
@@ -1944,12 +2049,18 @@ fn writer_loop(channel: Arc<Channel>, rx: Receiver<Outbound>) {
     }
 }
 
-/// Reports busy transitions of every tab, sampled.
+/// Reports busy transitions of every tab, sampled, and once more a task that
+/// has gone on for `HANG_AFTER`: the browser then wakes its UI. While no tab
+/// runs a task the thread sleeps.
 fn busy_loop(proc: Arc<Proc>) {
+    const SAMPLE: Duration = Duration::from_millis(100);
+    let sleeper = &crate::gui::content::hang::RENDERER;
+    sleeper.register();
     #[cfg(target_os = "android")]
     let mut last_trim = None;
     loop {
-        std::thread::sleep(Duration::from_millis(100));
+        sleeper.before_look();
+        let mut running = false;
         let tabs: Vec<_> = lock(&proc.tabs).iter().map(|(k, v)| (*k, v.clone())).collect();
         #[cfg(target_os = "android")]
         if !tabs.is_empty() && pressure::take(&mut last_trim) {
@@ -1959,12 +2070,25 @@ fn busy_loop(proc: Arc<Proc>) {
             }
         }
         for ((tab, epoch), ctx) in tabs {
-            let now = ctx.busy.load(Ordering::Relaxed);
-            if ctx.last_busy.swap(now, Ordering::Relaxed) != now {
+            let now = ctx.busy.load(Ordering::SeqCst);
+            running |= now != 0;
+            let changed = ctx.last_busy.swap(now, Ordering::Relaxed) != now;
+            let hangs = crate::gui::content::hang::hangs(now) && ctx.last_hang.swap(now, Ordering::Relaxed) != now;
+            if changed || hangs {
                 let since_ms_ago = (now != 0).then(|| now_ms().saturating_sub(now));
                 proc.out.send(&ToBrowser::Busy { tab, epoch, since_ms_ago });
             }
         }
+        if !running {
+            #[cfg(target_os = "android")]
+            let limit = pressure::due(last_trim);
+            #[cfg(not(target_os = "android"))]
+            let limit = None;
+            sleeper.sleep(limit);
+        }
+        // The task that ended the sleep has just begun, and most are over
+        // before a sample is due.
+        sleeper.pause(SAMPLE);
     }
 }
 
@@ -2074,7 +2198,7 @@ pub fn run(#[cfg(target_os = "android")] socket: Channel) -> i32 {
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
     let proc = Arc::new(Proc {
         out: out.clone(),
-        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) }),
+        rpc: Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())), cookie_changes: AtomicU64::new(0), cookie_read: Mutex::new(None) }),
         net: Arc::new(Net::new(out.clone())),
         tabs: Mutex::new(HashMap::new()),
         base: OnceLock::new(),
@@ -2230,6 +2354,7 @@ fn read_message(channel: &Channel) -> Result<Option<super::transport::Message>, 
 fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
     match msg {
         ToRenderer::Reply { id, payload } => rpc.reply(id, payload),
+        ToRenderer::CookiesChanged => rpc.cookies_changed(),
         ToRenderer::NetHead { id, result } => net.on_head(id, result),
         ToRenderer::NetData { id, chunk } => net.on_data(id, chunk),
         ToRenderer::NetEnd { id, error } => net.on_end(id, error),
@@ -2270,7 +2395,7 @@ fn deliver(rpc: &Rpc, net: &Net, msg: ToRenderer) {
 pub(super) fn connect_for_tests(channel: Arc<Channel>) -> (Arc<Net>, Arc<Rpc>) {
     let (tx, rx) = queue();
     let out = Out(tx, #[cfg(target_os = "macos")] channel.clone());
-    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())) });
+    let rpc = Arc::new(Rpc { out: out.clone(), next: AtomicU64::new(0), waiting: Mutex::new(Some(HashMap::new())), cookie_changes: AtomicU64::new(0), cookie_read: Mutex::new(None) });
     let net = Arc::new(Net::new(out));
     {
         let channel = channel.clone();

@@ -2,6 +2,7 @@
 //! CSSOM validates itself, in their canonical serialization.
 use super::tokens_to_css;
 use rabbithole_css::Token;
+use rabbithole_style::props::text;
 use rabbithole_style::values;
 
 /// Properties handled here.
@@ -10,12 +11,55 @@ pub(super) fn handles(name: &str) -> bool {
         name,
         "text-transform" | "word-break" | "overflow-wrap" | "word-wrap" | "line-break" | "hyphens" | "text-justify" | "text-align-last"
             | "hyphenate-character" | "text-indent" | "tab-size" | "letter-spacing" | "word-spacing" | "text-align"
-            | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align"
+            | "text-autospace" | "text-spacing-trim" | "hanging-punctuation" | "text-group-align" | "interpolate-size"
+            | "text-box" | "text-box-edge" | "text-box-trim" | "baseline-source" | "initial-letter" | "baseline-shift" | "alignment-baseline" | "dominant-baseline"
+            | "vertical-align" | "ruby-align" | "ruby-merge" | "ruby-overhang" | "ruby-position"
+            | "text-overflow" | "line-clamp" | "max-lines" | "continue" | "block-ellipsis"
     )
 }
 
 fn substituted(tokens: &[Token]) -> bool {
     tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
+}
+
+/// The canonical text of `max-lines`.
+pub(super) fn max_lines_text(count: Option<u32>, auto: bool) -> String {
+    match count {
+        Some(n) if auto => format!("{n} auto"),
+        Some(n) => n.to_string(),
+        None if auto => "auto".into(),
+        None => "none".into(),
+    }
+}
+
+/// The canonical text of a specified `line-clamp`: the line count, then the
+/// block ellipsis when it is not the default (kept between a count and
+/// `auto`), then `auto`; without a count `auto` comes first.
+fn line_clamp(parts: &[&[Token]]) -> Option<String> {
+    let v = text::line_clamp_value(parts)?;
+    if v.none {
+        return Some("none".into());
+    }
+    let written = parts.iter().find(|c| !(values::integer_at_least(c, 1.0).is_some() || values::is_ident(c, "auto") || values::is_ident(c, "-webkit-legacy")));
+    let ellipsis = written.map(|c| tokens_to_css(c)).filter(|t| !(t.eq_ignore_ascii_case("ellipsis") && !(v.count.is_some() && v.auto)));
+    let mut out = Vec::new();
+    match v.count {
+        Some(n) => {
+            out.push(n.to_string());
+            out.extend(ellipsis);
+            if v.auto {
+                out.push("auto".into());
+            }
+        }
+        None => {
+            out.push("auto".into());
+            out.extend(ellipsis);
+        }
+    }
+    if v.legacy {
+        out.push("-webkit-legacy".into());
+    }
+    Some(out.join(" "))
 }
 
 fn css_wide(k: &str) -> bool {
@@ -69,12 +113,23 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
     }
     let has_function = tokens.iter().any(|t| matches!(t, Token::Function(_)));
     Some(match name {
+        "text-overflow" => (parts.len() <= 2 && parts.iter().all(|c| matches!(c, [Token::String(_)]) || values::ident(c).is_some_and(|k| k == "clip" || k == "ellipsis")))
+            .then(|| tokens_to_css(tokens)),
+        "line-clamp" => line_clamp(&parts),
+        "max-lines" => text::max_lines_value(&parts).map(|(n, auto)| max_lines_text(n, auto)),
+        "continue" => keyword(&parts, &["normal", "discard", "collapse", "-webkit-legacy"]),
+        "block-ellipsis" => match parts.as_slice() {
+            [c] => text::block_ellipsis_value(c).map(|_| tokens_to_css(tokens)),
+            _ => None,
+        },
         "text-transform" => text_transform(&parts),
         "word-break" => keyword(&parts, &["normal", "break-all", "keep-all", "break-word", "manual", "auto-phrase"]),
         "overflow-wrap" | "word-wrap" => overflow_wrap(&parts),
         "line-break" => keyword(&parts, &["auto", "loose", "normal", "strict", "anywhere"]),
         "hyphens" => keyword(&parts, &["none", "manual", "auto"]),
-        "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]),
+        "interpolate-size" => keyword(&parts, &["numeric-only", "allow-keywords"]),
+        // `distribute` is a parse-time alias of `inter-character` (CSS Text 3 §7.3).
+        "text-justify" => keyword(&parts, &["auto", "none", "inter-word", "inter-character", "distribute"]).map(|k| if k == "distribute" { "inter-character".to_string() } else { k }),
         "text-align" | "text-align-last" => {
             let [c] = parts.as_slice() else { return Some(None) };
             let Some(k) = values::ident(c) else { return Some(None) };
@@ -98,6 +153,10 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
         }
         "tab-size" => {
             if has_function {
+                // (No percentages, inside a calculation either.)
+                if !rabbithole_style::specified_math::pending_substitution(tokens) && tokens.iter().any(|t| matches!(t, Token::Percentage(_))) {
+                    return Some(None);
+                }
                 return None;
             }
             match parts.as_slice() {
@@ -107,6 +166,41 @@ pub(super) fn specified(name: &str, tokens: &[Token]) -> Option<Option<String>> 
             }
         }
         "text-indent" => text_indent(&parts),
+        // The size comes first, a `calc()` integer as written.
+        "initial-letter" => rabbithole_style::props::keyword_props::specified_checked(name, &parts)?.map(|_| match parts.as_slice() {
+            [a, b] if values::ident(a).is_some() => format!("{} {}", tokens_to_css(b), tokens_to_css(a)),
+            _ => tokens_to_css(tokens),
+        }),
+        // `[ alternate || [ over | under ] ] | inter-character`.
+        "ruby-position" => {
+            let words: Option<Vec<String>> = parts.iter().map(|c| values::ident(c)).collect();
+            match words.unwrap_or_default().iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+                [k @ ("over" | "under" | "alternate" | "inter-character")] => Some((*k).to_string()),
+                ["alternate", side @ ("over" | "under")] | [side @ ("over" | "under"), "alternate"] => Some(format!("alternate {side}")),
+                _ => None,
+            }
+        }
+        "vertical-align" => rabbithole_style::props::keyword_props::vertical_align_parts(&parts).map(|v| {
+            let shift = v.shift.map(|c| match c {
+                [Token::Function(_), ..] => match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                    Some(Some(v)) => v,
+                    _ => tokens_to_css(c),
+                },
+                _ => keyword(&[c], &["sub", "super", "top", "center", "bottom"]).or_else(|| length(c, true, true)).unwrap_or_else(|| tokens_to_css(c)),
+            });
+            let words: Vec<String> = v.source.map(String::from).into_iter().chain(v.alignment).chain(shift).collect();
+            if words.is_empty() { "baseline".into() } else { words.join(" ") }
+        }),
+        // `<length-percentage> | sub | super | top | center | bottom`.
+        "baseline-shift" => match parts.as_slice() {
+            [c @ [Token::Function(_), ..]] => match rabbithole_style::specified_math::specified(name, c, &tokens_to_css) {
+                Some(Some(v)) => Some(v),
+                Some(None) => None,
+                None => Some(tokens_to_css(c)),
+            },
+            [c] => keyword(&parts, &["sub", "super", "top", "center", "bottom"]).or_else(|| length(c, true, true)),
+            _ => None,
+        },
         // Valid values serialize as written.
         "hanging-punctuation" => {
             rabbithole_style::props::keyword_props::specified_checked(name, &parts)?.map(|_| tokens_to_css(tokens))
@@ -201,6 +295,7 @@ mod tests {
         assert_eq!(spec("hanging-punctuation", "last first"), Some(Some("last first".into())));
         assert_eq!(spec("overflow-wrap", "break-spaces"), Some(Some("break-spaces".into())));
         assert_eq!(spec("word-wrap", "break-spaces break-word"), Some(Some("break-word break-spaces".into())));
+        assert_eq!(spec("text-justify", "distribute"), Some(Some("inter-character".into())));
         assert_eq!(spec("overflow-wrap", "break-word anywhere"), Some(None));
         assert_eq!(spec("word-break", "auto"), Some(None));
         assert_eq!(spec("word-break", "break-all keep-all"), Some(None));

@@ -121,7 +121,8 @@ impl Intrinsics {
 }
 
 pub enum Job {
-    Reaction { reaction: PromiseReaction, argument: Value },
+    /// `muted`: the argument is the reason of a muted rejection.
+    Reaction { reaction: PromiseReaction, argument: Value, muted: bool },
     ResolveThenable { promise: ObjectId, thenable: Value, then: Value, ctx: Value },
     Callback { func: Value, this: Value, args: Vec<Value>, ctx: Value },
 }
@@ -460,7 +461,8 @@ pub struct Realm {
     pub deadline: Option<std::time::Instant>,
     /// (wall clock, thread CPU time) when the deadline was set (see
     /// [`Realm::watch_now`]).
-    watch_origin: Option<(std::time::Instant, std::time::Duration)>,
+    watch_origin: Option<WatchOrigin>,
+    wait_limit: std::time::Duration,
     /// Watchdog budget of one task (see [`Realm::begin_task`]); `None`
     /// leaves the deadline to explicit [`Realm::set_deadline`] calls.
     pub task_budget: Option<std::time::Duration>,
@@ -481,6 +483,8 @@ pub struct Realm {
     pub gc_enabled: bool,
     /// Rejected promises with no handler yet (HostPromiseRejectionTracker "reject").
     pub unhandled_rejections: Vec<ObjectId>,
+    /// The scripts whose errors the page may not see (see [`crate::muted`]).
+    pub(crate) muted: crate::muted::Muted,
     /// Promises that got a handler after being reported unhandled ("handle").
     pub rejections_handled_late: Vec<ObjectId>,
     /// Maximum JS frames (Chrome allows roughly 10-13k simple frames).
@@ -509,6 +513,8 @@ pub struct Realm {
     pub(crate) yield_raw: bool,
     /// Host hook for `import()` / modules (unused by the core).
     pub host_data: Option<Box<dyn Any>>,
+    /// The private key of [`Realm::slot`].
+    slot_key: Option<SymbolId>,
     /// Extra GC roots maintained by the host (e.g. DOM node wrappers).
     pub extra_roots: Vec<Value>,
     pub ops_executed: u64,
@@ -587,7 +593,7 @@ pub struct Realm {
 /// deliberately monotonic and is not rolled back on restoration.
 pub struct WatchdogState {
     deadline: Option<std::time::Instant>,
-    origin: Option<(std::time::Instant, std::time::Duration)>,
+    origin: Option<WatchOrigin>,
     budget: Option<std::time::Duration>,
     terminating: bool,
     grace_pending: Option<std::time::Duration>,
@@ -603,6 +609,89 @@ rabbithole_tls::thread_local! {
     static WATCHDOG_CREDIT: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
 }
 
+/// How long a task may wait for work done for it on other threads (large WebGL
+/// draws) when it does nothing else. Waiting costs its own thread next to
+/// nothing, so without a limit an endless loop of such work goes on for as long
+/// as its few steps take to add up. The wait uses the task's budget up in
+/// proportion, whatever the budget is: with the usual 30 s it counts at 1/32.
+///
+/// The limit is that far off because waiting, unlike CPU time, grows when the
+/// machine is hot or busy: a frame that takes minutes to draw there is slow and
+/// not endless. It is no further off because an endless loop of large draws
+/// then stops about as soon as when the drawing threads were started anew for
+/// each draw, which its own thread paid for.
+const WAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(960);
+
+static WAITED_CLOCK: std::sync::OnceLock<fn() -> std::time::Duration> = std::sync::OnceLock::new();
+
+/// Set the clock of the time the calling thread has slept while others worked
+/// for its scripts. It only goes forward. The first one set stays.
+pub fn set_waited_clock(clock: fn() -> std::time::Duration) {
+    let _ = WAITED_CLOCK.set(clock);
+}
+
+fn waited_time() -> std::time::Duration {
+    WAITED_CLOCK.get().map_or(std::time::Duration::ZERO, |clock| clock())
+}
+
+/// The part of the CPU time of other threads that counts as the task's own:
+/// one second in this many. It is work that would be the task's own if it were
+/// not shared out (the vertices of a draw); without it an endless loop of such
+/// work does as many times more of it as there are threads before it is stopped.
+///
+/// It does not count in full because a slow frame is not an endless one: on a
+/// hot phone a page that loads or draws a large scene comes near its budget
+/// with half of that time counted, and would be stopped with all of it.
+///
+/// Measured on a phone of 2017 with eight cores: an endless loop of large
+/// vertex draws is stopped after 27 s and 120 s of CPU time (all threads), on
+/// the same phone hot and busy with other work after 54 s and 142 s. Without
+/// this share it ran for 121 s and used 493 s. When vertices were shaded by the
+/// task's own thread alone it was 35 s and 36 s.
+const HELPED_PER_COUNTED: u32 = 4;
+
+static HELPED_CLOCK: std::sync::OnceLock<fn() -> std::time::Duration> = std::sync::OnceLock::new();
+
+/// Set the clock of the CPU time other threads have spent on work of the
+/// calling thread's scripts that counts. It only goes forward. The first one
+/// set stays.
+pub fn set_helped_clock(clock: fn() -> std::time::Duration) {
+    let _ = HELPED_CLOCK.set(clock);
+}
+
+fn helped_time() -> std::time::Duration {
+    HELPED_CLOCK.get().map_or(std::time::Duration::ZERO, |clock| clock())
+}
+
+/// What a wait counts of `budget` when `limit` of it is all a task may wait.
+fn wait_cost(waited: std::time::Duration, budget: std::time::Duration, limit: std::time::Duration) -> std::time::Duration {
+    if waited.is_zero() || limit.is_zero() {
+        return std::time::Duration::ZERO;
+    }
+    budget.mul_f64((waited.as_secs_f64() / limit.as_secs_f64()).min(1000.0))
+}
+
+/// Where the clocks of the watchdog stood when its deadline was set.
+#[derive(Clone, Copy)]
+struct WatchOrigin {
+    wall: std::time::Instant,
+    cpu: std::time::Duration,
+    waited: std::time::Duration,
+    helped: std::time::Duration,
+    /// The time until the deadline.
+    budget: std::time::Duration,
+}
+
+impl WatchOrigin {
+    /// What a task has used of its budget when the clocks stand at `cpu`,
+    /// `waited` and `helped`.
+    fn used(&self, cpu: std::time::Duration, waited: std::time::Duration, helped: std::time::Duration, wait_limit: std::time::Duration) -> std::time::Duration {
+        cpu.saturating_sub(self.cpu)
+            + wait_cost(waited.saturating_sub(self.waited), self.budget, wait_limit)
+            + helped.saturating_sub(self.helped) / HELPED_PER_COUNTED
+    }
+}
+
 /// Exclude `spent` from the watchdog budget of the running task on this
 /// thread: hosts call it after work done on behalf of a script that is not
 /// script execution itself (forced style/layout, synchronous network
@@ -610,6 +699,17 @@ rabbithole_tls::thread_local! {
 pub fn exclude_from_watchdog(spent: std::time::Duration) {
     WATCHDOG_CREDIT.with(|c| c.set(c.get() + spent));
     crate::regex::shift_deadline(spent);
+    obey_stop_soon();
+}
+
+/// For natives that can take long (a synchronous request, a large draw), when
+/// they are done: if the thread's scripts were asked to stop meanwhile (see
+/// [`StopSignal`]), the running one stops at its next step. It would only look
+/// after hundreds of them, each with such a call in it.
+pub fn obey_stop_soon() {
+    if StopSignal::due_here() {
+        request_post_native();
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -648,7 +748,57 @@ fn remaining_cpu_allowance(deadline: std::time::Instant, now: std::time::Instant
 }
 
 pub(crate) fn wall_deadline() -> Option<std::time::Instant> {
-    WALL_DEADLINE.with(|deadline| deadline.get())
+    let cap = WALL_DEADLINE.with(|deadline| deadline.get());
+    match STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)) {
+        Some(stop) => Some(cap.map_or(stop, |cap| cap.min(stop))),
+        None => cap,
+    }
+}
+
+rabbithole_tls::thread_local! {
+    static STOP: std::cell::RefCell<Option<StopSignal>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Lets another thread stop the scripts of the thread it is installed on, all
+/// realms included: from the asked instant on, a running script ends with an
+/// error it cannot catch, and so does each one started later, until the thread
+/// itself calls [`StopSignal::clear_here`].
+#[derive(Clone, Default)]
+pub struct StopSignal(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl StopSignal {
+    fn clock() -> std::time::Instant {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(std::time::Instant::now)
+    }
+
+    /// Have the calling thread's scripts obey this signal.
+    pub fn install(&self) {
+        STOP.with(|stop| *stop.borrow_mut() = Some(self.clone()));
+    }
+
+    /// Stop the scripts once `grace` has passed (the first request counts).
+    pub fn stop_after(&self, grace: std::time::Duration) {
+        // (Zero stands for no request.)
+        let at = (Self::clock().elapsed() + grace).as_millis().min(u64::MAX as u128) as u64 + 1;
+        let _ = self.0.compare_exchange(0, at, std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn deadline(&self) -> Option<std::time::Instant> {
+        let at = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        (at != 0).then(|| Self::clock() + std::time::Duration::from_millis(at - 1))
+    }
+
+    /// Whether the calling thread's scripts are stopped now.
+    pub fn due_here() -> bool {
+        STOP.with(|stop| stop.borrow().as_ref().and_then(StopSignal::deadline)).is_some_and(|at| std::time::Instant::now() >= at)
+    }
+
+    /// Withdraw a request made to the calling thread: what it runs from here on
+    /// is not stopped by it.
+    pub fn clear_here() {
+        STOP.with(|stop| if let Some(stop) = stop.borrow().as_ref() { stop.0.store(0, std::sync::atomic::Ordering::Relaxed); });
+    }
 }
 
 rabbithole_tls::thread_local! {
@@ -792,10 +942,12 @@ impl Realm {
             gcx: GcPacing::from_env(),
             deadline: None,
             watch_origin: None,
+            wait_limit: WAIT_LIMIT,
             task_budget: None,
             terminating: false,
             gc_enabled: true,
             unhandled_rejections: Vec::new(),
+            muted: Default::default(),
             rejections_handled_late: Vec::new(),
             max_frames: 12_500,
             max_native_depth: 100_000,
@@ -807,6 +959,7 @@ impl Realm {
             ystar: (0, 0),
             yield_raw: false,
             host_data: None,
+            slot_key: None,
             extra_roots: Vec::new(),
             ops_executed: 0,
             current_callee: None,
@@ -1122,6 +1275,35 @@ impl Realm {
         self.symbols.get(sym.0 as usize).and_then(|s| s.description.as_ref()).map(|d| d.to_rust_string()).unwrap_or_default()
     }
 
+    /// Embedder data tied to an ordinary object, which keeps its kind,
+    /// prototype and properties. Scripts can neither see nor forge it: it
+    /// hangs off a private symbol that is never handed out, so a proxy of
+    /// the object or an object inheriting from it does not have it.
+    pub fn slot(&self, obj: ObjectId) -> Option<ObjectId> {
+        let key = PropertyKey::Symbol(self.slot_key?);
+        self.obj(obj).props.get(&key).and_then(|p| p.value.as_object())
+    }
+
+    /// Give `obj` its slot, holding `data` for as long as `obj` lives. An
+    /// object is given one only once: None, and `data` is dropped, when it
+    /// has a slot already.
+    pub fn set_slot(&mut self, obj: ObjectId, data: Box<dyn Any>) -> Option<ObjectId> {
+        if self.slot(obj).is_some() {
+            return None;
+        }
+        let key = match self.slot_key {
+            Some(key) => key,
+            None => {
+                let key = self.new_private_symbol(JsStr::new("slot"));
+                *self.slot_key.insert(key)
+            }
+        };
+        let holder = self.new_object_with_proto(None);
+        self.set_host_data(holder, data);
+        self.obj_mut(obj).props.insert(PropertyKey::Symbol(key), Property::data(Value::Object(holder), 0));
+        Some(holder)
+    }
+
     pub fn is_private_symbol(&self, sym: SymbolId) -> bool {
         self.symbols.get(sym.0 as usize).map(|s| s.is_private).unwrap_or(false)
     }
@@ -1140,6 +1322,7 @@ impl Realm {
         let proto = self.error_proto_for(kind);
         let id = self.alloc(Object::new(Some(proto), ObjectKind::Error));
         self.define_property(id, "message", Value::str(message), HIDDEN);
+        self.note_new_error(id);
         let stack = self.build_stack_string(kind, message);
         if error_log_enabled() {
             let snippet = self.frames.last().and_then(|f| {
@@ -1313,7 +1496,7 @@ impl Realm {
         let mut tmp = Vec::new();
         for j in &self.jobs {
             match j {
-                Job::Reaction { reaction, argument } => {
+                Job::Reaction { reaction, argument, .. } => {
                     trace_reaction(reaction, &mut tmp);
                     tmp.push(argument.clone());
                 }
@@ -1339,6 +1522,7 @@ impl Realm {
         }
         tmp.push(self.async_ctx.clone());
         tmp.extend(self.new_target_stack.iter().cloned());
+        roots.extend(self.muted.errors);
         roots.extend(self.unhandled_rejections.iter().copied());
         roots.extend(self.rejections_handled_late.iter().copied());
         // (A weak realm's templates live with it, see `prepare_weak_realms`.)
@@ -1433,6 +1617,42 @@ impl Realm {
         if self.gc_external_bytes > self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
             self.gc_external_due = true;
         }
+    }
+
+    /// Give back `bytes` noted with [`Realm::note_external_bytes`] that the
+    /// host has released itself.
+    pub fn release_external_bytes(&mut self, bytes: isize) {
+        self.gc_external_bytes = (self.gc_external_bytes - bytes.max(0)).max(0);
+        if self.gc_external_bytes <= self.gc_bytes_budget.max(GC_EXTERNAL_MIN_BYTES) {
+            self.gc_external_due = false;
+        }
+    }
+
+    /// A collection is wanted: the next safe points run it in slices.
+    pub fn request_collection(&mut self) {
+        self.gc_external_due = true;
+    }
+
+    /// Collect now, from within a native that is not `gc_safe`, to get back
+    /// what garbage holds. `held` are the heap values its Rust frames still
+    /// use. Nothing is done (false) while another native forbids it.
+    ///
+    /// The callers' values are roots already: [`Realm::gc_roots`] walks every
+    /// frame and the whole value stack, a call from script leaves `this` and
+    /// the arguments on that stack while the native runs, and compiled code
+    /// keeps its registers in the same slots.
+    pub fn collect_in_native(&mut self, held: &[Value]) -> bool {
+        if !self.gc_enabled || self.gc_block != 1 {
+            return false;
+        }
+        let mark = self.native_roots.len();
+        self.native_roots.extend_from_slice(held);
+        self.native_roots.extend(self.current_callee.map(Value::Object));
+        self.gc_block -= 1;
+        self.gc();
+        self.gc_block += 1;
+        self.native_roots.truncate(mark);
+        true
     }
 
     /// Thresholds for the next cycle, from the heap left by this one.
@@ -1815,7 +2035,9 @@ impl Realm {
     /// Set (or clear) the execution deadline for subsequent JavaScript.
     pub fn set_deadline(&mut self, deadline: Option<std::time::Instant>) {
         self.deadline = deadline;
-        self.watch_origin = thread_cpu_time().map(|c| (std::time::Instant::now(), c));
+        let wall = std::time::Instant::now();
+        let budget = deadline.map_or(std::time::Duration::ZERO, |d| d.saturating_duration_since(wall));
+        self.watch_origin = thread_cpu_time().map(|cpu| WatchOrigin { wall, cpu, waited: waited_time(), helped: helped_time(), budget });
         self.terminating = false;
         self.grace_pending = None;
         self.expired_this_task = false;
@@ -1836,7 +2058,7 @@ impl Realm {
         WatchdogState { deadline: self.deadline, origin: self.watch_origin, budget: self.task_budget,
             terminating: self.terminating, grace_pending: self.grace_pending,
             expired_this_task: self.expired_this_task, credit: WATCHDOG_CREDIT.with(|c| c.get()),
-            regex: crate::regex::watchdog_state(), wall: wall_deadline() }
+            regex: crate::regex::watchdog_state(), wall: WALL_DEADLINE.with(|c| c.get()) }
     }
 
     pub fn restore_watchdog(&mut self, state: WatchdogState) {
@@ -1858,6 +2080,12 @@ impl Realm {
             let credit = WATCHDOG_CREDIT.with(|c| c.get());
             remaining_cpu_allowance(deadline, self.watch_now(), credit)
         })
+    }
+
+    /// How long a task may wait for work of other threads when it does nothing
+    /// else, for tests (see `WAIT_LIMIT`).
+    pub fn set_wait_limit(&mut self, limit: std::time::Duration) {
+        self.wait_limit = limit;
     }
 
     /// Set the per-task watchdog budget used by [`Realm::begin_task`].
@@ -1886,6 +2114,9 @@ impl Realm {
     /// grace period (see [`Realm::set_watchdog_grace`]). Returns whether a
     /// new deadline was set.
     pub fn begin_task(&mut self) -> bool {
+        if self.frames.is_empty() {
+            self.begin_job_muting(None);
+        }
         match self.task_budget {
             Some(budget) => self.begin_task_with(budget),
             None => false,
@@ -1918,13 +2149,15 @@ impl Realm {
     }
 
     /// The watchdog's clock: the wall clock at [`Realm::set_deadline`]
-    /// advanced by the CPU time this thread used since, so a script is
+    /// advanced by the CPU time this thread used since, by a share of the
+    /// time it waited (see `WAIT_LIMIT`) and by the work of other threads that
+    /// counts as its own (see `HELPED_PER_COUNTED`), so a script is
     /// stopped for what it costs, not for the machine being busy with
     /// other processes (wall clock where thread CPU time is unavailable).
     #[inline]
     pub(crate) fn watch_now(&self) -> std::time::Instant {
         match (self.watch_origin, thread_cpu_time()) {
-            (Some((wall, cpu)), Some(now)) => wall + now.saturating_sub(cpu),
+            (Some(o), Some(cpu)) => o.wall + o.used(cpu, waited_time(), helped_time(), self.wait_limit),
             _ => std::time::Instant::now(),
         }
     }
@@ -1972,7 +2205,7 @@ impl Realm {
     /// their frames load the same bundles, and so do the documents of a
     /// site. Small scripts are compiled anew; the cache keeps the most
     /// recent scripts up to a total source size.
-    fn compile_script_cached(&mut self, source: &str, filename: &str, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+    pub(crate) fn compile_script_cached(&mut self, source: &str, filename: &str, completion: bool) -> Result<Rc<FunctionCode>, Value> {
         const MIN_LEN: usize = 4 * 1024;
         const MAX_TOTAL: usize = 32 * 1024 * 1024;
         if source.len() < MIN_LEN || source.len() > MAX_TOTAL / 4 {
@@ -2022,7 +2255,7 @@ impl Realm {
                 code
             }
             None => {
-                let t = self.compile(source, filename, false)?;
+                let t = self.compile_builtin(source, filename)?;
                 BUILTIN_CODE.with(|c| c.borrow_mut().insert(key, t.clone()));
                 t
             }
@@ -2061,9 +2294,20 @@ impl Realm {
         self.compile_escaped(&source, filename, is_module, completion)
     }
 
+    /// [`Realm::compile`] of a script built into the program (see
+    /// [`crate::compiler::compile_builtin_program`]).
+    fn compile_builtin(&mut self, source: &str, filename: &str) -> Result<Rc<FunctionCode>, Value> {
+        let source = crate::value::escape_source(source);
+        self.compile_escaped_by(&source, filename, false, |program| crate::compiler::compile_builtin_program(program, filename, &source))
+    }
+
     /// Compile source already in source-escaped form (`eval`, `Function`:
     /// see [`crate::value::SOURCE_ESC`]).
     pub(crate) fn compile_escaped(&mut self, source: &str, filename: &str, is_module: bool, completion: bool) -> Result<Rc<FunctionCode>, Value> {
+        self.compile_escaped_by(source, filename, is_module, |program| crate::compiler::compile_program_with(program, filename, source, completion))
+    }
+
+    fn compile_escaped_by(&mut self, source: &str, filename: &str, is_module: bool, compile: impl FnOnce(&crate::ast::Program) -> Result<Rc<FunctionCode>, crate::compiler::CompileError>) -> Result<Rc<FunctionCode>, Value> {
         // Bodies the lazy parse skips are checked on other threads
         // meanwhile: their early errors reject the script.
         let validation = crate::validate::start(source);
@@ -2079,7 +2323,7 @@ impl Realm {
                 return Err(self.new_error("SyntaxError", &msg));
             }
         };
-        let r = crate::compiler::compile_program_with(&program, filename, source, completion);
+        let r = compile(&program);
         if let Some(e) = validation.and_then(|v| v.finish()) {
             let msg = format!("{} ({}:{}:{})", e.message, filename, e.line, e.column);
             return Err(self.new_error("SyntaxError", &msg));
@@ -2116,7 +2360,7 @@ impl Realm {
             // queue, and the code it runs may trigger a collection.
             let mut job_roots = Vec::new();
             match &job {
-                Job::Reaction { reaction, argument } => {
+                Job::Reaction { reaction, argument, .. } => {
                     crate::heap::trace_reaction(reaction, &mut job_roots);
                     job_roots.push(argument.clone());
                 }
@@ -2135,14 +2379,19 @@ impl Realm {
             }
             self.job_roots.push(job_roots);
             let r = match job {
-                Job::Reaction { reaction, argument } => self.run_reaction(reaction, argument),
+                Job::Reaction { reaction, argument, muted } => {
+                    self.begin_job_muting(muted.then_some(&argument));
+                    self.run_reaction(reaction, argument)
+                }
                 Job::ResolveThenable { promise, thenable, then, ctx } => {
+                    self.begin_job_muting(None);
                     let saved = std::mem::replace(&mut self.async_ctx, ctx);
                     let r = self.run_resolve_thenable(promise, thenable, then);
                     self.async_ctx = saved;
                     r
                 }
                 Job::Callback { func, this, args, ctx } => {
+                    self.begin_job_muting(None);
                     let saved = std::mem::replace(&mut self.async_ctx, ctx);
                     let r = self.call(func, this, &args).map(|_| ());
                     self.async_ctx = saved;
@@ -2151,7 +2400,7 @@ impl Realm {
             };
             self.job_roots.pop();
             if let Err(e) = r {
-                let msg = self.error_to_string(&e);
+                let msg = if self.is_muted_error(&e) { "Script error.".to_string() } else { self.error_to_string(&e) };
                 self.console_emit("error", format!("Uncaught (in job) {}", msg));
             }
             if self.terminating {
@@ -2245,7 +2494,8 @@ impl Realm {
 
     pub fn new_promise_object(&mut self) -> ObjectId {
         let proto = self.intrinsics.promise_proto;
-        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, rejection_realm: 0 }))))
+        let muted = self.makes_muted_promise();
+        self.alloc(Object::new(Some(proto), ObjectKind::Promise(Box::new(PromiseData { state: PromiseState::Pending, value: Value::Undefined, fulfill_reactions: vec![], reject_reactions: vec![], handled: false, reported: false, muted, rejection_realm: 0 }))))
     }
 
     pub fn resolve_promise(&mut self, promise: ObjectId, value: Value) {
@@ -2312,6 +2562,32 @@ mod console_watchdog_tests {
         assert_eq!(remaining_cpu_allowance(deadline, now, Duration::from_millis(150)), Duration::from_millis(50));
         assert_eq!(remaining_cpu_allowance(now, deadline, Duration::from_millis(10)), Duration::from_millis(110));
         assert_eq!(remaining_cpu_allowance(deadline, now, Duration::MAX), Duration::ZERO);
+    }
+
+    /// A small budget (a frame that hogged its page) does not make a wait
+    /// dearer: the limit is the same for every task.
+    #[test]
+    fn a_wait_uses_up_any_budget_at_the_same_limit() {
+        let s = Duration::from_secs;
+        assert_eq!(wait_cost(s(96), s(30), WAIT_LIMIT), s(3));
+        for budget in [Duration::from_millis(250), s(1), s(30), s(60)] {
+            assert_eq!(wait_cost(Duration::ZERO, budget, WAIT_LIMIT), Duration::ZERO);
+            assert_eq!(wait_cost(s(90), budget, WAIT_LIMIT), budget.mul_f64(90.0 / 960.0));
+            assert_eq!(wait_cost(WAIT_LIMIT, budget, WAIT_LIMIT), budget);
+        }
+        wait_cost(Duration::MAX, s(30), WAIT_LIMIT);
+    }
+
+    /// Only what other threads did since the task began counts, beside its own
+    /// time and its waiting.
+    #[test]
+    fn the_work_of_other_threads_counts_with_the_tasks_own() {
+        let s = Duration::from_secs;
+        let o = WatchOrigin { wall: std::time::Instant::now(), cpu: s(100), waited: s(200), helped: s(300), budget: s(30) };
+        assert_eq!(o.used(s(100), s(200), s(300), WAIT_LIMIT), Duration::ZERO);
+        assert_eq!(o.used(s(102), s(200), s(300), WAIT_LIMIT), s(2));
+        assert_eq!(o.used(s(102), s(232), s(300), WAIT_LIMIT), s(3));
+        assert_eq!(o.used(s(102), s(232), s(300 + 5 * u64::from(HELPED_PER_COUNTED)), WAIT_LIMIT), s(8));
     }
 }
 

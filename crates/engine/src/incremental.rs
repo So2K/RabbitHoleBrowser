@@ -60,6 +60,10 @@ pub struct IncrementalState {
     /// Some element was styled as a query container: layout measures them
     /// for container queries and `cq*` units.
     pub(crate) has_containers: bool,
+    /// Some element is `content-visibility: auto`.
+    pub(crate) has_content_auto: bool,
+    /// Some element was styled `scroll-initial-target: nearest`.
+    pub(crate) has_initial_target: bool,
     /// Revision of this document view and the shared host catalog.
     fonts_seen: Option<(u64, u64)>,
     /// `@font-face` rules seen by the styles (count, hash), to load fonts
@@ -110,11 +114,19 @@ pub struct IncrementalState {
     pub present_area: Option<rabbithole_gfx::Rect>,
     /// Child frame rasters made (this page and below), for tests and benches.
     pub frame_rasters: u64,
+    /// Those of them painted twice, for a frame the page shows through.
+    pub clear_frame_rasters: u64,
+    /// Paint every frame the page shows through twice, whatever is under it:
+    /// what tests compare the shorter way with.
+    pub clear_frames_only: bool,
     /// Inline SVG rasters made, for tests and benches.
     pub svg_rasters: u64,
     /// Canvases (element, 2D surface) whose drawing is taken when the
     /// page is presented.
     pub(crate) pending_canvases: Vec<(NodeId, u32)>,
+    /// Canvas elements in `pending_canvases` left there because they were
+    /// out of sight: the page is repainted when one comes into sight.
+    pub(crate) parked_canvases: HashSet<NodeId>,
     /// A canvas drew since the last script task ended.
     pub(crate) canvas_drawn: bool,
     /// Inputs of the last layout, to detect changes made behind our back.
@@ -136,6 +148,8 @@ pub struct IncrementalState {
     /// Styles of unrendered elements computed since the last style flush
     /// (`getComputedStyle` inside `display: none` subtrees).
     unrendered: std::cell::RefCell<HashMap<NodeId, Option<std::rc::Rc<rabbithole_style::ComputedStyle>>>>,
+    /// How many were computed over the life of the page.
+    unrendered_computed: std::cell::Cell<usize>,
     /// Mutation log entries scanned since the last style flush, whether
     /// one changed the style sheets, and the nodes they changed (see
     /// [`Engine::style_chain_without_flush`]).
@@ -420,6 +434,12 @@ impl IncrementalState {
         }
     }
 
+    /// How many styles of unrendered elements were computed so far (each
+    /// along its whole ancestor chain).
+    pub fn unrendered_styles(&self) -> usize {
+        self.unrendered_computed.get()
+    }
+
     /// A new display list replaced `old`.
     pub(crate) fn display_list_replaced(&mut self, old: rabbithole_layout::DisplayList) {
         if let CanvasSync::Current(s) = self.canvas {
@@ -587,6 +607,7 @@ impl Engine {
             return s.clone();
         }
         let s = self.unrendered_style_uncached(page, node);
+        page.incr.unrendered_computed.set(page.incr.unrendered_computed.get() + 1);
         page.incr.unrendered.borrow_mut().insert(node, s.clone());
         s
     }
@@ -671,12 +692,12 @@ impl Engine {
                 let env = page_media_env(page, self.scripting, self.device_pixel_ratio);
                 if page.resources.background {
                     let mut deferred = Vec::new();
-                    page.sheets = self.loader.collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets_deferred(&page.doc, &page.base_url, env, &mut deferred, Some(origin), &csp, &mut refused);
                     if !deferred.is_empty() {
                         self.start_css_loads(page, deferred);
                     }
                 } else {
-                    page.sheets = self.loader.collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
+                    page.sheets = self.loader.for_files_of(page).collect_stylesheets(&page.doc, &page.base_url, env, Some(origin), &csp, &mut refused);
                 }
                 page.apply_style_refusals(refused);
                 // The cosmetic sheet is recomputed only after `load` (above);
@@ -742,6 +763,7 @@ impl Engine {
         if fresh {
             let mut se = StyleEngine::new(&page.sheets, &env);
             previous_styles = std::mem::replace(&mut page.styles, se.full(&page.doc, &page.sheets, &opts)).styles;
+            page.content.restyled(&page.doc, &log, None);
             incr.style = Some(se);
             incr.stats.style_full += 1;
             incr.layout_full = true;
@@ -749,6 +771,7 @@ impl Engine {
             let se = incr.style.as_mut().expect("style engine");
             let mut out = se.update(&page.doc, &mut page.styles, &log, &opts, &page.sheets);
             previous_styles = std::mem::take(&mut out.previous);
+            page.content.restyled(&page.doc, &log, Some(&out));
             if debug_enabled() {
                 eprintln!("[incr] style: full={} recomputed={} changed={} mutations={}", out.full, out.recomputed, out.changes.len(), log.entries.len());
                 if out.full || out.recomputed > 500 {
@@ -770,8 +793,24 @@ impl Engine {
                 || out.changes.iter().any(crate::images::css_images_changed)
                 || log.entries.iter().any(|m| matches!(m, Mutation::Children { child, .. } if !page.doc.is_connected(*child))));
             damaged |= out.full || !out.changes.is_empty() || !out.flat_changed.is_empty();
-            if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().map(|s| !s.transitions.is_empty() || !s.animations.is_empty()).unwrap_or(false))) {
+            // Pseudo-elements are animation targets of their own.
+            let pseudo_targets = |c: &rabbithole_style::StyleChange| -> Vec<crate::animations::Change> {
+                c.pseudo_old.iter().filter_map(|(which, old)| {
+                    let which = if *which == rabbithole_css::PseudoElement::Marker && page.doc.top_layer.contains(&c.node) { rabbithole_css::PseudoElement::Backdrop } else { *which };
+                    let key = rabbithole_script::pseudo_key(c.node, Some(which))?;
+                    let new = page.styles.pseudo_slot_ref(c.node, which).cloned().flatten();
+                    Some((key, old.clone(), new))
+                }).collect()
+            };
+            let styled_for_effects = |s: &rabbithole_style::ComputedStyle| !s.transitions.is_empty() || !s.animations.is_empty();
+            if !out.full && (!page.anim.is_idle() || out.changes.iter().any(|c| c.new.as_ref().is_some_and(|s| styled_for_effects(s))
+                || pseudo_targets(c).iter().any(|(_, old, new)| new.as_ref().is_some_and(|s| styled_for_effects(s)) || old.as_ref().is_some_and(|s| styled_for_effects(s))))) {
                 anim_changes = out.changes.iter().map(|c| (c.node, c.old.clone(), c.new.clone())).collect();
+                if out.changes.iter().any(|c| !c.pseudo_old.is_empty()) {
+                    for c in &out.changes {
+                        anim_changes.extend(pseudo_targets(c));
+                    }
+                }
             }
             if out.full {
                 incr.stats.style_full += 1;
@@ -971,7 +1010,7 @@ impl Engine {
             // transitions against their styles before it.
             let snapshotted: HashSet<NodeId> = anim_snapshot.iter().map(|c| c.0).collect();
             for (n, old) in anim_snapshot {
-                let new = page.styles.get(n).cloned();
+                let new = crate::animations::style_of_key(&page.styles, n).cloned();
                 if new.as_ref().map(|s| **s != *old).unwrap_or(true) {
                     anim_changes.push((n, Some(old), new));
                 }
@@ -1003,9 +1042,11 @@ impl Engine {
                 })
                 .collect()
         };
-        if anim_full || !anim_changes.is_empty() {
+        if anim_full || !anim_changes.is_empty() || page.anim.has_removed_targets(&page.doc) || !self.var_targets(page).is_empty() {
             self.animations_after_style(page, anim_changes, anim_full);
         }
+        // (The view transition tree follows the rules as they change.)
+        self.vt_update_styles(page);
         if !restyled_bases.is_empty() && !anim_full {
             self.refresh_animation_bases(page, &restyled_bases);
         }
@@ -1128,13 +1169,16 @@ impl Engine {
         let mut clamped = false;
         for _ in 0..4 {
             clamped |= self.flush_layout_once(page);
+            if self.sync_carousel_states(page) {
+                continue;
+            }
             if !page.incr.has_containers {
                 break;
             }
             let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let html = page.doc.html_element();
             let root_style = html.and_then(|h| page.styles.get(h).cloned());
-            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion);
+            let found = collect_containers(&page.layout.root, html, root_style.as_deref(), &page.state.containers, motion, &page.layout.applied_fallbacks, &page.scroll_snapshots);
             if *page.state.containers == found {
                 break;
             }
@@ -1156,8 +1200,11 @@ impl Engine {
 
     fn flush_layout_once(&self, page: &mut Page) -> bool {
         self.flush_style(page);
+        self.update_carousel_styles(page, false);
         self.restore_reattached_images(page);
         page.incr.has_containers |= rabbithole_style::take_containers_seen();
+        page.incr.has_content_auto |= rabbithole_style::take_content_auto_seen();
+        page.incr.has_initial_target |= rabbithole_style::take_initial_target_seen();
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Page { fonts, doc, styles, images, background_images, viewport, scroll_offsets, page_scroll, layout, incr, .. } = page;
         // Inputs changed outside the style system: images, background
@@ -1184,8 +1231,8 @@ impl Engine {
             let mut bg_now: Vec<(String, usize)> = background_images.iter().map(|(k, v)| (k.clone(), img_ptr(v))).collect();
             bg_now.sort();
             // Background images reach layout only as generated `content:
-            // url()` images; any other use (backgrounds, border images) is
-            // painted from the display list.
+            // url()` and `shape-outside` images; any other use (backgrounds,
+            // border images) is painted from the display list.
             let changed: HashSet<&str> = bg_now
                 .iter()
                 .filter(|e| incr.bg_seen.binary_search(e).is_err())
@@ -1285,22 +1332,68 @@ impl Engine {
     /// trigger applied, then select the anchor again when the layout
     /// changed or it was invalidated. Nothing to do at the top of the page.
     pub(crate) fn settle_scroll_anchoring(&self, page: &mut Page) {
-        if page.incr.layout_current() {
+        if (page.page_scroll != (0.0, 0.0) || !page.scroll_offsets.is_empty()) && page.incr.layout_current() {
             self.scroll_anchoring(page);
         }
     }
 
-    fn scroll_anchoring(&self, page: &mut Page) {
+    pub(crate) fn scroll_anchoring(&self, page: &mut Page) {
         let layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
-        if page.page_scroll.1 <= 0.0 {
+        if page.page_scroll.1 <= 0.0 && page.scroll_offsets.is_empty() {
+            page.incr.abspos_toggled = false;
             page.scroll_anchor = None;
+            page.element_anchors.clear();
             return;
         }
         if page.incr.anchor_fresh && page.incr.anchor_layouts == layouts {
             return;
         }
-        if let Some(anchor) = page.scroll_anchor.take() {
+        let toggled = std::mem::take(&mut page.incr.abspos_toggled);
+        // Element scrollers first: their offsets do not move the page's
+        // anchor, which lies outside their contents.
+        let mut adjusted = Vec::new();
+        for (node, anchor) in std::mem::take(&mut page.element_anchors) {
+            if toggled {
+                continue;
+            }
+            let Some(dy) = page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) else { continue };
+            adjusted.push((node, anchor.offset.1, dy));
+        }
+        for (node, was, dy) in adjusted {
+            let Some(b) = page.layout.box_of(&page.doc, node) else { continue };
+            let area = crate::scrolling_area(b);
+            let end = b.scroll_end((b.scroll_width.max(area.0), b.scroll_height.max(area.1))).1.max(0.0);
+            // (An offset that something else moved since the selection, other
+            // than a clamp to a smaller scrolling area, is left alone.)
+            if b.scroll_offset.1 != was && b.scroll_offset.1 != b.clamp_scroll_offset((b.scroll_offset.0, was)).1 {
+                continue;
+            }
+            let y = (was + dy).clamp(0.0, end);
+            let offset = (b.scroll_offset.0, y);
+            if offset == b.scroll_offset && page.scroll_offsets.get(&node) == Some(&offset) {
+                continue;
+            }
+            if debug_enabled() {
+                eprintln!("[incr] scroll anchoring of {node:?}: {:.0} -> {y:.0}", b.scroll_offset.1);
+            }
+            page.scroll_offsets.insert(node, offset);
+            page.pointer.scroll_gen = page.pointer.scroll_gen.wrapping_add(1);
+            page.anim.tl_pending |= page.anim.has_timelines();
+            if page.layout.set_scroll_offset(&page.doc, node, offset) {
+                page.incr.scrolled(node, offset);
+                page.incr.dl_dirty = true;
+            } else {
+                page.incr.layout_dirty = true;
+                page.incr.box_dirty.insert(node);
+            }
+            page.scroll_anchored = true;
+            if self.scripting {
+                page.script.queue_element_scroll(&page.doc, node);
+            }
+        }
+        if page.page_scroll.1 <= 0.0 {
+            page.scroll_anchor = None;
+        } else if let Some(anchor) = page.scroll_anchor.take() {
             let shift = if toggled { None } else { page.layout.scroll_anchor_shift(&page.doc, &page.styles, &anchor) };
             if let Some(dy) = shift {
                 let max_y = (page.layout.height - page.viewport.height).max(0.0);
@@ -1319,12 +1412,10 @@ impl Engine {
         self.select_scroll_anchor(page);
     }
 
-    /// Select the scroll anchor in the current (clean) layout.
-    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
-        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
-        page.incr.anchor_fresh = true;
-        // Priority candidate: the focused element when text-editable.
-        let focused = page.state.focused.filter(|&n| {
+    /// The priority candidate of anchor selection: the focused element
+    /// when it is text-editable.
+    fn anchor_priority(page: &Page) -> Option<NodeId> {
+        page.state.focused.filter(|&n| {
             let Some(el) = page.doc.element(n) else { return false };
             let mutable = el.attr("disabled").is_none() && el.attr("readonly").is_none();
             match el.tag.as_str() {
@@ -1332,8 +1423,38 @@ impl Engine {
                 "input" => mutable && matches!(el.attr("type").unwrap_or("text").to_ascii_lowercase().as_str(), "text" | "search" | "url" | "tel" | "email" | "password" | "number" | ""),
                 _ => page.doc.editing_host(n).is_some(),
             }
-        });
+        })
+    }
+
+    /// Select the scroll anchors in the current (clean) layout.
+    pub(crate) fn select_scroll_anchor(&self, page: &mut Page) {
+        page.incr.anchor_layouts = page.incr.stats.layout_full + page.incr.stats.layout_incremental;
+        page.incr.anchor_fresh = true;
+        let focused = Self::anchor_priority(page);
         page.scroll_anchor = page.layout.scroll_anchor(page.page_scroll, &page.doc, &page.styles, focused);
+        page.element_anchors.clear();
+        for (&node, offset) in &page.scroll_offsets {
+            if offset.1 <= 0.0 {
+                continue;
+            }
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        }
+    }
+
+    /// Select the anchor of `node` again after it was scrolled (the next
+    /// layout selects it otherwise, without an adjustment).
+    pub(crate) fn reselect_element_anchor(&self, page: &mut Page, node: NodeId) {
+        page.element_anchors.retain(|(n, _)| *n != node);
+        if page.incr.layout_current() && !page.doc.has_mutations() {
+            let focused = Self::anchor_priority(page);
+            if let Some(anchor) = page.layout.element_scroll_anchor(node, &page.doc, &page.styles, focused) {
+                page.element_anchors.push((node, anchor));
+            }
+        } else {
+            page.incr.anchor_fresh = false;
+        }
     }
 
     /// A compositor shows promotable animated elements as layers (see
@@ -1368,9 +1489,13 @@ impl Engine {
 
     /// Rebuild the display list if layout or paint inputs changed.
     pub fn flush_display_list(&self, page: &mut Page) {
+        self.drop_forced_contents(page);
         self.flush_layout(page);
+        self.update_content_relevancy(page);
         self.scroll_anchoring(page);
+        self.scroll_to_initial_targets(page);
         self.resnap_after_layout(page);
+        self.update_scroll_states(page);
         if page.incr.dl_dirty {
             self.rebuild_display_list(page);
         }
@@ -1463,7 +1588,7 @@ impl Engine {
         page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(new);
         let damage: Vec<Rect> = damage.into_iter().map(|r| r.intersect(&full)).filter(|r| !r.is_empty()).collect();
-        self.repaint_regions(page, canvas, &damage, 1.0);
+        self.repaint_regions(page, canvas, &damage, 1.0, rabbithole_gfx::Color::WHITE);
         damage
     }
 
@@ -1481,6 +1606,12 @@ impl Engine {
     /// pixels, the same pixels as [`Engine::render_scaled`]. Returns the
     /// repainted device rectangles.
     pub fn render_damage_scaled(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas, scale: f32) -> Vec<rabbithole_gfx::Rect> {
+        self.render_damage_scaled_over(page, canvas, scale, rabbithole_gfx::Color::WHITE)
+    }
+
+    /// [`Engine::render_damage_scaled`] over `backdrop`, the same as for the
+    /// last paint into `canvas`.
+    pub(crate) fn render_damage_scaled_over(&self, page: &mut Page, canvas: &mut rabbithole_gfx::Canvas, scale: f32, backdrop: rabbithole_gfx::Color) -> Vec<rabbithole_gfx::Rect> {
         use rabbithole_gfx::Rect;
         self.present(page);
         let scroll = page.page_scroll;
@@ -1506,9 +1637,9 @@ impl Engine {
         page.incr.animated.clear();
         page.incr.canvas = CanvasSync::Current(scroll);
         if damage.len() == 1 && damage[0] == full {
-            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
+            self.render_scaled_over(page, canvas, scroll, scale, backdrop);
         } else {
-            self.repaint_regions(page, canvas, &damage, scale);
+            self.repaint_regions(page, canvas, &damage, scale, backdrop);
         }
         damage
     }
@@ -1548,7 +1679,9 @@ impl Engine {
             return Some((list, false));
         }
         let pictures = page.incr.animated_damage(&page.display_list, origin)?;
-        Some((rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect()), list_changed))
+        // (Joined rectangles and those of the pictures may cut a 3D group again.)
+        let all = rabbithole_layout::merge_damage(list.into_iter().chain(pictures).collect());
+        Some((rabbithole_layout::hold_groups_moved(&page.display_list.items, all, origin, None)?, list_changed))
     }
 
     /// Diagnostics (scroll statistics): why [`Engine::paint_damage_since`]
@@ -1570,14 +1703,14 @@ impl Engine {
         page.incr.canvas = CanvasSync::Current(origin);
     }
 
-    fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect], scale: f32) {
+    pub(crate) fn repaint_regions(&self, page: &Page, canvas: &mut rabbithole_gfx::Canvas, damage: &[rabbithole_gfx::Rect], scale: f32, backdrop: rabbithole_gfx::Color) {
         use rabbithole_gfx::Rect;
         let scroll = page.page_scroll;
         let damage = rabbithole_layout::merge_damage(damage.to_vec());
         // Mostly everything: one full pass is cheaper than several clipped.
         let area: f32 = damage.iter().map(|r| r.w * r.h).sum();
         if area > 0.6 * canvas.width as f32 * canvas.height as f32 {
-            self.render_scaled(page, canvas, scroll.0, scroll.1, scale);
+            self.render_scaled_over(page, canvas, scroll, scale, backdrop);
             return;
         }
         let scaled = (scale - 1.0).abs() > 1e-3;
@@ -1585,7 +1718,7 @@ impl Engine {
             // Snap to whole pixels so the repaint covers what it clips.
             let r = Rect::new(r.x.floor(), r.y.floor(), (r.right().ceil() - r.x.floor()).max(0.0), (r.bottom().ceil() - r.y.floor()).max(0.0));
             canvas.push_clip(r);
-            canvas.fill_rect(r, rabbithole_gfx::Color::WHITE);
+            canvas.fill_rect(r, backdrop);
             if page.background.a == 255 {
                 canvas.fill_rect(r, page.background);
             }
@@ -1602,8 +1735,9 @@ impl Engine {
     }
 }
 
-/// Some content image (of `::before`, `::after`, `::marker` or an element
-/// replaced by `content: <image>`) shows one of the images `urls` names.
+/// Some image layout reads shows one of the images `urls` names: a content
+/// image (of `::before`, `::after`, `::marker` or an element replaced by
+/// `content: <image>`) or a `shape-outside` image.
 fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<&str>) -> bool {
     if urls.is_empty() {
         return false;
@@ -1625,6 +1759,10 @@ fn generated_content_uses(styles: &rabbithole_style::StyledTree, urls: &HashSet<
 fn style_uses_urls(s: &rabbithole_style::ComputedStyle, urls: &HashSet<&str>) -> bool {
     let mut used = false;
     s.content.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
+    // (A shape image moves the lines around its float.)
+    if let Some(image) = crate::images::shape_image(s) {
+        image.for_each_url(&mut |u| used |= urls.contains(crate::images::mask_key(u).as_str()));
+    }
     if let Some(image) = s.list_style_image.as_deref() {
         image.for_each_url(&mut |u| used |= urls.contains(u.as_str()));
     }
@@ -1642,8 +1780,10 @@ fn collect_containers(
     root_style: Option<&rabbithole_style::ComputedStyle>,
     previous: &HashMap<NodeId, rabbithole_css::container::ContainerInfo>,
     motion: Option<(NodeId, (f32, f32))>,
+    applied_fallbacks: &HashMap<rabbithole_layout::AnchorKey, String>,
+    snapshots: &HashMap<NodeId, crate::snap::ScrollSnapshot>,
 ) -> HashMap<NodeId, rabbithole_css::container::ContainerInfo> {
-    use rabbithole_css::container::{ContainerInfo, ScrollInfo};
+    use rabbithole_css::container::{AnchoredInfo, ContainerInfo, ScrollInfo};
     let mut out = HashMap::new();
     let mut stack = vec![root];
     // `ch`, `ex` and `ic` come in em: container queries want px.
@@ -1666,7 +1806,7 @@ fn collect_containers(
                 | rabbithole_style::Display::TableRowGroup | rabbithole_style::Display::TableHeaderGroup | rabbithole_style::Display::TableFooterGroup
                 | rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup
         );
-        if (s.container_inline && !table_like) || s.container_scroll_state {
+        if (s.container_inline && !table_like) || s.container_scroll_state || s.container_anchored {
             if let Some(n) = b.node {
                 // Vertical subtrees are laid out transposed (logical
                 // width = inline size).
@@ -1725,6 +1865,13 @@ fn collect_containers(
                             }
                         }
                     }
+                    if let Some(s) = snapshots.get(&n) {
+                        info.stuck = s.stuck;
+                        info.snapped = s.snapped;
+                        if let Some(sides) = s.root_scrollable {
+                            info.scrollable = sides;
+                        }
+                    }
                     info
                 });
                 out.entry(n).or_insert_with(|| ContainerInfo {
@@ -1747,6 +1894,7 @@ fn collect_containers(
                     root_cap: root_units.3,
                     root_lh: root_units.4,
                     scroll_state,
+                    anchored: s.container_anchored.then(|| AnchoredInfo { fallback: applied_fallbacks.get(&(n, None)).cloned() }),
                 });
             }
         }
@@ -1804,6 +1952,18 @@ fn in_svg(doc: &Document, n: NodeId) -> bool {
     doc.element(n).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Svg)
 }
 
+/// Is the text of attribute `name` in the generated content of `node`
+/// (`content: attr(name)`)? Its computed style is the same whatever the text.
+fn shows_attr(styles: &rabbithole_style::StyledTree, node: NodeId, name: &str) -> bool {
+    use rabbithole_css::PseudoElement;
+    let shows = |s: &rabbithole_style::ComputedStyle| match &s.content {
+        rabbithole_style::Content::Items(items) => items.iter().any(|i| matches!(i, rabbithole_style::ContentItem::Attr(a) if a.eq_ignore_ascii_case(name))),
+        _ => false,
+    };
+    styles.get(node).is_some_and(|s| shows(s))
+        || [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().any(|p| styles.pseudo(node, p).is_some_and(|s| shows(s)))
+}
+
 fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &MutationLog, dirty: &mut HashSet<NodeId>, full: &mut bool) {
     if log.overflow {
         *full = true;
@@ -1837,6 +1997,11 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
             dirty.extend(doc.descendants(root).filter(|&d| doc.is_element(d, "slot")));
         }
     };
+    // Nothing in a `<head>` that is not displayed has a box (the links,
+    // scripts and styles pages keep adding there), or had one: a change of
+    // its display is a style change, and damages it.
+    let head = doc.head().filter(|&h| styles.styles.get(h).and_then(|s| s.as_ref()).is_some_and(|s| s.display.is_none()));
+    let unboxed = |n: NodeId| head.is_some_and(|h| n == h || doc.parent(n) == Some(h));
     let mut parents_done: HashSet<NodeId> = HashSet::new();
     // Numbered list markers count their `li` siblings: an inserted or
     // removed child renumbers the ordinal markers after it (all of them in
@@ -1851,13 +2016,16 @@ fn damage_from_log(doc: &Document, styles: &rabbithole_style::StyledTree, log: &
     let mut renumbered_all: HashSet<NodeId> = HashSet::new();
     for m in &log.entries {
         match m {
+            Mutation::Attr { node, .. } | Mutation::Node { node } if unboxed(*node) => {}
+            Mutation::Children { parent, .. } if unboxed(*parent) => {}
+            Mutation::Text { node } if doc.parent(*node).is_some_and(&unboxed) => {}
             Mutation::Attr { node, name, .. } => {
                 // These reach the boxes of HTML elements only through their
                 // styles: when no style changed, the boxes stay as they are.
                 let style_only = matches!(name.as_str(), "class" | "id" | "style" | "title" | "role" | "tabindex")
                     || (name.starts_with("data-") && !name.starts_with("data-rh-"))
                     || name.starts_with("aria-");
-                if style_only && style_quiet && doc.element(*node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html) {
+                if style_only && style_quiet && doc.element(*node).is_some_and(|e| e.ns == rabbithole_dom::Namespace::Html) && !shows_attr(styles, *node, name) {
                     continue;
                 }
                 add_with_children(*node, dirty);
@@ -1962,6 +2130,8 @@ fn check_styles(doc: &Document, inc: &rabbithole_style::StyledTree, full: &rabbi
             ("::before", inc.before.get(n).cloned().flatten(), full.before.get(n).cloned().flatten()),
             ("::after", inc.after.get(n).cloned().flatten(), full.after.get(n).cloned().flatten()),
             ("::marker", inc.marker.get(n).cloned().flatten(), full.marker.get(n).cloned().flatten()),
+            ("::first-letter", inc.first_letter.get(n).cloned().flatten(), full.first_letter.get(n).cloned().flatten()),
+            ("::first-line", inc.first_line.get(n).cloned().flatten(), full.first_line.get(n).cloned().flatten()),
         ];
         for (what, a, b) in pairs {
             let same = match (&a, &b) {
@@ -1969,7 +2139,15 @@ fn check_styles(doc: &Document, inc: &rabbithole_style::StyledTree, full: &rabbi
                 (None, None) => true,
                 _ => false,
             };
-            if !same {
+            let pseudo = match what {
+                "::before" => Some(rabbithole_css::PseudoElement::Before),
+                "::after" => Some(rabbithole_css::PseudoElement::After),
+                "::marker" => Some(rabbithole_css::PseudoElement::Marker),
+                "::first-letter" => Some(rabbithole_css::PseudoElement::FirstLetter),
+                "::first-line" => Some(rabbithole_css::PseudoElement::FirstLine),
+                _ => None,
+            };
+            if !same && !pseudo.is_some_and(|p| rabbithole_script::pseudo_key(n, Some(p)).is_some_and(animated)) {
                 let path: Vec<String> = {
                     let mut v = Vec::new();
                     let mut cur = Some(n);

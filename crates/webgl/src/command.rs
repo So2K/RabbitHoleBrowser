@@ -476,6 +476,7 @@ impl Command {
         matches!(
             self,
             Self::Clear(_)
+                | Self::ClearBuffer(..)
                 | Self::BlitFramebuffer(..)
                 | Self::DrawArrays(..)
                 | Self::DrawElements(..)

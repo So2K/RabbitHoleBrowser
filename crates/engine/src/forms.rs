@@ -226,6 +226,23 @@ pub(crate) fn submit_request_with_entries(
     files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
     entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
 ) -> Option<Request> {
+    let mut request = unchecked_request(page, form, submitter, files, entries)?;
+    let policies = crate::page_csp(page);
+    if rabbithole_net::csp::check_url(&policies, "form-action", &request.url, false).iter().any(|v| !v.report_only) {
+        return None;
+    }
+    request.form_action = rabbithole_net::csp::FormAction::new(&policies, page.frame_id, &request.url);
+    Some(request)
+}
+
+/// The submission's request, before `form-action` has its say.
+pub(crate) fn unchecked_request(
+    page: &Page,
+    form: NodeId,
+    submitter: Option<NodeId>,
+    files: &dyn Fn(NodeId) -> Vec<ChosenFile>,
+    entries: Option<&[(String, rabbithole_script::FormSubmissionValue)]>,
+) -> Option<Request> {
     use rabbithole_net::fetch::form_line_endings;
     use rabbithole_script::FormSubmissionValue;
     if page.frame_forms_disabled { return None; }
@@ -312,7 +329,7 @@ pub(crate) fn submit_request_with_entries(
             Request::get(url)
         }
     };
-    let mut req = req.with_referer(page.navigation_source_url()).with_user_activation(page.user_activation_active());
+    let mut req = req.with_referer(page.navigation_source_url()).from_client(page.client()).with_user_activation(page.user_activation_active());
     // The document's referrer policy; `rel=noreferrer` on the form wins.
     let noreferrer = doc.attr(form, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer")));
     req.referrer_policy = if noreferrer { rabbithole_net::ReferrerPolicy::NoReferrer } else { page.referrer_policy };
@@ -424,9 +441,9 @@ impl Page {
         self.doc.form_controls(form).find(|&n| self.doc.is_submit_button(n))
     }
 
-    /// Build the submission request for a form.
+    /// Build the submission request for a form that a click of the user submits.
     pub fn submit_request(&self, form: NodeId, submitter: Option<NodeId>, files: &dyn Fn(NodeId) -> Vec<ChosenFile>) -> Option<Request> {
-        submission_request(self, form, submitter, files)
+        submission_request(self, form, submitter, files).map(|request| request.with_user_activation(true))
     }
 
     /// Placeholder text of a control.

@@ -243,7 +243,15 @@ pub(crate) fn canvas_surface_shown(page: &mut Page, node: NodeId, surface: u32, 
         Some(c) => c.1 = surface,
         None => page.incr.pending_canvases.push((node, surface)),
     }
-    page.incr.canvas_drawn = true;
+    // A canvas far out of sight keeps its pixels pending (they are taken the
+    // next time the page is presented, for instance when it scrolls near),
+    // but drawing in it does not by itself ask for a repaint.
+    if !same || page.canvas_near_viewport(node) {
+        page.incr.parked_canvases.remove(&node);
+        page.incr.canvas_drawn = true;
+    } else {
+        page.incr.parked_canvases.insert(node);
+    }
 }
 
 /// The current pixels of 2D surface `surface` of the page's realm.
@@ -382,7 +390,53 @@ impl Page {
             return true;
         }
         let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
-        self.layout.near_scrollports(&self.doc, node, viewport, self.viewport.height)
+        self.layout.near_scrollports(&self.doc, node, viewport, self.viewport.height, self.page_scroll)
+    }
+
+    /// May canvas `node` show in or near the viewport? False only when it
+    /// is out of sight by the last layout made: no box, `visibility` other
+    /// than visible, or far outside the viewport or one of its scrollports
+    /// (a viewport height of margin, like [`Page::video_near_viewport`]).
+    /// Canvases of frames answer true.
+    ///
+    /// The layout may be older than the document: what is put off for a
+    /// canvas is exact, and is checked again when the page is presented.
+    pub fn canvas_near_viewport(&self, node: NodeId) -> bool {
+        let viewport = Rect::new(self.page_scroll.0, self.page_scroll.1, self.viewport.width, self.viewport.height);
+        self.frame_depth != 0 || self.canvas_may_show(node, viewport, self.viewport.height)
+    }
+
+    /// May canvas `node` show within `margin` of the document area `area`?
+    fn canvas_may_show(&self, node: NodeId, area: Rect, margin: f32) -> bool {
+        if node >= self.doc.nodes.len() {
+            return true;
+        }
+        if !self.doc.is_connected(node) {
+            return false;
+        }
+        if let Some(style) = self.styles.get(node) {
+            if matches!(style.display, rabbithole_style::Display::None) || !matches!(style.visibility, rabbithole_style::Visibility::Visible) {
+                return false;
+            }
+        }
+        match self.layout.moved_at_paint(&self.doc, node) {
+            Some(moved) => moved || self.layout.near_scrollports(&self.doc, node, area, margin, self.page_scroll),
+            // No box: not rendered, unless the layout does not know it yet.
+            None => self.script.dom_dirty || !self.incr.layout_current(),
+        }
+    }
+
+    /// Did a canvas whose new pixels were left pending come into sight? Each
+    /// one is reported once.
+    pub(crate) fn parked_canvas_shown(&mut self) -> bool {
+        if self.incr.parked_canvases.is_empty() {
+            return false;
+        }
+        let shown: Vec<NodeId> = self.incr.parked_canvases.iter().copied().filter(|&n| self.canvas_near_viewport(n)).collect();
+        for node in &shown {
+            self.incr.parked_canvases.remove(node);
+        }
+        !shown.is_empty()
     }
 
     /// Does the embedder composite pictures of this size for `node` itself?
@@ -563,7 +617,20 @@ impl Engine {
     /// changed since they were last painted (recursively). Embedders call
     /// this before painting a page's display list themselves;
     /// [`Engine::render_damage`] and the other incremental paths call it.
+    ///
+    /// Canvases far out of sight keep their pixels pending, see
+    /// [`Engine::present_everything`].
     pub fn present(&self, page: &mut Page) {
+        self.present_canvases(page, false);
+    }
+
+    /// [`Engine::present`] for an embedder about to read the whole display
+    /// list (printing): every canvas is brought up to date, seen or not.
+    pub fn present_everything(&self, page: &mut Page) {
+        self.present_canvases(page, true);
+    }
+
+    fn present_canvases(&self, page: &mut Page, all_canvases: bool) {
         if page.has_video_resync() && self.resync_videos(page) {
             self.paint_frames(page);
         }
@@ -575,14 +642,15 @@ impl Engine {
                 Some(area) => {
                     // Placeholders outside the painted area stay pending.
                     let near: std::collections::HashSet<NodeId> = page.incr.pending_svgs.iter()
-                        .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0)).map(|p| p.node).collect();
+                        .filter(|p| page.layout.near_scrollports(&page.doc, p.node, area, 0.0, page.page_scroll)).map(|p| p.node).collect();
                     self.raster_svgs(page, |p| near.contains(&p.node));
                 }
             }
         }
         if !page.incr.pending_canvases.is_empty() {
-            self.take_canvases(page);
+            self.take_canvases(page, all_canvases);
         }
+        self.check_backdrops(page);
         if crate::frames::frames_unpainted(page) {
             self.raster_frames(page, false);
         }
@@ -671,14 +739,21 @@ impl Engine {
     }
 
     /// Install the pixels of the canvases drawn since the page was last
-    /// presented.
-    fn take_canvases(&self, page: &mut Page) {
+    /// presented: those that can be seen soon, or `all`. Asking a WebGL canvas
+    /// for its pixels is what makes it rasterise deferred frames.
+    fn take_canvases(&self, page: &mut Page, all: bool) {
         // (Scripts running: the surfaces are out of reach.)
         if page.script.host.is_none() {
             return;
         }
         let mut swaps: Vec<(Arc<Image>, Arc<Image>)> = Vec::new();
         for (node, surface) in std::mem::take(&mut page.incr.pending_canvases) {
+            if !all && !page.canvas_near_viewport(node) {
+                page.incr.pending_canvases.push((node, surface));
+                page.incr.parked_canvases.insert(node);
+                continue;
+            }
+            page.incr.parked_canvases.remove(&node);
             let Some(old) = page.images.get(&node).cloned() else { continue };
             let Some(img) = canvas_image(page, surface) else { continue };
             let img = Arc::new(img);
@@ -705,9 +780,10 @@ impl Engine {
     }
 
     /// The display list painting `page` shows: its own, or, when rasters
-    /// wait for [`Engine::present`] (the embedder did not call it), a copy
-    /// showing them.
-    pub(crate) fn display_list_to_paint<'a>(&self, page: &'a Page) -> Cow<'a, rabbithole_layout::DisplayList> {
+    /// wait for [`Engine::present`] (the embedder did not call it, or a canvas
+    /// was out of sight), a copy showing them. Of the pending canvases those
+    /// in the painted document area `area` are read (`None`: all of them).
+    pub(crate) fn display_list_to_paint<'a>(&self, page: &'a Page, area: Option<Rect>) -> Cow<'a, rabbithole_layout::DisplayList> {
         let mut swaps = self.frame_swaps(page);
         for p in &page.incr.pending_svgs {
             if p.shown(page) && p.visible(page) {
@@ -717,6 +793,9 @@ impl Engine {
             }
         }
         for &(node, surface) in &page.incr.pending_canvases {
+            if area.is_some_and(|area| !page.canvas_may_show(node, area, 0.0)) {
+                continue;
+            }
             if let (Some(old), Some(img)) = (page.images.get(&node), canvas_image(page, surface)) {
                 swaps.push((old.clone(), Arc::new(img)));
             }
@@ -1125,7 +1204,7 @@ mod video_tests {
                 let c = &page.frames.children[0];
                 let image = c.image.clone().expect("frame raster");
                 let child = c.page.as_deref().unwrap();
-                let full = engine.render_frame(child, &child.display_list, c.size);
+                let full = engine.render_frame(child, &child.display_list, c.size, c.backdrop);
                 assert_eq!((image.width, image.height), (full.width, full.height), "scale {scale}");
                 assert!(image.rgba == full.rgba, "damage raster differs from a full repaint at scale {scale}, phase {phase}");
             }

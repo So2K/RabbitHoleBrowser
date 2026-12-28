@@ -97,6 +97,33 @@ pub(crate) enum CollectionQuery {
     Children,
     /// `Node.childNodes`.
     ChildNodes,
+    /// `document.forms`, `.links` and the like.
+    Document(DocumentList),
+}
+
+/// The collections a document keeps, each always the same object.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum DocumentList {
+    Forms,
+    Images,
+    Links,
+    Anchors,
+    Scripts,
+    Embeds,
+}
+
+impl DocumentList {
+    fn holds(self, doc: &Document, n: NodeId) -> bool {
+        let Some(el) = doc.element(n) else { return false };
+        match self {
+            DocumentList::Forms => el.tag == "form",
+            DocumentList::Images => el.tag == "img",
+            DocumentList::Links => matches!(el.tag.as_str(), "a" | "area") && el.attr("href").is_some(),
+            DocumentList::Anchors => el.tag == "a" && el.attr("name").is_some(),
+            DocumentList::Scripts => el.tag == "script",
+            DocumentList::Embeds => el.tag == "embed",
+        }
+    }
 }
 
 /// A live collection: the query, its root and the DOM state it was last
@@ -185,6 +212,15 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
             }
             kids
         }
+        CollectionQuery::Document(list) => {
+            let position = parser_snapshot_position(root.doc);
+            with_doc(root.doc, |doc| {
+                doc.descendants(Document::ROOT)
+                    .filter(|&n| parser_node_is_visible(position, n) && list.holds(doc, n))
+                    .map(|n| NodeRef { doc: root.doc, node: n })
+                    .collect()
+            })
+        }
         CollectionQuery::ClassNames(classes) => with_doc(root.doc, |doc| {
             // Document-wide lookups of a rare class go through the class index.
             if root.node == Document::ROOT && !classes.is_empty() {
@@ -251,9 +287,9 @@ fn collection_nodes(live: &LiveCollection) -> Vec<NodeRef> {
 
 fn collection_stamp(live: &LiveCollection) -> (u64, Option<NodeId>) {
     let epoch = with_doc(live.root.doc, |doc| doc.epoch());
-    // Only the child lists hide nodes the parser has not yet reached.
+    // Only these hide nodes the parser has not yet reached.
     let cursor = match live.query {
-        CollectionQuery::Children | CollectionQuery::ChildNodes => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
+        CollectionQuery::Children | CollectionQuery::ChildNodes | CollectionQuery::Document(_) => parser_snapshot_position(live.root.doc).map(|(cursor, _)| cursor),
         _ => None,
     };
     (epoch, cursor)
@@ -312,7 +348,9 @@ pub(crate) fn refresh_item(realm: &mut Realm, collection: ObjectId, item: Option
         // Another realm's code reads the list: a native of the list's own
         // realm runs with the documents its root refers to.
         // (`item` may be the page's own function that reads the list again.)
-        thread_local!(static ASKING: Cell<bool> = const { Cell::new(false) });
+        rabbithole_tls::thread_local! {
+            static ASKING: Cell<bool> = const { Cell::new(false) };
+        }
         if ASKING.replace(true) {
             return;
         }
@@ -690,12 +728,19 @@ fn repoint_wrappers(realm: &mut Realm, moves: &[(NodeRef, NodeRef)], removed_fro
     let shared = crate::agent::multi_realm(realm);
     let st = state();
     let mut st = st.borrow_mut();
-    if !st.observers.is_empty() {
+    // (All the moves leave one document for another.) Building a list from
+    // parsed documents in one task adopts thousands of nodes while thousands
+    // of records wait: only look through them when they can hold one.
+    let documents = moves.first().map(|(from, to)| (from.doc, to.doc));
+    if let Some((_, to)) = documents.filter(|(from, _)| !st.observers.is_empty() && (st.recorded_docs.contains(from) || st.observers.iter().any(|reg| reg.target.doc == *from))) {
+        st.recorded_docs.insert(to);
         let identities: HashMap<_, _> = moves.iter().copied().collect();
         let remap = |n: &mut NodeRef| { if let Some(&new) = identities.get(n) { *n = new; } };
         for reg in &mut st.observers {
             remap(&mut reg.target);
-            reg.transient_targets.iter_mut().for_each(&remap);
+            for (from, to) in moves {
+                if reg.transient_targets.remove(from) { reg.transient_targets.insert(*to); }
+            }
         }
         for rec in st.mutation_records.values_mut().flatten() {
             remap(&mut rec.target);
@@ -866,12 +911,15 @@ fn insert_validity(realm: &mut Realm, parent: NodeRef, node: NodeRef, child: Opt
 impl ObserverReg {
     fn covers(&self, st: &HostState, node: NodeRef) -> bool {
         if self.target == node { return true; }
-        if !self.subtree || (self.target.doc != node.doc && !self.transient_targets.iter().any(|root| root.doc == node.doc)) {
+        if !self.subtree || (self.target.doc != node.doc && self.transient_targets.is_empty()) {
             return false;
         }
         with_doc_in_state(st, node.doc, |doc| {
-            std::iter::once(&self.target).chain(&self.transient_targets)
-                .any(|root| *root == node || root.doc == node.doc && doc.is_ancestor(root.node, node.node))
+            if self.target.doc == node.doc && doc.is_ancestor(self.target.node, node.node) { return true; }
+            // (There can be thousands of these: a list built again and again
+            // in one task.)
+            !self.transient_targets.is_empty() && std::iter::successors(Some(node.node), |&n| doc.parent(n))
+                .any(|n| self.transient_targets.contains(&NodeRef { doc: node.doc, node: n }))
         })
     }
 }
@@ -898,6 +946,8 @@ impl HostState {
 
     fn queue_record(&mut self, realm: &mut Realm, observer: ObjectId, record: MutationRecord) {
         self.notify_observer(realm, observer);
+        let siblings = record.previous_sibling.iter().chain(&record.next_sibling);
+        self.recorded_docs.extend(std::iter::once(&record.target).chain(&record.added).chain(&record.removed).chain(siblings).map(|n| n.doc));
         self.mutation_records.entry(observer).or_default().push(record);
     }
 }
@@ -982,9 +1032,8 @@ fn record_child_list_change(realm: &mut Realm, parent: NodeRef, added: Vec<NodeR
         if reg.child_list && !hits.contains(&observer) { hits.push(observer); }
         if reg.subtree && !removed.is_empty() {
             let transient = &mut st.observers[index].transient_targets;
-            for &child in &removed {
-                if !transient.contains(&child) { transient.push(child); }
-            }
+            transient.extend(&removed);
+            st.recorded_docs.extend(removed.iter().map(|n| n.doc));
             st.notify_observer(realm, observer);
         }
     }
@@ -1179,11 +1228,14 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
     // Post-connection steps in tree order: scripts run and frames are set
     // up one after the other, so a script sees the frames inserted before
     // it (not those after it) with a content window.
-    enum Step { Script(NodeId), Frame(NodeId) }
+    enum Step { Script(NodeId), Frame(NodeId), Canvas(NodeId) }
     let mut steps = Vec::new();
+    let canvas_inserted;
     {
         let st = state();
         let st = st.borrow();
+        // (Registered by canvas.js: without it no canvas was drawn.)
+        canvas_inserted = st.protos.get("__canvas_inserted").copied();
         with_env(|env| {
             let doc = env.doc();
             for n in inserted {
@@ -1192,6 +1244,8 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                         steps.push(Step::Script(d));
                     } else if matches!(doc.tag(d), Some("iframe" | "frame")) {
                         steps.push(Step::Frame(d));
+                    } else if canvas_inserted.is_some() && doc.tag(d) == Some("canvas") {
+                        steps.push(Step::Canvas(d));
                     }
                 }
             }
@@ -1219,6 +1273,13 @@ fn after_insert_connected(realm: &mut Realm, inserted: &[NodeRef]) -> JsResult<(
                 connect_initial_blank_frame(realm, f);
             }
             Step::Script(sc) => run_script_element(realm, NodeRef::main(sc)),
+            // What was drawn while it was detached is shown from now on.
+            Step::Canvas(c) => {
+                if let Some(f) = canvas_inserted {
+                    let canvas = wrap(realm, NodeRef::main(c));
+                    realm.call(Value::Object(f), Value::Undefined, &[canvas])?;
+                }
+            }
         }
     }
     Ok(())
@@ -1417,6 +1478,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
         return;
     }
     let external = src.is_some();
+    let mut muted = false;
     // A src attribute that is the empty string: an error event (queued).
     if !external && with_doc(0, |doc| doc.attr(n.node, "src").is_some() && doc.element(n.node).is_some_and(|e| e.ns != Namespace::Svg)) {
         state().borrow_mut().pending_script_events.push((n, "error"));
@@ -1430,7 +1492,7 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 schedule_script_events(realm);
                 return;
             };
-            if crate::csp::blocks_script_element(realm, n, &url, parser_inserted, false) {
+            if crate::csp::blocks_script_element(realm, n, &url, parser_inserted, None) {
                 state().borrow_mut().pending_script_events.push((n, "error"));
                 schedule_script_events(realm);
                 return;
@@ -1455,6 +1517,18 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 });
                 let req = rabbithole_net::Request::get(url.clone()).with_dest(rabbithole_net::Destination::Script)
                     .with_render_blocking(blocking).with_script_encoding(script_encoding).with_referer(referer).with_referrer_policy(policy).with_redirect_check(redirect_check);
+                let cors = with_doc(0, |doc| doc.attr(n.node, "crossorigin").map(|v| v.eq_ignore_ascii_case("use-credentials"))).or(is_module.then_some(false));
+                let req = match cors {
+                    Some(use_credentials) => {
+                        if is_module && use_credentials {
+                            state().borrow_mut().modules.include_credentials.insert(url.to_string());
+                        }
+                        let mut req = req;
+                        req.cors_from(use_credentials);
+                        req
+                    }
+                    None => req,
+                };
                 // Like browsers, download injected scripts without blocking the
                 // inserting script; they run when the download completes.
                 if let Some(rx) = if sync { None } else { with_env(|env| env.fetch_background(req.clone())) } {
@@ -1469,14 +1543,14 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                 }
                 with_env(|env| env.fetch(req))
             };
-            let redirect_blocked = report_redirects(realm, n, parser_inserted, guard.as_ref());
+            let redirect_blocked = report_redirects(realm, n, &url, parser_inserted, guard.as_ref());
             match resp {
                 _ if redirect_blocked == Some(true) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, parser_inserted, true) => {
+                Ok(r) if redirect_blocked.is_none() && r.status < 400 && r.url.without_fragment() != url.without_fragment() && crate::csp::blocks_script_element(realm, n, &r.url, parser_inserted, Some(&url)) => {
                     state().borrow_mut().pending_script_events.push((n, "error"));
                     schedule_script_events(realm);
                     return;
@@ -1486,7 +1560,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
                     schedule_script_events(realm);
                     return;
                 }
-                Ok(r) if r.status < 400 && !is_module => (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string()),
+                Ok(r) if r.status < 400 && !is_module => {
+                    muted = r.opaque;
+                    (rabbithole_net::decode_script(&r.body, r.charset.as_deref(), script_encoding), url.to_string())
+                }
                 Ok(r) if r.status < 400 && crate::modules::module_script_text(&r).is_some() => {
                     (crate::modules::module_script_text(&r).unwrap_or_default(), url.to_string())
                 }
@@ -1529,10 +1606,10 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
     let r = if is_module {
         crate::modules::evaluate_entry(realm, &source, &url, external)
     } else {
-        realm.eval(&source, &url)
+        realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
     };
     state().borrow_mut().current_script = prev;
-    let event = script_outcome(realm, r, is_module, &url);
+    let event = script_outcome(realm, r, is_module, &url, muted);
     // Only scripts from an external file fire load (any can fire error).
     if external || event == "error" {
         state().borrow_mut().pending_script_events.push((n, event));
@@ -1542,14 +1619,18 @@ fn run_script_element_with(realm: &mut Realm, n: NodeRef, sync: bool) {
 
 /// Report a script's exception; a module graph that failed to fetch fires
 /// `error` at the element instead. The event to fire.
-fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str) -> &'static str {
+fn script_outcome(realm: &mut Realm, r: JsResult<Value>, is_module: bool, url: &str, muted: bool) -> &'static str {
     let Err(e) = r else { return "load" };
     if is_module && std::mem::take(&mut state().borrow_mut().modules.fetch_failed) {
         let msg = realm.error_to_string(&e);
         crate::host::log("error", &format!("{msg} ({url})"));
         return "error";
     }
-    report_error(realm, &e, url);
+    if muted {
+        crate::host::report_muted_error(realm, &e);
+    } else {
+        report_error(realm, &e, url);
+    }
     "load"
 }
 
@@ -1569,35 +1650,31 @@ pub(crate) type ScriptIntegrity = (String, Option<String>);
 fn script_integrity(n: NodeRef) -> Option<ScriptIntegrity> {
     with_doc(n.doc, |doc| {
         let integrity = doc.attr(n.node, "integrity").filter(|v| !v.trim().is_empty())?;
-        Some((integrity.to_owned(), doc.attr(n.node, "crossorigin").map(str::to_owned)))
+        // (A module script is a CORS request with or without the attribute.)
+        let module = doc.attr(n.node, "type").is_some_and(|ty| ty.eq_ignore_ascii_case("module"));
+        Some((integrity.to_owned(), doc.attr(n.node, "crossorigin").map(str::to_owned).or(module.then(String::new))))
     })
 }
 
-/// Subresource Integrity for a script element's response (SRI §3.3.5):
-/// with hashes in its metadata, the response must be CORS-same-origin (same
-/// origin, or allowed by Access-Control-Allow-Origin for a `crossorigin`
-/// element) and match them.
+/// Subresource Integrity for a script element's response, for inserted
+/// scripts.
 fn integrity_ok(integrity: Option<&ScriptIntegrity>, resp: &rabbithole_net::Response) -> bool {
     let Some((metadata, crossorigin)) = integrity else { return true };
-    let known = metadata.split_ascii_whitespace().any(|item| {
-        let alg = item.split('-').next().unwrap_or("");
-        ["sha256", "sha384", "sha512"].iter().any(|a| alg.eq_ignore_ascii_case(a))
-    });
-    if !known {
+    script_integrity_allows(metadata, crossorigin.is_some(), &with_env(|env| env.security_origin()), resp)
+}
+
+/// Whether a script element's integrity `metadata` lets `resp` run in a
+/// document of origin `origin` (SRI §3.3.5): with hashes in it, the response
+/// must be CORS-same-origin (same origin, or allowed by
+/// Access-Control-Allow-Origin for a `crossorigin` element) and match them.
+pub fn script_integrity_allows(metadata: &str, crossorigin: bool, origin: &str, resp: &rabbithole_net::Response) -> bool {
+    if !crate::webcrypto::integrity_has_hash(metadata) {
         return true;
     }
-    let origin = with_env(|env| env.security_origin());
-    if resp.url.scheme != "data" && resp.url.origin() != origin {
-        let Some(mode) = crossorigin else { return false };
-        let credentials = mode.eq_ignore_ascii_case("use-credentials");
-        let allowed = match resp.header("access-control-allow-origin").map(str::trim) {
-            Some("*") => !credentials,
-            Some(o) => o == origin && (!credentials || resp.header("access-control-allow-credentials").map(str::trim) == Some("true")),
-            None => false,
-        };
-        if !allowed {
-            return false;
-        }
+    // (A CORS request that was not allowed has already failed. Without
+    // CORS the answer is opaque after any hop through another origin.)
+    if !crossorigin && (resp.opaque || resp.url.scheme != "data" && resp.url.origin() != origin) {
+        return false;
     }
     crate::webcrypto::integrity_matches(metadata, &resp.body)
 }
@@ -1619,14 +1696,14 @@ fn script_redirect_check(n: NodeRef, parser_inserted: bool) -> (Option<rabbithol
 /// Report the redirect targets of script element `n`'s request that a
 /// policy refused (or reports): `None` when there were none (the final
 /// URL is then checked after the fetch), else whether one was blocked.
-fn report_redirects(realm: &mut Realm, n: NodeRef, parser_inserted: bool, guard: Option<&crate::csp::RedirectGuard>) -> Option<bool> {
+fn report_redirects(realm: &mut Realm, n: NodeRef, url: &rabbithole_net::Url, parser_inserted: bool, guard: Option<&crate::csp::RedirectGuard>) -> Option<bool> {
     let targets = guard.map(|g| g.take()).unwrap_or_default();
     if targets.is_empty() {
         return None;
     }
     let mut blocked = false;
     for target in targets {
-        blocked |= crate::csp::blocks_script_element(realm, n, &target, parser_inserted, true);
+        blocked |= crate::csp::blocks_script_element(realm, n, &target, parser_inserted, Some(url));
     }
     Some(blocked)
 }
@@ -1686,12 +1763,13 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
     let any = !ready.is_empty();
     for (fetch, r) in ready {
         let PendingScriptFetch { node: n, url, is_module, script_encoding, guard, integrity, .. } = fetch;
-        let redirect_blocked = report_redirects(realm, n, false, guard.as_ref());
+        let Some(requested) = rabbithole_net::Url::parse_absolute(&url) else { continue };
+        let redirect_blocked = report_redirects(realm, n, &requested, false, guard.as_ref());
         let redirected_away = |realm: &mut Realm, resp: &rabbithole_net::Response| match redirect_blocked {
             Some(blocked) => blocked,
             None => {
                 resp.url.without_fragment().to_string() != url.split('#').next().unwrap_or(&url)
-                    && crate::csp::blocks_script_element(realm, n, &resp.url, false, true)
+                    && crate::csp::blocks_script_element(realm, n, &resp.url, false, Some(&requested))
             }
         };
         match r {
@@ -1714,16 +1792,17 @@ pub(crate) fn run_ready_script_fetches(realm: &mut Realm) -> bool {
                 // A task of its own; large bundles get time to compile.
                 realm.begin_task_with(crate::script_budget(source.len()));
                 state().borrow_mut().modules.fetch_failed = false;
+                let muted = !is_module && resp.opaque;
                 let r = if is_module {
                     crate::modules::evaluate_entry(realm, &source, &url, true)
                 } else {
-                    realm.eval(&source, &url)
+                    realm.run_loaded_script(&source, &url, true, muted).map_err(|(_, e)| e)
                 };
                 if dbg {
                     eprintln!("[script] async done  {url} in {:?}", t.elapsed());
                 }
                 state().borrow_mut().current_script = prev;
-                let event = script_outcome(realm, r, is_module, &url);
+                let event = script_outcome(realm, r, is_module, &url, muted);
                 state().borrow_mut().pending_script_events.push((n, event));
             }
             _ => state().borrow_mut().pending_script_events.push((n, "error")),
@@ -2234,7 +2313,7 @@ pub(crate) fn node_base_url(n: NodeRef) -> rabbithole_net::Url {
     }
     let url = rabbithole_net::Url::parse_absolute(&crate::document::document_url(n.doc)).unwrap_or_else(base_url);
     with_doc(n.doc, |doc| {
-        let fallback = if url.scheme == "about" && matches!(url.path.as_str(), "blank" | "srcdoc") {
+        let fallback = if url.is_inherited_document() {
             doc.fallback_base.as_deref().and_then(rabbithole_net::Url::parse_absolute).unwrap_or(url)
         } else {
             url

@@ -486,10 +486,61 @@ pub fn startup_scan(app: &AndroidApp) {
     }
     log::info!("crash: previous session marker {marker:?}, {} exit records", records.len());
     let state = std::fs::read_to_string(dir.events_path()).unwrap_or_default();
+    let previous_pid = marker.as_ref().map(|m| m.pid);
+    let mut unexpected = Vec::new();
     for name in crash::run_startup(dir, marker, &records, &state, updated) {
         log::info!("crash: start-up report {name}");
+        if name.ends_with("-unexpected.txt") {
+            unexpected.push(name);
+        }
     }
     crash::mark_running(true);
+    if let (Some(pid), false) = (previous_pid, unexpected.is_empty()) {
+        complete_unexpected(app.clone(), pid, unexpected);
+    }
+}
+
+/// A session that died with no captured crash and no exit record yet (a
+/// kill, an ANR, a Java exception): add what the previous process logged and,
+/// once Android has written it, its exit record.
+fn complete_unexpected(app: AndroidApp, pid: i32, names: Vec<String>) {
+    let _ = std::thread::Builder::new().name("crash-late".into()).spawn(move || {
+        let Some(dir) = crash::global_dir() else { return };
+        let log = previous_process_log(pid);
+        for n in &names {
+            dir.append(n, &crash::previous_log_text(&log, 200));
+        }
+        for wait in [5u64, 20, 60] {
+            std::thread::sleep(Duration::from_secs(wait));
+            let records = exit_records(&app).unwrap_or_default();
+            if let Some(text) = crash::late_exit_text(&records, pid) {
+                log::info!("crash: late exit record for pid {pid}");
+                for n in &names {
+                    dir.append(n, &text);
+                }
+                return;
+            }
+        }
+        log::info!("crash: still no exit record for pid {pid}");
+    });
+}
+
+/// The previous process's own lines in logcat (an app reads its own uid's
+/// log): Java exceptions, aborts and allocator errors land there.
+fn previous_process_log(pid: i32) -> String {
+    let out = std::process::Command::new("logcat")
+        .args(["-d", "-v", "threadtime", "-b", "main,system,crash", "--pid"])
+        .arg(pid.to_string())
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Err(e) => {
+            log::warn!("crash: logcat unavailable: {e}");
+            String::new()
+        }
+    }
 }
 
 pub(crate) fn jstr(env: &jni::Env, obj: JObject) -> String {
@@ -530,8 +581,10 @@ fn package_stamp(app: &AndroidApp) -> Option<String> {
     .ok()
 }
 
-/// Up to 16 of Android's exit records of this app's main process (SDK >= 30);
-/// isolated renderer processes (`<package>:rendererN`) are left out.
+/// Android's exit records of this app's main process (SDK >= 30). All that
+/// Android keeps are asked for: every closed tab adds a record for its
+/// isolated renderer (`<package>:rendererN`, left out here), and a cap of 16
+/// would let those hide the main process.
 fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
     if AndroidApp::sdk_version() < 30 {
         return Ok(Vec::new());
@@ -546,7 +599,7 @@ fn exit_records(app: &AndroidApp) -> Result<Vec<crash::ExitRecord>, String> {
         let name: JObject = env.new_string("activity")?.into();
         let am = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
         let list = env
-            .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(crash::MAX_EXIT_RECORDS as i32)])?
+            .call_method(&am, jni_str!("getHistoricalProcessExitReasons"), jni_sig!("(Ljava/lang/String;II)Ljava/util/List;"), &[JValue::from(&pkg), JValue::Int(0), JValue::Int(0)])?
             .l()?;
         let package = jstr(env, pkg);
         let size = env.call_method(&list, jni_str!("size"), jni_sig!("()I"), &[])?.i()?;
@@ -607,6 +660,40 @@ fn anr_trace(env: &mut jni::Env, info: &JObject) -> Result<String, jni::errors::
 }
 
 // ----------------------------------------------------------------- clipboard
+
+/// Read the text on the Android system clipboard (None when empty or not text).
+pub fn clipboard_get(app: &AndroidApp) -> Option<String> {
+    // SAFETY: as in `exit_records`.
+    let vm = unsafe { JavaVM::from_raw(app.vm_as_ptr().cast()) };
+    let activity_ptr = app.activity_as_ptr() as jobject;
+    let r = vm.attach_current_thread(|env| -> Result<Option<String>, jni::errors::Error> {
+        let activity = unsafe { JObject::from_raw(env, activity_ptr) };
+        let name: JObject = env.new_string("clipboard")?.into();
+        let cm = env.call_method(&activity, jni_str!("getSystemService"), jni_sig!("(Ljava/lang/String;)Ljava/lang/Object;"), &[JValue::from(&name)])?.l()?;
+        let clip = env.call_method(&cm, jni_str!("getPrimaryClip"), jni_sig!("()Landroid/content/ClipData;"), &[])?.l()?;
+        if clip.is_null() {
+            return Ok(None);
+        }
+        let count = env.call_method(&clip, jni_str!("getItemCount"), jni_sig!("()I"), &[])?.i()?;
+        if count < 1 {
+            return Ok(None);
+        }
+        let item = env.call_method(&clip, jni_str!("getItemAt"), jni_sig!("(I)Landroid/content/ClipData$Item;"), &[JValue::Int(0)])?.l()?;
+        let cs = env.call_method(&item, jni_str!("coerceToText"), jni_sig!("(Landroid/content/Context;)Ljava/lang/CharSequence;"), &[JValue::from(&activity)])?.l()?;
+        if cs.is_null() {
+            return Ok(None);
+        }
+        let s = env.call_method(&cs, jni_str!("toString"), jni_sig!("()Ljava/lang/String;"), &[])?.l()?;
+        Ok(Some(jstr(env, s)).filter(|t| !t.is_empty()))
+    });
+    match r {
+        Ok(t) => t,
+        Err(e) => {
+            log::warn!("clipboard: read failed: {e}");
+            None
+        }
+    }
+}
 
 /// Put `text` on the Android system clipboard (and read it back for the log).
 pub fn clipboard_set(app: &AndroidApp, text: &str) -> bool {

@@ -2235,6 +2235,56 @@ fn line_clamp_auto_clamps_by_max_height_and_hides_what_follows() {
 }
 
 #[test]
+fn line_clamp_auto_counts_the_margins_that_end_after_the_clamp_line() {
+    // CSS Overflow 4 §4.4: the end margins, borders and padding of the boxes
+    // that hold the clamp line count against the available height; the
+    // bottom margins of nested boxes collapse into one.
+    let six = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6";
+    let css = "body{margin:0} .clamp{line-clamp:auto; font:16px/32px serif; white-space:pre} .clamp>div{margin:17px}";
+    let fx = Fixture::new(&format!("<div class=clamp style='max-height:192px'><div>{six}</div></div>"), css);
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[1];
+    assert_eq!(d.lines.len(), 4, "17 + 4 lines + 17 fits in 192px, five lines do not");
+    assert!(text_of(d).ends_with('\u{2026}'), "{:?}", text_of(d));
+    assert_eq!(fx.find(&t, "div")[0].rect.h, 162.0, "outer height");
+    assert_eq!(fx.find(&t, "div")[0].rect.y, 0.0, "the contents' margins stay inside the line-clamp container");
+    // Nested margins collapse: 32 + max(64, 32) + 32 border = 128.
+    let html = "<div id=c><div style='border-bottom:32px solid'><div style='margin-bottom:64px'><div style='margin-bottom:32px'>Line 1<br>Fail</div></div></div></div>";
+    let fx = Fixture::new(html, "body{margin:0} #c{line-clamp:auto; max-height:128px; font:16px/32px serif}");
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert_eq!(divs[3].lines.len(), 1, "collapsed margins: one line fits; heights {:?}", divs.iter().map(|d| d.rect.h).collect::<Vec<_>>());
+    assert_eq!(divs[0].rect.h, 128.0, "outer height");
+}
+
+#[test]
+fn line_clamp_hides_positioned_boxes_held_by_inline_boxes_after_the_clamp_point() {
+    // A positioned inline box after the clamp point is hidden with the
+    // absolute boxes it contains; one whose containing block lies outside the
+    // hidden content keeps its place.
+    let css = "body{margin:0} #c{line-clamp:2;font:16px/32px serif;white-space:pre} #r{position:relative} #a,#b{position:absolute;width:20px;height:20px}";
+    let fx = Fixture::new("<div id=c>Line 1\nLine 2\n<span id=r><div id=a></div>Line 3</span><div id=b></div></div>", css);
+    let t = fx.layout();
+    let divs = fx.find(&t, "div");
+    assert!(divs[1].clamped, "the absolute box inside the hidden positioned span is hidden");
+    assert!(!divs[2].clamped, "an absolute box held by a box outside the hidden content stays");
+}
+
+#[test]
+fn line_clamp_block_ellipsis_ends_open_inline_boxes_before_the_marker() {
+    // CSS Overflow 4 §4.3: the ellipsis belongs to the block, so the border
+    // of an inline box cut by the clamp ends before it.
+    let fx = Fixture::new("<div><span>Line 3<br>Line 4</span></div>", "body{margin:0} div{line-clamp:1;font:16px/32px serif;width:200px} span{border:2px solid}");
+    let t = fx.layout();
+    let d = &fx.find(&t, "div")[0];
+    let text_end = d.lines[0].fragments.iter().filter(|f| matches!(f.kind, FragmentKind::Text { .. })).map(|f| f.rect.right()).fold(0.0, f32::max);
+    let ell = d.lines[0].fragments.iter().rev().find(|f| matches!(f.kind, FragmentKind::Text { .. })).unwrap();
+    let boxed = d.lines[0].fragments.iter().filter(|f| matches!(f.kind, FragmentKind::InlineBox { .. })).map(|f| f.rect.right()).fold(0.0, f32::max);
+    assert!(boxed > 0.0, "the span draws its border");
+    assert!(boxed <= ell.rect.x + 0.01, "inline box ends at {boxed}, marker starts at {} (text ends {text_end})", ell.rect.x);
+}
+
+#[test]
 fn border_image_draws_nine_slices_instead_of_the_border() {
     let fx = Fixture::new("<div></div>", "div{width:20px;height:20px;border:10px solid red;border-image:linear-gradient(green,green) 10}");
     let dl = fx.display_list();
@@ -3988,6 +4038,23 @@ fn overflow_clip_margin_grows_sharp_corners_by_less_than_the_margin() {
 }
 
 #[test]
+fn overflow_clip_margin_moves_a_scroll_container_clip_edge_only_inward() {
+    // CSS Overflow 4 section 3.3: on a scroll container the clip edge is the
+    // margin edge intersected with the padding box.
+    let edge = |style: &str| {
+        let fx = Fixture::new("<div id=c></div>", &format!("body{{margin:0}}#c{{width:100px;height:100px;padding:10px;border:10px solid transparent;overflow:hidden;{style}}}"));
+        let tree = fx.layout();
+        crate::background::overflow_clip_edge(fx.find(&tree, "div")[0]).0
+    };
+    assert_eq!(edge("overflow-clip-margin:content-box"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:padding-box -10px"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:-10px"), Rect::new(20.0, 20.0, 100.0, 100.0));
+    assert_eq!(edge("overflow-clip-margin:border-box"), Rect::new(10.0, 10.0, 120.0, 120.0), "border-box is ignored");
+    assert_eq!(edge("overflow-clip-margin:border-box -1000px"), Rect::new(10.0, 10.0, 120.0, 120.0), "border-box is ignored with its offset");
+    assert_eq!(edge("overflow-clip-margin:20px"), Rect::new(10.0, 10.0, 120.0, 120.0), "outward margins are ignored");
+}
+
+#[test]
 fn disclosure_marker_obeys_the_list_style_and_marker_cascade() {
     let html = "<details><summary>a</summary></details><details open><summary>b</summary><summary>c</summary></details><details><summary class=hide>d</summary></details><details><summary class=custom>e</summary></details>";
     let fx = Fixture::new(html, ".hide{list-style-type:none} .custom::marker{content:'*'}");
@@ -4424,6 +4491,25 @@ fn transformed_descendants_are_checked_in_scroll_coordinates_before_union() {
         let b = tree.box_of(&fx.doc, fx.doc.element_by_id("s").unwrap()).unwrap();
         assert_eq!(crate::scrolling_area(b), expected, "{inner} {clip}");
         assert_eq!((b.scroll_width, b.scroll_height), expected, "{inner} {clip}");
+    }
+}
+
+#[test]
+fn the_document_scrolls_to_where_transforms_put_its_boxes() {
+    for (style, extra) in [
+        // A dialog centred by its own size: nothing to scroll to.
+        ("position:relative;left:50%;top:50%;width:100%;height:80%;transform:translate(-50%,-50%)", (0., 0.)),
+        ("position:absolute;left:50%;top:50%;width:100%;height:80%;transform:translate(-50%,-50%)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,40px)", (30., 40.)),
+        ("width:100%;height:100%;transform:translate(-100%,40px)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,-100%)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(-30px,-40px)", (0., 0.)),
+        ("width:100%;height:100%;transform:translate(30px,40px);overflow:hidden", (30., 40.)),
+        ("position:fixed;width:100%;height:100%;transform:translate(30px,40px)", (0., 0.)),
+    ] {
+        let fx = Fixture::new(&format!("<div style='{style}'><div style='height:10px'>x</div></div>"), "html,body{margin:0;height:100%}");
+        let tree = fx.layout();
+        assert_eq!((tree.width - tree.viewport.0, tree.height - tree.viewport.1), extra, "{style}");
     }
 }
 
@@ -5069,4 +5155,386 @@ fn a_flex_pseudo_element_centres_its_text_in_its_stretched_box() {
         assert!(baseline.0 > 40.0 && baseline.0 < 90.0, "{display}: centred across: {baseline:?}");
         assert!(baseline.1 > 20.0 && baseline.1 < 34.0, "{display}: centred down: {baseline:?}");
     }
+}
+
+#[test]
+fn orthogonal_item_minimum_contribution_includes_its_padding_in_a_zero_limit_track() {
+    // Grid2 §6.6 / §12.5: the automatic minimum is clamped by the fixed
+    // maximum track on the content box only; padding and a content-box
+    // min-width add to it. Both items share the 66px / 6px track.
+    for (item, track) in [("writing-mode:vertical-lr;min-width:60px;padding-left:6px", 66.0), ("writing-mode:vertical-lr;padding-left:6px", 6.0)] {
+        let fx = Fixture::new(
+            "<section><article></article><p></p></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:100px;grid:10px 10px/minmax(auto,0px)}} article{{{item}}} p{{margin:0}}"),
+        );
+        let tree = fx.layout();
+        let width_of = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.w;
+        assert_eq!((width_of("article"), width_of("p")), (track, track), "{item}");
+    }
+}
+
+#[test]
+fn min_content_tracks_use_the_min_content_contribution_not_the_minimum_contribution() {
+    // Grid2 §12.5 step 2: an `auto` minimum takes the minimum contribution
+    // (the item's min-width / min-height, 12px), a min-content minimum the
+    // min-content contribution (the 30x40 content).
+    for (tracks, w, h) in [("min-content", 30.0, 40.0), ("minmax(min-content,10px)", 30.0, 40.0), ("minmax(auto,10px)", 12.0, 12.0)] {
+        let fx = Fixture::new(
+            "<section><article><p></p></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:120px;height:120px;grid-template-columns:{tracks};grid-template-rows:{tracks}}} article{{min-width:12px;min-height:12px}} p{{margin:0;width:30px;height:40px}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!((r.w, r.h), (w, h), "{tracks}");
+    }
+}
+
+#[test]
+fn percentage_minimum_size_is_cyclic_in_the_minimum_contribution() {
+    // Grid2 §6.6: the minimum contribution is the minimum size with a
+    // percentage resolved against zero: calc(100% + 50px) is 50px, not the
+    // 100px content. The sibling stretches to the resulting track.
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:50px;height:50px;grid:auto auto/auto} article{min-width:calc(100% + 50px)} p{margin:0;width:100px;height:100px} i{height:5px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 50.0);
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:50px;height:50px;grid-auto-flow:column;grid:auto/auto auto} article{min-height:calc(100% + 50px);height:calc(100% + 10px)} p{margin:0;width:100px;height:100px} i{width:5px}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 50.0);
+}
+
+#[test]
+fn max_content_minimum_width_sizes_a_fixed_maximum_column() {
+    // Grid2 §6.6: min-width: max-content is the minimum contribution, which
+    // an explicit minimum is not clamped by the fixed maximum track
+    // (minmax(auto, 0px)): two 30px atoms side by side give 60px.
+    let fx = Fixture::new(
+        "<section><article><b></b><b></b></article><i></i></section>",
+        "body{margin:0} section{display:grid;width:150px;grid-template-columns:minmax(auto,0px)}
+         article{min-width:max-content;font-size:0} b{display:inline-block;width:30px;height:5px} i{height:5px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 60.0);
+}
+#[test]
+fn orthogonal_item_with_aspect_ratio_and_definite_height_takes_its_width_from_the_ratio() {
+    // Grid2 §6.6 / CSS Sizing 4 §5: a non-stretching item with a resolvable
+    // percentage height and an aspect-ratio of 1/2 is 16px wide in a 32px
+    // tall area, also when its writing mode is orthogonal to the grid's.
+    for mode in ["horizontal-tb", "vertical-rl", "vertical-lr"] {
+        for justify in ["start", "end", "center"] {
+            let fx = Fixture::new(
+                "<section><article></article></section>",
+                &format!("body{{margin:0}} section{{display:grid;width:24px;height:32px}} article{{height:100%;box-sizing:border-box;aspect-ratio:1/2;writing-mode:{mode};justify-self:{justify}}}"),
+            );
+            let tree = fx.layout();
+            let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+            assert_eq!((r.w, r.h), (16.0, 32.0), "{mode} {justify}");
+        }
+    }
+}
+
+#[test]
+fn indefinite_flex_fraction_treats_a_factor_below_one_as_one() {
+    // Grid2 §12.7.1: the base size of a track whose flex factor is below
+    // one is not divided, so minmax(10px, 0.5fr) / minmax(10px, 2fr) give
+    // an fr of 10px: rows of 10px and 20px.
+    let fx = Fixture::new(
+        "<section><article></article><p></p></section>",
+        "body{margin:0} section{display:grid;width:50px;grid-template-columns:50px;grid-template-rows:minmax(10px,0.5fr) minmax(10px,2fr)} p{margin:0}",
+    );
+    let tree = fx.layout();
+    let h = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.h;
+    assert_eq!((h("article"), h("p"), h("section")), (10.0, 20.0, 30.0));
+}
+
+#[test]
+fn growth_limit_raised_only_to_the_base_size_still_grows_for_a_spanning_item() {
+    // Grid2 §12.5 steps 2-3 (as Chrome does): the empty single-track items
+    // contribute nothing, so the max-content growth limit of the second
+    // column only rose to its 40px base; the spanning item (4 atoms of 30px)
+    // still extends it to 120 - 50 = 70px.
+    let fx = Fixture::new(
+        "<section><article><b></b> <b></b> <b></b> <b></b></article><i></i><u></u></section>",
+        "body{margin:0} section{display:grid;width:400px;grid-template-columns:minmax(50px,min-content) minmax(40px,max-content);grid-template-rows:20px}
+         article{grid-row:1;grid-column:1/3;font-size:0} b{display:inline-block;width:30px;height:5px} i{grid-row:1;grid-column:1} u{grid-row:1;grid-column:2}",
+    );
+    let tree = fx.layout();
+    let w = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1.w;
+    assert_eq!((w("i"), w("u"), w("article")), (50.0, 70.0, 120.0));
+}
+
+#[test]
+fn safe_content_alignment_falls_back_to_start_when_the_tracks_overflow() {
+    // CSS Align 3 §4.4: two 50px columns do not fit a 60px container, so
+    // `safe center` / `safe end` start at the start edge, while the default
+    // (unsafe) alignment overflows on the start side as well.
+    for (value, x) in [("center", -20.0), ("safe center", 0.0), ("end", -40.0), ("safe end", 0.0), ("unsafe end", -40.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;width:60px;height:300px;grid-template-columns:50px 50px;grid-template-rows:100px;justify-content:{value}}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}
+
+#[test]
+fn left_and_right_content_alignment_name_physical_sides_in_an_rtl_grid() {
+    // CSS Align 3 §6: `left` / `right` are physical. In a 200px RTL grid
+    // the first 50px column is the right one of the pair.
+    for (value, x) in [("left", 50.0), ("right", 150.0), ("start", 150.0), ("end", 50.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid;direction:rtl;width:200px;grid-template-columns:50px 50px;justify-content:{value}}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}
+
+#[test]
+fn auto_repeat_fits_percentage_max_sizes_against_the_containing_block() {
+    // Grid2 §7.2.3.2: with an indefinite size the number of automatic
+    // repetitions fits the container's maximum size, also when that is a
+    // percentage of its containing block: max 50% x 80% of 600x250.
+    let fx = Fixture::new(
+        "<div><section></section></div>",
+        "body{margin:0} div{width:600px;height:250px} section{display:grid;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);max-width:50%;max-height:80%}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "section")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.w, r.h), (300.0, 200.0));
+}
+
+#[test]
+fn flexible_rows_are_limited_by_a_percentage_max_height_of_the_containing_block() {
+    // Grid2 §12.7.1: four minmax(0, 1fr) rows holding a 100px item would be
+    // 100px each, but the indefinite height is limited by max-height: 80%
+    // of the 250px wrapper, so the rows are 50px and the last starts at 150.
+    let fx = Fixture::new(
+        "<div><section><article></article></section></div>",
+        "body{margin:0} div{width:600px;height:250px} section{display:grid;grid:repeat(4,minmax(0,1fr))/repeat(3,100px);max-width:50%;max-height:80%}
+         article{grid-column:-2;grid-row:-2;height:100px}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    let s = tree.box_in_document(&fx.doc, fx.find(&tree, "section")[0].node.unwrap()).unwrap().1;
+    assert_eq!((s.h, r.y), (200.0, 150.0));
+}
+
+#[test]
+fn relative_offsets_of_grid_items_resolve_against_the_grid_area() {
+    // CSS Grid §6.1 / CSS Position 3 §3.3: the containing block of a grid
+    // item is its grid area (200x90), so left: 5% is 10px and top: 10% is
+    // 9px (not 5% of the 600px wide container).
+    let fx = Fixture::new(
+        "<section><article></article></section>",
+        "body{margin:0} section{display:grid;width:600px;height:300px;grid:90px 60px/200px 150px} article{position:relative;left:5%;top:10%}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y), (10.0, 9.0));
+}
+
+#[test]
+fn auto_placement_counts_columns_named_by_items_with_an_automatic_row() {
+    // Grid2 §8.5: the implicit grid has the third column (named by the
+    // third item), so the 2x2 item wraps to the second row at the second
+    // column next to the first, two-row item instead of jumping a row.
+    let fx = Fixture::new(
+        "<section><a></a><b></b><i></i><u></u></section>",
+        "body{margin:0} section{display:grid;grid-auto-rows:50px;grid-auto-columns:100px;width:300px}
+         a{grid-row:span 2} b{grid-column:2} i{grid-column:3} u{grid-row:span 2;grid-column:span 2}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "u")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y, r.w, r.h), (100.0, 50.0, 200.0, 100.0));
+}
+
+
+#[test]
+fn auto_repeat_uses_the_minimum_size_when_it_exceeds_the_maximum() {
+    // CSS Sizing 3 section 5.2: min-width: 250px / min-height: 125px win over
+    // the 100px / 50px maximums, so repeat(auto-fill, ...) fits 2 x 2 tracks
+    // and the item in the last cell is at (100, 50).
+    let fx = Fixture::new(
+        "<section><article></article></section>",
+        "body{margin:0} section{display:grid;float:left;grid:repeat(auto-fill,50px)/repeat(auto-fill,100px);max-width:100px;min-width:250px;max-height:50px;min-height:125px}
+         article{grid-column:-2;grid-row:-2}",
+    );
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    assert_eq!((r.x, r.y), (100.0, 50.0));
+}
+
+#[test]
+fn scroll_container_has_a_zero_automatic_minimum_in_auto_rows() {
+    // Grid2 section 6.6: an overflow:auto item (content 100px tall) does not
+    // keep its auto row at 100px in a 50px tall grid: the second row keeps
+    // its 20px and the first one takes the remaining 30px.
+    let fx = Fixture::new(
+        "<section><article><p></p></article><i></i></section>",
+        "body{margin:0} section{display:grid;height:50px;grid-template-rows:auto auto} article{overflow:auto} p{margin:0;height:100px} i{height:20px}",
+    );
+    let tree = fx.layout();
+    let a = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+    let i = tree.box_in_document(&fx.doc, fx.find(&tree, "i")[0].node.unwrap()).unwrap().1;
+    assert_eq!((a.h, i.y), (30.0, 30.0));
+}
+
+#[test]
+fn automatic_minimum_is_zero_only_in_the_scrollable_axis() {
+    // Grid2 section 6.6: an item that scrolls only horizontally (clip in y)
+    // keeps its 100px content-based minimum height; one that scrolls only
+    // vertically keeps its minimum width. Each is 0 in its own scroll axis.
+    let fx = Fixture::new(
+        "<section id=c><a><p></p></a><b><p></p></b></section><section id=r><i><p></p></i><u><p></p></u></section>",
+        "body{margin:0} section{display:grid} #c{grid-template-columns:auto auto;grid-template-rows:100px;width:0} #r{grid-auto-flow:column;grid-template-columns:100px;grid-template-rows:auto auto;height:0}
+         a,u{overflow-x:hidden;overflow-y:clip} b,i{overflow-x:clip;overflow-y:hidden} p{margin:0;width:100px;height:100px}",
+    );
+    let tree = fx.layout();
+    let r = |tag: &str| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[0].node.unwrap()).unwrap().1;
+    // a (x-scroller) 0 wide in the column grid, b (y-scroller) 100 wide;
+    // i (y-scroller) 0 tall in the row grid, u (x-scroller) 100 tall.
+    assert_eq!((r("a").w, r("b").w, r("i").h, r("u").h), (0.0, 100.0, 0.0, 100.0));
+}
+
+#[test]
+fn text_input_is_not_a_scroll_container_for_the_automatic_minimum() {
+    // CSS Overflow 3 section 3: overflow does not apply to an <input>, so
+    // with overflow: hidden it keeps its 10px line as the automatic minimum
+    // of its row (a <div> with overflow: hidden would shrink to 0).
+    let fx = Fixture::new(
+        "<section><input><i></i></section>",
+        "body{margin:0} section{display:grid;height:20px;grid-template-rows:auto auto} input{overflow:hidden;border:0;padding:0;margin:0;font-size:10px;line-height:10px} i{height:20px}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 10.0);
+}
+
+#[test]
+fn grid_lanes_safe_content_alignment_falls_back_to_start_when_the_tracks_overflow() {
+    // CSS Align 3 §4.4 as for grid: two 50px lanes in a 60px container.
+    for (value, x) in [("center", -20.0), ("safe center", 0.0), ("safe end", 0.0)] {
+        let fx = Fixture::new(
+            "<section><article></article></section>",
+            &format!("body{{margin:0}} section{{display:grid-lanes;width:60px;grid-template-columns:50px 50px;justify-content:{value}}} article{{height:10px}}"),
+        );
+        let tree = fx.layout();
+        let r = tree.box_in_document(&fx.doc, fx.find(&tree, "article")[0].node.unwrap()).unwrap().1;
+        assert_eq!(r.x, x, "{value}");
+    }
+}
+
+#[test]
+fn horizontal_row_subgrid_in_a_vertical_grid_lanes_keeps_its_minimum_sized_column() {
+    // Grid2 §12.5: the subgrid's third item (a copy of the first) shares the
+    // spanned column whose base is the 10px minimum, not the 12px min-content
+    // contribution of the first item's wide content.
+    let fx = Fixture::new(
+        "<div class=g><div class=s><x style=\"grid-column:span 12\"><b></b> <b></b></x><x style=\"width:100px;height:30px\"></x><x id=l><b></b> <b></b></x></div></div>",
+        "body{margin:0;font-size:0} .g{display:grid-lanes;writing-mode:vertical-rl;grid-template-columns:repeat(5,auto);place-content:start} \
+         .s{display:grid;writing-mode:horizontal-tb;grid-template-rows:subgrid;grid-template-columns:none;grid-column:2/span 5;grid-row:2/span 5;min-width:10px} \
+         x{display:block;min-width:10px;min-height:0} b{display:inline-block;width:12px;height:12px}",
+    );
+    let tree = fx.layout();
+    let w = tree.box_in_document(&fx.doc, fx.find(&tree, "x")[2].node.unwrap()).unwrap().1.w;
+    assert_eq!(w, 10.0);
+}
+
+#[test]
+fn spanning_item_with_zero_minimum_size_still_grows_auto_tracks_to_its_min_content() {
+    // Grid2 §6.6 / §12.5.1: the item's min-height:0 gives a minimum
+    // contribution of only its 40px border, but the growth limits of the
+    // tracks it spans still rise to its min-content contribution and an
+    // indefinite grid maximizes to them, as Chrome does: the vertical box is
+    // 52px (the horizontal box with its text and border) + 40px border = 92px
+    // high, the grid 94px.
+    let fx = Fixture::new(
+        "<div class=grid><x style=\"grid-row:1\"></x><x style=\"grid-row:2\"></x><x style=\"grid-row:3\"></x><x style=\"grid-row:4\"></x><x style=\"grid-row:5\"></x><x style=\"grid-row:6\"></x><div class=\"subgrid vr\"><div class=\"subgrid hr\">A B</div></div></div>",
+        "body{margin:0;font:12px/1 monospace} .grid{display:grid;grid:repeat(4,auto)/repeat(5,auto);place-content:start;border:1px solid} \
+         .subgrid{display:grid;grid:auto/auto;grid-column:2/span 5;grid-row:2/span 5;min-width:10px;min-height:0;border:0 solid lightblue;border-bottom-width:40px} \
+         x{min-width:10px;min-height:0} .vr{writing-mode:vertical-rl} .hr{writing-mode:horizontal-tb;direction:rtl}",
+    );
+    let tree = fx.layout();
+    let h = tree.box_in_document(&fx.doc, fx.find(&tree, "div")[0].node.unwrap()).unwrap().1.h;
+    assert_eq!(h, 94.0);
+}
+
+#[test]
+fn empty_button_has_no_line_of_height_and_aligns_by_its_content_bottom() {
+    // HTML §15.5.4 buttons are laid out from their contents: without any,
+    // the box is its padding and border, while a button holding only a
+    // block keeps that block's height. Without a line box the baseline is
+    // the bottom of the content box.
+    let fx = Fixture::new(
+        "<div><button></button><i></i></div><section><button><p></p></button><i></i></section>",
+        "body{margin:0;font-size:16px;line-height:20px} button{border:2px solid;padding:1px 6px;margin:0} i{display:inline-block;width:1px;height:0} p{margin:0;width:10px;height:10px}",
+    );
+    let tree = fx.layout();
+    let r = |tag: &str, n: usize| tree.box_in_document(&fx.doc, fx.find(&tree, tag)[n].node.unwrap()).unwrap().1;
+    for (button, probe, height) in [(0, 0, 6.0), (1, 1, 16.0)] {
+        let (b, i) = (r("button", button), r("i", probe));
+        assert_eq!(b.h, height, "button {button}");
+        // The probe's bottom is the line's baseline.
+        assert_eq!(b.y + b.h - 3.0, i.y, "button {button}");
+    }
+}
+
+#[test]
+fn an_image_button_without_an_image_shows_its_alt_text() {
+    let fx = Fixture::new("<input type=image alt='Send it'>", "body{margin:0}");
+    let tree = fx.layout();
+    let r = tree.box_in_document(&fx.doc, fx.find(&tree, "input")[0].node.unwrap()).unwrap().1;
+    assert!(r.w > 20.0 && r.h > 8.0, "{r:?}");
+}
+
+/// The rectangles of an inline come from the boxes of its ancestors alone:
+/// the same ones, in the same order, as from every box of the page.
+#[test]
+fn inline_rects_are_those_of_a_walk_over_every_box() {
+    let long = "word <b>bold <i>slanted text</i> more</b> and <a>a link with <u>several words</u></a> ".repeat(6);
+    let blocks = [
+        "<div class=box><p>TEXT</p></div>",
+        "<div class='box turned'><p>TEXT</p></div>",
+        "<div class='box cols'><p>TEXT</p><p><span>TEXT</span></p></div>",
+        "<div class='box vertical'><p>TEXT</p></div>",
+        "<div class='box flex'><span>TEXT</span><p>TEXT</p></div>",
+        "<table class=box><tr><td><span>TEXT</span></td><td>TEXT</td></tr></table>",
+        "<span class=box>before <div>TEXT</div> after <em class=ib>TEXT</em></span>",
+        "<div class=box><span class=rel>TEXT<b class=abs>TEXT</b></span><span class=fixed>TEXT</span></div>",
+        "<div class='box contents'><span>TEXT</span></div>",
+        "<ul class=box><li>TEXT</li><li><span class=quoted>TEXT</span></li></ul>",
+    ]
+    .map(|b| b.replace("TEXT", &long))
+    .concat();
+    let fx = Fixture::new(
+        &blocks,
+        "body{margin:0;font:16px/20px monospace} .box{width:240px} .turned{transform:rotate(20deg) scale(1.5)} .cols{columns:3;column-gap:8px;width:500px} \
+         .vertical{writing-mode:vertical-rl;height:200px} .flex{display:flex;flex-wrap:wrap} .ib{display:inline-block;width:100px} .rel{position:relative} \
+         .abs{position:absolute;left:5px;top:5px} .fixed{position:fixed;right:0} .contents{display:contents} .quoted::before{content:'before'} b{padding:0 3px}",
+    );
+    let t = fx.layout();
+    let (mut several, mut checked) = (0, 0);
+    for n in fx.doc.descendants(Document::ROOT).filter(|&n| fx.doc.element(n).is_some()) {
+        let rects = t.inline_client_rects(&fx.doc, n);
+        if t.box_of(&fx.doc, n).is_none() {
+            assert_eq!(rects, t.inline_rects(&fx.doc, n, true), "<{}> {n}", fx.doc.tag(n).unwrap());
+            checked += 1;
+            several += (rects.len() > 1) as usize;
+        }
+    }
+    assert!(checked > 300 && several > 60, "inlines {checked}, on several lines {several}");
 }

@@ -8,13 +8,26 @@ use crate::host::*;
 use rabbithole_dom::Document;
 use rabbithole_js::{JsResult, Realm, Value};
 
+/// Why the rendering hook should run again.
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RenderDirt {
+    #[default]
+    None,
+    /// Only the DOM changed: whether that moved anything is known once
+    /// layout is up to date (see `HostEnv::rendered_stamp`).
+    Mutated,
+    Invalid,
+}
+
 /// State of the "update the rendering" hook (Intersection/Resize observers).
 #[derive(Default)]
 pub struct RenderState {
     pub sheets_pending: bool,
     pub hook: Option<Value>,
     pub active: bool,
-    pub dirty: bool,
+    pub dirty: RenderDirt,
+    /// What the hook saw at its last run.
+    last_stamp: Option<u64>,
     pub last_run: f64,
     pub last_scroll: (f32, f32),
     pub last_viewport: (f32, f32),
@@ -26,6 +39,16 @@ pub struct RenderState {
 }
 
 impl RenderState {
+    /// Observers must look again.
+    pub(crate) fn invalidate(&mut self) {
+        self.dirty = RenderDirt::Invalid;
+    }
+
+    /// The DOM changed.
+    pub(crate) fn mutated(&mut self) {
+        self.dirty = self.dirty.max(RenderDirt::Mutated);
+    }
+
     /// Adoption repoints an existing wrapper to a different arena slot.
     /// Drop the old index immediately, even for an out-and-back move in
     /// the same task. Foreign targets can also become local again.
@@ -40,7 +63,7 @@ impl RenderState {
         }
         self.transform_targets = None;
         self.targets_changed = true;
-        self.dirty = true;
+        self.invalidate();
     }
 }
 
@@ -65,28 +88,62 @@ pub(crate) fn update_rendering(realm: &mut Realm, now: f64, frame: bool) -> bool
         return false;
     }
     let (scroll, viewport) = with_env(|env| (env.scroll(), env.viewport()));
+    let (dirty, moved) = {
+        let st = state();
+        let st = st.borrow();
+        let r = &st.render;
+        (r.dirty, scroll != r.last_scroll || viewport != r.last_viewport || r.targets_changed)
+    };
+    if dirty == RenderDirt::None && !moved {
+        return false;
+    }
+    // Pages keep changing what is not on the screen (links added to the
+    // head, attributes no rule reads): with the same boxes and styles as
+    // at the last run the observers would find what they found then.
+    let stamp = with_env(|env| env.rendered_stamp());
+    let unmoved;
     let targets_changed = {
         let st = state();
         let mut st = st.borrow_mut();
         let r = &mut st.render;
-        let changed = r.dirty || scroll != r.last_scroll || viewport != r.last_viewport;
-        if !changed {
+        r.dirty = RenderDirt::None;
+        unmoved = dirty == RenderDirt::Mutated && !moved && stamp.is_some() && stamp == r.last_stamp;
+        if unmoved && !verify_observers() {
             return false;
         }
-        r.dirty = false;
+        r.last_stamp = stamp;
         r.last_run = now;
         r.last_scroll = scroll;
         r.last_viewport = viewport;
         std::mem::take(&mut r.targets_changed)
     };
-    call_logged(realm, &hook, Value::Undefined, &[Value::Bool(targets_changed)], "update the rendering");
-    true
+    call_logged(realm, &hook, Value::Undefined, &[Value::Bool(targets_changed), Value::Bool(unmoved)], "update the rendering");
+    !unmoved
+}
+
+/// Debug builds, and runs with `RH_VERIFY_OBSERVERS=1`, measure also when
+/// nothing moved and stop if an observer had something to report.
+fn verify_observers() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_OBSERVERS").is_ok_and(|v| v == "1"))
+}
+
+/// `missedObservation(kind, target)`: see [`verify_observers`].
+fn missed_observation(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let kind = match args.first() {
+        Some(v) => realm.to_rust_string(v.clone())?,
+        None => String::new(),
+    };
+    let target = args.get(1).and_then(|v| node_of(realm, v)).map(|n| with_doc(n.doc, |d| format!("<{}> #{:?}", d.tag(n.node).unwrap_or("?"), d.attr(n.node, "id"))));
+    eprintln!("RH_VERIFY_OBSERVERS: a skipped rendering update missed a change ({kind}) of {target:?}");
+    // (A panic would be caught at the script boundary.)
+    std::process::abort()
 }
 
 /// When the rendering hook will next want to run (if pending).
 pub(crate) fn render_due(st: &HostState) -> Option<f64> {
     let r = &st.render;
-    (r.active && r.hook.is_some() && r.dirty).then(|| r.last_run + 16.0)
+    (r.active && r.hook.is_some() && r.dirty != RenderDirt::None).then(|| r.last_run + 16.0)
 }
 
 /// The DOM node a `Document` / `ShadowRoot` / element argument refers to.
@@ -244,15 +301,46 @@ fn set_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<V
     Ok(Value::Undefined)
 }
 
-/// `fetchText(url)`: synchronous GET through the page's fetcher (cached
-/// stylesheets). Returns the body text or null.
-fn fetch_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let url = arg_str(realm, args, 0)?;
-    let Some(u) = resolve_url(&url) else { return Ok(Value::Null) };
-    let r = with_env(|env| env.fetch(rabbithole_net::Request::get(u)));
-    match r {
-        Ok(resp) if resp.status < 400 => Ok(Value::str(&rabbithole_net::decode_text(&resp.body, resp.charset.as_deref()))),
-        _ => Ok(Value::Null),
+/// The sheet of the `<link>` element `v`, as its document may see it.
+fn linked_sheet(realm: &mut Realm, v: &Value) -> JsResult<crate::env::LinkedSheet> {
+    let n = target_node(realm, v)?;
+    let frame = frame_id_of(n.doc);
+    Ok(if n.doc == 0 || frame.is_some() { with_env(|env| env.linked_sheet(frame, n.node)) } else { crate::env::LinkedSheet::NotLoaded })
+}
+
+/// `linkedSheetLoaded(linkElement)`: whether the element has a sheet.
+fn linked_sheet_loaded(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(!matches!(linked_sheet(realm, &arg(args, 0))?, crate::env::LinkedSheet::NotLoaded)))
+}
+
+/// `linkedSheetText(linkElement, wantText)`: throws a SecurityError unless
+/// the element's document may read the sheet's rules; else its text if
+/// `wantText`, and `true` if not. Null while there is no sheet.
+fn linked_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let sheet = linked_sheet(realm, &arg(args, 0))?;
+    sheet_text(realm, sheet, &arg(args, 1))
+}
+
+/// `importedSheetText(ownerElement, url, wantText)`: the same for the sheet
+/// at `url` that the sheet of `ownerElement` imports, directly or not.
+fn imported_sheet_text(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let owner = arg(args, 0);
+    if matches!(owner, Value::Undefined | Value::Null) {
+        return Ok(Value::Null);
+    }
+    let url = arg_str(realm, args, 1)?;
+    let n = target_node(realm, &owner)?;
+    let frame = frame_id_of(n.doc);
+    let sheet = if n.doc == 0 || frame.is_some() { with_env(|env| env.imported_sheet(frame, n.node, &url)) } else { crate::env::LinkedSheet::NotLoaded };
+    sheet_text(realm, sheet, &arg(args, 2))
+}
+
+fn sheet_text(realm: &mut Realm, sheet: crate::env::LinkedSheet, want: &Value) -> JsResult<Value> {
+    use crate::env::LinkedSheet;
+    match sheet {
+        LinkedSheet::Text(text) => Ok(if realm.to_boolean(want) { Value::str(&text) } else { Value::Bool(true) }),
+        LinkedSheet::NotReadable => Err(crate::misc::dom_exception(realm, "SecurityError", "Failed to read the 'cssRules' property from 'CSSStyleSheet': Cannot access rules")),
+        LinkedSheet::NotLoaded => Ok(Value::Null),
     }
 }
 
@@ -336,7 +424,7 @@ fn set_render_targets(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
 
 /// `requestRenderUpdate()`: run the hook at the next rendering opportunity.
 fn request_render_update(_realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    state().borrow_mut().render.dirty = true;
+    state().borrow_mut().render.invalidate();
     Ok(Value::Undefined)
 }
 
@@ -381,7 +469,7 @@ fn editing_document_identity(realm: &mut Realm, _this: Value, args: &[Value]) ->
     Ok(Value::Object(token))
 }
 
-fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+pub(crate) fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     let text = arg_str(realm, args, 0)?;
     let html = match arg(args, 1).v() { V::String(s) => Some(s.to_rust_string()), _ => None };
     let stored = (Value::str(&text), html.as_deref().map_or(Value::Null, Value::str));
@@ -392,14 +480,6 @@ fn editing_store_clipboard(realm: &mut Realm, _this: Value, args: &[Value]) -> J
         let _ = realm.call(hook, Value::Undefined, &[stored.0, stored.1]);
     }
     Ok(Value::Undefined)
-}
-
-/// `N.editingReadClipboard()`: `[text, html|null]` of the editing clipboard,
-/// or null when the embedder has none.
-fn editing_read_clipboard(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
-    let Some((text, html)) = with_env(|env| env.read_edit_clipboard()) else { return Ok(Value::Null) };
-    let html = html.map_or(Value::Null, |h| Value::str(&h));
-    Ok(realm.new_array_value(vec![Value::str(&text), html]))
 }
 
 /// The private editing implementation attaches the operation's DataTransfer
@@ -562,6 +642,33 @@ fn idl_function(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Val
     Ok(Value::Object(realm.new_idl_function(t, brand, required, length, &name, &iface)))
 }
 
+/// `scrollPromise()`: a mark before a scroll method. `scrollPromise(mark)`:
+/// the smooth scrolls it started, or `null`. `scrollPromise(undefined, ids)`:
+/// `null` while one of them runs, else whether one was interrupted.
+fn scroll_promise_op(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    if let Some(ids) = arg(args, 1).as_object() {
+        let len = realm.get_str(Value::Object(ids), "length")?;
+        let len = realm.to_number(len)? as u32;
+        let mut interrupted = false;
+        for i in 0..len {
+            let id = realm.get_str(Value::Object(ids), &i.to_string())?;
+            let id = realm.to_number(id)? as u64;
+            match with_env(|env| env.scroll_outcome(id)) {
+                None => return Ok(Value::Null),
+                Some(cut) => interrupted |= cut,
+            }
+        }
+        return Ok(Value::Bool(interrupted));
+    }
+    let mark = arg(args, 0);
+    if mark.is_undefined() {
+        return Ok(Value::Number(with_env(|env| env.scroll_mark()) as f64));
+    }
+    let mark = realm.to_number(mark)? as u64;
+    let ids: Vec<Value> = with_env(|env| env.scrolls_since(mark)).into_iter().map(|id| Value::Number(id as f64)).collect();
+    Ok(if ids.is_empty() { Value::Null } else { Value::Object(realm.new_array(ids)) })
+}
+
 /// `markHTMLDDA(object)`: give it [[IsHTMLDDA]] (`document.all`).
 fn mark_htmldda(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(o) = arg(args, 0).as_object() {
@@ -596,29 +703,6 @@ fn set_canvas_image(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
     let rgba = rgba.filter(|b| b.len() == (w as usize) * (h as usize) * 4 && w > 0 && h > 0);
     with_env(|env| env.set_canvas_image(n.node, w, h, rgba));
     Ok(Value::Undefined)
-}
-
-/// `imagePixels(img)` returns a pixel snapshot and its intrinsic geometry.
-/// A vector's raster size is a decoding detail, independent of its viewport.
-fn image_pixels(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Null) };
-    if n.doc != 0 {
-        return Ok(Value::Null);
-    }
-    // (Second argument: honor `image-orientation: none`, for canvas
-    // drawing from same-origin images.)
-    let honor_orientation = arg(args, 1).truthy();
-    match with_env(|env| env.canvas_image(n.node, honor_orientation)) {
-        Some(img) => {
-            let ab = crate::fetch::make_array_buffer(realm, img.pixels().to_vec());
-            Ok(object_from(realm, vec![
-                ("width", Value::Number(img.width as f64)), ("height", Value::Number(img.height as f64)),
-                ("naturalWidth", Value::Number(img.natural_width as f64)), ("naturalHeight", Value::Number(img.natural_height as f64)),
-                ("vector", Value::Bool(img.vector.is_some())), ("data", ab),
-            ]))
-        }
-        None => Ok(Value::Null),
-    }
 }
 
 /// `agentSymbol(name)`: the symbol `name` shared by the agent's realms
@@ -725,7 +809,7 @@ fn css_font_faces(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<
             ("stretch", Value::str(&f.stretch)),
             ("unicodeRange", Value::str(&f.unicode_range)),
             ("display", Value::str(&f.display)),
-            ("url", Value::str(&f.url)),
+            ("hasUrl", Value::Bool(f.has_url)),
             ("status", Value::str(f.status)),
         ]));
     }
@@ -1003,6 +1087,14 @@ fn buffer_source_detached(realm: &mut Realm, _: Value, args: &[Value]) -> JsResu
     Ok(Value::Bool(rabbithole_js::builtins::typed_array::is_detached_buffer(realm, buffer)))
 }
 
+/// A non-shared `ArrayBuffer` of any realm, which `instanceof` is not.
+fn is_array_buffer(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(V::Object(object)) = args.first().map(Value::v) else {
+        return Ok(Value::Bool(false));
+    };
+    Ok(Value::Bool(matches!(&realm.obj(object).kind, rabbithole_js::ObjectKind::ArrayBuffer(b) if !b.shared)))
+}
+
 fn is_proxy(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let Some(V::Object(object)) = args.first().map(Value::v) else {
         return Ok(Value::Bool(false));
@@ -1035,12 +1127,14 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.mark_gc_safe(o, "lazyInitializer");
     realm.define_method(o, "webidlEnumerable", 1, webidl_enumerable);
     realm.define_method(o, "bufferSourceDetached", 1, buffer_source_detached);
+    realm.define_method(o, "isArrayBuffer", 1, is_array_buffer);
     realm.define_method(o, "isProxy", 1, is_proxy);
     realm.define_method(o, "dispatchIdbEvent", 4, crate::events::dispatch_idb_event);
     realm.define_method(o, "trustEvent", 1, crate::events::trust_event);
     realm.define_method(o, "listenIdb", 1, crate::indexed_db::listen);
     realm.define_method(o, "deferIdbCleanup", 1, crate::indexed_db::defer_cleanup);
     realm.define_method(o, "idb", 5, crate::indexed_db::operation);
+    realm.define_method(o, "idbSplice", 4, crate::indexed_db::splice);
     realm.define_method(o, "inflate", 2, native_inflate);
     realm.define_method(o, "deflate", 2, native_deflate);
     realm.define_method(o, "codecNew", 2, crate::compression::codec_new);
@@ -1066,7 +1160,6 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "fontLoadsPending", 0, font_loads_pending);
     realm.define_method(o, "loadFontFamilies", 1, load_font_families);
     realm.define_method(o, "setCanvasImage", 4, set_canvas_image);
-    realm.define_method(o, "imagePixels", 1, image_pixels);
     realm.define_method(o, "installHandlers", 2, install_handlers);
     realm.define_method(o, "reflect", 5, crate::reflect::reflect_native);
     realm.define_method(o, "reflectAll", 0, crate::reflect::reflect_all);
@@ -1082,10 +1175,13 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "markHTMLDDA", 1, mark_htmldda);
     realm.define_method(o, "registerProto", 2, register_proto);
     realm.define_method(o, "idl", 6, idl_function);
+    realm.define_method(o, "scrollPromise", 2, scroll_promise_op);
     realm.define_method(o, "setRenderHook", 1, set_render_hook);
+    realm.define_method(o, "missedObservation", 2, missed_observation);
     realm.define_method(o, "setResourceTimingHook", 1, set_resource_timing_hook);
     realm.define_method(o, "setResourceTimingWanted", 1, set_resource_timing_wanted);
     realm.define_method(o, "setLongTaskHook", 1, set_long_task_hook);
+    realm.define_method(o, "observePresent", 1, crate::observers::observe_present);
     realm.define_method(o, "deferredReserve", 2, crate::deferred::deferred_reserve);
     realm.define_method(o, "deferredRelease", 3, crate::deferred::deferred_release);
     realm.define_method(o, "deferredBodyInfo", 1, crate::deferred::deferred_body_info);
@@ -1096,8 +1192,11 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "requestRenderUpdate", 0, request_render_update);
     realm.define_method(o, "layoutSize", 1, crate::element::layout_size_native);
     realm.define_method(o, "resizeBox", 2, crate::cssom::resize_box_native);
+    realm.define_method(o, "inSkippedContents", 1, crate::cssom::in_skipped_contents_native);
     realm.define_method(o, "frameVisibility", 0, frame_visibility);
     realm.define_method(o, "setFactory", 2, set_factory);
+    realm.define_method(o, "reportMuted", 1, crate::host::report_if_muted);
+    realm.define_method(o, "reportCallbackError", 2, crate::host::report_callback_error);
     crate::reporting::install(realm, o);
     realm.define_method(o, "setAdoptedStyles", 3, set_adopted_styles);
     realm.define_method(o, "cssomTryName", 1, crate::cssom::cssom_try_name);
@@ -1128,7 +1227,9 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "editingColor", 1, crate::cssom::editing_color);
     realm.define_method(o, "canvasColor", 1, crate::cssom::canvas_color);
     realm.define_method(o, "editingStoreClipboard", 2, editing_store_clipboard);
-    realm.define_method(o, "editingReadClipboard", 0, editing_read_clipboard);
+    realm.define_method(o, "clipboardRefusal", 1, crate::navapi::clipboard_refusal_native);
+    realm.define_method(o, "clipboardWrite", 2, crate::navapi::clipboard_write);
+    realm.define_method(o, "clipboardText", 0, crate::navapi::clipboard_text);
     realm.define_method(o, "editingClipboardEvent", 5, editing_clipboard_event);
     realm.mark_gc_safe(o, "editingClipboardEvent");
     realm.define_method(o, "editingPlaintext", 1, editing_plaintext);
@@ -1153,9 +1254,12 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "sheetGen", 1, sheet_gen);
     realm.define_method(o, "setSheetsPending", 1, set_sheets_pending);
     realm.define_method(o, "cssomCount", 1, cssom_count);
+    realm.define_method(o, "splitRules", 2, crate::css_split::native);
     realm.define_method(o, "setSheetText", 2, set_sheet_text);
     realm.define_method(o, "sheetRefused", 1, sheet_refused);
-    realm.define_method(o, "fetchText", 1, fetch_text);
+    realm.define_method(o, "linkedSheetLoaded", 1, linked_sheet_loaded);
+    realm.define_method(o, "linkedSheetText", 2, linked_sheet_text);
+    realm.define_method(o, "importedSheetText", 3, imported_sheet_text);
     realm.define_method(o, "isShadowRoot", 1, is_shadow_root);
     realm.define_method(o, "internalsShadowRoot", 1, crate::shadow::internals_shadow_root);
     realm.define_method(o, "nodeKey", 1, node_key);
@@ -1172,6 +1276,7 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "readFetchBody", 1, crate::fetch::fetch_read_body);
     realm.define_method(o, "cancelFetchBody", 1, crate::fetch::fetch_cancel_body);
     realm.define_method(o, "markFocusable", 1, crate::element::mark_focusable);
+    realm.define_method(o, "setCustomStates", 2, crate::element::set_custom_states);
     realm.define_method(o, "imageLoadNow", 1, crate::element::image_load_now);
     realm.define_method(o, "documentNode", 0, document_root);
     realm.define_method(o, "incumbentWindow", 0, incumbent_window);
@@ -1206,10 +1311,13 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(o, "permissionsPolicyFeatures", 0, crate::navapi::permissions_policy_features);
     realm.define_method(o, "documentFullyActive", 0, crate::navapi::document_fully_active);
     realm.define_method(o, "setUserActivation", 1, crate::element::set_user_activation);
+    realm.define_method(o, "hasTransientActivation", 0, crate::element::has_transient_activation);
+    realm.define_method(o, "hasStickyActivation", 0, crate::element::has_sticky_activation);
     realm.define_method(o, "barsVisible", 0, crate::element::bars_visible);
     realm.define_method(o, "viewportWidth", 0, crate::window::viewport_width);
     realm.define_method(o, "viewportHeight", 0, crate::window::viewport_height);
     realm.define_method(o, "orientationLock", 1, crate::element::orientation_lock_native);
+    realm.define_method(o, "keyboardLock", 1, crate::element::keyboard_lock_native);
     realm.define_method(o, "popoverOpenMode", 1, crate::element::popover_open_mode);
     realm.define_method(o, "popoverAncestor", 2, crate::element::popover_ancestor);
     realm.define_method(o, "popoverHintParent", 1, crate::element::popover_hint_parent);

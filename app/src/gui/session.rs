@@ -20,6 +20,7 @@
 //! eval JS | expect-eval JS EXPECTED | expect-url SUBSTRING | expect-tabs N
 //! wait-eval JS EXPECTED    (poll a read-only expression for up to 20 seconds)
 //! timed-open URL [SECONDS] (address, first picture, most of it, loaded)
+//! wait-tabs N              (wait up to 20 seconds for N open tabs)
 //! expect-frames N [SECONDS] (N live, committed, painted frames in separate processes)
 //! expect-process-key KEY   (skipped outside the site process model; a trailing * is a prefix)
 //! shot NAME | tabs
@@ -48,8 +49,12 @@ use super::{App, GuiOptions};
 use crate::profile::PrivateProfile;
 
 const FRAME: Duration = Duration::from_millis(16);
+/// The answer to an `eval` whose page was replaced or closed before it ran.
+const PAGE_GONE: &str = "the page went away before it answered";
 /// Time a click, key or navigation gets to start a load before `wait-load`.
 const SETTLE: Duration = Duration::from_millis(600);
+/// The longest wait for the start page.
+const START_PAGE: Duration = Duration::from_secs(20);
 
 type Msg = (u64, u64, FromContent);
 
@@ -185,14 +190,21 @@ impl Session {
                 let _ = tx.send((tab, epoch, msg));
             }
         });
-        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink);
+        let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: None }, profile, sink);
         app.lists_dir = dir;
         let (task_tx, tasks) = channel();
         app.tasks = Some(task_tx);
         app.new_tab(None, false);
         let mut s = Session { app, rx, tasks, shots, owner, last_paint: Instant::now(), pending_eval: None, eval_result: None, seen: HashMap::new(), crashed: BTreeSet::new(), stats: Stats::default() };
-        s.pump(Duration::from_millis(500));
+        s.settle_start_page();
         Ok(s)
+    }
+
+    /// Let the start page finish. Without that, on a slow machine, its end
+    /// would be taken for the end of the first page a command opens.
+    fn settle_start_page(&mut self) {
+        self.pump(Duration::from_millis(500));
+        self.pump_until(START_PAGE, |s| !s.app.tab().is_some_and(|t| t.is_loading()));
     }
 
     /// Stop every tab (its renderer) and delete the profile.
@@ -210,7 +222,7 @@ impl Session {
     /// over everything queued, paint at most every 16 ms.
     fn step(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
-        let _ = self.app.check_embedded_loads();
+        let _ = (self.app.check_embedded_loads(), self.app.expire_leaving());
         if let Ok(m) = self.rx.recv_timeout(FRAME) {
             self.on_message(m);
             while let Ok(m) = self.rx.try_recv() {
@@ -223,6 +235,7 @@ impl Session {
         if self.last_paint.elapsed() >= FRAME {
             self.last_paint = Instant::now();
             self.app.tick_scroll();
+            self.app.sync_scroll_held();
             let _ = self.app.paint(1200, 800);
         }
         self.observe();
@@ -411,6 +424,16 @@ impl Session {
                 self.pump(Duration::from_millis(300));
                 Ok(String::new())
             }
+            "duplicate-tab" => {
+                self.app.duplicate_tab(self.app.active);
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
+            "reopen-tab" => {
+                self.app.reopen_closed_tab();
+                self.pump(SETTLE);
+                Ok(String::new())
+            }
             "tab" => {
                 let n: usize = arg.parse().map_err(|_| "tab needs an index".to_string())?;
                 if n >= self.app.tabs.len() {
@@ -450,6 +473,11 @@ impl Session {
                 self.app.send_active(ToContent::PointerDown { x, y, button: 0, mods, click_count: 1 });
                 self.app.send_active(ToContent::PointerUp { x, y, button: 0, mods, inside: true });
                 self.pump(SETTLE);
+                Ok(String::new())
+            }
+            // The user pressed somewhere: the next script may open one tab.
+            "press" => {
+                self.app.tab().ok_or("no tab")?.presses.grant();
                 Ok(String::new())
             }
             "wheel" => {
@@ -508,6 +536,7 @@ impl Session {
                      if(s.indexOf(t)>=0){{e.click();return 'clicked';}}}}return 'notfound';}})({})",
                     js_string(arg)
                 );
+                if let Some(tab) = self.app.tab() { tab.presses.grant(); }
                 let r = self.eval(&js)?;
                 self.pump(SETTLE);
                 if r.contains("clicked") {
@@ -559,7 +588,14 @@ impl Session {
                 let (js, expected) = arg.rsplit_once(char::is_whitespace).ok_or_else(|| format!("{cmd} needs JS and the expected text"))?;
                 let deadline = Instant::now() + Duration::from_secs(20);
                 loop {
-                    let got = self.eval(js.trim())?;
+                    let got = match self.eval(js.trim()) {
+                        // The next page may be the one waited for.
+                        Err(e) if e == PAGE_GONE && cmd == "wait-eval" && Instant::now() < deadline => {
+                            self.pump(FRAME);
+                            continue;
+                        }
+                        got => got?,
+                    };
                     let plain = got.trim().trim_matches('"').trim_matches('\'');
                     if got.trim() == expected || plain == expected {
                         return Ok(got);
@@ -584,8 +620,11 @@ impl Session {
                     Err(format!("url is {url}"))
                 }
             }
-            "expect-tabs" => {
-                let n: usize = arg.parse().map_err(|_| "expect-tabs needs a number".to_string())?;
+            "expect-tabs" | "wait-tabs" => {
+                let n: usize = arg.parse().map_err(|_| format!("{cmd} needs a number"))?;
+                if cmd == "wait-tabs" {
+                    self.pump_until(Duration::from_secs(20), |s| s.app.tabs.len() == n);
+                }
                 if self.app.tabs.len() == n {
                     Ok(String::new())
                 } else {
@@ -656,13 +695,17 @@ impl Session {
     pub(crate) fn eval(&mut self, js: &str) -> Result<String, String> {
         let Some(tab) = self.app.tab() else { return Err("no tab".into()) };
         let Some(content) = tab.content.as_ref() else { return Err("tab has no content".into()) };
-        self.pending_eval = Some((tab.id, content.epoch));
+        let asked = (tab.id, content.epoch);
+        self.pending_eval = Some(asked);
         self.eval_result = None;
         self.app.send_active(ToContent::Eval(js.to_string()));
-        let got = self.pump_until(Duration::from_secs(20), |s| s.eval_result.is_some());
+        // A page that closed or went on to another process does not answer.
+        let gone = |s: &Session| !s.app.tabs.iter().any(|t| t.content.as_ref().is_some_and(|c| (t.id, c.epoch) == asked));
+        let got = self.pump_until(Duration::from_secs(20), |s| s.eval_result.is_some() || gone(&*s));
         self.pending_eval = None;
         match (got, self.eval_result.take()) {
             (true, Some(r)) => Ok(r.trim().to_string()),
+            (true, None) => Err(PAGE_GONE.into()),
             _ => Err("no result within 20 s".into()),
         }
     }
@@ -847,6 +890,26 @@ mod tests {
     use super::{frame_expectation, js_string, wheel_input};
 
     #[test]
+    fn a_session_waits_for_a_slow_start_page() {
+        use crate::gui::content::FromContent;
+        let mut s = super::Session::new(None, false).unwrap();
+        let sink = s.app.sink.clone();
+        let tab = s.app.tab_mut().unwrap();
+        // As if the page's thread had not come to it yet.
+        tab.loading = tab.current_url.clone();
+        assert!(tab.is_loading());
+        let (id, epoch) = (tab.id, tab.content.as_ref().unwrap().epoch);
+        let page = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            sink(id, epoch, FromContent::Loading(None));
+        });
+        s.settle_start_page();
+        assert!(!s.app.tab().unwrap().is_loading());
+        page.join().unwrap();
+        s.finish();
+    }
+
+    #[test]
     fn frame_expectations_require_a_count_and_a_bounded_timeout() {
         assert_eq!(frame_expectation("0"), Ok((0, std::time::Duration::from_secs(20))));
         assert_eq!(frame_expectation("2 0.25"), Ok((2, std::time::Duration::from_millis(250))));
@@ -969,6 +1032,492 @@ mod process_tests {
     }
 
     #[test]
+    fn the_load_repeated_in_the_right_process_keeps_who_asked() {
+        let _host = TestHost::new(ProcessModel::Site, 4);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 {
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let cookie = head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case("cookie")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    log.lock().unwrap().push((path, cookie));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\nSet-Cookie: s=1; SameSite=Strict\r\nContent-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/a\nwait-load 20")), 0);
+        let idx = s.app.active;
+        let typed = crate::profile::EntrySource::default();
+        let url = rabbithole_engine::net::Url::parse_absolute(&format!("http://localhost:{port}/typed")).unwrap();
+        assert!(s.app.commit_needs_swap(idx, &url, true, &typed));
+        assert!(s.pump_until(Duration::from_secs(20), |_| seen.lock().unwrap().iter().any(|r| r.0 == "/typed")));
+        let cookie = seen.lock().unwrap().iter().find(|r| r.0 == "/typed").unwrap().1.clone();
+        assert_eq!(cookie, "s=1");
+    }
+
+    /// Leaving a page: what answers a navigation decides what the tab shows.
+    mod staying {
+        use super::*;
+
+        type Seen = Arc<Mutex<Vec<String>>>;
+
+        /// The same paths on two sites, `127.0.0.1` and `localhost`.
+        fn serve() -> (u16, Seen) {
+            let (port, seen, _) = serve_holding();
+            (port, seen)
+        }
+
+        /// `serve`, where each answer of `/held` waits until the test sends
+        /// for it (or has dropped the sender).
+        fn serve_holding() -> (u16, Seen, std::sync::mpsc::Sender<()>) {
+            let (release, held) = std::sync::mpsc::channel::<()>();
+            let held = Arc::new(Mutex::new(held));
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen = Seen::default();
+            let log = seen.clone();
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let (log, held) = (log.clone(), held.clone());
+                    std::thread::spawn(move || {
+                        let mut head = Vec::new();
+                        let mut byte = [0u8; 1];
+                        while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap_or(0) == 1 { head.push(byte[0]); }
+                        let head = String::from_utf8_lossy(&head).into_owned();
+                        let field = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                        let mut sent = vec![0; field("content-length").parse().unwrap_or(0)];
+                        let _ = stream.read_exact(&mut sent);
+                        let (host, path) = (field("host"), head.split_whitespace().nth(1).unwrap_or_default().to_string());
+                        let host = host.split(':').next().unwrap_or_default().to_string();
+                        if path != "/favicon.ico" { log.lock().unwrap().push(format!("{} {host}{path} site={} cookie={} referer={}", head.split(' ').next().unwrap_or_default(), field("sec-fetch-site"), field("cookie"), field("referer"))); }
+                        let page = |title: &str| format!("<!doctype html><title>{title}</title><body>{title}<script>window.mark = 0; onpagehide = () => {{ localStorage.log = (localStorage.log || '') + 'h'; }};</script>");
+                        let other = if host == "localhost" { "127.0.0.1" } else { "localhost" };
+                        let to = |path: &str| ("302 Found", format!("Location: http://{other}:{port}{path}\r\n"), String::new());
+                        let (status, extra, body) = match path.as_str() {
+                            "/file" => ("200 OK", "Content-Disposition: attachment; filename=stay.bin\r\n".to_string(), "bytes".to_string()),
+                            "/none" => ("204 No Content", String::new(), String::new()),
+                            "/reset" => ("205 Reset Content", String::new(), String::new()),
+                            // To the other site, and there and back.
+                            "/to-file" => to("/file"),
+                            "/to-file-twice" => to("/to-file"),
+                            "/to-end" => to("/end"),
+                            "/to-end-twice" => to("/to-end"),
+                            "/loop" => to("/loop"),
+                            "/cut" => return,
+                            // A document that never gets anywhere.
+                            "/stuck" | "/late-stuck" => {
+                                if path == "/late-stuck" { std::thread::sleep(Duration::from_millis(2500)); }
+                                let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 99\r\n\r\n");
+                                std::thread::sleep(Duration::from_secs(20));
+                                return;
+                            }
+                            "/slow" | "/slower" => {
+                                std::thread::sleep(Duration::from_millis(if path == "/slow" { 1500 } else { 4000 }));
+                                ("200 OK", String::new(), page("slow"))
+                            }
+                            "/held" => {
+                                let _ = held.lock().unwrap().recv();
+                                ("200 OK", String::new(), page("held"))
+                            }
+                            // Its forms may go to its own site only.
+                            "/form" => ("200 OK", "Content-Security-Policy: form-action 'self'\r\n".into(), page("form") + "<iframe name=inner></iframe><form method=post><input name=q value=1></form><script>window.refused = []; document.addEventListener('securitypolicyviolation', e => refused.push(e.effectiveDirective + ' ' + e.blockedURI)); function go(action, target) { const f = document.forms[0]; f.action = action; f.target = target || ''; f.submit(); }</script>"),
+                            "/to-here" => ("307 Temporary Redirect", "Location: /end\r\n".into(), String::new()),
+                            "/start" => ("200 OK", "Set-Cookie: strict=1; SameSite=Strict\r\nSet-Cookie: lax=1; SameSite=Lax\r\n".into(), page("start")),
+                            _ => ("200 OK", String::new(), page("end")),
+                        };
+                        let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    });
+                }
+            });
+            (port, seen, release)
+        }
+
+        fn count(seen: &Seen, what: &str) -> usize {
+            seen.lock().unwrap().iter().filter(|r| r.split(" site=").next() == Some(what)).count()
+        }
+
+        /// A page of 127.0.0.1 with a mark only this document has.
+        fn begin(port: u16) -> Session {
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/start\nwait-load 20\nexpect-eval document.title start\neval window.mark = 7")), 0);
+            assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+            s
+        }
+
+        fn stays(s: &mut Session, why: &str) {
+            assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-eval localStorage.log undefined\nexpect-url /start"), 0, "{why}");
+            assert!(s.app.url_field.text.ends_with("/start"), "{why}: {}", s.app.url_field.text);
+            let tab = s.app.tab().unwrap();
+            assert!(!tab.is_loading() && tab.frame.is_some() && tab.index == tab.history.len() - 1, "{why}");
+        }
+
+        fn over(s: &mut Session, why: &str) {
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().is_some_and(|t| !t.is_loading())), "{why}: it goes on loading");
+        }
+
+        #[test]
+        fn a_download_or_no_content_leaves_the_page_as_it_was() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let mut s = begin(port);
+            for host in ["127.0.0.1", "localhost"] {
+                for path in ["/file", "/to-file", "/to-file-twice", "/none", "/reset"] {
+                    let why = format!("{host}{path}");
+                    seen.lock().unwrap().clear();
+                    s.command(&format!("eval location.href = 'http://{host}:{port}{path}'")).unwrap();
+                    let asked = match path { "/to-file" => 2, "/to-file-twice" => 3, _ => 1 };
+                    assert!(s.pump_until(Duration::from_secs(20), |_| seen.lock().unwrap().len() >= asked), "{why}: asked for");
+                    s.pump(Duration::from_millis(400));
+                    over(&mut s, &why);
+                    stays(&mut s, &why);
+                    assert_eq!(seen.lock().unwrap().len(), asked, "{why}: asked once each: {:?}", seen.lock().unwrap());
+                }
+            }
+            assert!(s.pump_until(Duration::from_secs(10), |s| s.app.downloads.items.len() == 6), "{} files", s.app.downloads.items.len());
+            assert_eq!(s.stats.crashes, 0);
+            s.finish();
+        }
+
+        #[test]
+        fn a_form_goes_only_where_its_page_lets_it() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let mut s = Session::new(None, false).unwrap();
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/form\nwait-load 20\neval window.mark = 7")), 0);
+            for (n, (action, target)) in [("http://localhost:PORT/end", ""), ("/to-end", ""), ("/to-end", "inner"), ("/to-end-twice", "")].into_iter().enumerate() {
+                let action = action.replace("PORT", &port.to_string());
+                seen.lock().unwrap().clear();
+                s.command(&format!("eval go('{action}', '{target}')")).unwrap();
+                s.pump_until(Duration::from_secs(5), |s| s.command("eval refused.length").unwrap() == (n + 1).to_string());
+                let named = if action.starts_with('/') { format!("http://127.0.0.1:{port}{action}") } else { action.clone() };
+                assert_eq!(s.command(&format!("eval refused[{n}]")).unwrap(), format!("'form-action {named}'"), "{action} {target}");
+                over(&mut s, &action);
+                assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-url /form"), 0, "{action} {target}");
+                let asked = seen.lock().unwrap().clone();
+                assert!(!asked.iter().any(|r| r.contains(" localhost/")), "{action}: {asked:?}");
+                assert_eq!(asked.len(), action.starts_with('/') as usize, "{action}: {asked:?}");
+            }
+            // Its own site, redirect and all.
+            s.command("eval go('/to-here')").unwrap();
+            assert_eq!(s.run_script("wait-load 20\nexpect-url /end"), 0);
+            assert_eq!(count(&seen, "POST 127.0.0.1/end"), 1);
+            assert_eq!(s.stats.crashes, 0);
+            s.finish();
+        }
+
+        #[test]
+        fn a_document_takes_the_place_of_the_page_when_it_comes() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            for (path, end) in [("/slow", "localhost"), ("/to-end", "127.0.0.1"), ("/to-end-twice", "localhost")] {
+                let mut s = begin(port);
+                seen.lock().unwrap().clear();
+                s.command(&format!("eval location.href = 'http://localhost:{port}{path}'")).unwrap();
+                if path == "/slow" {
+                    assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+                    // The page lives and keeps its address while it waits.
+                    assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-eval localStorage.log undefined"), 0);
+                    assert!(s.app.tab().unwrap().is_loading() && s.app.url_field.text.ends_with("/start"), "{}", s.app.url_field.text);
+                }
+                let title = if path == "/slow" { "slow" } else { "end" };
+                // (There is a picture all the way.)
+                assert!(s.pump_until(Duration::from_secs(20), |s| {
+                    assert!(s.app.tab().unwrap().frame.is_some(), "{path}: nothing to see");
+                    s.app.tab().unwrap().title == title
+                }), "{path}");
+                over(&mut s, path);
+                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().leaving.is_none()), "{path}: its own picture");
+                assert_eq!(s.run_script(&format!("expect-eval window.mark 0\nexpect-process-key http://{end}*")), 0, "{path}");
+                let tab = s.app.tab().unwrap();
+                assert_eq!((tab.history.len(), tab.index), (3, 2), "{path}: {:?}", tab.history);
+                // Who asked, and the cookies of each hop.
+                let first = seen.lock().unwrap().iter().find(|r| r.starts_with(&format!("GET localhost{path} "))).cloned().unwrap();
+                assert_eq!(first, format!("GET localhost{path} site=cross-site cookie= referer=http://127.0.0.1:{port}/"), "{path}");
+                assert_eq!(seen.lock().unwrap().len(), match path { "/slow" => 1, "/to-end" => 2, _ => 3 }, "{path}: asked once each");
+                if path == "/to-end" {
+                    let last = seen.lock().unwrap().last().cloned().unwrap();
+                    assert!(last.contains(" site=cross-site cookie=lax=1 "), "{last}");
+                }
+                // (The page gone back from says so too, to its own site.)
+                let told = if end == "localhost" { "h" } else { "hh" };
+                assert_eq!(s.run_script(&format!("back\nwait-load 20\nexpect-url /start\nexpect-eval localStorage.log {told}")), 0, "{path}: told when it was left");
+                s.finish();
+            }
+        }
+
+        /// The last page's picture is not the next one's: under the address
+        /// of a page that paints nothing it must be gone soon.
+        #[test]
+        fn the_picture_of_the_last_page_does_not_stand_for_the_next() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _) = serve();
+            let next = format!("http://localhost:{port}/stuck");
+            for commits in [false, true] {
+                let mut s = begin(port);
+                s.app.tabs[s.app.active].scroll = (0.0, 40.0);
+                s.command(&format!("eval location.href = '{next}'")).unwrap();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().leaving.is_some()));
+                assert!(s.app.url_field.text.ends_with("/start"), "{}", s.app.url_field.text);
+                let mut since = Instant::now();
+                if commits {
+                    let tab = s.app.tab().unwrap();
+                    let to = (tab.id, tab.content.as_ref().unwrap().epoch);
+                    let url = rabbithole_engine::net::Url::parse_absolute(&next).unwrap();
+                    let source = crate::profile::EntrySource::of(&rabbithole_engine::net::Request::new("GET", url.clone()));
+                    s.on_message((to.0, to.1, FromContent::Committed { url, title: "stuck".into(), push_history: true, source, opaque: false }));
+                    since = Instant::now();
+                    assert_eq!(s.app.url_field.text, next);
+                }
+                let tab = s.app.tab().unwrap();
+                assert!(tab.frame.is_some(), "commits {commits}: no picture on the way");
+                assert_eq!(tab.shown_scroll(), (0.0, 40.0), "commits {commits}: the picture moved");
+                let limit = Duration::from_millis(if commits { 500 } else { 3000 });
+                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_none()), "commits {commits}: it stays");
+                let took = since.elapsed();
+                assert!(took <= limit + Duration::from_millis(1000), "commits {commits}: {took:?}");
+                assert!(s.app.tab().unwrap().leaving.is_none());
+                s.finish();
+            }
+        }
+
+        /// Nor is it kept for the next page while the app is hidden, whether
+        /// the app is hidden after the next document has come or before.
+        #[test]
+        fn hiding_the_app_does_not_keep_the_picture_of_the_last_page_for_the_next() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            // As `enter_background`: a page out of view does not paint.
+            let hide = |s: &mut Session| {
+                s.app.tab().unwrap().send(ToContent::SetActive(false));
+                s.app.release_for_background();
+                s.app.apply_trim(20);
+            };
+            let bytes = |s: &Session| s.app.tab().unwrap().frame.as_ref().map_or(0, |f| f.pixel_bytes());
+
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/stuck'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().leaving.is_some()));
+            assert!(bytes(&s) > 0, "no picture on the way");
+            hide(&mut s);
+            assert!(!s.app.tab().unwrap().kept && bytes(&s) == 0, "hidden after the document came: kept");
+            s.finish();
+
+            let mut s = begin(port);
+            s.command(&format!("eval location.href = 'http://localhost:{port}/late-stuck'")).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/late-stuck") == 1));
+            // (What the page still had to paint comes before the app is hidden.)
+            s.pump(Duration::from_millis(500));
+            hide(&mut s);
+            assert!(s.app.tab().unwrap().kept && bytes(&s) > 0, "its own page is on show: kept");
+            let epoch = |s: &Session| s.app.tab().unwrap().content.as_ref().unwrap().epoch;
+            let first = epoch(&s);
+            assert!(s.pump_until(Duration::from_secs(20), |s| {
+                assert!(epoch(s) != first || s.app.tab().unwrap().kept, "the page painted again: the case is not tested");
+                epoch(s) != first
+            }));
+            assert!(!s.app.tab().unwrap().kept && bytes(&s) == 0, "hidden before the document came: the picture is back");
+            s.finish();
+        }
+
+        /// A page that paints all the time sends frames until it hears that the
+        /// app is hidden. The next page of its site leaves none of them.
+        #[test]
+        fn frames_sent_as_the_app_is_hidden_do_not_outlive_their_page() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let color = |s: &Session| s.app.tab().unwrap().frame.as_ref().map(|f| f.background);
+            let mut s = begin(port);
+            s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
+            let red = Some(rabbithole_engine::gfx::Color::rgb(0xcc, 0, 0));
+            for round in 0..6 {
+                assert!(s.pump_until(Duration::from_secs(20), |s| color(s) == red), "round {round}: {:?}", color(&s));
+                seen.lock().unwrap().clear();
+                s.command("eval location.href = '/slow'").unwrap();
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET 127.0.0.1/slow") == 1));
+                s.app.tab().unwrap().send(ToContent::SetActive(false));
+                s.app.in_background = true;
+                s.app.release_for_background();
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "round {round}");
+                s.pump(Duration::from_millis(100));
+                assert_eq!(color(&s), None, "round {round}: a picture under the next address");
+                s.app.in_background = false;
+                s.app.tab().unwrap().send(ToContent::SetActive(true));
+                assert!(s.pump_until(Duration::from_secs(10), |s| color(s).is_some_and(|c| Some(c) != red)), "round {round}: its own picture");
+                assert_eq!(s.run_script("open about:blank\nwait-load 20"), 0);
+                assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/start\nwait-load 20")), 0);
+                s.command("eval document.body.style.background = '#c00'; var n = document.body.appendChild(document.createElement('p')); setInterval(() => n.textContent = +n.textContent + 1, 5)").unwrap();
+            }
+            s.finish();
+        }
+
+        #[test]
+        fn an_error_is_shown_in_place_of_the_page() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            for path in ["/cut", "/loop"] {
+                let mut s = begin(port);
+                s.command(&format!("eval location.href = 'http://localhost:{port}{path}'")).unwrap();
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, &format!("GET localhost{path}")) > 0));
+                over(&mut s, path);
+                // (A loop ends in a notice the browser draws, without a renderer.)
+                assert_ne!(s.command("eval window.mark").unwrap_or_default(), "7", "{path}");
+                assert!(!s.app.url_field.text.ends_with("/start"), "{path}: {}", s.app.url_field.text);
+                s.finish();
+            }
+            assert!(seen.lock().unwrap().iter().filter(|r| r.contains("/loop")).count() <= 21);
+        }
+
+        #[test]
+        fn stop_and_another_navigation_end_the_one_that_waits() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let mut s = begin(port);
+            let slow = format!("eval location.href = 'http://localhost:{port}/slower'");
+            s.command(&slow).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slower") == 1));
+            s.app.stop_loading();
+            stays(&mut s, "stopped");
+            // The late answer is nobody's.
+            s.pump(Duration::from_millis(4500));
+            stays(&mut s, "stopped, answered");
+            // The user's address, shown at once, does not give way to the page.
+            s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
+            assert!(s.app.url_field.text.ends_with("/slow"), "{}", s.app.url_field.text);
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+            s.command("eval location.href = '/end'").unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "the page took the user's place");
+            assert_eq!(count(&seen, "GET 127.0.0.1/end"), 0);
+            s.finish();
+            // The page's own next one does take the place of its last.
+            let mut s = begin(port);
+            s.command(&slow).unwrap();
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slower") == 2));
+            s.command("eval location.href = '/end'").unwrap();
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "end"));
+            s.pump(Duration::from_millis(4500));
+            assert_eq!(s.run_script("expect-url /end\nexpect-eval document.title end"), 0);
+            s.finish();
+        }
+
+        #[test]
+        fn going_back_to_another_site_and_stopping_keeps_the_place_in_the_list() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen, release) = serve_holding();
+            let mut s = Session::new(None, false).unwrap();
+            // (The first visit is answered at once; the way back waits.)
+            release.send(()).unwrap();
+            assert_eq!(s.run_script(&format!("open http://localhost:{port}/held\nwait-load 20\nopen http://127.0.0.1:{port}/start\nwait-load 20\neval window.mark = 7")), 0);
+            assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+            let active = s.app.active;
+            s.app.go_history_tab(active, -1);
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 2), "{:?} {:?} {:?}", seen.lock().unwrap(), s.app.status, s.app.tab().unwrap().history);
+            // The page adds an entry of its own meanwhile.
+            s.command("eval history.pushState(1, '', '/start?2')").unwrap();
+            s.pump(Duration::from_millis(500));
+            assert!(s.app.tab().unwrap().is_loading() && s.app.tab().unwrap().index == 1);
+            s.app.stop_loading();
+            // The late answer is nobody's.
+            release.send(()).unwrap();
+            let tab = s.app.tab().unwrap();
+            assert_eq!((tab.index, tab.history.len()), (3, 4), "{:?}", tab.history);
+            assert_eq!(s.run_script("expect-eval window.mark 7\nback\nwait 1\nexpect-eval window.mark 7\nexpect-url /start"), 0);
+            s.finish();
+        }
+
+        /// The reader and text views are made from the page on show: the page
+        /// asked for before does not take their place when its answer comes.
+        #[test]
+        fn a_view_of_the_page_ends_the_load_of_the_next_one() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            for view in ["reader", "text"] {
+                let (port, seen, release) = serve_holding();
+                let mut s = begin(port);
+                let idx = s.app.active;
+                s.app.navigate_tab(idx, &format!("http://localhost:{port}/held"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/held") == 1));
+                if view == "reader" { s.app.open_reader(idx) } else { s.app.navigate_tab(idx, "about:text", true) }
+                let shown = |s: &Session| s.app.tab().unwrap().current_url.as_ref().is_some_and(|u| u.scheme == "about" && u.path == view);
+                assert!(s.pump_until(Duration::from_secs(20), |s| shown(s)), "{view}: not shown");
+                over(&mut s, view);
+                release.send(()).unwrap();
+                s.pump(Duration::from_millis(1500));
+                assert!(shown(&s) && !s.app.tab().unwrap().is_loading(), "{view}: {:?}", s.app.tab().unwrap().current_url);
+                assert_eq!(count(&seen, "GET localhost/held"), 1, "{view}");
+                s.finish();
+            }
+        }
+
+        #[test]
+        fn the_page_on_show_cannot_hold_up_the_next_one() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            for fate in ["hangs", "dies"] {
+                let mut s = begin(port);
+                seen.lock().unwrap().clear();
+                s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
+                assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+                if fate == "hangs" {
+                    s.app.tab().unwrap().send(ToContent::Eval("for (;;) {}".into()));
+                } else {
+                    s.app.tab().unwrap().send(ToContent::Crash);
+                }
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().title == "slow"), "{fate}: no next page");
+                over(&mut s, fate);
+                assert_eq!(s.run_script("expect-eval window.mark 0\nexpect-url /slow"), 0, "{fate}");
+                assert_eq!(count(&seen, "GET localhost/slow"), 1, "{fate}: asked once");
+                s.finish();
+            }
+        }
+
+        /// The answer goes with the tab, before and after its head is here.
+        #[test]
+        fn a_closed_tab_leaves_no_answer_behind() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, seen) = serve();
+            let mut s = begin(port);
+            assert_eq!(s.run_script(&format!("newtab http://127.0.0.1:{port}/start\nwait-load 20")), 0);
+            assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tab().unwrap().frame.is_some()));
+            s.app.navigate_tab(s.app.active, &format!("http://localhost:{port}/slow"), true);
+            assert!(s.pump_until(Duration::from_secs(10), |_| count(&seen, "GET localhost/slow") == 1));
+            assert!(!s.app.close_tab_keep_app(s.app.active));
+            s.pump(Duration::from_millis(2500));
+            assert_eq!(s.app.tabs.len(), 1);
+            assert_eq!(s.run_script("expect-eval window.mark 7\nexpect-url /start"), 0);
+            s.finish();
+        }
+
+        #[test]
+        fn a_tab_opened_for_a_download_closes() {
+            let _host = TestHost::new(ProcessModel::Site, 12);
+            let (port, _) = serve();
+            let mut s = begin(port);
+            for open in ["window.open('http://localhost:PORT/to-file')", "Object.assign(document.createElement('a'), { href: 'http://localhost:PORT/file', target: '_blank', rel: 'noopener' }).click()"] {
+                let before = s.app.downloads.items.len();
+                assert_eq!(s.run_script(&format!("press\neval void {}", open.replace("PORT", &port.to_string()))), 0);
+                assert!(s.pump_until(Duration::from_secs(20), |s| s.app.downloads.items.len() > before), "{open}: saved");
+                assert!(s.pump_until(Duration::from_secs(10), |s| s.app.tabs.len() == 1), "{open}: {} tabs", s.app.tabs.len());
+                stays(&mut s, open);
+            }
+            // One the user opened stays, and so does one with a page in it.
+            assert_eq!(s.run_script(&format!("newtab http://localhost:{port}/file\nwait 2\nexpect-tabs 2")), 0);
+            s.finish();
+        }
+    }
+
+    #[test]
     fn full_site_pool_preserves_forms_and_does_not_fetch_blocked_sites() {
         let _host = TestHost::new(ProcessModel::Site, 1);
         let server = Server::start();
@@ -1038,6 +1587,351 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.stats.crashes, 0);
     }
 
+    /// `about:` with no path loads as a blank document. A web page that
+    /// opens one and fills it from outside is still the one asking.
+    #[test]
+    fn a_blank_about_document_a_web_page_fills_is_not_the_users() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/opener" => format!(
+                            "<title>O</title><body><iframe id=f src='about:'></iframe><script>
+                            window.report = [];
+                            var t = 'http://localhost:{port}/';
+                            var w;
+                            function fill(win, tag) {{
+                              try {{
+                                var d = win.document;
+                                d.body.innerHTML = '<img src=\"' + t + tag + '-image\"><form action=\"' + t + tag + '-form\"><input name=a></form>';
+                                setTimeout(function() {{ try {{ d.forms[0].submit(); }} catch (e) {{ report.push(tag + ' submit ' + e.name); }} }}, 300);
+                                report.push(tag + ' filled ' + win.location.href);
+                              }} catch (e) {{ report.push(tag + ' ' + e.name); }}
+                            }}
+                            function start() {{ w = window.open('about:'); setTimeout(function() {{ fill(w, 'popup'); fill(document.getElementById('f').contentWindow, 'frame'); }}, 1500); }}
+                            </script>"
+                        ),
+                        _ => String::new(),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen http://127.0.0.1:{port}/opener\nwait-load 20\npress\neval start()\nwait 5")), 0);
+        s.app.activate_tab(0);
+        let report = s.run_script("eval report.join(';')\nexpect-eval report.length>0 true");
+        let seen = seen.lock().unwrap().clone();
+        eprintln!("report status {report}; tabs {}; seen {seen:?}", s.app.tabs.len());
+        for line in seen.iter().filter(|line| line.contains("-image") || line.contains("-form")) {
+            assert!(line.contains("cookie=false") && !line.ends_with("site=none"), "{seen:?}");
+        }
+        s.finish();
+    }
+
+    /// Every way a page may name an address, all with an internal action that
+    /// would clear the history. `DONE` tells the server the attempt was made; a
+    /// route through `AWAY` is seen there.
+    const ROUTES: &[&str] = &[
+        "<script>try{location.href=T}finally{DONE}</script>",
+        "<script>try{location.replace(T)}finally{DONE}</script>",
+        "<script>location.assign('AWAY')</script>",
+        "<script>setTimeout(()=>{try{window.open(T)}finally{DONE}},400)</script>",
+        "<script>try{window.open(T,'_self')}finally{DONE}</script>",
+        "<script>setTimeout(()=>{try{var w=window.open('about:blank');if(w)w.location=T}finally{DONE}},400)</script>",
+        "<meta http-equiv=refresh content='0;url=rabbithole://history/clear'><script>onload=function(){setTimeout(function(){DONE},100)}</script>",
+        "<form action='rabbithole://history/clear'><input name=a value=1></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form method=post action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form target=_blank action='rabbithole://history/clear'><input name=a></form><script>try{document.forms[0].submit()}finally{DONE}</script>",
+        "<form action='AWAY'><input name=a></form><script>document.forms[0].submit()</script>",
+        "<iframe src='rabbithole://history/clear'></iframe><iframe src='AWAY'></iframe>",
+        "<iframe srcdoc=\"<script>try{top.location='rabbithole://history/clear'}finally{DONE}</script>\"></iframe>",
+        "<a href='rabbithole://history/clear' onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' target=_blank onclick=\"DONE\">go</a>",
+        "<a href='rabbithole://history/clear' download=x onclick=\"DONE\">go</a>",
+        "<a href='AWAY'>go</a>",
+        "<a href='AWAY' target=_blank>go</a>",
+    ];
+
+    fn no_route_reaches_an_internal_action() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let asked: Arc<Mutex<Vec<String>>> = Arc::default();
+        let log = asked.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut conn) = conn else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if conn.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split(' ').nth(1).unwrap_or("").to_string();
+                    let route = path.strip_prefix("/route").and_then(|n| n.parse::<usize>().ok()).and_then(|n| ROUTES.get(n));
+                    let done = path.starts_with("/done");
+                    log.lock().unwrap().push(path);
+                    let _ = match route {
+                        Some(route) => {
+                            let n = ROUTES.iter().position(|r| r == route).unwrap();
+                            let route = route.replace("DONE", &format!("new Image().src='http://127.0.0.1:{port}/done{n}'")).replace("AWAY", &format!("/away{n}"));
+                            let body = format!("<!doctype html><title>page</title><script>T='rabbithole://history/clear'</script>{route}");
+                            write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+                        }
+                        None if done => write!(conn, "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
+                        None => write!(conn, "HTTP/1.1 302 Found\r\nLocation: rabbithole://history/clear\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+                    };
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        s.app.history.add("https://kept.example/", "kept");
+        let history = rabbithole_engine::net::Url::parse("about:history").unwrap();
+        let kept = |s: &mut Session| s.app.about_html(&history, None).contains("https://kept.example/");
+        // Each step waits for the server to be asked, not for time.
+        let reached = |s: &mut Session, path: String| {
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().contains(&path) {
+                if Instant::now() > end { return false; }
+                // The user presses all the time: windows are allowed.
+                if let Some(tab) = s.app.tab() { tab.presses.grant(); }
+                s.pump(Duration::from_millis(20));
+            }
+            true
+        };
+        for (n, route) in ROUTES.iter().enumerate() {
+            let url = format!("http://127.0.0.1:{port}/route{n}");
+            assert_eq!(s.run_script(&format!("newtab {url}\nwait-load 30")), 0, "{route}");
+            assert!(reached(&mut s, format!("/route{n}")), "{route}: not loaded");
+            if route.starts_with("<a") {
+                assert_eq!(s.run_script("wait 0.2\nclick-text go"), 0, "{route}");
+            }
+            // A link that goes away may carry its query: the path starts alike.
+            let signal = if route.contains("AWAY") { format!("/away{n}") } else { format!("/done{n}") };
+            let form_query = format!("{signal}?a=");
+            let end = Instant::now() + Duration::from_secs(30);
+            while !asked.lock().unwrap().iter().any(|p| *p == signal || *p == form_query) {
+                assert!(Instant::now() < end, "{route}: the attempt was not made: {:?}", asked.lock().unwrap());
+                s.pump(Duration::from_millis(20));
+            }
+            s.pump(Duration::from_millis(500));
+            assert!(kept(&mut s), "{route}");
+            while s.app.tabs.len() > 1 {
+                s.run_script("close-tab");
+            }
+        }
+
+        // Typed, restored, reopened and started with: an address like any other.
+        let action = "rabbithole://history/clear";
+        s.run_script(&format!("open {action}\nnewtab {action}"));
+        let tab = crate::profile::SessionTab { history: vec![action.into()], index: 0, pinned: false, title: String::new(), ..Default::default() };
+        let idx = s.app.active;
+        s.app.restore_tab_state(idx, &tab);
+        s.app.start_urls = vec![action.into()];
+        s.app.open_initial_tabs();
+        s.pump(Duration::from_millis(500));
+        assert!(kept(&mut s));
+
+        // The browser's pages still open, typed, from a bookmark and restored,
+        // and their own links and forms still work.
+        for page in ["settings", "history", "bookmarks", "downloads", "version", "home"] {
+            let url = format!("about:{page}");
+            assert_eq!(s.run_script(&format!("open {url}\nwait 0.3\nexpect-url {url}\nnewtab {url}\nwait 0.3\nexpect-url {url}")), 0);
+            let tab = crate::profile::SessionTab { history: vec!["about:version".into(), url.clone()], index: 1, pinned: false, title: String::new(), ..Default::default() };
+            let idx = s.app.active;
+            s.app.restore_tab_state(idx, &tab);
+            assert_eq!(s.run_script(&format!("wait 0.3\nexpect-url {url}")), 0);
+        }
+        let bar = s.app.settings.show_bookmarks_bar;
+        assert_eq!(s.run_script("open about:bookmarks\nwait 0.5\nclick-text bookmarks bar\nwait 0.5\nexpect-url about:bookmarks"), 0);
+        assert_ne!(s.app.settings.show_bookmarks_bar, bar, "a link of the bookmarks page");
+        assert_eq!(s.run_script("open about:history\nwait 0.5\nclick-text clear all browsing\nwait 0.5"), 0);
+        assert!(!kept(&mut s), "a link of the history page");
+        assert_eq!(s.stats.crashes, 0);
+        s.finish();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_thread() {
+        no_route_reaches_an_internal_action();
+    }
+
+    #[test]
+    fn no_route_reaches_an_internal_action_from_a_process() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        no_route_reaches_an_internal_action();
+    }
+
+    /// A server that notes, per path, whether the Strict cookie came and what
+    /// `Sec-Fetch-Site` said. `localhost` is the other site of `127.0.0.1`.
+    fn reader_server(secret: String) -> (u16, Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut conn) = stream else { continue };
+                let (log, secret) = (log.clone(), secret.clone());
+                std::thread::spawn(move || {
+                    let mut head = [0u8; 4096];
+                    let n = conn.read(&mut head).unwrap_or(0);
+                    let head = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let cookie = head.contains("cookie: s=1");
+                    let site = head.lines().find_map(|l| l.strip_prefix("sec-fetch-site: ")).unwrap_or("-").trim().to_string();
+                    log.lock().unwrap().push(format!("{path} cookie={cookie} site={site}"));
+                    let reader = |url: String| crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&url).unwrap());
+                    let text = "A long enough paragraph of the article, with words, commas, and more words to read. ".repeat(8);
+                    let article = |link: String| format!("<title>Story</title><body><article><h1>Story</h1><p>{text}</p><p>{text}</p></article>{link}</body>");
+                    let body = match path.as_str() {
+                        "/set" => String::new(),
+                        "/linker" => format!(
+                            "<title>Linker</title><body><a href='{}'>same</a><br><a target=_blank href='{}' style='position:fixed;left:0;top:150px;width:200px;height:100px'>tab</a><br><a href='{}'>local</a></body>",
+                            reader(format!("http://localhost:{port}/same")), reader(format!("http://localhost:{port}/tab")), reader(secret.clone())
+                        ),
+                        "/own" => article(format!("<a href='{}'>read me</a>", reader(format!("http://localhost:{port}/own")))),
+                        _ => article(String::new()),
+                    };
+                    let extra = if path == "/set" { "Set-Cookie: s=1; SameSite=Strict; Path=/\r\n" } else { "" };
+                    let _ = write!(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nCache-Control: no-store\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn requests_of(seen: &std::sync::Mutex<Vec<String>>, path: &str) -> Vec<String> {
+        seen.lock().unwrap().iter().filter(|line| line.split(' ').next() == Some(path)).cloned().collect()
+    }
+
+    /// A page's link to the reader view asks for the source as the page, on
+    /// every load of it; the user's own request stays the user's.
+    #[test]
+    fn a_pages_link_to_the_reader_view_is_the_pages_request() {
+        reader_address_requests();
+    }
+
+    #[test]
+    fn a_reader_address_keeps_who_asked_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        reader_address_requests();
+    }
+
+    /// The article of a reader address is fetched for whoever asked for it.
+    fn reader_address_requests() {
+        let (port, seen) = reader_server("file:///none".to_string());
+        let mut s = Session::new(None, false).unwrap();
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&format!("http://localhost:{port}/typed")).unwrap());
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/set\nwait-load 20\nopen {typed}\nwait-load 20\nwait 1")), 0);
+        assert_eq!(requests_of(&seen, "/typed"), ["/typed cookie=true site=none"]);
+        let linked = |path: &str, count: usize| {
+            let got = requests_of(&seen, path);
+            assert_eq!(got.len(), count, "{:?}", seen.lock().unwrap());
+            assert!(got.iter().all(|line| line.ends_with("cookie=false site=cross-site")), "{got:?}");
+        };
+        let linker = format!("open http://127.0.0.1:{port}/linker\nwait-load 20");
+        assert_eq!(s.run_script(&format!("{linker}\nclick-text same\nwait 2")), 0);
+        linked("/same", 1);
+        assert_eq!(s.run_script("reload\nwait 2"), 0);
+        linked("/same", 2);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/other\nwait-load 20\nback\nwait 2")), 0);
+        linked("/same", 3);
+        assert_eq!(s.run_script(&format!("{linker}\nclick 20 180\nwait 3\nexpect-tabs 2")), 0);
+        linked("/tab", 1);
+        s.finish();
+    }
+
+    #[test]
+    fn the_reader_view_still_works_and_only_the_user_reads_files_in_it() {
+        let dir = std::env::temp_dir().join(format!("rh-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><iframe src='b.html'></iframe><p>{text}</p></article>")).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let (port, seen) = reader_server(file.clone());
+        let mut s = Session::new(None, false).unwrap();
+        let shown = "(document.body.textContent.indexOf('FILEWORDS')>=0)";
+        // What was asked for is a new document, however long the page takes.
+        let next = |s: &mut Session, ask: &dyn Fn(&mut Session)| {
+            let before = s.app.tab().unwrap().document;
+            ask(s);
+            assert!(s.pump_until(Duration::from_secs(20), |s| s.app.tab().unwrap().document != before), "nothing new is shown: {:?}", s.app.tab().unwrap().current_url);
+        };
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/linker\nwait-load 20\nclick-text local\nwait 2\nexpect-eval {shown} false")), 0);
+        let typed = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-eval {shown} true\nwait-load 20\nwait 1")), 0);
+        // The reader button, and a page's link to its own reader view.
+        let reading = "expect-url about:reader\nexpect-eval document.title Story";
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
+        let idx = s.app.active;
+        // (The page is busy when it is asked.)
+        s.app.tab().unwrap().send(ToContent::Eval("const end = Date.now() + 3000; while (Date.now() < end);".into()));
+        next(&mut s, &|s| s.app.open_reader(idx));
+        assert_eq!(s.run_script(reading), 0);
+        next(&mut s, &|s| s.app.reload(false));
+        assert_eq!(s.run_script(reading), 0);
+        assert_eq!(s.run_script(&format!("open http://localhost:{port}/own\nwait-load 20")), 0);
+        next(&mut s, &|s| assert_eq!(s.run_script("click-text read me"), 0));
+        assert_eq!(s.run_script(reading), 0);
+        next(&mut s, &|s| s.app.reload(false));
+        assert_eq!(s.run_script(reading), 0);
+        assert_eq!(requests_of(&seen, "/own").len(), 2, "the view is made from the page shown");
+        // A theme change draws the open view again.
+        next(&mut s, &|s| assert!(s.app.change_setting("theme", "dark")));
+        assert_eq!(s.run_script(reading), 0);
+        assert_eq!(s.run_script(&format!("open {typed}\nwait-eval {shown} true\nwait-load 20\nwait 1")), 0);
+        assert!(s.app.change_setting("theme", "light"));
+        assert_eq!(s.run_script(&format!("wait 2\nexpect-eval {shown} true")), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+        s.finish();
+    }
+
+    /// A page that went on to another process while it was busy does not
+    /// answer any more: said at once, and a script waits for the next page.
+    #[test]
+    fn an_eval_does_not_wait_for_a_page_that_has_gone() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        for wait in [false, true] {
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\nexpect-eval document.title A")), 0);
+            s.eval("setTimeout(() => { const end = Date.now() + 9000; while (Date.now() < end); }); 1").unwrap();
+            s.pump(Duration::from_millis(200));
+            // Its link to the other site is followed once it has been asked.
+            let (id, epoch) = s.app.tab().map(|t| (t.id, t.content.as_ref().unwrap().epoch)).unwrap();
+            let client = rabbithole_engine::net::Initiator::of(&rabbithole_engine::net::Url::parse(&format!("http://127.0.0.1:{p}/a")).unwrap());
+            let request = rabbithole_engine::net::Request::get(rabbithole_engine::net::Url::parse(&format!("http://localhost:{p}/b")).unwrap()).from_client(client);
+            (s.app.sink)(id, epoch, FromContent::Navigate { request, push_history: true });
+            let start = Instant::now();
+            if wait {
+                assert_eq!(s.run_script("wait-eval document.title B"), 0);
+            } else {
+                assert_eq!(s.eval("document.title"), Err(PAGE_GONE.to_string()));
+            }
+            assert!(start.elapsed() < Duration::from_secs(8), "{:?}", start.elapsed());
+        }
+        s.finish();
+    }
+
     /// The real `App` with renderer processes (sandboxed unless the
     /// environment says otherwise) driven through navigation, swaps, a form
     /// redirect and popups.
@@ -1068,7 +1962,7 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(server.count("GET", "/landing"), 0);
 
         // A cross-site popup gets its own process and can message its opener.
-        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\neval typeof window.open('http://localhost:{p}/popup')\nwait 3\nexpect-tabs 2")), 0);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\npress\neval typeof window.open('http://localhost:{p}/popup')\nwait 3\nexpect-tabs 2")), 0);
         let opener_pid = {
             s.app.activate_tab(0);
             s.active_pid().unwrap()
@@ -1081,12 +1975,999 @@ newtab http://localhost:{p}/b\nwait-load 20\nexpect-process-key http://localhost
         assert_eq!(s.run_script("tab 0\nexpect-eval window.got hi"), 0);
 
         // An about:blank popup stays with its opener.
-        assert_eq!(s.run_script("eval typeof window.open('about:blank')\nwait 2\nexpect-tabs 3"), 0);
+        assert_eq!(s.run_script("press\neval typeof window.open('about:blank')\nwait 2\nexpect-tabs 3"), 0);
         let blank = s.app.tabs.iter().position(|t| t.id != s.app.tabs[0].id && t.current_url.as_ref().is_none_or(|u| u.scheme == "about")).expect("the blank popup tab");
         s.app.activate_tab(blank);
         s.pump(Duration::from_millis(300));
         assert_eq!(s.active_pid().unwrap(), opener_pid, "an about:blank popup stays in its opener's process");
         assert_eq!(s.stats.crashes, 0);
         s.finish();
+    }
+
+    /// `sessionStorage` is only ever in memory: a window that saves its
+    /// session, or a private one, writes none of it under the profile, and
+    /// drops it when its last tab closes.
+    #[test]
+    fn session_storage_stays_in_memory_and_ends_with_the_last_tab() {
+        const SECRET: &str = "only-in-memory-7f3a";
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        for private in [false, true] {
+            let mut s = Session::new(None, false).unwrap();
+            // The window that restores at the next start, or a private one.
+            s.app.options = GuiOptions { private, new_window: private, from_page: None };
+            assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','{SECRET}'),sessionStorage.getItem('k')) {SECRET}\n\
+open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') {SECRET}")), 0);
+            s.app.save_session();
+            let profile = s.app.profile.dir.clone();
+            assert_eq!(s.app.profile.session_path().exists(), !private, "private={private}");
+            let mut left = vec![profile];
+            while let Some(path) = left.pop() {
+                if path.is_dir() {
+                    left.extend(std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().path()));
+                } else if let Ok(bytes) = std::fs::read(&path) {
+                    assert!(!bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()), "private={private}: {} holds it", path.display());
+                }
+            }
+            let area = s.app.browsing_contexts.session(s.app.tabs[s.app.active].id);
+            assert_eq!(s.run_script("close-tab"), 0);
+            assert!(!s.app.browsing_contexts.sessions().iter().any(|kept| Arc::ptr_eq(kept, &area)), "private={private}");
+            s.finish();
+        }
+    }
+
+    /// The area is the tab's: a discarded tab, a crashed document and a new
+    /// renderer find it, and clearing browsing data takes it from the
+    /// document on screen too.
+    #[test]
+    fn session_storage_outlives_discard_and_crash_and_is_cleared_with_site_data() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let server = Server::start();
+        let p = server.port;
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/a\nwait-load 20\n\
+expect-eval (sessionStorage.setItem('k','v'),localStorage.setItem('k','l'),sessionStorage.getItem('k')) v")), 0);
+        let idx = s.app.active;
+        s.app.discard_tab(idx);
+        assert!(s.app.tabs[idx].content.is_none());
+        s.app.wake_tab(idx, true);
+        assert_eq!(s.run_script("wait-load 20\nexpect-eval sessionStorage.getItem('k') v"), 0);
+        s.app.send_active(ToContent::Crash);
+        let id = s.app.tabs[idx].id;
+        assert!(s.pump_until(Duration::from_secs(20), |s| s.crashed.contains(&id)), "no crash report");
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{p}/b\nwait-load 20\nexpect-eval sessionStorage.getItem('k') v")), 0);
+        // Both areas were read above, so the renderer holds copies of them.
+        assert_eq!(s.run_script("expect-eval localStorage.getItem('k') l"), 0);
+        s.app.clear_profile_storage(None).unwrap();
+        assert_eq!(s.run_script("wait-eval String(sessionStorage.getItem('k')) null\nwait-eval String(localStorage.getItem('k')) null"), 0);
+        s.finish();
+    }
+}
+
+#[cfg(test)]
+mod initiator_tests {
+    use super::*;
+    use rabbithole_engine::net::{Initiator, Url};
+    use std::io::{Read, Write};
+
+    /// Who a page's link was followed for is kept by back, reload and the
+    /// tabs it opens.
+    #[test]
+    fn history_and_new_tabs_keep_who_asked() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String, String, String)>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict\r\nSet-Cookie: l=1; SameSite=Lax\r\n"),
+                        "/start" => (format!("<a href='http://127.0.0.1:{port}/target'>go</a> <a target=_blank href='http://127.0.0.1:{port}/linked' style='position:fixed;left:0;top:100px;width:200px;height:100px'>tab</a> <a href='#' onclick=\"window.open('http://127.0.0.1:{port}/opened','_blank','noreferrer');return false\">open</a>"), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    log.lock().unwrap().push((path, get("cookie"), get("sec-fetch-site"), get("referer")));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        let mut s = Session::new(None, false).unwrap();
+        let (app, other) = (format!("http://127.0.0.1:{port}"), format!("http://localhost:{port}"));
+        let failed = s.run_script(&format!(
+            "open {app}/set\nwait-load\nopen {other}/start\nwait-load\nclick-text go\nwait-load\nexpect-url /target\nopen {app}/other\nwait-load\nback\nwait-load\nexpect-url /target\nreload\nwait-load\n\
+             open {other}/start\nwait-load\nclick 50 150\nwait 2\ntab 0\nclick-text open\nwait 2\nexpect-tabs 3\ntab 0"
+        ));
+        // The link menu's "open in new tab".
+        let failed = failed + s.run_script(&format!("open {other}/start\nwait-load"));
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/menu")).unwrap(), true);
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 4");
+        // A further window started with a page's link.
+        s.app.options.from_page = crate::gui::from_page_arg("--from-page", false);
+        s.app.start_urls = vec![format!("{app}/window")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 5");
+        // And with a link of the site itself, which its window knows.
+        s.app.options.from_page = crate::gui::from_page_arg(&format!("--from-page={app}"), false);
+        s.app.start_urls = vec![format!("{app}/own")];
+        s.app.open_initial_tabs();
+        let failed = failed + s.run_script("wait 2\nexpect-tabs 6");
+        s.finish();
+        assert_eq!(failed, 0);
+        let seen = seen.lock().unwrap().clone();
+        let of = |path: &str| seen.iter().filter(|r| r.0 == path).map(|r| (r.1.as_str(), r.2.as_str(), r.3.as_str())).collect::<Vec<_>>();
+        let from = format!("{other}/");
+        // The link, back and reload.
+        assert_eq!(of("/target"), [("l=1", "cross-site", from.as_str()); 3]);
+        assert_eq!(of("/linked"), [("l=1", "cross-site", from.as_str())]);
+        assert_eq!(of("/opened"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/menu"), [("l=1", "cross-site", from.as_str())]);
+        assert_eq!(of("/window"), [("l=1", "cross-site", "")]);
+        assert_eq!(of("/own"), [("s=1; l=1", "same-origin", "")]);
+        // A typed address stays the user's.
+        assert_eq!(of("/other"), [("s=1; l=1", "none", "")]);
+    }
+
+    /// What the user opens from a page whose response sandboxes it is asked
+    /// for as an opaque origin's, not as its address's.
+    fn links_of_a_sandboxed_page() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Arc<Mutex<Vec<(String, String, String)>>> = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let set = match path.as_str() {
+                        "/set" => "Set-Cookie: s=1; SameSite=Strict\r\n",
+                        "/sandboxed" => "Content-Security-Policy: sandbox allow-scripts\r\n",
+                        _ => "",
+                    };
+                    log.lock().unwrap().push((path, get("cookie"), get("sec-fetch-site")));
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 11\r\n\r\n<p>page</p>");
+                });
+            }
+        });
+        let app = format!("http://127.0.0.1:{port}");
+        let mut s = Session::new(None, false).unwrap();
+        let mut failed = s.run_script(&format!("open {app}/set\nwait-load 20\nopen {app}/plain\nwait-load 20"));
+        assert_eq!(s.app.page_on_screen(), Initiator::of(&Url::parse_absolute(&format!("{app}/")).unwrap()));
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/from-plain")).unwrap(), true);
+        failed += s.run_script(&format!("wait 2\nopen {app}/sandboxed\nwait-load 20"));
+        assert!(matches!(s.app.page_on_screen(), Initiator::Opaque(_)), "{:?}", s.app.page_on_screen());
+        s.app.follow_link(Url::parse_absolute(&format!("{app}/from-sandboxed")).unwrap(), true);
+        failed += s.run_script(&format!("wait 2\nopen {app}/plain\nwait-load 20"));
+        assert!(matches!(s.app.page_on_screen(), Initiator::Page(_)), "the next document is judged by its own response");
+        s.finish();
+        assert_eq!(failed, 0);
+        let seen = seen.lock().unwrap().clone();
+        let of = |path: &str| seen.iter().filter(|r| r.0 == path).map(|r| (r.1.as_str(), r.2.as_str())).collect::<Vec<_>>();
+        assert_eq!(of("/from-plain"), [("s=1", "same-origin")]);
+        assert_eq!(of("/from-sandboxed"), [("", "cross-site")]);
+    }
+
+    #[test]
+    fn links_of_a_page_sandboxed_by_its_response_are_an_opaque_origins() {
+        links_of_a_sandboxed_page();
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn links_of_a_page_sandboxed_by_its_response_are_an_opaque_origins_with_renderers() {
+        let _host = crate::gui::ipc::host::tests::TestHost::new(crate::gui::ipc::host::ProcessModel::Site, 12);
+        links_of_a_sandboxed_page();
+    }
+
+    #[test]
+    fn the_reader_view_is_not_a_browser_page_for_its_links() {
+        if crate::gui::ipc::sites::active() { return; }
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse_absolute("about:reader?url=https://a.test/");
+        let file = Url::parse_absolute("file:///etc/hosts").unwrap();
+        assert!(!s.app.accepts_page_link(idx, &file, true));
+    }
+
+    #[test]
+    fn the_page_shown_after_a_crash_keeps_who_asked_for_the_address() {
+        use crate::profile::EntrySource;
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        let url = Url::parse_absolute("https://a.test/act?x=1").unwrap();
+        let source = EntrySource { client: Initiator::of(&Url::parse_absolute("https://b.test/").unwrap()), referrer: None };
+        s.app.tabs[idx].push_history(url.clone());
+        s.app.tabs[idx].set_source(source.clone());
+        s.app.tabs[idx].current_url = Some(url.clone());
+        s.app.restart_content(idx, "test");
+        s.app.on_committed(idx, url, String::new(), false, EntrySource::default());
+        assert_eq!(s.app.tabs[idx].source_at(s.app.tabs[idx].index), source);
+    }
+
+    #[test]
+    fn a_shortcut_is_only_the_one_asked_for_and_of_the_tabs_page() {
+        let mut s = Session::new(None, false).unwrap();
+        s.app.new_tab(None, false);
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = Url::parse("https://a.test/page");
+        let claimed = || crate::gui::shortcut::PageLinks { page: Url::parse("file:///etc/hosts").unwrap(), title: "t".into(), manifest: None, icons: Vec::new() };
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "nothing asked");
+        s.app.tabs[idx].shortcut_asked = true;
+        assert_eq!(s.app.asked_shortcut(idx, claimed()).expect("asked").page, Url::parse("https://a.test/page").unwrap());
+        assert!(s.app.asked_shortcut(idx, claimed()).is_none(), "answered once");
+    }
+
+    #[test]
+    fn a_further_window_takes_only_an_exact_web_origin_for_its_page() {
+        use crate::gui::from_page_arg;
+        let opaque = Some(Initiator::default());
+        let page = Url::parse_absolute("https://a.test:8443").unwrap();
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", false), Some(Initiator::of(&page)));
+        assert_eq!(from_page_arg("--from-page=https://a.test:8443", true), opaque);
+        for arg in ["--from-page", "--from-page=", "--from-page=null", "--from-page=https://a.test/path", "--from-page=https://u@a.test", "--from-page=file:///etc", "--from-page=rabbithole://settings", "--from-page=data:,x"] {
+            assert_eq!(from_page_arg(arg, false), opaque, "{arg}");
+        }
+        assert_eq!(from_page_arg("--from-pages", false), None);
+        assert_eq!(from_page_arg("https://a.test", false), None);
+    }
+}
+
+/// A link in a frame against the same link in the top page.
+#[cfg(test)]
+mod frame_link_tests {
+    use super::*;
+    use crate::gui::content::KeyInput;
+    // The tests with renderer processes need the harness of `host::tests`.
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::content::TouchPhase;
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
+    use std::io::{Read, Write};
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+
+    /// `/child` has one control per 30 px row; `/top` shows it in a frame of
+    /// another site (`localhost` inside `127.0.0.1`).
+    fn serve() -> (u16, Seen) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen: Seen = Default::default();
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { continue };
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        if stream.read(&mut byte).unwrap_or(0) == 0 { return; }
+                        head.push(byte[0]);
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let get = |name: &str| head.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default().to_string();
+                    let (body, set) = match path.as_str() {
+                        "/set" => (String::new(), "Set-Cookie: s=1; SameSite=Strict; Path=/\r\nSet-Cookie: l=1; SameSite=Lax; Path=/\r\n"),
+                        "/top" => (frame("", &format!("http://localhost:{port}/child")), ""),
+                        "/sandboxed" => (frame("sandbox='allow-scripts allow-same-origin'", &format!("http://localhost:{port}/child")), ""),
+                        "/popups" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/child")), ""),
+                        "/escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/child")), ""),
+                        "/nested" => (frame("sandbox='allow-scripts allow-same-origin allow-popups'", &format!("http://localhost:{port}/mid")), ""),
+                        "/nested-escape" => (frame("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", &format!("http://localhost:{port}/mid")), ""),
+                        "/mid" => (frame("", &format!("http://127.0.0.1:{port}/child")), ""),
+                        "/listens" => (frame("", &format!("http://localhost:{port}/listener")), ""),
+                        "/plain" => (frame("", &format!("http://localhost:{port}/link")), ""),
+                        "/link" => (tap_link(port), ""),
+                        "/listener" => (listening(port), ""),
+                        "/twice" => (frame("", &format!("http://localhost:{port}/two")), ""),
+                        "/two" => (two(port), ""),
+                        "/child" => (child(port), ""),
+                        "/late" => (late(port), ""),
+                        "/covers" => (covers(), ""),
+                        "/onload" => (frame("", &format!("http://localhost:{port}/opens")), ""),
+                        "/opens" => (format!("<script>setTimeout(function(){{window.open('http://127.0.0.1:{port}/timer','_blank')}},100)</script>"), ""),
+                        "/web" => (local_links(), ""),
+                        _ => ("<p>page</p>".to_string(), ""),
+                    };
+                    if path != "/favicon.ico" {
+                        log.lock().unwrap().push(format!("{path} referer={} cookie={} site={}", get("referer"), get("cookie"), get("sec-fetch-site")));
+                    }
+                    let _ = write!(stream, "HTTP/1.1 200 OK\r\n{set}Content-Type: text/html\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    fn tap_link(port: u16) -> String {
+        format!("<body style='margin:0'><a target=_blank href='http://127.0.0.1:{port}/tapped' style='display:block;height:30px'>x</a>")
+    }
+
+    /// The link, and a window asked for from every touch event.
+    fn listening(port: u16) -> String {
+        tap_link(port) + &format!("<script>for (const type of ['touchstart','touchmove','touchend']) addEventListener(type, () => {{ fetch('/saw-' + type); window.open('http://127.0.0.1:{port}/from-' + type, '_blank'); }});</script>")
+    }
+
+    /// One click, two windows.
+    fn two(port: u16) -> String {
+        format!("<body style='margin:0'><button style='display:block;height:30px' onclick=\"const a = window.open('http://127.0.0.1:{port}/one'), b = window.open('http://127.0.0.1:{port}/other'); fetch('/went-on?' + (a === null) + '&' + (b === null))\">open</button>")
+    }
+
+    /// Buttons that open or focus a window at once or after 1.2 seconds.
+    fn late(port: u16) -> String {
+        let one = format!("window.open('http://127.0.0.1:{port}/one')");
+        let button = |i, code: String| format!("<button {} onclick=\"{code}\">b</button>", row(i));
+        let after = |code: &str| format!("setTimeout(() => {{ {code} }}, 1200)");
+        format!("<body style='margin:0'>{}{}{}{}", button(0, format!("w = {one}")), button(1, after(&one)), button(2, after("w.focus()")), button(3, after("window.focus()")))
+    }
+
+    /// Buttons that cover the window: and nothing else, and then keep the
+    /// script busy for five seconds, and with a keyboard lock. The page
+    /// keeps what `requestFullscreen` gives its `Promise`, to run it again.
+    fn covers() -> String {
+        let button = |i, code: &str| format!("<button {} onclick=\"{code}\">b</button>", row(i));
+        format!("<body style='margin:0'><script>const Real = Promise; let kept, asking; const seen = [];\
+            window.Promise = class extends Real {{ constructor(f) {{ super(f); if (asking) kept = f; }} }};\
+            document.addEventListener('fullscreenchange', () => seen.push(document.fullscreenElement ? 'in' : 'out'));\
+            const busy = () => setTimeout(() => {{ const end = Date.now() + 5000; while (Date.now() < end); }}, 500);</script>{}{}{}",
+            button(0, "asking = true; document.body.requestFullscreen(); asking = false"), button(1, "document.body.requestFullscreen(); busy()"), button(2, "document.body.requestFullscreen({keyboardLock: 'browser'})"))
+    }
+
+    fn frame(attrs: &str, src: &str) -> String {
+        format!("<body style='margin:0'><iframe {attrs} style='position:absolute;left:0;top:0;width:400px;height:520px;border:0' src='{src}'></iframe>")
+    }
+
+    fn row(i: usize) -> String {
+        format!("style='position:absolute;left:0;top:{}px;width:200px;height:24px;margin:0;display:block'", i * 30)
+    }
+
+    const CASES: &[&str] = &["blank", "ctrl", "middle", "noreferrer", "noopener", "about-blank", "about-history", "data", "blob", "javascript", "file", "window-open", "ctrl-enter", "enter", "ctrl-shift", "middle-shift"];
+
+    fn child(port: u16) -> String {
+        let t = |x: &str| format!("http://127.0.0.1:{port}/{x}");
+        let links = [
+            format!("target=_blank href='{}'", t("blank")),
+            format!("href='{}'", t("ctrl")),
+            format!("href='{}'", t("middle")),
+            format!("target=_blank rel=noreferrer href='{}'", t("noreferrer")),
+            format!("target=_blank rel=noopener href='{}'", t("noopener")),
+            "target=_blank href='about:blank'".into(),
+            "target=_blank href='about:history'".into(),
+            "target=_blank href='data:text/html,data'".into(),
+            "target=_blank id=blob".into(),
+            "target=_blank href='javascript:void(0)'".into(),
+            "target=_blank href='file:///etc/hosts'".into(),
+        ];
+        let mut body = String::from("<body style='margin:0'>");
+        for (i, link) in links.iter().enumerate() {
+            body += &format!("<a {link} {}>x</a>", row(i));
+        }
+        body += &format!("<button {} onclick=\"window.open('{}','_blank')\">open</button>", row(11), t("window-open"));
+        body += &format!("<input {}><a target=_self href='{}' {}>k</a>", row(12), t("key"), row(13));
+        body += &format!("<a href='{}' {}>x</a><a href='{}' {}>x</a>", t("ctrl-shift"), row(14), t("middle-shift"), row(15));
+        body + "<script>blob.href=URL.createObjectURL(new Blob(['b'],{type:'text/html'}))</script>"
+    }
+
+    fn local_links() -> String {
+        let secret = "file:///etc/hosts";
+        format!("<body style='margin:0'><a target=_blank href='{secret}' {}>a</a><a href='{secret}' {}>b</a><button {} onclick=\"window.open('{secret}')\">c</button><a target=_blank href='about:history' {}>d</a><a target=_blank href='/ok' {}>e</a>", row(0), row(1), row(2), row(3), row(4))
+    }
+
+    fn press(s: &mut Session, row: usize, button: u8, mods: Modifiers) {
+        let (x, y) = (20.0, row as f32 * 30.0 + 12.0);
+        s.app.send_active(ToContent::PointerMove { x, y, mods });
+        s.app.send_active(ToContent::PointerDown { x, y, button, mods, click_count: 1 });
+        s.app.send_active(ToContent::PointerUp { x, y, button, mods, inside: true });
+    }
+
+    fn click(s: &mut Session, row: usize, button: u8, mods: Modifiers) {
+        press(s, row, button, mods);
+        s.run_script("wait 1.5");
+    }
+
+    fn key(s: &mut Session, key: &str, mods: Modifiers) {
+        for pressed in [true, false] {
+            s.app.send_active(ToContent::Key(KeyInput { key: key.into(), code: key.into(), text: None, mods, repeat: false, pressed, clipboard: None }));
+        }
+        s.run_script("wait 0.5");
+    }
+
+    /// Load `page`, do `case` and say everything that came of it.
+    fn outcome(s: &mut Session, seen: &Seen, port: u16, page: &str, case: &str) -> String {
+        assert_eq!(s.run_script(&format!("open http://{page}\nwait-load 20\nwait 1.5")), 0);
+        seen.lock().unwrap().clear();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        let none = Modifiers::default();
+        let shift = |mods| Modifiers { shift: true, ..mods };
+        let row = CASES.iter().position(|c| *c == case).unwrap_or(0);
+        match case {
+            "ctrl" => click(s, row, 0, ctrl),
+            "middle" => click(s, row, 1, none),
+            "ctrl-shift" => click(s, row, 0, shift(ctrl)),
+            "middle-shift" => click(s, row, 1, shift(none)),
+            "ctrl-enter" | "enter" => {
+                // A click beside the links, then Tab to the first one.
+                for msg in [ToContent::PointerDown { x: 300.0, y: 5.0, button: 0, mods: none, click_count: 1 }, ToContent::PointerUp { x: 300.0, y: 5.0, button: 0, mods: none, inside: true }] {
+                    s.app.send_active(msg);
+                }
+                s.run_script("wait 0.5");
+                key(s, "Tab", none);
+                key(s, "Enter", if case == "enter" { none } else { ctrl });
+            }
+            _ => click(s, row, 0, none),
+        }
+        s.run_script("wait 0.5");
+        let mut requests = seen.lock().unwrap().clone();
+        requests.sort();
+        let (tabs, active) = (s.app.tabs.len(), s.app.active);
+        let mut got = format!("{case}: tabs={tabs} active={active} {requests:?}");
+        while s.app.tabs.len() > 1 {
+            let last = s.app.tabs.len() - 1;
+            s.app.activate_tab(last);
+            s.run_script("wait-load 20\nwait 0.5");
+            let url = s.app.tabs[last].current_url.as_ref().map(|u| if u.scheme == "blob" { "blob:".into() } else { u.to_string() });
+            let opener = s.eval("String(window.opener)").unwrap_or_default();
+            got += &format!(" new={url:?} opener={opener}");
+            s.run_script("close-tab");
+        }
+        got
+    }
+
+    fn compare(processes: bool) {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/set\nwait-load 20")), 0);
+        let mut differ = Vec::new();
+        for &case in CASES {
+            // Enter does not follow a link in a same-process frame yet.
+            if !processes && case.ends_with("enter") { continue; }
+            let top = outcome(&mut s, &seen, port, &format!("localhost:{port}/child"), case);
+            let framed = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/top"), case);
+            eprintln!("LINK processes={processes} top    {top}\nLINK processes={processes} framed {framed}");
+            // A frame's own navigation is not a top-level one. `window.open` in
+            // the top page goes through the window host (the new tab has an
+            // opener); a frame has none, so only the load counts.
+            let same = |line: &str| if case == "window-open" { line.split(" new=").next().unwrap_or_default().to_string() } else { line.to_string() };
+            if same(&top) != same(&framed) && case != "enter" { differ.push(format!("top {top}\nframe {framed}")); }
+            let opens = !matches!(case, "javascript" | "file" | "enter");
+            assert_eq!(framed.contains("tabs=2"), opens, "{framed}");
+            // What the page opens comes to the front; what the user asks for
+            // in the background stays there.
+            let front = opens && !matches!(case, "ctrl" | "middle" | "ctrl-enter");
+            for got in [&top, &framed] {
+                assert!(case == "enter" || got.contains(if front { "active=1" } else { "active=0" }), "{got}");
+            }
+        }
+        assert!(differ.is_empty(), "{}", differ.join("\n"));
+        s.finish();
+    }
+
+    /// The path shown and how many tabs there are.
+    fn shown(s: &Session) -> (String, usize) {
+        (s.app.tab().and_then(|t| t.current_url.as_ref()).map(|u| u.path.clone()).unwrap_or_default(), s.app.tabs.len())
+    }
+
+    /// Only a press in the tab on screen brings another tab to the front, and
+    /// one press brings one.
+    fn front_needs_a_press_in_the_tab_on_screen() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let none = Modifiers::default();
+        let one = |tabs| ("/one".to_string(), tabs);
+        let late = |tabs| ("/late".to_string(), tabs);
+        let other = |tabs| ("/other".to_string(), tabs);
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20\nnewtab http://127.0.0.1:{port}/other\nwait-load 20\ntab 0")), 0);
+        assert_eq!(shown(&s), late(2));
+        // Without a press there is no window.
+        s.run_script(&format!("eval setTimeout(() => {{ window.w = window.open('http://127.0.0.1:{port}/one'); w.focus() }}, 0)\nwait 1.5"));
+        assert_eq!(shown(&s), late(2), "no press");
+        // Late, but for a press: in front, and closing it goes back.
+        click(&mut s, 1, 0, none);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), one(3), "a late window");
+        s.run_script("close-tab");
+        assert_eq!(shown(&s), late(2), "closed by the user");
+        click(&mut s, 0, 0, none);
+        assert_eq!(shown(&s), one(3), "a window");
+        // The empty document it started with is no page to go back to.
+        let history = |s: &Session| s.app.tab().map(|t| (t.index, t.history.len()));
+        assert_eq!(history(&s), Some((0, 1)));
+        s.run_script("eval location.href = '/other'\nwait 1");
+        assert_eq!((shown(&s), history(&s)), (other(3), Some((1, 2))));
+        s.app.go_history(-1);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), one(3), "back to its first page");
+        s.run_script("eval setTimeout(() => window.close(), 0)\nwait 1");
+        assert_eq!(shown(&s), late(2), "closed by itself");
+        // Android's Back at the start of its history, while its opener is open.
+        click(&mut s, 0, 0, none);
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), late(2), "Back");
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), late(2), "a tab no page opened");
+        click(&mut s, 0, 0, none);
+        s.app.close_tab_keep_app(0);
+        s.app.close_to_opener();
+        assert_eq!(shown(&s), one(2), "without its opener");
+        s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20"));
+        // The user left the page meanwhile.
+        press(&mut s, 1, 0, none);
+        s.run_script("wait 0.3\ntab 1\nwait 2.5");
+        assert_eq!(shown(&s), other(3), "a window from the background");
+        s.run_script("tab 1\nclose-tab\ntab 0");
+        press(&mut s, 3, 0, none);
+        s.run_script("wait 0.3\ntab 1\nwait 2.5");
+        assert_eq!(shown(&s), other(2), "a page in the background focuses itself");
+        // Another tab by name: with the press in front, else not.
+        s.run_script("tab 0");
+        click(&mut s, 0, 0, none);
+        s.run_script("tab 0");
+        click(&mut s, 2, 0, none);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), one(3), "focus");
+        s.run_script("tab 0");
+        press(&mut s, 2, 0, none);
+        s.run_script("wait 0.3\ntab 2\nwait 2.5");
+        assert_eq!(shown(&s), other(3), "focus from the background");
+        // One press, two windows.
+        s.run_script(&format!("open http://127.0.0.1:{port}/two\nwait-load 20"));
+        click(&mut s, 0, 0, none);
+        assert_eq!(shown(&s), one(4), "one press, one window");
+        // The notice of the other waits for its page to be on screen.
+        assert!(s.app.popup_notice().is_none());
+        s.app.close_to_opener();
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        s.finish();
+    }
+
+    /// Windows without a press: none opens, a notice says so, and the user can
+    /// open the first of them.
+    fn windows_without_a_press_are_blocked() {
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let at = |path: &str| format!("http://127.0.0.1:{port}{path}");
+        assert_eq!(s.run_script(&format!("open {}\nwait-load 20", at("/late"))), 0);
+        let (one, other) = (at("/one"), at("/other"));
+        // Nothing to open: the notice has no button.
+        assert_eq!(s.eval("String(window.open()) + window.open('about:blank', 'new')").unwrap().trim_matches('\''), "nullnull");
+        s.run_script("wait 0.3");
+        let bar = |s: &Session| s.app.popup_bar(s.app.chrome().page_area());
+        let text = |s: &Session| s.app.popup_notice().map(|n| n.text());
+        assert_eq!(text(&s).as_deref(), Some("Pop-ups blocked (2)"));
+        assert!(bar(&s).unwrap().1.is_none(), "no address to open");
+        let tries = format!("(() => {{ const f = document.body.appendChild(document.createElement('iframe')); \
+            const got = [window.open('{one}'), window.open('{other}', '_blank', 'noopener'), window.open('{other}', 'name'), f.contentWindow.open('{other}')]; \
+            for (let i = 0; i < 300; i++) got.push(window.open('{other}')); \
+            return got.every(w => w === null); }})()");
+        assert_eq!(s.eval(&tries).unwrap(), "true");
+        s.run_script("wait 0.5");
+        assert_eq!((shown(&s), text(&s).as_deref()), (("/late".to_string(), 1), Some("Pop-ups blocked (99+)")));
+        // The button does nothing while it is new.
+        let button = bar(&s).unwrap().1.unwrap();
+        let (x, y) = (button.x + button.w / 2.0, button.y + button.h / 2.0);
+        s.app.active_notice_is_new();
+        assert!(s.app.press_popup_bar(x, y, true) && s.app.tabs.len() == 1);
+        s.app.age_popup_notice(Duration::from_secs(1));
+        assert!(!s.app.press_popup_bar(x, y + 200.0, true), "the page's");
+        assert!(s.app.press_popup_bar(x, y, true));
+        s.run_script("wait 1.5");
+        assert_eq!((shown(&s), text(&s)), (("/one".to_string(), 2), None));
+        let log = seen.lock().unwrap().join("\n");
+        assert!(log.contains(&format!("/one referer={}", at("/late"))) && log.contains("site=same-origin"), "a link of the page: {log}");
+        assert!(!log.contains("/other"), "{log}");
+        // The page goes on: nothing new to see, and it goes away by itself.
+        s.app.close_to_opener();
+        s.eval(&format!("String(window.open('{one}'))")).unwrap();
+        s.run_script("wait 0.3");
+        assert_eq!((shown(&s), text(&s)), (("/late".to_string(), 1), None));
+        s.run_script(&format!("open {}\nwait-load 20", at("/other")));
+        assert_eq!(s.eval(&format!("String(window.open('{one}'))")).unwrap().trim_matches('\''), "null");
+        s.run_script("wait 0.3");
+        assert_eq!(text(&s).as_deref(), Some("Pop-up blocked"), "another document");
+        // On the screen until it is painted without: asked for when its time
+        // is up, and again if that redraw was lost.
+        let painted = Instant::now();
+        s.app.paint(400, 600);
+        assert!(!s.app.expire_popup_notice(painted));
+        s.app.age_popup_notice(crate::gui::popup::NOTICE_LIFE);
+        assert_eq!(text(&s), None);
+        let up = painted + crate::gui::popup::NOTICE_LIFE;
+        assert!(s.app.expire_popup_notice(up) && !s.app.expire_popup_notice(up), "once at a time");
+        assert!(s.app.expire_popup_notice(up + Duration::from_secs(1)), "that redraw was lost");
+        s.app.paint(400, 600);
+        assert!(!s.app.expire_popup_notice(up + Duration::from_secs(60)), "gone");
+        // A window that is there may be sent elsewhere, but stays where it is.
+        s.run_script("press");
+        assert_eq!(s.eval(&format!("typeof (window.w = window.open('{one}', 'mine'))")).unwrap().trim_matches('\''), "object");
+        s.run_script("wait 1.5");
+        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        assert_eq!(s.eval(&format!("window.open('{}', 'mine') === window.w", at("/page"))).unwrap(), "true");
+        s.run_script("wait 1.5");
+        assert_eq!(shown(&s), ("/other".to_string(), 2));
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/page ")));
+        // A window some time after the press, as when a login is prepared.
+        let later = |ms: u32| format!("(window.late = 'none', setTimeout(() => {{ window.late = String(window.open('{one}') !== null); }}, {ms}), 1)");
+        press(&mut s, 9, 0, Modifiers::default());
+        s.eval(&later(3000)).unwrap();
+        s.run_script("wait 5");
+        assert_eq!(shown(&s), ("/one".to_string(), 3));
+        s.app.close_to_opener();
+        assert_eq!((shown(&s), s.eval("window.late").unwrap().trim_matches('\'')), (("/other".to_string(), 2), "true"));
+        // (Long after the document's first notice.)
+        s.app.age_popup_notice(Duration::from_secs(60));
+        press(&mut s, 9, 0, Modifiers::default());
+        s.eval(&later(6500)).unwrap();
+        // A page behind shows its notice when the user comes back to it.
+        s.run_script("tab 1\nwait 8");
+        assert_eq!((s.app.tabs.len(), text(&s)), (2, None));
+        s.run_script("tab 0");
+        assert_eq!((s.eval("window.late").unwrap().trim_matches('\''), text(&s).as_deref()), ("false", Some("Pop-up blocked")));
+        s.finish();
+    }
+
+    #[test]
+    fn a_page_opens_no_window_without_a_press() {
+        windows_without_a_press_are_blocked();
+    }
+
+    /// The notice of a page that also hangs is below the bar that says so,
+    /// and both have their buttons.
+    #[test]
+    fn the_blocked_notice_leaves_room_for_the_bar_of_a_hanging_page() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20")), 0);
+        s.eval(&format!("setTimeout(() => {{ window.open('http://127.0.0.1:{port}/one'); const end = Date.now() + 7000; while (Date.now() < end); }}, 100)")).unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        while s.app.hang_bar().is_none() {
+            assert!(Instant::now() < end, "no bar");
+            s.pump(Duration::from_millis(50));
+        }
+        let (bar, _, stop) = s.app.hang_bar().unwrap();
+        let (notice, open) = s.app.popup_bar(s.app.chrome().page_area()).expect("the notice");
+        let open = open.expect("its button");
+        assert!(notice.y >= bar.bottom() && !open.contains(stop.x + 1.0, stop.y + 1.0), "{bar:?} {notice:?}");
+        s.finish();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_page_in_another_process_opens_no_window_without_a_press() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        windows_without_a_press_are_blocked();
+    }
+
+    #[test]
+    fn a_tab_comes_to_the_front_only_for_a_press_in_the_tab_on_screen() {
+        front_needs_a_press_in_the_tab_on_screen();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_tab_of_another_process_comes_to_the_front_only_for_a_press_in_the_tab_on_screen() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        front_needs_a_press_in_the_tab_on_screen();
+    }
+
+    /// Does the page cover the window, after `seconds`?
+    fn covered(s: &mut Session, seconds: f32) -> bool {
+        s.run_script(&format!("wait {seconds}"));
+        s.app.sync_page_fullscreen();
+        s.app.page_fullscreen
+    }
+
+    /// The user leaves a page's fullscreen whatever the page does, and it
+    /// takes a new press to cover the window again.
+    fn fullscreen_is_the_users() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        let none = Modifiers::default();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/covers\nwait-load 20")), 0);
+        assert!(!s.app.escape_leaves_fullscreen(false), "nothing to leave: the page gets the key");
+        for back in [false, true] {
+            press(&mut s, 0, 0, none);
+            assert!(covered(&mut s, 1.0), "a press");
+            if back { s.app.back_action() } else { assert!(s.app.escape_leaves_fullscreen(false)) }
+            assert!(!s.app.page_fullscreen, "at once");
+            assert!(!covered(&mut s, 1.0));
+        }
+        assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out,in,out");
+        // The request's promise is a built-in one: the page's own class never
+        // gets hold of what settles it, to cover the window again later.
+        assert_eq!(s.eval("typeof kept").unwrap().trim_matches('\''), "undefined");
+        // The page's script is in a loop.
+        press(&mut s, 1, 0, none);
+        assert!(covered(&mut s, 0.4));
+        assert!(covered(&mut s, 0.8) && s.app.escape_leaves_fullscreen(false));
+        assert!(!s.app.page_fullscreen, "at once, though the page is busy");
+        assert!(!covered(&mut s, 1.0), "and it stays so");
+        assert!(!covered(&mut s, 6.0));
+        assert_eq!(s.eval("seen.splice(0).join()").unwrap().trim_matches('\''), "in,out");
+        // With a keyboard lock the page gets a tap of Escape; holding it leaves.
+        press(&mut s, 2, 0, none);
+        assert!(covered(&mut s, 1.0));
+        assert!(!s.app.escape_leaves_fullscreen(false) && s.app.page_fullscreen);
+        assert!(s.app.escape_leaves_fullscreen(true) && !s.app.page_fullscreen);
+        s.finish();
+    }
+
+    #[test]
+    fn the_user_leaves_fullscreen_whatever_the_page_does() {
+        fullscreen_is_the_users();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn the_user_leaves_the_fullscreen_of_another_process_whatever_the_page_does() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        fullscreen_is_the_users();
+    }
+
+    #[test]
+    fn the_link_menu_opens_behind_the_page_and_with_shift_in_front() {
+        let (port, _seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/late\nwait-load 20\nnewtab http://127.0.0.1:{port}/other\nwait-load 20\ntab 0")), 0);
+        let link = rabbithole_engine::net::Url::parse_absolute(&format!("http://127.0.0.1:{port}/one")).unwrap();
+        s.app.follow_link(link.clone(), true);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), ("/late".to_string(), 3));
+        s.app.modifiers = winit::keyboard::ModifiersState::SHIFT;
+        s.app.follow_link(link, true);
+        s.run_script("wait 1");
+        assert_eq!(shown(&s), ("/one".to_string(), 4));
+        s.run_script("close-tab");
+        assert_eq!(shown(&s), ("/late".to_string(), 3));
+        s.finish();
+    }
+
+    #[test]
+    fn a_frames_link_opens_what_the_same_link_opens_in_the_page() {
+        compare(false);
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_link_in_another_processs_frame_opens_what_the_same_link_opens_in_the_page() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        compare(true);
+    }
+
+    /// A tab needs input to the frame, and a sandbox that forbids popups or
+    /// would have to pass to the tab keeps it shut, also for a frame inside.
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_frame_in_another_process_opens_no_tab_by_itself_or_against_its_sandbox() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/onload\nwait-load 20\nwait 3\nexpect-tabs 1")), 0);
+        assert_eq!(s.app.popup_notice().map(|n| n.text()).as_deref(), Some("Pop-up blocked"));
+        for case in ["blank", "ctrl", "window-open"] {
+            for (page, tabs) in [("sandboxed", 1), ("popups", 1), ("nested", 1), ("escape", 2), ("nested-escape", 2)] {
+                let got = outcome(&mut s, &seen, port, &format!("127.0.0.1:{port}/{page}"), case);
+                assert!(got.contains(&format!("tabs={tabs}")), "{page} {got}");
+            }
+        }
+        s.finish();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_scroll_over_a_frame_in_another_process_opens_no_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/listens\nwait-load 20\nwait 2")), 0);
+        let mods = Modifiers::default();
+        let touch = |s: &mut Session, seq, phase, y| s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y, mods, cancelable: true });
+        touch(&mut s, 1, TouchPhase::Start, 200.0);
+        for (seq, y) in [(2, 160.0), (3, 120.0), (4, 80.0)] {
+            touch(&mut s, seq, TouchPhase::Move, y);
+        }
+        touch(&mut s, 5, TouchPhase::End, 80.0);
+        s.run_script("wait 2");
+        let got = seen.lock().unwrap().join("\n");
+        for type_ in ["touchstart", "touchmove", "touchend"] {
+            assert!(got.contains(&format!("/saw-{type_}")), "the frame did not hear {type_}: {got}");
+        }
+        assert_eq!(s.app.tabs.len(), 1, "a scroll: {got}");
+        assert!(s.app.popup_notice().is_some_and(|n| n.text().starts_with("Pop-up")));
+        // The touch events of a tap ask too: still one tab for its press.
+        tap(&mut s);
+        assert_eq!(s.app.tabs.len(), 2, "a tap: {:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    /// A tap as Android sends it, on the first row.
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn tap(s: &mut Session) {
+        for (seq, phase) in [(6, TouchPhase::Start), (7, TouchPhase::End)] {
+            s.app.send_active(ToContent::Touch { seq, phase, id: 1, x: 20.0, y: 12.0, mods: Modifiers::default(), cancelable: true });
+        }
+        click(s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn a_tap_on_a_link_in_a_frame_in_another_process_opens_it() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/plain\nwait-load 20\nwait 2")), 0);
+        tap(&mut s);
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/tapped ")), "{:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn one_click_in_a_frame_in_another_process_opens_one_tab() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        let (port, seen) = serve();
+        let mut s = Session::new(None, false).unwrap();
+        assert_eq!(s.run_script(&format!("open http://127.0.0.1:{port}/twice\nwait-load 20\nwait 2")), 0);
+        click(&mut s, 0, 0, Modifiers::default());
+        s.run_script("wait 2");
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        assert!(seen.lock().unwrap().iter().any(|line| line.starts_with("/went-on?true&true ")), "{:?}", seen.lock().unwrap());
+        s.finish();
+    }
+
+    /// In thread mode: with renderer processes a local file does not load a
+    /// web frame.
+    #[test]
+    fn a_web_frame_of_a_local_file_opens_no_local_file() {
+        let (port, seen) = serve();
+        let dir = std::env::temp_dir().join(format!("rh-frame-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.html"), frame("", &format!("http://127.0.0.1:{port}/web"))).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let mut s = Session::new(None, false).unwrap();
+        let ctrl = Modifiers { ctrl: true, ..Modifiers::default() };
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 2")), 0);
+        for (row, mods) in [(0, Modifiers::default()), (1, ctrl), (2, Modifiers::default())] {
+            click(&mut s, row, 0, mods);
+            assert_eq!(s.app.tabs.len(), 1, "row {row}: {:?}", s.app.tabs.last().and_then(|t| t.current_url.as_ref()));
+        }
+        // The frame's clicks do arrive: a web link of it opens.
+        click(&mut s, 4, 0, Modifiers::default());
+        assert_eq!(s.app.tabs.len(), 2, "{:?}", seen.lock().unwrap());
+        s.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos", windows)))]
+mod internal_page_link_tests {
+    use super::Session;
+    #[cfg(all(unix, not(target_os = "android")))]
+    use crate::gui::ipc::host::{tests::TestHost, ProcessModel};
+
+    /// The links between the browser's pages, and those of an error page at a
+    /// web address.
+    fn links() {
+        let mut s = Session::new(None, false).unwrap();
+        let mut broken = Vec::new();
+        let mut follow = |from: &str, text: &str, to: &str| {
+            let script = format!("open {from}\nwait-load 20\nwait 1\nclick-text {text}\nwait 1.5\nexpect-url {to}");
+            if s.run_script(&script) != 0 { broken.push(format!("{from} -> {to}")); }
+        };
+        for page in ["settings", "history", "bookmarks", "downloads", "crashes", "media", "home"] {
+            follow("about:version", &format!("about:{page}"), &format!("about:{page}"));
+        }
+        follow("about:settings", "per-site rules", "about:autocookies");
+        // Nothing listens on port 1.
+        follow("http://127.0.0.1:1/", "Home", "about:home");
+        assert!(broken.is_empty(), "{broken:?}");
+        s.finish();
+    }
+
+    #[test]
+    fn the_browsers_pages_link_to_each_other() {
+        links();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(target_os = "android")))]
+    fn the_browsers_pages_link_to_each_other_with_renderer_processes() {
+        let _host = TestHost::new(ProcessModel::Site, 12);
+        links();
+    }
+}
+
+#[cfg(test)]
+mod reader_original_tests {
+    use super::*;
+
+    /// The reader view of a file the user opened links back to that file.
+    fn check() {
+        let dir = std::env::temp_dir().join(format!("rh-orig-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "FILEWORDS of a local article, with commas, and enough words to be one. ".repeat(8);
+        std::fs::write(dir.join("a.html"), format!("<title>Local</title><article><h1>Local</h1><p>{text}</p><p>{text}</p></article>")).unwrap();
+        let file = format!("file:///{}", dir.join("a.html").to_string_lossy().replace('\\', "/").trim_start_matches('/'));
+        let reader = crate::gui::reader_page::address(&rabbithole_engine::net::Url::parse(&file).unwrap());
+        let mut s = Session::new(None, false).unwrap();
+        // No frame gets into the view, to borrow what it may open.
+        let click = "expect-url about:reader\nexpect-eval document.querySelectorAll('iframe,frame').length 0\nclick-text View original\nwait 3\nexpect-url a.html";
+        let shows_file = |s: &Session| s.app.tabs[s.app.active].current_url.as_ref().is_some_and(|u| u.scheme == "file");
+        // The reader button on the open file.
+        assert_eq!(s.run_script(&format!("open {file}\nwait-load 20\nwait 1")), 0);
+        let idx = s.app.active;
+        s.app.open_reader(idx);
+        assert_eq!(s.run_script(&format!("wait 2\n{click}")), 0);
+        assert!(shows_file(&s));
+        // The same view by its typed address.
+        assert_eq!(s.run_script(&format!("open {reader}\nwait-load 20\nwait 2\n{click}")), 0);
+        assert!(shows_file(&s));
+        let other = rabbithole_engine::net::Url::parse(&format!("{}b.html", file.trim_end_matches("a.html"))).unwrap();
+        let idx = s.app.active;
+        s.app.tabs[idx].current_url = rabbithole_engine::net::Url::parse(&reader);
+        assert!(!s.app.accepts_page_link(idx, &other, false), "another file");
+        s.finish();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Such a view has no client of its own: the tab's address decides.
+    #[test]
+    fn only_the_reader_view_of_a_file_may_open_that_file() {
+        use rabbithole_engine::net::{Initiator, Url};
+        let url = |u: &str| Url::parse_absolute(u).unwrap();
+        let view = |of: &str| crate::gui::reader_page::address(&url(of));
+        let file = "file:///tmp/a.html";
+        let mut s = Session::new(None, false).unwrap();
+        let idx = s.app.active;
+        let mut may = |page: &str, client: &Initiator, to: &str| {
+            s.app.tabs[idx].current_url = Some(url(page));
+            s.app.page_may_open(idx, &url(to), client, false)
+        };
+        let none = Initiator::default();
+        assert!(may(&view(file), &none, file));
+        assert!(may(&view(file), &none, "file:///tmp/a.html#part"));
+        assert!(!may(&view(file), &none, "file:///tmp/b.html"));
+        assert!(!may(&view(file), &none, "rabbithole://history/clear"));
+        for page in [view("https://a.test/"), "https://a.test/reader?url=file%3A%2F%2F%2Ftmp%2Fa.html".into(), "data:text/html,x".into(), "about:blank".into()] {
+            assert!(!may(&page, &none, file), "{page}");
+        }
+        // A client with an address of its own is judged by it.
+        assert!(!may(&view(file), &Initiator::page("https://a.test").unwrap(), file));
+        s.finish();
+    }
+
+    #[test]
+    fn view_original_of_a_local_file() {
+        check();
     }
 }

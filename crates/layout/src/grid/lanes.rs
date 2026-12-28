@@ -178,6 +178,27 @@ fn stacking_limits(items: &[LaneItem], pl: &Placement, gap: f32, end: f32) -> Ve
         .collect()
 }
 
+/// Its last baseline is the lowest of any item placed last in its track.
+fn column_lanes_last_baseline(b: &LayoutBox, items: &[LaneItem], placement: &Placement, tracks: usize) -> u32 {
+    let mut last_in_track = vec![None; tracks];
+    for (index, item) in items.iter().enumerate() {
+        let start = placement.start[index];
+        let end = (start + item.span).min(tracks);
+        for last in &mut last_in_track[start..end] {
+            if last.is_none_or(|other: usize| placement.pos[index] >= placement.pos[other]) {
+                *last = Some(index);
+            }
+        }
+    }
+    // Items with a baseline of their own come before synthesized ones.
+    last_in_track.into_iter().flatten().map(|index| {
+        let index = items[index].idx;
+        let child = &b.children[index];
+        let own = child.last_baseline();
+        (index as u32, own.is_some(), own.unwrap_or_else(|| b.synthesized_baseline_of(child)))
+    }).max_by(|a, b| a.1.cmp(&b.1).then(a.2.total_cmp(&b.2))).map_or(crate::tree::FLEX_BASELINE_NONE, |(index, ..)| index)
+}
+
 /// A column-lanes container takes its first stacking-axis baseline from
 /// the highest baseline of any item placed first in its track (Grid3 §6.5).
 fn column_lanes_first_baseline(b: &LayoutBox, items: &[LaneItem], placement: &Placement, tracks: usize) -> u32 {
@@ -678,7 +699,7 @@ impl<'a> Layouter<'a> {
             let (mut tl, items) = self.lanes_setup(b, &style, false, avail, col_gap, cbw, (cx, cy));
             let stretch = stretches_tracks(&style, false);
             self.size_column_lanes(b, &mut tl, &items, GridSpace::Definite(cbw), col_gap, cbw, stretch);
-            let (col_pos, _) = subgrid::positions(&tl, col_gap, avail, style.justify_content);
+            let (col_pos, _) = subgrid::positions(&tl, col_gap, avail, safe_fallback(style.justify_content, style.justify_content_flags, &tl, col_gap, avail));
             let mirror = mirrored(b, &tl);
             let tol = tolerance(&style, || cbw);
             let tracks = tl.tracks.clone();
@@ -756,7 +777,22 @@ impl<'a> Layouter<'a> {
             if !mirror && !dir.fill_reverse && !dir.track_reverse && items.iter().any(|it| it.justify == ItemAlign::Baseline) {
                 let lane_items: Vec<GridItem> = items.iter().enumerate().map(|(i, it)| { let mut gi = Self::lane_grid_item(it, pl.start[i], false); subgrid::item_edges(b, &mut gi, col_gap, row_gap); gi }).collect();
                 self.align_item_baselines(b, &lane_items, (&tl.tracks, &col_pos), (&[], &[]), (cx, cy), false, &[false]);
+            } else if !mirror && (dir.fill_reverse || dir.track_reverse) {
+                // Without baseline alignment an item falls back to its own
+                // start (end for `last baseline`, CSS Align 3 §9.3): a
+                // `vertical-rl` item starts on the right.
+                for (i, it) in items.iter().enumerate() {
+                    let child = &mut b.children[it.idx];
+                    if it.justify != ItemAlign::Baseline || !child.wm_wrapper || child.wm_transform.is_none_or(|m| m[2] > 0.0) {
+                        continue;
+                    }
+                    let gi = Self::lane_grid_item(it, pl.start[i], false);
+                    let (a, size) = span_size(&tl.tracks, &col_pos, gi.area.col.0.max(0) as usize, gi.area.col.1.max(0) as usize);
+                    let x = if baseline::last_preference(&style, &child.style, false) { cx + a + child.margin.left } else { cx + a + size - child.margin.right - child.rect.w };
+                    child.translate(x - child.rect.x, 0.0);
+                }
             }
+            b.flex_baselines[1] = column_lanes_last_baseline(b, &items, &pl, tl.tracks.len());
             if b.kind == BoxKind::InlineBlock {
                 b.flex_baselines[0] = column_lanes_first_baseline(b, &items, &pl, tl.tracks.len());
             }
@@ -776,7 +812,7 @@ impl<'a> Layouter<'a> {
         let contribs = self.size_row_lanes(b, &mut tl, &items, &widths, avail, row_gap, cbw, stretch);
         let mut row_avail = avail;
         if avail.is_none() && tl.inherited.is_none() {
-            row_avail = resize_rows_to_limits(&mut tl.tracks, &contribs, &style, cbw, row_gap, stretch);
+            row_avail = resize_rows_to_limits(&mut tl.tracks, &contribs, &style, cbw, None, row_gap, stretch);
         }
         // Percentage rows of an indefinite height resolve against the
         // height they sized as `auto` (as in grid layout, Grid2 §7.2.1).
@@ -803,7 +839,7 @@ impl<'a> Layouter<'a> {
                 widths=adjusted;
             }
         }
-        let (mut row_pos, rows_extent) = subgrid::positions(&tl, row_gap, row_avail, style.align_content);
+        let (mut row_pos, rows_extent) = subgrid::positions(&tl, row_gap, row_avail, safe_fallback(style.align_content, style.align_content_flags, &tl, row_gap, row_avail));
         let rows_extent = content_height.unwrap_or(rows_extent);
         // A percentage row gap of an indefinite height is zero for sizing,
         // then resolves against the resulting height (CSS Align 3 §8.1).
@@ -812,7 +848,7 @@ impl<'a> Layouter<'a> {
             // extent within its definite min-/max-height.)
             let used = style.row_gap.resolve_or_zero(intrinsic_row_content_height(&style, cbw, rows_extent)).max(0.0);
             if used != row_gap {
-                row_pos = subgrid::positions(&tl, used, row_avail, style.align_content).0;
+                row_pos = subgrid::positions(&tl, used, row_avail, safe_fallback(style.align_content, style.align_content_flags, &tl, used, row_avail)).0;
             }
             used
         } else {
@@ -1042,6 +1078,17 @@ fn stacking_shift(d: ContentDistribution, flags: rabbithole_style::AlignFlags, f
         ContentDistribution::Center | ContentDistribution::SpaceAround | ContentDistribution::SpaceEvenly => free / 2.0,
         _ => 0.0,
     };
+    // `safe` falls back to start when the stacking overflows (CSS Align 3 §4.4).
+    let shift = if flags.has(F::SAFE) && free < 0.0 { 0.0 } else { shift };
     let physical = matches!(d, ContentDistribution::FlexStart | ContentDistribution::FlexEnd) && !flags.has(F::FLEX) && !flags.has(F::NORMAL);
     if fill_reverse && physical { free - shift } else { shift }
+}
+
+/// `safe` overflow alignment of the tracks of a grid-lanes container: start
+/// alignment when they overflow the content box (CSS Align 3 section 4.4).
+fn safe_fallback(dist: ContentDistribution, flags: rabbithole_style::AlignFlags, list: &TrackList, gap: f32, avail: Option<f32>) -> ContentDistribution {
+    let Some(avail) = avail.filter(|_| flags.has(rabbithole_style::AlignFlags::SAFE)) else { return dist };
+    let visible = list.tracks.iter().filter(|t| !t.collapsed).count();
+    let sum = list.tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
+    if sum > avail { ContentDistribution::FlexStart } else { dist }
 }

@@ -72,6 +72,8 @@ pub(crate) struct LayoutCache {
     pub ortho_scroller: Option<f32>,
     pub top_collapsible: bool,
     pub bottom_collapsible: bool,
+    /// The `text-box-trim` the box inherited from its parent block.
+    pub trim_in: (bool, bool),
     /// The box's content-box origin when its contents were laid out
     /// (before relative offsets / scroll offsets / later translations,
     /// which are tracked separately).
@@ -320,7 +322,11 @@ pub fn layout_incremental(prev: LayoutTree, ctx: &LayoutContext, damage: &Layout
         return prev;
     }
     let mut tainted = HashSet::new();
-    for &n in &damage.dirty {
+    // Anchored boxes hold the style of their fallback option or resolved
+    // anchor functions, or are hidden: the first pass starts from the
+    // elements' own styles, as a layout from scratch does.
+    let anchored = prev.resolved_anchor_styles.keys().map(|(n, _)| *n).chain(prev.anchor_hidden.iter().copied());
+    for n in damage.dirty.iter().copied().chain(anchored) {
         let mut cur = Some(n);
         while let Some(c) = cur {
             if !tainted.insert(c) {

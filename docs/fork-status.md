@@ -1,10 +1,11 @@
 # This fork: what works and what is open
 
 A fork of [i234dev/RabbitHoleBrowser](https://github.com/i234dev/RabbitHoleBrowser)
-(0.2.79) that tries to make the Windows build a browser for every day: light,
-quick to scroll and close to Chrome in how pages look. Work is paused since
-2026-12-23. Take anything from here, or carry on: the list below is the
-to-do list as it stood.
+that tries to make the Windows build a browser for every day: light, quick to
+scroll and close to Chrome in how pages look. Everything the original had up to
+0.2.83 (387bb06a) was merged on 2026-12-28. Take anything from here, or carry
+on: the known problems below are the to-do list. They were seen before that
+merge, and not all were tried again after it.
 
 Development and checks were on one Windows 11 PC. The code for Linux, macOS
 and Android was kept but not run after these changes.
@@ -20,6 +21,7 @@ and Android was kept but not run after these changes.
 - H.264 on Windows in a sandboxed process per stream
   ([multiprocess.md](multiprocess.md#utility-processes)).
 - Dedicated workers on threads of their own; storage written behind the page.
+- A WebGL canvas out of sight does not hand over its pictures until it comes near.
 - Wider painted margins on the desktop, so quick scrolling shows fewer holes.
 - A spare renderer process waits for the next site.
 - Built-in ad rules and SponsorBlock, a downloads panel, dark scheme.
@@ -55,6 +57,10 @@ Pages:
 Storage: `localStorage` and IndexedDB are written after the page was told
 "done". A crash or a full disk can lose the last writes, and the page does not
 learn of it.
+
+Left out of the merge: the original's own changes to its software WebGL
+renderer (this fork has another one) and the step-only redraw of the loading
+line on Android.
 
 WebGL on the graphics card: no antialiasing, a lost context is not restored,
 and frames come back over a pipe where shared memory would do.

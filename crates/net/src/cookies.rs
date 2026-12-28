@@ -53,9 +53,9 @@ pub struct CookieContext {
 
 impl CookieContext {
     /// Context for a request to `url`.
-    pub fn new(initiator: Option<&Url>, url: &Url, top_level_navigation: bool, method: &str) -> CookieContext {
+    pub fn new(client: &crate::Initiator, url: &Url, top_level_navigation: bool, method: &str) -> CookieContext {
         let mut c = CookieContext {
-            initiator: initiator.filter(|i| i.is_http()).cloned(),
+            initiator: client.client_url(),
             top_level_navigation,
             safe_method: matches!(method, "GET" | "HEAD" | "OPTIONS" | "TRACE"),
             same_site_chain: true,
@@ -475,6 +475,23 @@ pub struct CookieJar {
     /// not the modification time: two writes within the file system's
     /// timestamp granularity (common on Windows) keep the same time.
     synced: Option<u64>,
+    watches: Watches,
+}
+
+/// Who wants to know that the jar changed. A copy of a jar has none.
+#[derive(Default)]
+struct Watches(Vec<std::sync::Weak<dyn Fn() + Send + Sync>>);
+
+impl std::fmt::Debug for Watches {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} watches", self.0.len())
+    }
+}
+
+impl Clone for Watches {
+    fn clone(&self) -> Self {
+        Watches::default()
+    }
 }
 
 /// What identifies a stored cookie (RFC 6265bis §5.7, step 23).
@@ -487,6 +504,22 @@ fn key_of(c: &Cookie) -> CookieKey {
 impl CookieJar {
     pub fn new() -> CookieJar {
         CookieJar::default()
+    }
+
+    /// Call `watch` at every change of the jar, before the jar is unlocked:
+    /// it must not block, nor use the jar. (Cookies expire without a call:
+    /// see [`CookieJar::script_cookies_for`].)
+    pub fn watch(&mut self, watch: &std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.watches.0.retain(|w| w.strong_count() > 0);
+        self.watches.0.push(std::sync::Arc::downgrade(watch));
+    }
+
+    fn changed(&self) {
+        for w in &self.watches.0 {
+            if let Some(w) = w.upgrade() {
+                w();
+            }
+        }
     }
 
     /// Store a cookie received over HTTP (replacing one with the same
@@ -529,6 +562,7 @@ impl CookieJar {
                 self.cookies[i] = cookie;
             }
             self.dirty = true;
+            self.changed();
             return true;
         }
         if cookie.is_expired() {
@@ -539,6 +573,7 @@ impl CookieJar {
         self.cookies.push(cookie);
         self.evict(&site);
         self.dirty = true;
+        self.changed();
         true
     }
 
@@ -704,6 +739,7 @@ impl CookieJar {
         self.cookies.retain(|c| !gone.contains(&key_of(c)));
         self.touched.extend(gone);
         self.dirty = true;
+        self.changed();
     }
 
     pub fn len(&self) -> usize {
@@ -726,29 +762,41 @@ impl CookieJar {
             keep
         });
         self.dirty = true;
+        self.changed();
     }
 
     pub fn clear(&mut self) {
         self.cookies.clear();
         self.cleared = true;
         self.dirty = true;
+        self.changed();
     }
 
     /// Remove expired and session cookies (call on shutdown before saving
     /// if session cookies must not persist).
     pub fn purge_session(&mut self) {
         self.cookies.retain(|c| c.expires.is_some() && !c.is_expired());
+        self.changed();
     }
 
     /// Cookies visible to scripts of a top-level document at `url`
     /// (`document.cookie`): excludes HttpOnly, and Partitioned cookies of
     /// other top-level sites.
     pub fn script_cookies(&self, url: &Url) -> String {
+        self.script_cookies_for(url).0
+    }
+
+    /// [`CookieJar::script_cookies`], and for how many seconds at least none
+    /// of them expires (`None`: none ever does).
+    pub fn script_cookies_for(&self, url: &Url) -> (String, Option<u64>) {
         if !url.is_http() {
-            return String::new();
+            return (String::new(), None);
         }
         let partition = format!("{}://{}", url.scheme, crate::url::site_of(&url.host));
-        self.matching(url, |c| !c.http_only && c.partition_key.as_ref().is_none_or(|p| *p == partition)).iter().map(|c| c.pair()).collect::<Vec<_>>().join("; ")
+        let visible = self.matching(url, |c| !c.http_only && c.partition_key.as_ref().is_none_or(|p| *p == partition));
+        // (Whole seconds: the current one has partly gone.)
+        let lasts = visible.iter().filter_map(|c| c.expires).min().map(|t| t.saturating_sub(now() + 1));
+        (visible.iter().map(|c| c.pair()).collect::<Vec<_>>().join("; "), lasts)
     }
 
     /// Serialize in Netscape `cookies.txt` format (persistent cookies only).
@@ -927,6 +975,7 @@ impl CookieJar {
                 None => self.cookies.push(c),
             }
         }
+        self.changed();
     }
 
     /// Count of cookies per domain (diagnostics / settings UI).
@@ -1012,7 +1061,7 @@ mod tests {
     fn same_site_and_partitioned() {
         let site = url("https://shop.example.com/");
         let mut jar = CookieJar::new();
-        let first = CookieContext::new(None, &site, true, "GET");
+        let first = CookieContext::new(&crate::Initiator::Browser, &site, true, "GET");
         jar.store_from_response(
             &site,
             &["s=1; SameSite=Strict".into(), "l=2; SameSite=Lax".into(), "n=3; SameSite=None; Secure".into(), "d=4".into(), "bad=5; SameSite=None".into()],
@@ -1022,29 +1071,29 @@ mod tests {
         let names = |h: Option<String>| h.unwrap_or_default();
         // Same-site subresource from www.example.com: everything.
         let www = url("https://www.example.com/page");
-        let ctx = CookieContext::new(Some(&www), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&www), &site, false, "GET");
         assert_eq!(names(jar.header_for_context(&site, &ctx)).matches('=').count(), 4);
         // Cross-site subresource: only SameSite=None.
         let other = url("https://news.other.org/");
-        let ctx = CookieContext::new(Some(&other), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, false, "GET");
         assert_eq!(names(jar.header_for_context(&site, &ctx)), "n=3");
         // Cross-site top-level GET navigation: Lax + unspecified + None.
-        let ctx = CookieContext::new(Some(&other), &site, true, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, true, "GET");
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("l=2") && h.contains("d=4") && h.contains("n=3") && !h.contains("s=1"), "{h}");
         // Cross-site top-level POST: None + fresh unspecified (Lax+POST).
-        let ctx = CookieContext::new(Some(&other), &site, true, "POST");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, true, "POST");
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("d=4") && h.contains("n=3") && !h.contains("l=2"), "{h}");
         // A cross-site subresource response cannot set Lax cookies.
-        let ctx = CookieContext::new(Some(&other), &site, false, "GET");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &site, false, "GET");
         jar.store_from_response(&site, &["x=9".into(), "p=7; Secure; SameSite=None; Partitioned".into()], &ctx);
         assert!(!jar.cookies().iter().any(|c| c.name == "x"));
         // Partitioned cookie only under the same top-level site.
         let h = names(jar.header_for_context(&site, &ctx));
         assert!(h.contains("p=7"), "{h}");
         let third = url("https://third.net/");
-        let ctx3 = CookieContext::new(Some(&third), &site, false, "GET");
+        let ctx3 = CookieContext::new(&crate::Initiator::of(&third), &site, false, "GET");
         assert!(!names(jar.header_for_context(&site, &ctx3)).contains("p=7"));
         // Prefixes and insecure origins.
         let http = url("http://shop.example.com/");
@@ -1083,10 +1132,10 @@ mod tests {
         let mut jar = CookieJar::new();
         jar.block_third_party = true;
         let tracker = Url::parse("https://tracker.other/pixel").unwrap();
-        let sub = CookieContext::new(Some(&site), &tracker, false, "GET");
+        let sub = CookieContext::new(&crate::Initiator::of(&site), &tracker, false, "GET");
         jar.store_from_response(&tracker, &["id=1; SameSite=None; Secure".to_string()], &sub);
         assert!(jar.is_empty(), "third-party Set-Cookie ignored");
-        let top = CookieContext::new(None, &other, true, "GET");
+        let top = CookieContext::new(&crate::Initiator::Browser, &other, true, "GET");
         jar.store_from_response(&tracker, &["id=1; SameSite=None; Secure".to_string()], &top);
         assert_eq!(jar.len(), 1, "first-party visit stores it");
         assert!(jar.header_for_context(&tracker, &sub).is_none(), "not sent cross-site");
@@ -1252,7 +1301,7 @@ mod tests {
     fn persistence_keeps_same_site_partition_and_creation() {
         let u = url("https://team.example.com/");
         let mut jar = CookieJar::new();
-        let top = CookieContext::new(None, &u, true, "GET");
+        let top = CookieContext::new(&crate::Initiator::Browser, &u, true, "GET");
         jar.store_from_response(&u, &["n=1; Max-Age=999; Secure; SameSite=None; HttpOnly".into(), "s=2; Max-Age=999; SameSite=Strict".into(), "p=3; Max-Age=999; Secure; SameSite=None; Partitioned".into(), "d=4; Max-Age=999".into()], &top);
         jar.cookies[3].created -= 1000;
         let text = jar.to_netscape();
@@ -1269,7 +1318,7 @@ mod tests {
         assert_eq!(get("p").partition_key.as_deref(), Some("https://example.com"));
         // A cross-site POST still carries the SameSite=None cookie after a restart.
         let other = url("https://idp.other.org/");
-        let ctx = CookieContext::new(Some(&other), &u, true, "POST");
+        let ctx = CookieContext::new(&crate::Initiator::of(&other), &u, true, "POST");
         assert_eq!(back.header_for_context(&u, &ctx).unwrap(), "n=1; p=3");
         // Old seven-column files still load.
         let plain = CookieJar::from_netscape(".example.com\tTRUE\t/\tFALSE\t9999999999\tk\tv\twith\ttabs\n");
@@ -1317,5 +1366,47 @@ mod tests {
         a.sync(&path).unwrap();
         assert_eq!(names(&a), ["CF_Authorization=a", "b=1", "old=1"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every way the jar can change calls its watches, and no reading does.
+    #[test]
+    fn watches_hear_of_every_change() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let n = std::sync::Arc::new(AtomicUsize::new(0));
+        let w: std::sync::Arc<dyn Fn() + Send + Sync> = { let n = n.clone(); std::sync::Arc::new(move || { n.fetch_add(1, SeqCst); }) };
+        let mut jar = CookieJar::new();
+        jar.watch(&w);
+        let u = url("https://www.example.com/");
+        let heard = |what: &str, want: bool| assert_eq!(n.swap(0, SeqCst) > 0, want, "{what}");
+        jar.store_from_script(&u, "a=1");
+        heard("new", true);
+        jar.store_from_script(&u, "a=2");
+        heard("replaced", true);
+        jar.store_from_script(&u, "a=; max-age=0");
+        heard("removed", true);
+        jar.store_from_script(&u, "a=; max-age=0");
+        heard("nothing to remove", false);
+        jar.store_from_headers(&u, &["b=1; HttpOnly".into(), "c=1; Max-Age=100".into()]);
+        heard("response", true);
+        assert_eq!(jar.script_cookies_for(&u).0, "c=1");
+        assert!((98..=99).contains(&jar.script_cookies_for(&u).1.unwrap()));
+        jar.header_for(&u);
+        heard("reading", false);
+        jar.clear_host("www.example.com");
+        heard("host cleared", true);
+        jar.store_from_script(&u, "d=1");
+        n.store(0, SeqCst);
+        assert_eq!(jar.script_cookies_for(&u), ("d=1".into(), None));
+        jar.delete_associated(&u);
+        heard("associated deleted", true);
+        jar.merge(CookieJar::from_netscape("www.example.com\tFALSE\t/\tFALSE\t4102444800\te\t1\n"));
+        heard("another process's file", true);
+        jar.purge_session();
+        heard("session ended", true);
+        jar.clear();
+        heard("cleared", true);
+        drop(w);
+        jar.store_from_script(&u, "f=1");
+        heard("nobody listens", false);
     }
 }

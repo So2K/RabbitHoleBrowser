@@ -5,7 +5,13 @@
   'use strict';
   const g = globalThis, N = g.__rhNative;
   const { defineProperty, getOwnPropertyDescriptor, create } = Object;
+  const uncurry = Function.prototype.bind.bind(Function.prototype.call);
   const bindings = {
+    // For modules that handle the encoded form of messages: they run after
+    // page scripts, so they cannot look these up themselves.
+    mapGet: uncurry(Map.prototype.get), mapSet: uncurry(Map.prototype.set),
+    mapForEach: uncurry(Map.prototype.forEach), setForEach: uncurry(Set.prototype.forEach),
+    structuredCopy: g.structuredClone,
     g, N, Event, EventTarget, DOMException, Promise, Symbol, WeakMap, Map, Set,
     defineProperty, getOwnPropertyDescriptor, entries: Object.entries, ownKeys: Reflect.ownKeys,
     setTimeout, clearTimeout, queueMicrotask, HTMLCanvasElementC: g.HTMLCanvasElement,
@@ -14,6 +20,7 @@
     cloneCodec: g.__rhClone, stringify: JSON.stringify, parse: JSON.parse,
     uniformLength: getOwnPropertyDescriptor(Object.getPrototypeOf(Float32Array.prototype), 'length').get,
     truncateOffset: Math.trunc, finiteOffset: Number.isFinite,
+    create, PixelView: Uint8ClampedArray, ByteView: Uint8Array,
   };
   function register(module, globals, hooks = '') {
     const names = globals.split(' ');
@@ -71,17 +78,29 @@
   // factories are installed now and load the module when used.
   const typedom = register('typedom', 'CSSStyleValue CSSNumericValue CSSUnitValue CSSMathValue CSSMathSum CSSMathProduct CSSMathNegate CSSMathInvert CSSMathMin CSSMathMax CSSMathClamp CSSNumericArray CSSKeywordValue CSSColorValue CSSRGB CSSHSL CSSHWB CSSLab CSSLCH CSSOKLab CSSOKLCH CSSColor CSSUnparsedValue CSSVariableReferenceValue CSSImageValue CSSTransformValue CSSTransformComponent CSSTranslate CSSRotate CSSScale CSSSkew CSSSkewX CSSSkewY CSSPerspective CSSMatrixComponent StylePropertyMapReadOnly StylePropertyMap');
   const typedomHooks = () => typedom().__hooks;
+  // (An interface prototype object is not an instance of its interface.)
+  const element = (o) => {
+    if (o?.nodeType !== 1) throw new TypeError('Illegal invocation');
+    return o;
+  };
+  const styleRule = (o) => {
+    if (!(o instanceof g.CSSStyleRule) || o === g.CSSStyleRule.prototype) throw new TypeError('Illegal invocation');
+    return o;
+  };
   if (g.Element) {
-    defineProperty(g.Element.prototype, 'attributeStyleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(this); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
-    });
+    // (ElementCSSInlineStyle: the elements that have `style`.)
+    for (const C of [g.HTMLElement, g.SVGElement, g.MathMLElement].filter(Boolean)) {
+      defineProperty(C.prototype, 'attributeStyleMap', {
+        __proto__: null, get: getOwnPropertyDescriptor({ get attributeStyleMap() { return typedomHooks().styleMap(element(this)); } }, 'attributeStyleMap').get, configurable: true, enumerable: true,
+      });
+    }
     defineProperty(g.Element.prototype, 'computedStyleMap', {
-      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(this); }, writable: true, configurable: true,
+      __proto__: null, value: function computedStyleMap() { return typedomHooks().computedStyleMap(element(this)); }, writable: true, configurable: true,
     });
   }
   if (g.CSSStyleRule) {
     defineProperty(g.CSSStyleRule.prototype, 'styleMap', {
-      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(this); } }, 'styleMap').get, configurable: true, enumerable: true,
+      __proto__: null, get: getOwnPropertyDescriptor({ get styleMap() { return typedomHooks().styleMap(styleRule(this)); } }, 'styleMap').get, configurable: true, enumerable: true,
     });
   }
   if (g.CSS) {
@@ -94,7 +113,7 @@
   // HTMLCanvasElement members, createImageBitmap and the clone codec
   // entries are installed now and load the module when used.
   const canvas = register('canvas', 'CanvasRenderingContext2D OffscreenCanvasRenderingContext2D OffscreenCanvas CanvasGradient CanvasPattern Path2D ImageData ImageBitmap ImageBitmapRenderingContext TextMetrics',
-    'svgPathPolys measureText canvasMarkDirty canvasSurface canvasSourcePixels');
+    'svgPathPolys measureText canvasMarkDirty canvasRefresh');
   const canvasHooks = () => canvas().__hooks;
   const invoke = Reflect.apply;
   const CE = g.HTMLCanvasElement;
@@ -113,7 +132,8 @@
     }
     hidden(CE.prototype, 'toDataURL', function toDataURL(type, quality) { return invoke(canvasHooks().toDataURL, this, arguments); });
     hidden(CE.prototype, 'toBlob', function toBlob(cb, type, quality) { return invoke(canvasHooks().toBlob, this, arguments); });
-    hidden(CE.prototype, 'captureStream', function () { return null; });
+    // (No streams yet, but a canvas that may not be read gives none either.)
+    hidden(CE.prototype, 'captureStream', function () { if (canvas.loaded()) canvasHooks().checkCapture(this); return null; });
   }
   hidden(g, 'createImageBitmap', function createImageBitmap(source, ...rest) { return invoke(canvasHooks().createImageBitmap, this, arguments); });
   const codec = bindings.cloneCodec;

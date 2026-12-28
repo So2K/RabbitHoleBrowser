@@ -215,7 +215,7 @@ pub(crate) struct RuleIndex {
     slotted: Vec<usize>,
     /// `::part(...)` rules (applied to parts of shadow trees of hosts in
     /// this scope).
-    part: Vec<usize>,
+    pub(crate) part: Vec<usize>,
     functions: HashMap<String, (u32, std::sync::Arc<FunctionRule>)>,
 }
 
@@ -311,7 +311,12 @@ fn subject_cover(c: &Compound, depth: usize) -> Option<Vec<SubjectKey>> {
     if let Some(id) = &c.id { return Some(vec![SubjectKey::Id(id.to_string())]); }
     if let Some(class) = c.classes.first() { return Some(vec![SubjectKey::Class(class.to_string())]); }
     if let Some(tag) = c.tag.as_ref().filter(|t| &***t != "*") { return Some(vec![SubjectKey::Tag(tag.to_string())]); }
-    if let Some(attr) = c.attrs.first() { return Some(vec![SubjectKey::Attr(attr.name.clone())]); }
+    if let Some(attr) = c.attrs.first() {
+        // Elements outside HTML documents match the name as written.
+        let mut keys = vec![SubjectKey::Attr(attr.name.clone())];
+        if let Some(exact) = &attr.exact_name { keys.push(SubjectKey::Attr(exact.to_string())); }
+        return Some(keys);
+    }
     if depth >= 32 { return None; }
     for pseudo in &c.pseudos {
         let list: &[Selector] = match pseudo {
@@ -513,6 +518,8 @@ pub(crate) struct ScopeIndex {
     pub(crate) has_style_queries: bool,
     /// Some rule has an `@container` query.
     pub(crate) has_container_queries: bool,
+    /// Some rule styles a carousel pseudo-element.
+    pub(crate) has_carousel: bool,
     /// Registered custom properties of the document-level `@property` rules.
     pub(crate) registrations: crate::registered::Registry,
 }
@@ -573,7 +580,7 @@ impl ScopeIndex {
         // Shadow trees without sheets of their own match only UA rules.
         let mut ua_only = RuleIndex::default();
         ua_only.add_ua_rules(&ua_rules, env);
-        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, registrations: crate::registered::build(author, env) };
+        let mut ix = ScopeIndex { doc, ua_only, shadow: Vec::new(), by_root: HashMap::new(), doc_sources, doc_rules, root_sources: HashMap::new(), groups: HashMap::new(), has_functions: false, has_size_query_functions: false, has_style_queries: false, has_container_queries: false, has_carousel: false, registrations: crate::registered::build(author, env) };
         ix.rebuild_shadow(author, env);
         ix
     }
@@ -765,6 +772,9 @@ impl ScopeIndex {
         let scopes = || std::iter::once(&self.doc).chain(self.by_root.values().map(|&i| &self.shadow[i]));
         self.has_style_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.as_ref().is_some_and(|q| q.iter().any(|q| q.uses_style()))));
         self.has_container_queries = scopes().any(|index| index.rules.iter().any(|r| r.container.is_some()));
+        self.has_carousel = scopes().any(|index| index.rules.iter().any(|r| {
+            matches!(r.selector.pseudo_element, Some(PseudoElement::Carousel(_))) || r.decls.iter().any(|d| d.name == "scroll-target-group")
+        }));
         self.has_functions = scopes().any(|index| !index.functions.is_empty());
         self.has_size_query_functions = self.has_functions && scopes().any(|index| {
             index.functions.values().any(|(_, rule)| custom_functions::body_queries_size(&rule.body))
@@ -773,7 +783,7 @@ impl ScopeIndex {
     }
 
     /// The index for the tree rooted at `root` (`None`: the document).
-    fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
+    pub(crate) fn for_scope(&self, root: Option<NodeId>) -> &RuleIndex {
         match root {
             None => &self.doc,
             Some(r) => match self.by_root.get(&r) {
@@ -811,7 +821,9 @@ pub fn style_tree_with(doc: &Document, author: &[Stylesheet], env: &MediaEnv, op
     let faces = collect_font_faces(author, env, opts);
     let _font_units = crate::values::scope_unit_skip(crate::values::font_unit_skip(&faces));
     let mut engine = crate::restyle::StyleEngine::new(author, env);
-    engine.full(doc, author, opts)
+    let mut tree = engine.full(doc, author, opts);
+    tree.carousel = engine.carousel_styles(doc, opts, &tree, &Default::default());
+    tree
 }
 
 /// Compute the style of a single element (and its ancestors) without
@@ -839,6 +851,10 @@ pub(crate) struct ElementOut {
     /// The element uses `inherit` for a non-inherited property, so it must
     /// be restyled whenever its parent's style changes at all.
     pub(crate) inherit_dep: bool,
+    /// Some value was computed from the element's `sibling-index()` or
+    /// `sibling-count()`, so it must be restyled whenever its parent's list
+    /// of child elements changes.
+    pub(crate) sibling_dep: bool,
 }
 
 /// Parsed `style` attributes and presentational hints, keyed by source
@@ -1090,6 +1106,33 @@ pub(crate) fn compute_element<'a>(
     matched: &mut Vec<Matched<'a>>,
     memo: Option<&mut Option<Rc<VarsMemo>>>,
 ) -> ElementOut {
+    let mut out = compute_element_shared(doc, node, parent, parent_vars, root_font_size, cx, decls, share, candidates, matched, memo);
+    // (Outside the shared cache: relevancy is per element.)
+    if out.style.content_visibility_auto {
+        use crate::computed::Display as D;
+        let boxed = !matches!(out.style.display, D::None | D::Contents | D::Inline | D::Table | D::TableRow | D::TableRowGroup | D::TableHeaderGroup | D::TableFooterGroup | D::TableColumn | D::TableColumnGroup);
+        if boxed {
+            let skipped = !cx.opts.state.content_relevant.contains(&node);
+            crate::props::misc::apply_content_auto(Rc::make_mut(&mut out.style), skipped);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_element_shared<'a>(
+    doc: &Document,
+    node: NodeId,
+    parent: &Rc<ComputedStyle>,
+    parent_vars: &Rc<Vars>,
+    root_font_size: f32,
+    cx: &MatchCtx<'a, '_, '_>,
+    decls: &mut DeclCache,
+    share: Option<&mut ShareCache>,
+    candidates: &mut Vec<usize>,
+    matched: &mut Vec<Matched<'a>>,
+    memo: Option<&mut Option<Rc<VarsMemo>>>,
+) -> ElementOut {
     let (env, opts, scopes) = (cx.env, cx.opts, cx.scopes);
     let mut rules: Vec<(usize, u32)> = Vec::new();
     let mut need_attrs = false;
@@ -1271,7 +1314,9 @@ pub(crate) fn compute_element<'a>(
         }
     }
     crate::values::set_container_unit_basis(cq_w, cq_h);
-    let out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
+    let mut out = cascade_matched(doc, node, matched, &presentational, &style_attr, parent, parent_vars, root_font_size, env, opts, is_root, slot, memo, rollback, functions.as_ref());
+    // (Such a style is not shared: the scope is there only with `need_attrs`.)
+    out.sibling_dep = need_attrs && TREE_POS_READ.with(std::cell::Cell::get);
     if let (Some(cache), Some(k)) = (share, key) {
         if cache.map.len() > 200_000 {
             cache.map.clear();
@@ -1288,9 +1333,9 @@ pub(crate) fn compute_element<'a>(
 /// css-ui-4 appearance-disabling properties: author backgrounds and borders
 /// (longhands and shorthands) devolve a native widget.
 fn disables_native_appearance(name: &str) -> bool {
-    // (CSS UI 4 lists the properties that do: `background-repeat` and `background-blend-mode` are not among them.)
+    // (CSS UI 4 lists the properties that do: `background-repeat`, `background-blend-mode` and `border-shape` are not among them.)
     (name.starts_with("background") && !matches!(name, "background-blend-mode" | "background-repeat"))
-        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing"))
+        || (name.starts_with("border") && !matches!(name, "border-collapse" | "border-spacing" | "border-shape"))
 }
 
 /// The layer-order key of layer `name` in the author sheet at position
@@ -1359,7 +1404,7 @@ pub(crate) struct VarsMemo {
 /// previous restyle the previous map is returned as is, so neither a copy
 /// of the map nor a deep comparison with the old one is needed.
 fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> Rc<Vars> {
-    custom_properties_registered(local, parent_vars, memo, functions, pseudo).0
+    custom_properties_registered(local, parent_vars, memo, functions, pseudo, None).0
 }
 
 /// The custom properties of an element with the registered ones
@@ -1367,9 +1412,9 @@ fn custom_properties(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mu
 /// defaulted to their initial values. Also returns the registered
 /// properties the element declares, whose values still need computing
 /// against its own units ([`compute_registered`]).
-fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
-    let shared = if functions.is_none() && !attrs_active() { SharedVars::key(local, parent_vars) } else { None };
-    let Some(key) = shared else { return custom_properties_uncached(local, parent_vars, memo, functions, pseudo) };
+fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool, urls: Option<&StyleOptions>) -> (Rc<Vars>, Vec<String>) {
+    let shared = if functions.is_none() && !attrs_active() { SharedVars::key(local, parent_vars, urls) } else { None };
+    let Some(key) = shared else { return custom_properties_uncached(local, parent_vars, memo, functions, pseudo, urls) };
     if let Some(hit) = SharedVars::get(&key, parent_vars) {
         if let (Some(slot), Some(known)) = (memo, hit.memo) {
             *slot = Some(known);
@@ -1378,7 +1423,7 @@ fn custom_properties_registered(local: &[Matched], parent_vars: &Rc<Vars>, memo:
     }
     let mut own_memo = None;
     let slot = memo.unwrap_or(&mut own_memo);
-    let (vars, pending) = custom_properties_uncached(local, parent_vars, Some(&mut *slot), functions, pseudo);
+    let (vars, pending) = custom_properties_uncached(local, parent_vars, Some(&mut *slot), functions, pseudo, urls);
     SharedVars::put(key, SharedVarsEntry { parent: parent_vars.clone(), memo: slot.clone(), vars: vars.clone(), pending: pending.clone() });
     (vars, pending)
 }
@@ -1436,7 +1481,7 @@ impl SharedVars {
         SharedVarsScope(())
     }
 
-    fn key(local: &[Matched], parent: &Rc<Vars>) -> Option<Vec<usize>> {
+    fn key(local: &[Matched], parent: &Rc<Vars>, urls: Option<&StyleOptions>) -> Option<Vec<usize>> {
         if SHARED_VARS.with(|c| c.borrow().passes) == 0 {
             return None;
         }
@@ -1454,6 +1499,7 @@ impl SharedVars {
             return None;
         }
         key.push(Rc::as_ptr(parent) as usize);
+        key.push(urls.map_or(0, |u| u as *const StyleOptions as usize));
         Some(key)
     }
 
@@ -1472,7 +1518,7 @@ impl SharedVars {
     }
 }
 
-fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool) -> (Rc<Vars>, Vec<String>) {
+fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: Option<&mut Option<Rc<VarsMemo>>>, functions: Option<&FunctionSite>, pseudo: bool, urls: Option<&StyleOptions>) -> (Rc<Vars>, Vec<String>) {
     let vars = custom_properties_unregistered(local, parent_vars, memo, functions, pseudo);
     let registry = crate::registered::active();
     // CSS-wide keywords of unregistered custom properties: `initial` is the
@@ -1509,6 +1555,37 @@ fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: O
     if registry.is_empty() {
         return (vars, Vec::new());
     }
+    // A relative URL in a typed registered property resolves against the
+    // sheet that declares it (CSS Properties and Values 1 §2.4.1), so the
+    // declared values are made absolute before any var() reads them.
+    let absolute = |name: &str, value: &[Token]| -> Option<Vec<Token>> {
+        let opts = urls.filter(|_| registry.get(name).is_some_and(|r| !r.syntax.is_universal()))?;
+        let base = local.iter().rev().find(|m| m.decl.name == name)?.base.unwrap_or(opts.document_base);
+        absolute_urls(value, &|raw| (opts.resolve_url)(base, raw))
+    };
+    let mut resolved: Option<Vars> = None;
+    for m in local.iter().filter(|m| m.decl.name.starts_with("--")) {
+        let name = m.decl.name.as_str();
+        let Some(value) = vars.get(name).and_then(|v| absolute(name, v)) else { continue };
+        resolved.get_or_insert_with(|| Vars::child_of(&vars)).insert_with_origin(name, Rc::from(value), vars.from_attr(name));
+    }
+    let vars = resolved.map_or(vars, Rc::new);
+    // A var() cycle through a registered property makes every member invalid
+    // at computed-value time, fallbacks included (CSS Variables 2 §2.3): the
+    // registered ones take their initial value, which others then read.
+    let cyclic: Vec<&str> = local.iter().map(|m| m.decl.name.as_str())
+        .filter(|name| name.starts_with("--") && registered_cycle(name, &vars, &registry))
+        .collect();
+    let vars = if cyclic.is_empty() { vars } else {
+        let mut broken = Vars::child_of(&vars);
+        for name in cyclic {
+            match registry.get(name).and_then(|r| r.initial.clone()) {
+                Some(initial) => broken.insert(name, initial),
+                None => broken.remove(name),
+            }
+        }
+        Rc::new(broken)
+    };
     let mut layer: Option<Vars> = None;
     let mut pending = Vec::new();
     for (name, reg) in registry.iter() {
@@ -1541,6 +1618,7 @@ fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: O
                         Some(v) if crate::registered::matches(&reg.syntax, &v)
                             && (reg.syntax.is_universal() || !from_attr || !attr_origin::has_url(&v)) => {
                             pending.push(name.clone());
+                            let v = absolute(name, &v).unwrap_or(v);
                             Some(Rc::from(rabbithole_css::function::trim(&v)))
                         }
                         // Invalid at computed-value time: unset.
@@ -1573,6 +1651,59 @@ fn custom_properties_uncached(local: &[Matched], parent_vars: &Rc<Vars>, memo: O
         }
     }
     (layer.map_or(vars, Rc::new), pending)
+}
+
+/// Whether `name` refers back to itself through `var()` references (those in
+/// fallbacks included) and the chain holds a registered property.
+fn registered_cycle(name: &str, vars: &Vars, registry: &crate::registered::Registry) -> bool {
+    fn references<'a>(value: &'a [Token]) -> impl Iterator<Item = &'a str> + 'a {
+        value.iter().enumerate().filter_map(move |(i, t)| match t {
+            Token::Function(f) if f.eq_ignore_ascii_case("var") => value[i + 1..].iter().find_map(|t| match t {
+                Token::Whitespace => None,
+                Token::Ident(name) => Some(Some(&**name)),
+                _ => Some(None),
+            }).flatten(),
+            _ => None,
+        })
+    }
+    // Depth first, each path carrying whether it met a registration.
+    let mut seen = std::collections::HashSet::new();
+    let mut stack: Vec<(&str, bool)> = vec![(name, registry.contains_key(name))];
+    while let Some((at, registered)) = stack.pop() {
+        for next in vars.get(at).into_iter().flat_map(references) {
+            if next == name && registered {
+                return true;
+            }
+            let registered = registered || registry.contains_key(next);
+            if next != name && seen.insert((next, registered)) {
+                stack.push((next, registered));
+            }
+        }
+    }
+    false
+}
+
+/// `tokens` with the targets of `url()` resolved, or `None` when nothing
+/// changes.
+fn absolute_urls(tokens: &[Token], resolve: &dyn Fn(&str) -> Option<String>) -> Option<Vec<Token>> {
+    let mut out: Option<Vec<Token>> = None;
+    let mut in_url = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let new = match token {
+            Token::Url(raw) => resolve(raw).filter(|url| url != raw).map(Token::Url),
+            Token::String(raw) if in_url => resolve(raw).filter(|url| url != raw).map(Token::String),
+            _ => None,
+        };
+        match token {
+            Token::Function(f) => in_url = f.eq_ignore_ascii_case("url"),
+            Token::Whitespace => {}
+            _ => in_url = false,
+        }
+        if let Some(new) = new {
+            out.get_or_insert_with(|| tokens.to_vec())[i] = new;
+        }
+    }
+    out
 }
 
 /// Compute the registered properties an element declares (`pending`)
@@ -1705,7 +1836,7 @@ fn custom_properties_unregistered(local: &[Matched], parent_vars: &Rc<Vars>, mem
 /// Whether a property applies to `::first-line`: font, color, opacity,
 /// background, spacing, text decoration and transform properties, line
 /// layout and animations (and custom properties).
-fn first_line_property(name: &str) -> bool {
+pub fn first_line_property(name: &str) -> bool {
     name.starts_with("--")
         || name.starts_with("font")
         || name.starts_with("background")
@@ -1716,6 +1847,52 @@ fn first_line_property(name: &str) -> bool {
         || name.starts_with("-webkit-text")
         || matches!(name, "color" | "opacity" | "word-spacing" | "letter-spacing" | "text-shadow" | "text-transform" | "text-justify"
             | "vertical-align" | "line-height" | "ruby-position" | "all" | "-webkit-animation")
+}
+
+/// Whether a property applies to `::first-letter`: font, background, margin,
+/// padding, border, color, opacity, text decoration and emphasis, spacing,
+/// line height, float and vertical alignment, text shadow, initial letters,
+/// animations and transitions (CSS Pseudo 4 section 2.1; Chrome also applies
+/// opacity).
+pub fn first_letter_property(name: &str) -> bool {
+    name.starts_with("--")
+        || name.starts_with("font")
+        || name.starts_with("background")
+        || name.starts_with("margin")
+        || name.starts_with("padding")
+        || name.starts_with("border")
+        || name.starts_with("animation")
+        || name.starts_with("transition")
+        || name.starts_with("text-decoration")
+        || name.starts_with("text-emphasis")
+        || name.starts_with("text-underline")
+        || name.starts_with("-webkit-text")
+        || name.starts_with("-webkit-animation")
+        || name.starts_with("-webkit-transition")
+        || name.starts_with("initial-letter")
+        || name.starts_with("box-decoration")
+        || matches!(name, "color" | "opacity" | "word-spacing" | "letter-spacing" | "text-shadow" | "text-transform" | "text-justify"
+            | "vertical-align" | "line-height" | "float" | "clear" | "ruby-position" | "box-shadow" | "all")
+}
+
+/// Whether a property applies to `::marker`: font, white-space, color,
+/// text-combine-upright, unicode-bidi, direction, content, quotes, animation
+/// and transition properties, inherited text properties, text decoration
+/// emphasis and shadows, and cursor (CSS Pseudo 4 §2.3). The list
+/// properties are not among them: they apply to the list item.
+pub fn marker_property(name: &str) -> bool {
+    name.starts_with("--")
+        || name.starts_with("font")
+        || name.starts_with("animation")
+        || name.starts_with("transition")
+        || name.starts_with("text-emphasis")
+        || name.starts_with("-webkit-text")
+        || name.starts_with("-webkit-animation")
+        || name.starts_with("-webkit-transition")
+        || matches!(name, "color" | "line-height" | "white-space" | "white-space-collapse" | "text-wrap" | "text-wrap-mode"
+            | "text-combine-upright" | "unicode-bidi" | "direction" | "content" | "quotes" | "hyphens" | "letter-spacing"
+            | "line-break" | "overflow-wrap" | "word-wrap" | "tab-size" | "text-transform" | "word-break" | "word-spacing"
+            | "text-decoration-skip-ink" | "text-shadow" | "cursor" | "all")
 }
 
 /// Substitute the `attr()` functions of a custom property value, keeping
@@ -1802,7 +1979,7 @@ fn cascade_matched(
     }
 
     // Custom properties.
-    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false);
+    let (vars, mut pending) = custom_properties_registered(&local, parent_vars, memo, functions, false, Some(opts));
     let mut replacements = Vec::new();
     let vars = font_cycles::resolve(doc, node, is_root, &mut local, &mut pending, vars, parent_vars, &mut replacements);
 
@@ -1828,7 +2005,7 @@ fn cascade_matched(
     }
 
     let inherit_dep = functions.is_some() || local.iter().any(|m| !m.decl.name.starts_with("--") && (m.decl.name == "all" || !is_inherited(&m.decl.name)) && wide_keyword(&m.decl.value) == Some(Wide::Inherit));
-    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep };
+    let mut out = ElementOut { style, vars, pseudo_vars: Vec::new(), before: None, after: None, marker: None, first_letter: None, first_line: None, inherit_dep, sibling_dep: false };
     if out.style.display.is_none() || pseudo_local.is_empty() {
         return out;
     }
@@ -1847,6 +2024,10 @@ fn cascade_matched(
             .filter(|m| m.pseudo == Some(which))
             // (Only some properties apply to ::first-line, CSS Pseudo 4 §2.2.)
             .filter(|m| which != PseudoElement::FirstLine || first_line_property(&m.decl.name))
+            // (Only some properties apply to ::marker, CSS Pseudo 4 §2.3.)
+            .filter(|m| which != PseudoElement::Marker || slot.is_some() || marker_property(&m.decl.name)
+                // (The user-agent sheet may set more: `text-indent`.)
+                || matches!(m.rank, Rank::UaNormal | Rank::UaImportant))
             .copied()
             .collect();
         if decls.is_empty() {
@@ -1906,6 +2087,8 @@ fn current_color_longhand(name: &str) -> Option<&'static str> {
         "text-decoration-color" => "text-decoration-color",
         "text-shadow" => "text-shadow",
         "box-shadow" => "box-shadow",
+        "filter" | "-webkit-filter" => "filter",
+        "backdrop-filter" | "-webkit-backdrop-filter" => "backdrop-filter",
         _ => return None,
     })
 }
@@ -2086,7 +2269,8 @@ fn apply_declarations(
             // time: it computes as `unset`, it does not fall back to an
             // earlier declaration (CSS Variables 1 §3.1).
             let unset = || vec![Token::Ident("unset".into())];
-            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+            // (`env()` fails the same way: CSS Environment Variables 1 §3.)
+            let uses_var = m.decl.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")));
             let value = match substitute_property(&m.decl.value, vars, None) {
                 Some(v) if uses_var && wide_keyword(rabbithole_css::function::trim(&v)).is_none() && supports_declaration(&m.decl.name, rabbithole_css::function::trim(&v)) == Some(false) => unset(),
                 Some(v) => v,
@@ -2368,12 +2552,14 @@ fn apply_declarations(
     // `-webkit-line-clamp` only clamps a vertical `-webkit-box`, which is
     // then laid out as a block of lines (like Blink); the standard
     // `line-clamp` clamps any block container.
-    if style.line_clamp.is_some() {
+    if style.continuation != Continuation::Normal && (style.max_lines.is_some() || style.max_lines_auto) {
         let vertical_box = style.webkit_box && style.flex_direction == FlexDirection::Column;
         if vertical_box {
             style.display = if style.display == Display::InlineFlex { Display::InlineBlock } else { Display::FlowRoot };
-        } else if style.line_clamp_prefixed {
-            style.line_clamp = None;
+        }
+        if vertical_box || style.continuation != Continuation::Legacy {
+            style.line_clamp = Some(style.max_lines.unwrap_or(u32::MAX));
+            style.line_clamp_auto = style.max_lines_auto;
         }
     }
     // Named font-variant-alternates follow the element's font families.
@@ -2382,7 +2568,7 @@ fn apply_declarations(
     // metric at value × computed size (em lengths above used the computed
     // size).
     style.font_size_unadjusted = None;
-    if let Some((metric, Some(value))) = style.font_size_adjust {
+    if let Some((metric, value)) = style.font_size_adjust {
         let (ch, ex, ic) = crate::values::font_units(&style);
         let aspect = match metric {
             FontSizeAdjust::ExHeight => Some(ex),
@@ -2391,9 +2577,16 @@ fn apply_declarations(
             FontSizeAdjust::CapHeight => crate::values::font_cap_height(&style),
         };
         if let Some(a) = aspect.filter(|a| *a > 0.0) {
-            let computed = style.font_size;
-            style.font_size_unadjusted = Some(computed);
-            style.font_size = (computed * value / a).max(0.0);
+            match value {
+                Some(value) => {
+                    let computed = style.font_size;
+                    style.font_size_unadjusted = Some(computed);
+                    style.font_size = (computed * value / a).max(0.0);
+                }
+                // `from-font` computes to the first font's own ratio,
+                // which descendants inherit (the size stays).
+                None => style.font_size_adjust = Some((metric, Some(a))),
+            }
         }
     }
     style.resolve_spacing_pct();
@@ -2500,6 +2693,11 @@ fn apply_declarations(
         style.will_change_cb = cb && !is_root;
         style.will_change_abs_cb = abs_cb && !is_root;
     }
+    // An element with a `view-transition-name` is a stacking context (CSS
+    // View Transitions 1 §2.1), transition or not.
+    if !pseudo && props::keyword_props::has_view_transition_name(&style) {
+        style.creates_stacking_context = true;
+    }
     // A box with a hidden back face in a 3D rendering context is a plane of
     // its own (as in browsers: it paints as a stacking context).
     if style.transform3d.as_ref().is_some_and(|t| t.backface_hidden) && parent.preserves_3d() {
@@ -2567,6 +2765,12 @@ pub fn apply_decorations(style: &mut ComputedStyle, parent: &ComputedStyle) {
     }
 }
 
+/// `sibling-index()` or `sibling-count()`, which a keyframe computes
+/// against the animated element like a custom function.
+pub fn uses_tree_counting(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("sibling-index") || f.eq_ignore_ascii_case("sibling-count")))
+}
+
 pub(crate) fn resolve_keyframe_functions(
     doc: &Document,
     node: NodeId,
@@ -2584,7 +2788,9 @@ pub(crate) fn resolve_keyframe_functions(
     let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
     declarations.iter().filter_map(|decl| {
         let mut decl = decl.clone();
-        if has_call(&decl.value) {
+        // (A custom property's count is computed with its registration,
+        // and again when the siblings change.)
+        if has_call(&decl.value) || !decl.name.starts_with("--") && uses_tree_counting(&decl.value) {
             let property = evaluation.for_property(&decl.name);
             let tokens = substitute_property(&decl.value, vars, Some(property))?;
             decl.value = if !decl.name.starts_with("--") || crate::registered::lookup(&decl.name).is_some_and(|r| !r.syntax.is_universal()) {
@@ -2595,9 +2801,58 @@ pub(crate) fn resolve_keyframe_functions(
     }).collect()
 }
 
+/// Does a value have a `var()` or an `env()`?
+pub(crate) fn uses_var(value: &[Token]) -> bool {
+    value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The declarations of a keyframe with the custom properties of its element
+/// (`vars`) and of the keyframe itself put in for `var()`, and `env()`
+/// resolved. What cannot be resolved, or is not valid for the property then,
+/// computes as `unset`, as in the cascade (CSS Variables 1 §3.1). `custom`:
+/// also in the values of custom properties; those stay as written if invalid.
+pub(crate) fn resolve_keyframe_vars(doc: &Document, node: NodeId, declarations: &[Declaration], vars: &Rc<Vars>, custom: bool) -> Vec<Declaration> {
+    // (Registered ones animate: their current value is in `vars` already.)
+    let own: Vec<&Declaration> = declarations.iter()
+        .filter(|d| d.name.starts_with("--") && !d.important && crate::registered::lookup(&d.name).is_none() && wide_keyword(rabbithole_css::function::trim(&d.value)).is_none())
+        .collect();
+    let layered;
+    let vars = if own.is_empty() {
+        &**vars
+    } else {
+        let mut layer = Vars::child_of(vars);
+        for d in own {
+            layer.insert(&d.name, Rc::from(d.value.as_slice()));
+        }
+        layered = layer;
+        &layered
+    };
+    let _attrs = AttrScope::enter(doc.element(node).map(|el| el.attrs.clone()).unwrap_or_default(), tree_position(doc, node));
+    declarations.iter().map(|d| {
+        let mut d = d.clone();
+        let is_custom = d.name.starts_with("--");
+        // (No browser takes one in a keyframe's timing function: it falls back
+        // to the animation's own.)
+        if !uses_var(&d.value) || is_custom && !custom || d.name.starts_with("animation-") {
+            return d;
+        }
+        let value = substitute_property(&d.value, vars, None).filter(|v| {
+            let v = rabbithole_css::function::trim(v);
+            is_custom || wide_keyword(v).is_some() || supports_declaration(&d.name, v) != Some(false)
+        });
+        match value {
+            Some(v) => d.value = v,
+            None if is_custom => {}
+            None => d.value = vec![Token::Ident("unset".into())],
+        }
+        d
+    }).collect()
+}
+
 /// The style `base` with `decls` (e.g. one `@keyframes` frame) applied
 /// on top, as the cascade would apply them after the element's own
-/// declarations. `var()` references are left unresolved (dropped).
+/// declarations. Declarations with a `var()` are dropped: see
+/// [`crate::restyle::StyleEngine::resolve_keyframe_vars`].
 pub fn apply_over(base: &ComputedStyle, parent: &ComputedStyle, decls: &[Declaration], root_font_size: f32, viewport: (f32, f32)) -> ComputedStyle {
     apply_over_resolving(base, parent, decls, root_font_size, viewport, &|raw| Some(raw.to_string()))
 }
@@ -2611,7 +2866,11 @@ pub fn apply_over_resolving(
     let mut style = base.clone();
     let uses_lh = decls.iter().any(|d| d.value.iter().any(|t| matches!(t, Token::Dimension(_, u) if u.eq_ignore_ascii_case("lh"))));
     let line_height = |s: &ComputedStyle| if uses_lh { s.line_height_px() } else { 0.0 };
-    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")));
+    // (`revert-layer` in a keyframe rolls back the animation origin, leaving
+    // the underlying value, presentational hints included: CSS Cascade 5
+    // §7.3.4.)
+    let active = |d: &&Declaration| !d.name.starts_with("--") && !d.value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))
+        && !matches!(rabbithole_css::function::trim(&d.value), [Token::Ident(k)] if k.eq_ignore_ascii_case("revert-layer"));
     let mut font = decls.iter().filter(|d| matches!(d.name.as_str(), "font" | "font-size") && active(d)).peekable();
     if font.peek().is_some() {
         // A size in a keyframe is relative to the parent. Other em lengths
@@ -2671,7 +2930,8 @@ pub(crate) fn collect_font_faces(author: &[Stylesheet], env: &MediaEnv, opts: &S
         sheet.font_faces(env, &mut faces);
         let base = sheet.base_url.as_deref().unwrap_or(opts.document_base);
         for decls in faces {
-            if let Some(f) = parse_font_face(decls, base, opts) {
+            if let Some(mut f) = parse_font_face(decls, base, opts) {
+                f.from_script = sheet.from_script();
                 out.push(f);
             }
         }
@@ -2833,7 +3093,7 @@ fn parse_font_face(decls: &[Declaration], base: &str, opts: &StyleOptions) -> Op
             _ => {}
         }
     }
-    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides })
+    Some(FontFace { family: family?, sources, weight, italic, stretch, display, unicode_range, feature_settings, metric_overrides, from_script: false })
 }
 
 /// `U+0025-00FF`, `U+4??`, `U+20AC` (also tolerates a missing `+`, which
@@ -2866,6 +3126,8 @@ rabbithole_tls::thread_local! {
     /// The element's `sibling-index()` and `sibling-count()` in the same
     /// scope.
     static TREE_POS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((1, 1)) };
+    /// A value was computed from `TREE_POS` since the scope was entered.
+    static TREE_POS_READ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Makes an element's attributes available to `attr()` for a scope.
@@ -2875,12 +3137,13 @@ impl AttrScope {
     fn enter(attrs: Vec<(String, String)>, tree_pos: (u32, u32)) -> AttrScope {
         ELEMENT_ATTRS.with(|a| *a.borrow_mut() = Some(attrs));
         TREE_POS.with(|p| p.set(tree_pos));
+        TREE_POS_READ.with(|r| r.set(false));
         AttrScope
     }
 }
 
 /// An element's 1-based index among its element siblings and their count.
-fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
+pub fn tree_position(doc: &Document, node: NodeId) -> (u32, u32) {
     let Some(parent) = doc.parent(node) else { return (1, 1) };
     let mut index = 0;
     let mut count = 0;
@@ -2944,14 +3207,15 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
                 }),
             "percentage" => matches!(v, [Token::Percentage(_)]),
             "length-percentage" => matches!(v, [Token::Percentage(_)]) || (matches!(v, [Token::Dimension(..)] | [Token::Number(..)]) && values::parse_length(v).is_some()),
-            "number" => matches!(v, [Token::Number(..)]),
+            "number" => matches!(v, [Token::Number(..)]) || (matches!(v, [Token::Function(f), ..] if f.eq_ignore_ascii_case("calc")) && values::number(v).is_some()),
             "integer" => matches!(v, [Token::Number(_, rabbithole_css::NumberType::Integer)]),
             "angle" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "deg" | "rad" | "grad" | "turn")),
             "time" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "s" | "ms")),
             "resolution" => matches!(v, [Token::Dimension(_, u)] if matches!(u.to_ascii_lowercase().as_str(), "dpi" | "dpcm" | "dppx" | "x")),
             "custom-ident" | "ident" => matches!(v, [Token::Ident(_)]),
             "string" => matches!(v, [Token::String(_)]),
-            _ => false,
+            // A keyword alternative (`type(<number> | lighter | bold)`).
+            keyword => keyword.strip_prefix("kw:").is_some_and(|k| matches!(v, [Token::Ident(i)] if i.eq_ignore_ascii_case(k))),
         }
     };
     // `<a> | <b>`: any alternative.
@@ -2969,11 +3233,19 @@ fn attr_type_matches(syntax: &[Token], source: &[Token]) -> bool {
                 }
             }
             Token::Delim('|') | Token::Whitespace => {}
+            Token::Ident(keyword) => alternatives.push(format!("kw:{keyword}")),
             _ => return false,
         }
         i += 1;
     }
     !value.is_empty() && alternatives.iter().any(|a| one(a))
+}
+
+/// Whether `unit` is a CSS dimension unit (`attr(data-x <unit>)`).
+fn attr_unit_known(unit: &str) -> bool {
+    let unit = unit.to_ascii_lowercase();
+    values::dimension(1.0, &unit).is_some()
+        || matches!(unit.as_str(), "deg" | "grad" | "rad" | "turn" | "s" | "ms" | "hz" | "khz" | "dpi" | "dpcm" | "dppx" | "x" | "fr")
 }
 
 enum AttrKind {
@@ -3016,11 +3288,31 @@ fn attr_descriptor(inner: &[Token]) -> Option<(String, AttrKind, Option<&[Token]
 /// The substitution of `attr(<name> <type>?, <fallback>?)` (CSS Values 5
 /// §7.7); `None` when it is invalid at computed-value time.
 fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: Option<FunctionEvaluation<'a>>) -> Option<Vec<Token>> {
+    // `var()` in the name and type of attr() substitutes first
+    // (`attr(var(--x))` with `--x: data-foo type(<number>)`); a substituted
+    // value with a top-level comma is not an attribute descriptor.
+    let substituted: Vec<Token>;
+    let inner = if inner.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var"))) {
+        let (head, fallback) = rabbithole_css::function::split_at_first(inner, &Token::Comma).map_or((inner, None), |(head, rest)| (head, Some(rest)));
+        let mut tokens = substitute_value(head, vars, depth + 1, evaluation)?;
+        if rabbithole_css::function::split_at_first(&tokens, &Token::Comma).is_some() {
+            return None;
+        }
+        if let Some(fallback) = fallback {
+            tokens.push(Token::Comma);
+            tokens.extend_from_slice(fallback);
+        }
+        substituted = tokens;
+        &substituted[..]
+    } else {
+        inner
+    };
     let (name, kind, fallback) = attr_descriptor(inner)?;
     attr_origin::note();
     if evaluation.is_some_and(|e| !e.reads_attribute(&name)) { return None; }
     let raw = ELEMENT_ATTRS.with(|a| a.borrow().as_ref().and_then(|attrs| attrs.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())));
-    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(fb?, vars, depth + 1, evaluation) };
+    // (A fallback in braces may contain bare commas: `{Arial, sans-serif}`.)
+    let use_fallback = |fb: Option<&[Token]>| -> Option<Vec<Token>> { substitute_value(rabbithole_css::function::unbrace(fb?), vars, depth + 1, evaluation) };
     let Some(raw) = raw else {
         return match (kind, fallback) {
             (_, Some(fb)) => use_fallback(Some(fb)),
@@ -3055,7 +3347,8 @@ fn substitute_attr<'a>(inner: &[Token], vars: &'a Vars, depth: u32, evaluation: 
         }
         AttrKind::Unit(unit) => match rabbithole_css::Tokenizer::tokenize(raw.trim()).as_slice() {
             [number @ Token::Number(..)] if unit == "number" => Some(vec![number.clone()]),
-            [Token::Number(n, _)] => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
+            // (An unknown unit is invalid at computed-value time: the fallback applies.)
+            [Token::Number(n, _)] if unit == "%" || attr_unit_known(&unit) => Some(vec![if unit == "%" { Token::Percentage(*n as f32) } else { Token::Dimension(*n as f32, unit) }]),
             _ => use_fallback(fallback),
         },
     }
@@ -3170,6 +3463,7 @@ fn substitute_impl<'a>(
                 let rest = value[i + 1..].iter().position(|t| *t != Token::Whitespace).map(|p| i + 1 + p);
                 let close = rest.filter(|&p| value[p] == Token::CloseParen)?;
                 let (index, count) = TREE_POS.with(|p| p.get());
+                TREE_POS_READ.with(|r| r.set(true));
                 out.push(Token::computed_number(if f.eq_ignore_ascii_case("sibling-index") { index } else { count } as f64));
                 i = close + 1;
             }
@@ -3383,7 +3677,8 @@ fn auto_direction(doc: &Document, node: NodeId) -> Option<bool> {
                 return Some(d);
             }
         } else if let Some(e) = doc.element(c) {
-            if matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea") || e.attr("dir").is_some() {
+            if matches!(e.tag.as_str(), "bdi" | "script" | "style" | "textarea")
+                || e.attr("dir").is_some_and(|d| ["ltr", "rtl", "auto"].iter().any(|v| d.trim().eq_ignore_ascii_case(v))) {
                 continue;
             }
             if let Some(d) = auto_direction(doc, c) {
@@ -3979,7 +4274,7 @@ fn is_inherited(name: &str) -> bool {
             | "font-synthesis" | "font-synthesis-style" | "font-synthesis-small-caps" | "font-synthesis-weight" | "font-synthesis-position" | "caret-color" | "text-justify" | "hyphenate-character" | "text-decoration-skip-ink"
             | "font-size-adjust" | "font-variant-ligatures" | "font-variant-position" | "font-variant-numeric" | "font-variant-east-asian"
             | "font-variant-alternates" | "font-feature-settings" | "font-language-override" | "font-optical-sizing"
-            | "orphans" | "widows" | "interpolate-size" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
+            | "orphans" | "widows" | "interpolate-size" | "image-rendering" | "image-orientation" | "writing-mode" | "-webkit-writing-mode" | "text-orientation" | "-webkit-text-orientation" | "text-combine-upright" | "-webkit-text-combine"
     )
 }
 
@@ -3987,7 +4282,7 @@ fn is_inherited(name: &str) -> bool {
 #[cold]
 #[inline(never)]
 fn is_inherited_rare(name: &str) -> bool {
-    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines") || props::keyword_props::inherited(name)
+    matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "block-ellipsis") || props::keyword_props::inherited(name)
 }
 
 /// Copy the field(s) named by `prop` from `from` into `to`.
@@ -4031,8 +4326,8 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "position-visibility" => to.position_visibility = from.position_visibility,
         "anchor-scope" => to.anchor_scope = from.anchor_scope.clone(),
         "anchor-name" => to.anchor_names = from.anchor_names.clone(),
-        "float" => to.float = from.float,
-        "clear" => to.clear = from.clear,
+        "float" => (to.float, to.float_logical) = (from.float, from.float_logical),
+        "clear" => (to.clear, to.clear_logical) = (from.clear, from.clear_logical),
         "flex-direction" => to.flex_direction = from.flex_direction,
         "width" => to.width = from.width,
         "height" => to.height = from.height,
@@ -4255,7 +4550,10 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "white-space-collapse" => to.set_white_space_parts(Some(from.ws_collapse), None),
         "text-wrap-mode" => to.set_white_space_parts(None, Some(from.ws_nowrap)),
-        "vertical-align" => to.vertical_align = from.vertical_align,
+        "vertical-align" => {
+            to.vertical_align = from.vertical_align;
+            props::keyword_props::copy_vertical_align_longhands(from, to);
+        }
         "list-style" => {
             to.set_list_style_type(from.list_style_type, from.list_style_name().cloned());
             to.list_style_position = from.list_style_position;
@@ -4431,6 +4729,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 }
             }
         }
+        "background-blend-mode" => props::background::copy_spec(to, from, prop),
         "background-position-x" | "background-position-y" => {
             props::background::copy_spec(to, from, prop);
             let x = prop.ends_with('x');
@@ -4590,6 +4889,7 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
                 to.container_size = from.container_size;
                 to.container_inline = from.container_inline;
                 to.container_scroll_state = from.container_scroll_state;
+                to.container_anchored = from.container_anchored;
             }
             if prop != "container-type" {
                 to.container_names = from.container_names.clone();
@@ -4605,10 +4905,15 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         }
         "-webkit-line-clamp" | "line-clamp" => {
             to.line_clamp = from.line_clamp;
-            to.line_clamp_prefixed = from.line_clamp_prefixed;
             to.line_clamp_auto = from.line_clamp_auto;
+            to.max_lines = from.max_lines;
+            to.max_lines_auto = from.max_lines_auto;
+            to.continuation = from.continuation;
             to.block_ellipsis = from.block_ellipsis.clone();
         }
+        "max-lines" => (to.max_lines, to.max_lines_auto) = (from.max_lines, from.max_lines_auto),
+        "continue" => to.continuation = from.continuation,
+        "block-ellipsis" => to.block_ellipsis = from.block_ellipsis.clone(),
         "font-size-adjust" => to.font_size_adjust = from.font_size_adjust,
         "-webkit-text-stroke" => to.set_text_stroke(from.text_stroke()),
         "-webkit-text-stroke-width" => to.set_text_stroke(TextStroke { width: from.text_stroke().width, ..to.text_stroke() }),
@@ -4649,10 +4954,13 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "object-position" => to.object_position = from.object_position,
         "object-view-box" => to.object_view_box = from.object_view_box,
         "aspect-ratio" => { to.aspect_ratio_terms = from.aspect_ratio_terms; to.aspect_ratio_auto = from.aspect_ratio_auto; }
-        "image-rendering" => to.image_rendering_pixelated = from.image_rendering_pixelated,
+        "image-rendering" => (to.image_rendering_pixelated, to.image_rendering) = (from.image_rendering_pixelated, from.image_rendering),
         "image-orientation" => to.image_orientation_none = from.image_orientation_none,
         "accent-color" => to.accent_color = from.accent_color,
-        "color-scheme" => to.color_scheme_dark = from.color_scheme_dark,
+        "color-scheme" => {
+            to.color_scheme_dark = from.color_scheme_dark;
+            props::keyword_props::copy("color-scheme", from, to);
+        }
         "content" => to.copy_content(from),
         "counter-reset" => to.counter_reset = from.counter_reset.clone(),
         "counter-set" => to.counter_set = from.counter_set.clone(),
@@ -4669,9 +4977,12 @@ fn copy_property(prop: &str, from: &ComputedStyle, to: &mut ComputedStyle) {
         "appearance" | "-webkit-appearance" => to.appearance = from.appearance,
         "transition-behavior" => {
             let behavior = &from.transitions;
+            if to.transitions.is_empty() && !behavior.is_empty() {
+                to.transitions.push(Transition { property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false });
+            }
             if to.transitions.len() < behavior.len() {
                 to.transitions.resize_with(behavior.len(), || Transition {
-                    property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
+                    property: String::new(), duration: 0.0, delay: 0.0, timing: "ease".into(), allow_discrete: false,
                 });
             }
             for (i, entry) in to.transitions.iter_mut().enumerate() {
@@ -4924,6 +5235,54 @@ pub(crate) fn nonnegative_box_length(c: &[Token], ctx: &LengthContext, allow_anc
 }
 
 /// Resolve a length that may not be `auto` or negative-sensitive.
+/// `vertical-align` is a shorthand (CSS Inline 3 §4.3). Layout reads the
+/// alignment as one value: a box alignment (`middle`, `text-top`,
+/// `text-bottom`), else the shift. A shift that comes with an alignment is
+/// kept as `baseline-shift`.
+fn apply_vertical_align(comps: &[&[Token]], style: &mut ComputedStyle, ctx: &LengthContext) {
+    use props::keyword_props::{set_vertical_align_longhands, vertical_align_parts};
+    let Some(parts) = vertical_align_parts(comps) else { return };
+    let boxed = match parts.alignment.as_deref() {
+        Some("middle") => Some(VerticalAlign::Middle),
+        Some("text-top") => Some(VerticalAlign::TextTop),
+        Some("text-bottom") => Some(VerticalAlign::TextBottom),
+        _ => None,
+    };
+    let mut align = VerticalAlign::Baseline;
+    // The shift as `baseline-shift` stores it, and its text when it is
+    // relative to the line height.
+    let (mut stored, mut relative) = (None, None);
+    if let Some(c) = parts.shift {
+        if let Some(kw) = values::ident(c) {
+            align = match kw.as_str() {
+                "sub" => VerticalAlign::Sub,
+                "super" => VerticalAlign::Super,
+                "top" => VerticalAlign::Top,
+                "bottom" => VerticalAlign::Bottom,
+                _ => VerticalAlign::Baseline,
+            };
+            if parts.alignment.is_some() || kw == "center" {
+                stored = Some(kw);
+            }
+        } else {
+            let Some(l) = resolve_len_no_auto(c, ctx) else { return };
+            let (px, percent) = match l {
+                Length::Px(v) => (v, 0.0),
+                Length::Percent(p) => (0.0, p),
+                Length::Calc(v, p) => (v, p),
+                _ => return,
+            };
+            align = VerticalAlign::Length(px + style.line_height_px() * percent / 100.0);
+            relative = props::keyword_props::relative_shift_text(px, percent);
+            if parts.alignment.is_some() {
+                stored = Some(if percent != 0.0 { format!("{percent}%") } else { format!("{px}px") });
+            }
+        }
+    }
+    style.vertical_align = boxed.unwrap_or(align);
+    set_vertical_align_longhands(style, parts.source, parts.alignment.as_deref(), stored, relative);
+}
+
 fn resolve_len_no_auto(c: &[Token], ctx: &LengthContext) -> Option<Length> {
     let l = values::parse_length(c)?;
     if l.is_auto() {
@@ -5023,7 +5382,7 @@ fn border_width(c: &[Token], ctx: &LengthContext) -> Option<f32> {
         // Widths snap to whole device pixels, never below 1px when not
         // zero (Blink).
         Length::Px(v) if v > 0.0 && v < 1.0 => Some(1.0),
-        Length::Px(v) => Some((v.max(0.0) + 0.01).floor()),
+        Length::Px(v) => Some((v.max(0.0) + 0.0005).floor()),
         _ => None,
     }
 }
@@ -5445,6 +5804,9 @@ fn css_generic_font_family(component: &[Token]) -> Option<String> {
 
 struct FontShorthand {
     style: Option<FontStyle>,
+    /// `oblique` was given, with its angle if one followed.
+    oblique: bool,
+    oblique_angle: Option<Vec<Token>>,
     small_caps: bool,
     weight: Option<Vec<Token>>,
     /// Width keyword (`font-stretch`), in percent.
@@ -5472,6 +5834,8 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
         if values::ident(c).is_some_and(|k| matches!(k.as_str(), "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar")) {
             return Some(FontShorthand {
                 style: None,
+                oblique: false,
+                oblique_angle: None,
                 small_caps: false,
                 weight: None,
                 stretch: None,
@@ -5481,20 +5845,40 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
             });
         }
     }
-    let mut out = FontShorthand { style: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
+    let mut out = FontShorthand { style: None, oblique: false, oblique_angle: None, small_caps: false, weight: None, stretch: None, size: None, line_height: None, family: Vec::new() };
     let mut i = 0;
+    let mut slots = 0;
     while i < comps.len() {
         let c = comps[i];
-        if is_size_component(c) {
+        // (A calculation of a number is a weight, not a size.)
+        let math_number = matches!(c, [Token::Function(_), ..]) && values::number(c).is_some();
+        if !math_number && is_size_component(c) {
             break;
         }
         // Four optional slots: style, variant, weight and width. `normal`
         // can occupy any remaining slot, but repeated non-normal fields
         // cannot be rescued by a later zero size.
-        if i == 4 { return None; }
+        if slots == 4 { return None; }
+        slots += 1;
         if let Some(kw) = values::ident(c) {
             match kw.as_str() {
-                "italic" | "oblique" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "italic" if out.style.is_none() => out.style = Some(FontStyle::Italic),
+                "oblique" if out.style.is_none() => {
+                    out.style = Some(FontStyle::Italic);
+                    out.oblique = true;
+                    // `oblique <angle [-90deg, 90deg]>?` (math clamps).
+                    if let Some(a) = comps.get(i + 1) {
+                        if matches!(a, [Token::Dimension(..)] | [Token::Function(_), ..]) {
+                            if let Some(d) = props::angle_degrees(a) {
+                                if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 {
+                                    return None;
+                                }
+                                out.oblique_angle = Some(a.to_vec());
+                                i += 1;
+                            }
+                        }
+                    }
+                }
                 "normal" => {}
                 "bold" | "bolder" | "lighter" if out.weight.is_none() => out.weight = Some(c.to_vec()),
                 "small-caps" if !out.small_caps => out.small_caps = true,
@@ -5506,7 +5890,7 @@ fn parse_font_shorthand(value: &[Token]) -> Option<FontShorthand> {
                 _ => return None,
             }
         } else if let Some(n) = values::number(c) {
-            if out.weight.is_none() && (1.0..=1000.0).contains(&n) {
+            if out.weight.is_none() && (math_number || (1.0..=1000.0).contains(&n)) {
                 out.weight = Some(c.to_vec());
             } else {
                 return None;
@@ -5549,7 +5933,7 @@ const SINGLE_VALUE: &[&str] = &[
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "border-top-color",
     "border-right-color", "border-bottom-color", "border-left-color", "box-sizing", "top", "right", "bottom", "left",
     "color", "background-color", "opacity", "font-weight", "line-height", "letter-spacing", "word-spacing",
-    "text-align", "vertical-align", "list-style-type",
+    "text-align", "list-style-type",
     "list-style-position", "overflow-x", "overflow-y", "visibility", "z-index", "font-size",
     "border-collapse", "table-layout", "caption-side", "empty-cells",
 ];
@@ -5937,8 +6321,11 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
         // For markers the inherited value may also be a presentation
         // attribute. Keep the keyword so the renderer and CSSOM follow
         // the actual ancestor chain, overriding the child's own attribute.
-        if (values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
-            && SVG_INHERITED.contains(&name) && !svg_marker_property(name)
+        if ((values::is_ident(value, "inherit") || values::is_ident(value, "unset"))
+            && SVG_INHERITED.contains(&name) && !svg_marker_property(name))
+            // `inherit` on a property that does not inherit takes the
+            // parent's declaration too (`path-length` and `d` below).
+            || (values::is_ident(value, "inherit") && matches!(name, "flood-color" | "flood-opacity" | "lighting-color" | "stop-color" | "stop-opacity" | "vector-effect"))
         {
             match parent.svg_props.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone()) {
                 Some(v) => match style.svg_props.iter_mut().find(|(n, _)| n == name) {
@@ -6090,7 +6477,9 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
             if let Some(names) = props::anchor::names(&comps) { style.anchor_names = (!names.is_empty()).then(|| names.into()); }
         }
         "position-anchor" if comps.len() == 1 => {
-            if values::is_ident(c0,"auto") { style.position_anchor = None; }
+            // Keywords are stored as themselves (never dashed idents); `normal` is the initial None.
+            if values::is_ident(c0,"normal") { style.position_anchor = None; }
+            else if let Some(kw) = ["none","auto","match-parent"].into_iter().find(|k| values::is_ident(c0,k)) { style.position_anchor = Some(kw.into()); }
             else if let Some(name) = props::anchor::dashed_ident(c0) { style.position_anchor = Some(name.into()); }
         }
         "position-visibility" => {
@@ -6137,6 +6526,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "right" | "inline-end" => Float::Right,
                     _ => return,
                 };
+                style.float_logical = kw.starts_with("inline-");
             }
         }
         "clear" => {
@@ -6148,6 +6538,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                     "both" => Clear::Both,
                     _ => return,
                 };
+                style.clear_logical = kw.starts_with("inline-");
             }
         }
         "flex-direction" => {
@@ -6429,6 +6820,12 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 if style.rare.is_some() {
                     clear_font_oblique(style);
                 }
+                if f.oblique {
+                    let keyword = [Token::Ident("oblique".to_string())];
+                    let mut parts: Vec<&[Token]> = vec![&keyword];
+                    parts.extend(f.oblique_angle.as_deref());
+                    apply_font_style_rare(&parts, style);
+                }
                 style.font_stretch = f.stretch.map_or(100.0, values::keyword_stretch_exact);
                 style.set_font_weight(f.weight.as_deref().and_then(|w| weight_of(w, parent)).unwrap_or(400.0));
                 style.line_height = match &f.line_height {
@@ -6604,28 +7001,7 @@ fn apply_property(name: &str, value: &[Token], style: &mut ComputedStyle, parent
                 style.set_white_space_parts(None, Some(nowrap));
             }
         }
-        "vertical-align" => {
-            if let Some(kw) = values::ident(c0) {
-                style.vertical_align = match kw.as_str() {
-                    "baseline" => VerticalAlign::Baseline,
-                    "middle" => VerticalAlign::Middle,
-                    "top" => VerticalAlign::Top,
-                    "bottom" => VerticalAlign::Bottom,
-                    "text-top" => VerticalAlign::TextTop,
-                    "text-bottom" => VerticalAlign::TextBottom,
-                    "sub" => VerticalAlign::Sub,
-                    "super" => VerticalAlign::Super,
-                    _ => return,
-                };
-            } else if let Some(l) = resolve_len_no_auto(c0, ctx) {
-                style.vertical_align = match l {
-                    Length::Px(v) => VerticalAlign::Length(v),
-                    Length::Percent(p) => VerticalAlign::Length(style.line_height_px() * p / 100.0),
-                    Length::Calc(v, p) => VerticalAlign::Length(v + style.line_height_px() * p / 100.0),
-                    _ => return,
-                };
-            }
-        }
+        "vertical-align" => apply_vertical_align(&comps, style, ctx),
         "list-style" => {
             if let Some(list) = props::content::parse_list_style(&comps, style.color, ctx) {
                 style.set_list_style_type(list.marker.0, list.marker.1);
@@ -6736,7 +7112,10 @@ const SUPPORTS_PROBE: &[(&str, &str)] = &[
     ("border-top-color", "rgb(1, 2, 3)"), ("border-radius", "2px"),
     ("columns", "7px 3 / 7px"), ("column-wrap", "wrap"), ("column-fill", "auto"), ("column-span", "all"), ("column-rule", "7px dotted rgb(1, 2, 3)"),
     ("break-before", "column"), ("break-after", "column"), ("break-inside", "avoid-column"), ("orphans", "7"), ("widows", "7"),
-    ("column-gap", "7px"), ("row-gap", "7px"),
+    ("column-gap", "7px"), ("row-gap", "7px"), ("box-decoration-break", "clone"),
+    // (So that their zero, initial or clamped values are told apart.)
+    ("text-indent", "7px"), ("word-spacing", "7px"), ("outline-offset", "7px"), ("scroll-margin", "7px"),
+    ("shape-image-threshold", "0.5"),
 ];
 
 /// Properties every value of which `SUPPORTS_PROBE` detects.
@@ -6748,7 +7127,7 @@ const SUPPORTS_CHECKED: &[&str] = &[
     "min-height", "max-width", "max-height", "color", "background-color", "opacity", "z-index", "box-sizing", "text-align", "white-space",
     "text-transform", "font-style", "font-weight", "flex-direction", "flex-wrap", "border-top-width", "border-top-style", "border-top-color",
     "columns", "column-count", "column-width", "column-height", "column-wrap", "column-fill", "column-span", "column-rule", "column-rule-width", "column-rule-style",
-    "column-rule-color", "break-before", "break-after", "break-inside", "orphans", "widows", "column-gap", "row-gap",
+    "column-rule-color", "break-before", "break-after", "break-inside", "orphans", "widows", "column-gap", "row-gap", "box-decoration-break",
     "background", "background-image", "background-position", "background-position-x", "background-position-y", "background-size",
     "background-repeat", "background-attachment", "background-origin", "background-clip",
 ];
@@ -6790,10 +7169,11 @@ fn apply_font_style_rare(comps: &[&[Token]], style: &mut ComputedStyle) {
             Some("oblique") => Some(Some(None)),
             _ => return,
         },
-        [c, a] if values::is_ident(c, "oblique") => match props::angle(a) {
-            // (Literal angles out of range are invalid; math clamps.)
-            Some(r) if matches!(a, [Token::Dimension(..)]) && r.to_degrees().abs() > 90.0 + 1e-3 => return,
-            Some(r) => Some(Some(Some(r.to_degrees().clamp(-90.0, 90.0)))),
+        [c, a] if values::is_ident(c, "oblique") => match props::angle_degrees(a) {
+            // (Literal angles out of range are invalid; math clamps.
+            // Degrees are kept without a round trip through radians.)
+            Some(d) if matches!(a, [Token::Dimension(..)]) && d.abs() > 90.0 => return,
+            Some(d) => Some(Some(Some(d.clamp(-90.0, 90.0)))),
             None => return,
         },
         _ => return,
@@ -6842,6 +7222,14 @@ pub fn sizing_value_valid(name: &str, value: &[Token]) -> Option<bool> {
     let max = match name {
         "width" | "height" | "min-width" | "min-height" => false,
         "max-width" | "max-height" => true,
+        // Insets (CSS Position 3): `auto | <length-percentage>`; the
+        // math and anchor functions are left to their own parsers.
+        "top" | "right" | "bottom" | "left" => {
+            if value.iter().any(|t| matches!(t, Token::Function(_))) { return None; }
+            let comps = values::components(value);
+            let [c] = comps.as_slice() else { return Some(false) };
+            return Some(values::is_ident(c, "auto") || values::parse_length(c).is_some());
+        }
         _ => return None,
     };
     if value.iter().any(|t| matches!(t, Token::Function(_))) {
@@ -6917,6 +7305,10 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if value.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env") || f.eq_ignore_ascii_case("attr"))) {
         return Some(recognizes_property(name));
     }
+    // (Unimplemented properties with a grammar there stay unsupported.)
+    if let Some(valid) = props::grammar::valid(name, value) {
+        return Some(valid && recognizes_property(name));
+    }
     if matches!(name, "-webkit-text-stroke" | "-webkit-text-stroke-width" | "-webkit-text-stroke-color") {
         return Some(props::text::text_stroke_parts(name, &values::components(value), &values::calc_context()).is_some());
     }
@@ -6946,12 +7338,35 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if let Some(valid) = integer_validator(name) {
         return Some(crate::specified_math::pending_substitution(value) || valid(&values::components(value)));
     }
+    if matches!(name, "columns" | "-webkit-columns") {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        let length = |c: &[Token]| {
+            if values::is_ident(c, "auto") {
+                return Some(None);
+            }
+            // (No percentages, and no unitless lengths but zero.)
+            if matches!(c, [Token::Percentage(_)]) || matches!(c, [Token::Number(n, _)] if *n != 0.0) {
+                return None;
+            }
+            props::px(c, &ctx).filter(|v| *v >= 0.0 || matches!(c.first(), Some(Token::Function(_)))).map(Some)
+        };
+        return Some(crate::specified_math::pending_substitution(value)
+            || props::multicol::parse_columns(&values::components(value), &length).is_some());
+    }
     if name == "object-position" {
         return Some(crate::specified_math::pending_substitution(value) ||
             props::clip_path::object_position(&values::components(value), &values::calc_context(), WritingMode::HorizontalTb, Direction::Ltr).is_some());
     }
     if let Some(valid) = keyword_only_valid(name, value) {
         return Some(valid);
+    }
+    // The probe below cannot see an invalid value of these.
+    if name == "font" {
+        return Some(crate::specified_math::pending_substitution(value) || parse_font_shorthand(value).is_some());
+    }
+    if matches!(name, "font-stretch" | "font-width") {
+        return Some(crate::specified_math::pending_substitution(value)
+            || matches!(values::components(value).as_slice(), [c] if values::font_stretch_value(c).is_some()));
     }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return Some(crate::specified_math::pending_substitution(value)
@@ -6960,19 +7375,35 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     if matches!(name, "box-shadow" | "text-shadow") {
         return Some(props::effects::shadow_valid(name, &values::components(value)));
     }
+    if name == "line-height" && !matches!(values::components(value).as_slice(), [[Token::Function(_), ..]]) {
+        // `normal | <number [0,∞]> | <length-percentage [0,∞]>` (math functions,
+        // typed arithmetic included, are left to the generic path).
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(matches!(values::components(value).as_slice(), [c] if line_height_of(c, 16.0, &ctx).is_some()));
+    }
+    if name == "vertical-align" {
+        return Some(props::keyword_props::vertical_align_parts(&values::components(value)).is_some());
+    }
+    if let Some(valid) = props::text::clamp_valid(name, value) {
+        return Some(valid);
+    }
     if props::keyword_props::handles(name) {
         let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
         return props::keyword_props::valid(name, &values::components(value), &|c| props::px(c, &ctx));
     }
-    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor") {
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor" | "scroll-behavior") {
         let comps = values::components(value);
-        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
+        let words: &[&str] = if name == "scroll-behavior" { &["auto", "smooth"] } else if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
         let max = if name == "overscroll-behavior" { 2 } else { 1 };
         return Some(!comps.is_empty() && comps.len() <= max && comps.iter().all(|c| values::ident(c).is_some_and(|k| words.contains(&k.as_str()))));
     }
     if name == "all" {
         // Only the CSS-wide keywords (and `var()`, above) are values of `all`.
         return Some(false);
+    }
+    if name == "border-shape" {
+        let ctx = LengthContext { zoom: 1.0, font_size: 16.0, root_font_size: 16.0, viewport_w: 800.0, viewport_h: 600.0, ch: 0.5, ex: 0.5, ic: 1.0, lh: 19.2 };
+        return Some(props::clip_path::parse_border_shape(&values::components(value), &ctx).is_some());
     }
     if matches!(name, "clip-path" | "-webkit-clip-path") && wide_keyword(value).is_none() {
         // (Kept as tokens for the SVG renderer too: validate here.)
@@ -7039,7 +7470,7 @@ pub fn supports_declaration(name: &str, value: &[Token]) -> Option<bool> {
     }
     if name == "anchor-scope" { return Some(props::anchor::AnchorScope::parse(&values::components(value)).is_some()); }
     if name == "anchor-name" { return Some(props::anchor::names(&values::components(value)).is_some()); }
-    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if values::is_ident(c,"auto") || props::anchor::dashed_ident(c).is_some())); }
+    if name == "position-anchor" { return Some(matches!(values::components(value).as_slice(), [c] if ["normal","none","auto","match-parent"].iter().any(|k| values::is_ident(c,k)) || props::anchor::dashed_ident(c).is_some())); }
     if name == "position-visibility" { return Some(props::anchor::PositionVisibility::parse(&values::components(value)).is_some()); }
     if name == "position-try" { return Some(props::anchor::TryOrder::shorthand(&values::components(value)).is_some()); }
     if name == "position-try-order" { return Some(matches!(values::components(value).as_slice(), [v] if props::anchor::TryOrder::parse(v).is_some())); }
@@ -7665,13 +8096,26 @@ mod subject_cover_tests {
 /// `with_font`: the pseudo-element has its own `font-size` / `line-height`
 /// (`::before`, `::after`), which highlights do not.
 pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, which: PseudoElement, with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
+    pseudo_style_by(doc, node, parent, vars, root_font_size, cx, &|p| p == Some(which), &[], with_font)
+}
+
+/// [`highlight_pseudo_style`] for the rules whose pseudo-element `accept`s
+/// (a view transition part: the rules of several selectors apply), plus
+/// `extra` user-agent declarations generated for the pseudo-element.
+pub(crate) fn pseudo_style_by(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, accept: &dyn Fn(Option<PseudoElement>) -> bool, extra: &[Declaration], with_font: bool) -> Option<(ComputedStyle, Vec<String>)> {
+    pseudo_style_authored(doc, node, parent, vars, root_font_size, cx, accept, extra, with_font).map(|(s, n, _)| (s, n))
+}
+
+/// [`pseudo_style_by`], also returning the properties whose winning
+/// declaration comes from an author rule (not the user-agent ones or `extra`).
+pub(crate) fn pseudo_style_authored(doc: &Document, node: NodeId, parent: &ComputedStyle, vars: &Rc<Vars>, root_font_size: f32, cx: &MatchCtx<'_, '_, '_>, accept: &dyn Fn(Option<PseudoElement>) -> bool, extra: &[Declaration], with_font: bool) -> Option<(ComputedStyle, Vec<String>, Vec<String>)> {
     let index = cx.scopes.for_scope(doc.containing_shadow_root(node));
     let mut candidates = Vec::new();
     index.candidates(doc, node, &mut candidates);
     let mut local: Vec<Matched> = Vec::new();
     for &ci in candidates.iter() {
         let r = &index.rules[ci];
-        if r.selector.pseudo_element != Some(which) {
+        if !accept(r.selector.pseudo_element) {
             continue;
         }
         let Some(proximity) = r.match_proximity(doc, node, cx) else { continue };
@@ -7690,6 +8134,10 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
             local.push(Matched { rank, specificity: layered(r.specificity, r.layer, d.important), proximity, order: ci as u32 + 1, decl: d, base: r.base.as_deref(), pseudo: None, tree: DeclarationTree::Element });
         }
     }
+    // Generated user-agent declarations win over the other user-agent rules (but not author ones).
+    for d in extra {
+        local.push(Matched { rank: Rank::UaNormal, specificity: Specificity(u32::MAX, u32::MAX, u32::MAX), proximity: 0, order: 0, decl: d, base: None, pseudo: None, tree: DeclarationTree::Element });
+    }
     if local.is_empty() {
         return None;
     }
@@ -7699,16 +8147,26 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         let (w, h) = rabbithole_css::container::pseudo_unit_basis(doc, node, cx.opts.state, cx.env);
         crate::values::set_container_unit_basis(w, h);
     }
+    let need_attrs = local.iter().any(|m| uses_attr(m.decl));
+    let function_budget = std::cell::Cell::new(65_536);
+    let site = (need_attrs || vars.has_random || local.iter().any(|m| has_call(&m.decl.value)))
+        .then(|| FunctionSite::new(doc, node, cx, &function_budget));
+    let functions = site.as_ref().map(|site| site.with_origin(parent, vars));
+    let _attrs = functions.is_some()
+        .then(|| AttrScope::enter(doc.element(node).map(|e| e.attrs.clone()).unwrap_or_default(), tree_position(doc, node)));
     // Custom properties set in the highlight pseudo apply to it.
-    let vars = custom_properties(&local, vars, None, None, true);
+    let vars = custom_properties(&local, vars, None, functions.as_ref(), true);
     // The properties the highlight sets: the winning declaration of each,
     // unless it is invalid or rolls back (`unset`, `revert`).
     let mut winners: HashMap<String, &Declaration> = HashMap::new();
+    let mut authored: HashMap<String, bool> = HashMap::new();
     for m in &local {
         if !m.decl.name.starts_with("--") && supports_declaration(&m.decl.name, &m.decl.value) != Some(false) {
             winners.insert(m.decl.name.to_ascii_lowercase(), m.decl);
+            authored.insert(m.decl.name.to_ascii_lowercase(), matches!(m.rank, Rank::AuthorNormal | Rank::AuthorImportant));
         }
     }
+    let authored: Vec<String> = authored.into_iter().filter(|(_, a)| *a).map(|(n, _)| n).collect();
     let is_ident = |d: &Declaration, words: &[&str]| matches!(&d.value[..], [Token::Ident(w)] if words.iter().any(|x| w.eq_ignore_ascii_case(x)));
     let names = winners
         .into_iter()
@@ -7718,7 +8176,7 @@ pub(crate) fn highlight_pseudo_style(doc: &Document, node: NodeId, parent: &Comp
         .filter(|(n, d)| !(n == "color" && is_ident(d, &["currentcolor", "inherit"])))
         .map(|(n, d)| if (n == "background-color" || n == "background") && is_ident(d, &["currentcolor"]) { "background-color:currentcolor".to_string() } else { n })
         .collect();
-    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, None), names))
+    Some((apply_declarations(doc, node, &local, &vars, parent, root_font_size, cx.env, cx.opts, false, true, functions.as_ref()), names, authored))
 }
 
 /// Whether any rule of the index styles the pseudo-element `which`.

@@ -8,6 +8,7 @@
   const { setTimeout, clearTimeout, setInterval, clearInterval } = globalThis;
   const g = globalThis;
   const N = g.__rhNative;
+  const { storageClone } = g.__rhClone;
   const S = Symbol('navapi');
   const define = (name, value) => Object.defineProperty(g, name, { value, writable: true, configurable: true });
   const hidden = (o, k, v) => Object.defineProperty(o, k, { value: v, writable: true, configurable: true });
@@ -413,7 +414,7 @@
           image: o.image === undefined ? '' : url(o.image), icon: o.icon === undefined ? '' : url(o.icon), badge: o.badge === undefined ? '' : url(o.badge),
           timestamp: o.timestamp === undefined ? Date.now() : Math.trunc(Number(o.timestamp)), renotify: !!o.renotify,
           silent: o.silent === undefined || o.silent === null ? null : !!o.silent, requireInteraction: !!o.requireInteraction,
-          data: o.data === undefined ? null : g.structuredClone(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
+          data: o.data === undefined ? null : storageClone(o.data), actions: Object.freeze(actions.map((a) => Object.freeze({ action: String(a.action), title: String(a.title), icon: a.icon === undefined ? undefined : url(a.icon) }))), navigate: o.navigate === undefined || o.navigate === null ? '' : url(o.navigate),
           shown: false, closed: false, persistent: persistent !== null, record: null,
         });
         if (persistent !== null) { this[S].shown = true; return; }
@@ -566,21 +567,24 @@
     tag(ClipboardItem, 'ClipboardItem');
 
     let memory = null;   // { items, text }: what this page last wrote
-    const denied = (name) => N.permissionOverride(name) === 'denied';
     const refuse = (what, msg) => Promise.reject(domError(`Failed to execute '${what}' on 'Clipboard': ${msg}`, 'NotAllowedError'));
-    const guardRead = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-read') || !policy('clipboard-read') ? refuse(what, 'Read permission denied.') : null);
-    const guardWrite = (what) => (!fullyActive() ? refuse(what, 'Document is not fully active.') : denied('clipboard-write') || !policy('clipboard-write') ? refuse(what, 'Write permission denied.') : null);
+    // Native code decides, and checks again when the clipboard is used: the
+    // answer must not depend on anything a page can replace.
+    const refusal = (write) => {
+      const why = N.clipboardRefusal(write);
+      return why === null ? null : why === 'inactive' ? 'Document is not fully active.' : write ? 'Write permission denied.' : 'Read permission denied.';
+    };
     // What the user copied elsewhere in the browser is readable only once the
     // embedder has granted clipboard-read; otherwise a page reads what it wrote.
-    const nativeText = () => { if (N.permissionOverride('clipboard-read') !== 'granted') return null; const c = N.editingReadClipboard(); return c ? c[0] : null; };
+    const nativeText = () => N.clipboardText();
     const blobText = (v) => Promise.resolve(v).then((x) => (x instanceof g.Blob ? x.text() : String(x)));
     class Clipboard extends g.EventTarget { constructor() { super(); ILLEGAL(); } }
     const isClipboard = (o) => o !== null && typeof o === 'object' && S in o && o[S].clipboard === true;
     op(Clipboard.prototype, 'read', 0, function (options) {
       if (options !== undefined && options !== null && typeof options !== 'object' && typeof options !== 'function') return Promise.reject(new TypeError("Failed to execute 'read' on 'Clipboard': The provided value is not of type 'ClipboardUnsanitizedFormats'."));
       if (options && options.unsanitized !== undefined && (options.unsanitized === null || typeof options.unsanitized[Symbol.iterator] !== 'function')) return Promise.reject(new TypeError("Failed to execute 'read' on 'Clipboard': The 'unsanitized' member is not a sequence."));
-      const refused = guardRead('read');
-      if (refused) return refused;
+      const refused = refusal(false);
+      if (refused !== null) return refuse('read', refused);
       // Only HTML may be read unsanitized, and only on its own.
       const unsanitized = options && options.unsanitized !== undefined ? Array.from(options.unsanitized, String) : [];
       if (unsanitized.length > 1 || unsanitized.some((f) => f !== 'text/html')) return refuse('read', 'Unsanitized formats other than text/html are not supported.');
@@ -591,8 +595,8 @@
       return Promise.resolve(fresh([new ClipboardItem({ 'text/plain': new g.Blob([text], { type: 'text/plain' }) })]));
     }, isClipboard, true);
     op(Clipboard.prototype, 'readText', 0, function () {
-      const refused = guardRead('readText');
-      if (refused) return refused;
+      const refused = refusal(false);
+      if (refused !== null) return refuse('readText', refused);
       const text = nativeText();
       if (text !== null) return Promise.resolve(text);
       if (memory) { const item = memory.items.find((i) => i.types.includes('text/plain')); if (item) return item.getType('text/plain').then((b) => b.text()); }
@@ -606,10 +610,13 @@
         list = Array.from(items);
         for (const i of list) if (!isItem(i)) throw new TypeError("Failed to execute 'write' on 'Clipboard': Failed to convert value to 'ClipboardItem'.");
       } catch (e) { return Promise.reject(e); }
-      const refused = guardWrite('write');
-      if (refused) return refused;
+      const refused = refusal(true);
+      if (refused !== null) return refuse('write', refused);
       if (list.length > 1) return refuse('write', 'Writing more than one ClipboardItem is not supported.');
-      if (!list.length) { memory = { items: [], text: '' }; N.editingStoreClipboard('', null); generation++; return Promise.resolve(); }
+      if (!list.length) {
+        if (!N.clipboardWrite('', null)) return refuse('write', 'Write permission denied.');
+        memory = { items: [], text: '' }; generation++; return Promise.resolve();
+      }
       const item = list[0];
       const custom = item.types.filter((x) => !STANDARD.includes(x));
       if (custom.some((x) => !x.startsWith('web ')) || custom.length > 100) return refuse('write', 'Unsupported or too many clipboard formats.');
@@ -624,7 +631,7 @@
           if (x === 'text/plain' || x === 'text/html') byType[x] = await b.text();
         }
         const text = byType['text/plain'] === undefined ? '' : byType['text/plain'];
-        N.editingStoreClipboard(text, byType['text/html'] === undefined ? null : byType['text/html']);
+        if (!N.clipboardWrite(text, byType['text/html'] === undefined ? null : byType['text/html'])) throw domError("Failed to execute 'write' on 'Clipboard': Write permission denied.", 'NotAllowedError');
         generation++;
         memory = { items: [item], text };
       });
@@ -633,9 +640,9 @@
       if (arguments.length < 1) return Promise.reject(new TypeError("Failed to execute 'writeText' on 'Clipboard': 1 argument required, but only 0 present."));
       let text;
       try { text = String(data); } catch (e) { return Promise.reject(e); }
-      const refused = guardWrite('writeText');
-      if (refused) return refused;
-      N.editingStoreClipboard(text, null);
+      const refused = refusal(true);
+      if (refused !== null) return refuse('writeText', refused);
+      if (!N.clipboardWrite(text, null)) return refuse('writeText', 'Write permission denied.');
       generation++;
       memory = { items: [new ClipboardItem({ 'text/plain': new g.Blob([text], { type: 'text/plain' }) })], text };
       return Promise.resolve();

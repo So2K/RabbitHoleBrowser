@@ -37,19 +37,54 @@ pub(crate) fn referrer_source(document_url: Url) -> Url {
             return base;
         }
     }
-    let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
-    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| u.origin() == document_url.origin()).unwrap_or(document_url)
+    moved_url(&document_url).unwrap_or(document_url)
 }
 
-/// A request made by a document without a network URL (about:blank,
-/// about:srcdoc) is made on behalf of that document's origin, which it
-/// inherits from its creator. Without this the request has no client origin
-/// and would be treated as same-origin.
+/// Where `pushState`, `replaceState` or a fragment navigation moved the
+/// running document from `document_url`.
+fn moved_url(document_url: &Url) -> Option<Url> {
+    let moved = crate::host::try_state().and_then(|s| s.try_borrow().ok().and_then(|s| s.location_override.clone()));
+    moved.and_then(|href| Url::parse_absolute(&href)).filter(|u| can_rewrite_url(document_url, u))
+}
+
+/// The address `document.cookie` reads and writes for: the document's
+/// present URL.
+pub(crate) fn cookie_url() -> Url {
+    let document_url = with_env(|env| env.document_url());
+    moved_url(&document_url).unwrap_or(document_url)
+}
+
+/// HTML "can have its URL rewritten": whether a document at `document`
+/// may take `target` as its URL without a navigation (`pushState`,
+/// `replaceState`, history traversal).
+pub fn can_rewrite_url(document: &Url, target: &Url) -> bool {
+    if document.scheme != target.scheme || document.username != target.username || document.password != target.password
+        || document.has_host != target.has_host || document.host != target.host || document.port != target.port
+    {
+        return false;
+    }
+    match document.scheme.as_str() {
+        "http" | "https" => true,
+        "file" => document.path == target.path,
+        _ => document.path == target.path && document.query == target.query,
+    }
+}
+
+/// Throw the SecurityError of a history URL change the document may not make.
+fn refuse_url_change(realm: &mut Realm, method: &str, url: &str) -> rabbithole_js::Value {
+    let document = with_env(|env| env.document_url());
+    crate::misc::dom_exception(realm, "SecurityError", &format!(
+        "Failed to execute '{method}' on 'History': A history state object with URL '{url}' cannot be created in a document with URL '{document}'."))
+}
+
+/// A request of a document whose URL does not say who it is (about:blank,
+/// about:srcdoc, `data:`, a sandboxed one) is made for that document's origin.
 pub(crate) fn with_client_origin(mut req: rabbithole_net::Request) -> rabbithole_net::Request {
-    if !with_env(|env| env.document_url()).is_http() {
-        if let Some(origin) = Url::parse_absolute(&with_env(|env| env.security_origin())).filter(Url::is_http) {
-            req.initiator = Some(origin);
-        }
+    let url = with_env(|env| env.document_url());
+    if with_env(|env| env.opaque_origin()) {
+        req.set_client(rabbithole_net::Initiator::Opaque(Some(url).filter(Url::is_http)));
+    } else if !url.is_http() {
+        req.set_client(rabbithole_net::Initiator::of_document(&with_env(|env| env.security_origin()), &url));
     }
     req
 }
@@ -73,8 +108,20 @@ fn loc_get(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::str(&crate::fetch::url_component(&u, &which)))
 }
 
+/// Whether the script calling into this `Location` may navigate its browsing
+/// context. The caller may be of another frame of the agent, whose sandbox
+/// is the one that counts.
+fn caller_may_navigate(realm: &mut Realm) -> bool {
+    let Some(caller) = realm.frame_realm(0).filter(|&caller| caller != realm.current_realm) else { return true };
+    if !crate::agent::multi_realm(realm) {
+        return true;
+    }
+    let target = with_env(|env| env.frame_id());
+    realm.in_realm(caller, |_| with_env(|env| crate::events::allowed_by_sandboxing(env, target)))
+}
+
 fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let which = native_data::<String>(realm).expect("component");
@@ -120,14 +167,14 @@ fn loc_set(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn scroll_to_fragment(frag: &str) {
+    let Some(target) = with_env(|env| env.doc().element_by_id(frag)) else { return };
+    if crate::element::hidden_contents(target) {
+        return;
+    }
     with_env(|env| {
-        let doc = env.doc();
-        let target = doc.element_by_id(frag);
-        if let Some(t) = target {
-            env.ensure_layout();
-            if let Some(r) = env.node_rect(t) {
-                env.set_scroll(0.0, r.y.max(0.0));
-            }
+        env.ensure_layout();
+        if let Some(r) = env.node_rect(target) {
+            env.set_scroll(0.0, r.y.max(0.0));
         }
     });
 }
@@ -210,12 +257,17 @@ pub(crate) fn navigate_fragment(realm: &mut Realm, old_url: &str, new_url: &str,
 /// realm and its state stay; only the URL, history entry, scroll and
 /// `hashchange` change. Everything else goes to the embedder.
 pub(crate) fn navigate_to(realm: &mut Realm, u: Url, replace: bool) {
+    navigate_link(realm, u, replace, None);
+}
+
+/// `navigate_to` for a link with its own referrer policy.
+pub(crate) fn navigate_link(realm: &mut Realm, u: Url, replace: bool, policy: Option<rabbithole_net::ReferrerPolicy>) {
     let current = current_url();
     if u.fragment.is_some() && u.without_fragment() == current.without_fragment() {
         navigate_fragment_in_script(realm, &current, u, replace);
         return;
     }
-    with_env(|env| env.navigate(u, replace));
+    with_env(|env| env.navigate_link(u, replace, policy));
 }
 
 /// Same-document fragment navigation started by a script: update the
@@ -273,7 +325,7 @@ fn record_url_change(realm: &mut Realm, url: &str, replace: bool, value: Value) 
 }
 
 fn loc_assign(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
@@ -284,7 +336,7 @@ fn loc_assign(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value
 }
 
 fn loc_replace(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
@@ -302,7 +354,7 @@ fn loc_reload(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> 
     let u = current_url();
     // Reloading an about:blank document (an iframe's initial one, whose
     // own navigation may still be pending, e.g. lazy loading) leaves it.
-    if u.scheme == "about" && u.path == "blank" {
+    if u.is_blank_document() {
         return Ok(Value::Undefined);
     }
     with_env(|env| env.reload_document(u));
@@ -323,7 +375,7 @@ pub(crate) fn location_getter(_realm: &mut Realm, _this: Value, _: &[Value]) -> 
 }
 
 fn location_setter(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    if no_browsing_context() {
+    if no_browsing_context() || !caller_may_navigate(realm) {
         return Ok(Value::Undefined);
     }
     let v = arg_str(realm, args, 0)?;
@@ -375,10 +427,17 @@ fn hist_update(realm: &mut Realm, args: &[Value], push: bool) -> JsResult<Value>
     let st_val = arg(args, 0);
     let url = arg_str_opt(realm, args, 2)?;
     let current = current_url();
+    let method = if push { "pushState" } else { "replaceState" };
     let target = match url {
-        Some(u) => current.join(&u).unwrap_or(current),
+        Some(u) => match current.join(&u) {
+            Some(target) => target,
+            None => return Err(refuse_url_change(realm, method, &u)),
+        },
         None => current,
     };
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, method, &target.to_string()));
+    }
     let href = target.to_string();
     record_url_change(realm, &href, !push, st_val);
     state().borrow_mut().location_override = Some(href.clone());
@@ -397,6 +456,10 @@ pub(crate) fn history_traverse_native(realm: &mut Realm, _this: Value, args: &[V
     let value = arg(args, 1);
     let url = arg_str(realm, args, 2)?;
     let Some(target) = current_url().join(&url) else { return Ok(Value::Undefined) };
+    // The URL comes from script objects: check it like a new one.
+    if !can_rewrite_url(&with_env(|env| env.document_url()), &target) {
+        return Err(refuse_url_change(realm, "go", &target.to_string()));
+    }
     root_value(realm, &value);
     let href = target.to_string();
     let st = state();
@@ -507,7 +570,7 @@ fn nav_send_beacon(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<
         return Err(realm.throw_type_error(&format!("Failed to execute 'sendBeacon' on 'Navigator': Beacons are only supported over HTTP(S), not '{url}'")));
     }
     // connect-src governs beacons; a blocked one is reported and refused.
-    if crate::csp::blocks(realm, "connect-src", &u, false, None) {
+    if crate::csp::blocks(realm, "connect-src", &u, None, None) {
         return Ok(Value::Bool(false));
     }
     // Mixed Content: a secure document cannot beacon to an insecure URL.
@@ -908,70 +971,63 @@ fn make_screen(realm: &mut Realm) -> ObjectId {
     o
 }
 
-fn win_inner_width(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_inner_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().0))))
 }
 
-fn win_inner_height(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_inner_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(inner_size(with_env(|env| env.fresh_viewport().1))))
 }
 
-fn win_device_pixel_ratio(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_device_pixel_ratio(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(f64::from(with_env(|env| env.device_pixel_ratio()))))
 }
 
-fn win_screen_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_screen_x(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(with_env(|env| env.window_screen_position().0) as f64))
 }
 
-fn win_screen_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_screen_y(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(with_env(|env| env.window_screen_position().1) as f64))
 }
 
-fn win_scroll_x(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_scroll_x(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().0))))
 }
 
-fn win_scroll_y(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+fn win_scroll_y(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(Value::Number(crate::element::exact(with_env(|env| env.scroll_settled().1))))
 }
 
-fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
-    match args.first() {
-        Some(v) if v.is_object() => {
-            let x = realm.get_str(v.clone(), "left")?;
-            let y = realm.get_str(v.clone(), "top")?;
-            let x = if x.is_undefined() { None } else { Some(realm.to_number(x)?) };
-            let y = if y.is_undefined() { None } else { Some(realm.to_number(y)?) };
-            Ok((x, y))
-        }
-        Some(_) => {
-            let x = realm.to_number(arg(args, 0))?;
-            let y = realm.to_number(arg(args, 1))?;
-            Ok((Some(x), Some(y)))
-        }
-        None => Ok((None, None)),
-    }
-}
-
 fn win_scroll_to(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (x, y) = scroll_args(realm, args)?;
-    with_env(|env| {
-        let (cx, cy) = env.scroll();
-        let nx = x.map(|v| v as f32).unwrap_or(cx);
-        let ny = y.map(|v| v as f32).unwrap_or(cy);
-        env.set_scroll(nx.max(0.0), ny.max(0.0));
+    let (x, y, behavior) = crate::element::scroll_to_args(realm, args)?;
+    crate::element::with_scroll_behavior(behavior, || {
+        with_env(|env| {
+            let (cx, cy) = env.scroll();
+            let nx = x.map(|v| v as f32).unwrap_or(cx);
+            let ny = y.map(|v| v as f32).unwrap_or(cy);
+            env.set_scroll(nx, ny);
+        })
     });
     Ok(Value::Undefined)
 }
 
 fn win_scroll_by(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
-    let (x, y) = scroll_args(realm, args)?;
-    with_env(|env| {
-        let (cx, cy) = env.scroll();
-        env.set_scroll_relative(true);
-        env.set_scroll((cx + x.unwrap_or(0.0) as f32).max(0.0), (cy + y.unwrap_or(0.0) as f32).max(0.0));
-        env.set_scroll_relative(false);
+    let (x, y, behavior) = crate::element::scroll_to_args(realm, args)?;
+    crate::element::with_scroll_behavior(behavior, || {
+        with_env(|env| {
+            let (cx, cy) = env.scroll();
+            env.set_scroll_relative(true);
+            env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
+            env.set_scroll_relative(false);
+        })
     });
     Ok(Value::Undefined)
 }
@@ -995,7 +1051,7 @@ fn timer_callback_args(realm: &mut Realm, args: &[Value], method: &str) -> JsRes
             return Ok(None);
         }
         let src = format!("(function() {{\n{}\n}})", code);
-        realm.eval(&src, "timer")?
+        realm.eval_for_running_script(&src, "timer")?
     };
     let delay = match (args.get(1)).map(Value::v) {
         None | Some(V::Undefined) => 0.0,
@@ -1223,7 +1279,7 @@ fn win_is_secure(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Valu
     let url = current_url();
     // about:blank and about:srcdoc documents are as secure as the origin
     // they inherit from their creator.
-    if url.scheme == "about" && matches!(url.pathname().as_str(), "blank" | "srcdoc") {
+    if url.is_inherited_document() {
         let origin = with_env(|env| env.security_origin());
         return Ok(Value::Bool(Url::parse_absolute(&origin).is_some_and(|o| crate::service_worker::trustworthy(&o))));
     }
@@ -1255,7 +1311,16 @@ struct StorageRef {
     local: bool,
 }
 
+/// A document with an opaque origin has no storage area.
+fn require_storage_access(realm: &mut Realm) -> JsResult<()> {
+    if with_env(|env| env.storage_denied()) {
+        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
+    }
+    Ok(())
+}
+
 fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match (arg(args, 0)).v() {
         V::Object(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1266,6 +1331,7 @@ fn storage_target(realm: &mut Realm, args: &[Value]) -> JsResult<bool> {
 }
 
 fn storage_this(realm: &mut Realm, this: &Value) -> JsResult<bool> {
+    require_storage_access(realm)?;
     match host_obj(realm, this) {
         Some(o) => match realm.host_data::<StorageRef>(o) {
             Some(r) => Ok(r.local),
@@ -1521,6 +1587,14 @@ pub(crate) fn notify_rejections(realm: &mut Realm) -> bool {
             realm.in_realm(target, |realm| {
                 let reason = realm.promise_reason(p);
                 let _reason_root = realm.root(reason.clone());
+                // HostPromiseRejectionTracker: nothing for a muted script.
+                if realm.rejection_is_muted(p) {
+                    if cancelable {
+                        let text = crate::host::quiet_error_text(realm, &reason);
+                        with_env(|env| env.log("warn", &format!("Muted script: unhandled rejection: {text}")));
+                    }
+                    return;
+                }
                 let uncanceled = fire_rejection_event(realm, ty, p, reason.clone(), cancelable);
                 if cancelable && !matches!(uncanceled, Ok(false)) {
                     let msg = realm.error_to_string(&reason);
@@ -1696,7 +1770,18 @@ fn win_replaceable_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResu
     Ok(Value::Undefined)
 }
 
-fn win_replaceable_value(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
+/// A Window attribute getter's receiver check (Web IDL §3.7.6): the global
+/// object of its realm, or null/undefined for it.
+pub(crate) fn window_receiver(realm: &mut Realm, this: &Value) -> JsResult<()> {
+    match this.v() {
+        V::Null | V::Undefined => Ok(()),
+        V::Object(o) if o == realm.global() => Ok(()),
+        _ => Err(realm.throw_type_error("Illegal invocation")),
+    }
+}
+
+fn win_replaceable_value(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
+    window_receiver(realm, &this)?;
     Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
 }
 
@@ -1721,7 +1806,7 @@ fn replaceable_value(realm: &mut Realm, name: &str, value: Value) {
 /// A read-only attribute of the global object holding a fixed value: an
 /// accessor, as Web IDL defines attributes (scripts read its getter).
 /// `localStorage` and `sessionStorage`: the getter throws a SecurityError
-/// in a document whose origin is opaque (sandbox without allow-same-origin).
+/// in a document whose origin is opaque.
 fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
     let g = realm.global();
     let get = realm.new_native_function_full(&format!("get {name}"), 0, win_storage_getter, None, vec![value], false);
@@ -1729,9 +1814,7 @@ fn storage_accessor(realm: &mut Realm, name: &str, value: Value) {
 }
 
 fn win_storage_getter(realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
-    if with_env(|env| env.opaque_origin()) {
-        return Err(crate::misc::dom_exception(realm, "SecurityError", "Access is denied for this document."));
-    }
+    require_storage_access(realm)?;
     Ok(native_captures(realm).into_iter().next().unwrap_or(Value::Undefined))
 }
 
@@ -1819,8 +1902,6 @@ pub(crate) fn install(realm: &mut Realm) {
     realm.define_method(g, "structuredClone", 1, win_structured_clone);
     realm.define_method(g, "captureEvents", 1, noop);
     realm.define_method(g, "releaseEvents", 1, noop);
-    realm.define_method(g, "moveTo", 2, noop);
-    realm.define_method(g, "resizeTo", 2, noop);
     realm.define_method(g, "find", 1, ret_false);
     let _ = win_get_computed_style_pseudo;
     let _ = ret_true;

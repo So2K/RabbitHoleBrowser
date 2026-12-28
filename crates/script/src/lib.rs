@@ -5,11 +5,15 @@
 //! run scripts, dispatch events, run timers and jobs.
 
 mod agent;
-pub use node::{is_js_mime, script_block_type, script_reference, ScriptBlockType};
+mod agent_cluster;
+pub use agent_cluster::{message_module_bytes, override_message_module_cap};
+pub use node::{is_js_mime, script_block_type, script_integrity_allows, script_reference, ScriptBlockType};
 pub use modules::module_script_text;
 pub use agent::Agent;
+pub use canvas2d::{fail_canvas_allocation, canvas_pixel_bytes, override_canvas_budget, take_canvas_peak, take_canvas_growth_requests, canvas_hard_mark};
 mod aria;
 mod compression;
+mod css_split;
 mod cssom;
 pub use cssom::transforms::transform_functions;
 mod deferred;
@@ -27,9 +31,10 @@ pub fn tokens_text(tokens: &[rabbithole_css::Token]) -> String {
 mod docparser;
 mod document;
 mod element;
-pub use element::{clear_orientation_lock, orientation_lock, set_orientation_supported};
+pub use element::{clear_keyboard_lock, clear_orientation_lock, keyboard_lock, orientation_lock, set_orientation_supported};
 mod env;
 mod events;
+pub use events::{allowed_by_sandboxing, choose_navigable, link_target, Navigable};
 pub mod focus;
 mod fetch;
 mod frames;
@@ -47,6 +52,9 @@ pub use host::{AuxiliaryDocument, FrameDocument};
 pub use frames::FrameProxyDocument;
 mod media;
 pub use media::{set_autoplay_allowed, set_page_hidden, set_silent_autoplay};
+/// Test hook: a slow video decoder.
+#[doc(hidden)]
+pub use rabbithole_media::player::delay_pictures as delay_video_pictures;
 #[cfg(target_os = "android")]
 pub use rabbithole_media::disable_avc_in_isolated_renderer;
 /// H.264 decoded outside the renderer (Android and Windows).
@@ -65,13 +73,13 @@ mod inner_text;
 mod input_value;
 mod canvas2d;
 mod webcrypto;
-pub use webcrypto::{integrity_matches, sha256_hex};
+pub use webcrypto::{integrity_has_hash, integrity_matches, sha256_hex};
 pub use csp::digest_base64;
 pub mod webgl;
 mod natives;
 pub use natives::cssom_counts;
 mod webanim;
-pub use webanim::{CssAnimationInfo, CssTimelineInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
+pub use webanim::{key_node, key_pseudo, pseudo_key, pseudo_name, CssAnimationInfo, CssTimelineInfo, WebAnimEffect, WebAnimKeyframe, WebAnimRegistry, WebAnimations};
 mod sockets;
 mod rtc;
 mod observers;
@@ -80,7 +88,7 @@ mod shadow;
 mod templates;
 mod window;
 mod navapi;
-pub use navapi::set_permission_override;
+pub use navapi::{set_permission_override, POLICY_FEATURES};
 mod csp;
 mod reporting;
 mod windows;
@@ -111,6 +119,10 @@ mod tests_workers_loading;
 #[cfg(test)]
 mod tests_url_lifetime;
 #[cfg(test)]
+mod tests_document_lists;
+#[cfg(test)]
+mod tests_canvas_lifetime;
+#[cfg(test)]
 mod tests_canvas_fonts;
 #[cfg(test)]
 mod tests_fonts;
@@ -125,6 +137,14 @@ mod tests_service_worker;
 #[cfg(test)]
 mod tests_webgl;
 #[cfg(test)]
+mod tests_cached_bodies;
+#[cfg(test)]
+mod tests_realm_guard;
+#[cfg(test)]
+mod tests_webgl_defer;
+#[cfg(test)]
+mod tests_webgl_watchdog;
+#[cfg(test)]
 mod tests_webgl_uniform_validation;
 #[cfg(test)]
 mod tests_webgl_matrix_validation;
@@ -137,8 +157,9 @@ mod tests_webgl_facing;
 #[cfg(test)]
 mod tests_webgl_color_types;
 
-pub use env::{AuxWindowOpen, FormSubmissionValue, HostEnv, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION};
+pub use env::{LinkedSheet, AuxWindowOpen, ScrollBehavior, FormSubmissionValue, HostEnv, PseudoBox, SANDBOX_KEEP_IN_POPUPS, SANDBOX_NO_DOWNLOADS, SANDBOX_NO_MODALS, SANDBOX_NO_POPUPS, SANDBOX_NO_TOP_NAVIGATION, SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED};
 pub use windows::PopupGeometry;
+pub use window::can_rewrite_url;
 pub use host::{NodeRef, SessionChange, TargetKey};
 pub use rabbithole_js::exclude_from_watchdog;
 pub use rabbithole_js as js;
@@ -168,25 +189,29 @@ pub fn element_render_blocking(doc: &Document, node: NodeId, implicit: bool) -> 
 }
 
 /// A finished subresource fetch for Resource Timing, reported by the
-/// embedder (times in ms on the engine clock that `now_ms` uses).
+/// embedder (times in ms on the engine clock that `now_ms` uses). It holds
+/// only what the document may see: the embedder decides that.
 #[derive(Debug, Clone)]
 pub struct ResourceTiming {
     /// The request URL before redirects.
     pub name: String,
-    /// The final response URL.
-    pub url: String,
     pub initiator_type: &'static str,
     pub render_blocking: bool,
     pub start_ms: f64,
     pub response_ms: f64,
+    /// 0 unless the response is CORS-same-origin.
     pub status: u16,
-    pub response_type: &'static str,
-    pub redirected: bool,
-    pub cross_origin_redirect: bool,
+    /// Empty unless the response is CORS-same-origin.
     pub content_type: String,
+    /// Present when the response passed the timing allow check.
+    pub detail: Option<TimingDetail>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TimingDetail {
+    pub redirected: bool,
+    pub body_size: u64,
     pub content_encoding: String,
-    pub content_length: Option<u64>,
-    pub timing_allow_origin: Option<String>,
 }
 
 /// Web APIs implemented in JavaScript, evaluated in order at startup.
@@ -312,6 +337,10 @@ pub enum EventDetail {
     Key { key: String, code: String, ctrl: bool, shift: bool, alt: bool, meta: bool, repeat: bool },
     Input { data: Option<String>, input_type: String, is_composing: bool, target_range: Option<(rabbithole_dom::BoundaryPoint, rabbithole_dom::BoundaryPoint)> },
     Focus { related: Option<NodeId> },
+    /// `scrollsnapchange` / `scrollsnapchanging` (SnapEvent).
+    Snap { block: Option<NodeId>, inline: Option<NodeId> },
+    /// `contentvisibilityautostatechange`.
+    ContentVisibility { skipped: bool },
     /// `transition*` (TransitionEvent: `name` = propertyName) or
     /// `animation*` (AnimationEvent: `name` = animationName) events.
     Animation { name: String, elapsed: f32, pseudo: String, transition: bool },
@@ -608,6 +637,7 @@ impl ScriptHost {
 
     /// `worker`: (name, shared, id) for a worker realm.
     pub(crate) fn new_inner(env: &mut dyn HostEnv, worker: Option<(String, bool, u32)>, shared: Option<&Agent>) -> ScriptHost {
+        rabbithole_js::set_waited_clock(webgl::waited);
         let is_worker = worker.is_some();
         let (service_context, service_registry) = service_worker::new_context(env, worker.as_ref().map(|w| w.1));
         let service_scope = service_worker::is_worker(&service_context);
@@ -640,7 +670,19 @@ impl ScriptHost {
             realm.new_private_symbol(rabbithole_js::JsStr::new("URL.queryList")),
             realm.new_private_symbol(rabbithole_js::JsStr::new("URLSearchParams.url")),
         );
+        let document_lists = ["forms", "images", "links", "anchors", "scripts", "embeds"]
+            .map(|name| realm.new_private_symbol(rabbithole_js::JsStr::new(&format!("Document.{name}"))));
+        // Windows of one site share a cluster; a document with an opaque
+        // origin and a worker start in one of their own (a dedicated worker
+        // then takes its owner's, see `finish_worker`).
+        let agent_cluster = match rabbithole_net::Url::parse_absolute(&env.security_origin()) {
+            Some(url) if !is_worker && !env.opaque_origin() && url.is_http() => agent_cluster::AgentCluster::for_site(&rabbithole_net::site_key(&url)),
+            _ => agent_cluster::AgentCluster::alone(),
+        };
         let state = Rc::new(RefCell::new(HostState {
+            has_been_active: false,
+            activation_until: 0.0,
+            agent_cluster,
             indexed_db: None,
             wrappers: HashMap::default(),
             frame_retirement_epoch: 0,
@@ -656,6 +698,7 @@ impl ScriptHost {
             shared_range_lifetime: realm.new_private_symbol(rabbithole_js::JsStr::new("Range.lifetime")),
             parsed_selectors: HashMap::default(),
             url_links,
+            document_lists,
             fetch_slots: fetch::FETCH_SLOTS.iter().map(|name| agent::shared_private_symbol(realm, &format!("fetch.slot.{name}"))).collect(),
             pair_iterator_owner: realm.new_private_symbol(rabbithole_js::JsStr::new("iterator.owner")),
             form_data_files: realm.new_private_symbol(rabbithole_js::JsStr::new("FormData.files")),
@@ -667,12 +710,15 @@ impl ScriptHost {
             input_event_transfer: realm.new_private_symbol(rabbithole_js::JsStr::new("InputEvent.dataTransfer")),
             focus_event_view: realm.new_private_symbol(rabbithole_js::JsStr::new("FocusEvent.view")),
             error_event_arguments: realm.new_private_symbol(rabbithole_js::JsStr::new("ErrorEvent.arguments")),
-            listeners: HashMap::default(),
-            listener_counts: HashMap::default(),
+            listeners: Default::default(),
+            listener_counts: Default::default(),
+            listened: Default::default(),
+            listened_reads: Default::default(),
             timers: Vec::new(),
             rafs: Vec::new(),
             next_timer_id: 1,
             last_frame: now,
+            frame_serial: 0,
             render_suppressed: false,
             vt_pending: false,
             vt_hook: None,
@@ -710,6 +756,7 @@ impl ScriptHost {
             file_input_values: HashMap::default(),
             implicitly_focusable: HashSet::default(),
             mutation_records: HashMap::default(),
+            recorded_docs: HashSet::default(),
             pending_observers: Vec::new(),
             pending_selectedcontent_updates: Default::default(),
             observer_links: None,
@@ -747,7 +794,6 @@ impl ScriptHost {
             blob_urls: HashMap::default(),
             sockets: Default::default(),
             media: Default::default(),
-            canvases: Default::default(),
             workers: Default::default(),
             worker_info: worker.clone(),
             worker_csp: None,
@@ -870,6 +916,7 @@ impl ScriptHost {
             realm.switch_realm(self.index);
         }
         let mark = realm.stack_mark();
+        let native_roots = realm.native_roots.len();
         // The outermost entry is one task for Long Tasks timing.
         let outermost = TASK_DEPTH.with(|d| { let v = d.get(); d.set(v + 1); v == 0 });
         let task_start = std::time::Instant::now();
@@ -895,6 +942,10 @@ impl ScriptHost {
             self.report_long_task(task_ms);
         }
         let realm = self.agent.realm_mut();
+        // Natives called straight from the host leave their temporary roots
+        // to their caller: they end with the entry, or whatever a turn
+        // delivers would last as long as the page.
+        realm.native_roots.truncate(native_roots);
         if realm.current_realm != outer_realm {
             realm.switch_realm(outer_realm);
         }
@@ -924,6 +975,12 @@ impl ScriptHost {
         realm
     }
 
+    /// The module script at `url` was requested with
+    /// `crossorigin=use-credentials`: so are its imports.
+    pub fn include_module_credentials(&mut self, url: &str) {
+        self.state.borrow_mut().modules.include_credentials.insert(url.to_string());
+    }
+
     /// Evaluate a fetched module after the caller has checked the script's
     /// policy. Imports in this realm share the entry's record.
     pub fn run_external_module(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
@@ -938,16 +995,31 @@ impl ScriptHost {
     /// resolved through the document's import maps) and evaluated; pending
     /// jobs are drained afterwards.
     pub fn run_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, is_module: bool) -> Result<(), String> {
-        self.own_realm().begin_task_with(script_budget(source.len()));
         if is_module {
+            self.own_realm().begin_task_with(script_budget(source.len()));
             return self.enter(env, |realm| modules::run_module_script(realm, source, url, false));
         }
+        self.run_classic_script(env, source, url, false)
+    }
+
+    /// [`ScriptHost::run_script`] for a classic script whose errors are muted
+    /// (see [`mutes_errors`]).
+    pub fn run_muted_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str) -> Result<(), String> {
+        self.run_classic_script(env, source, url, true)
+    }
+
+    fn run_classic_script(&mut self, env: &mut dyn HostEnv, source: &str, url: &str, muted: bool) -> Result<(), String> {
+        self.own_realm().begin_task_with(script_budget(source.len()));
         self.enter(env, |realm| {
-            let r = realm.exec(source, url);
+            let r = realm.run_loaded_script(source, url, false, muted).map_err(|(_, e)| e);
             shadow::flush(realm);
             match r {
                 Ok(_) => Ok(()),
                 Err(e) => {
+                    if muted {
+                        host::report_muted_error(realm, &e);
+                        return Err("Script error.".into());
+                    }
                     let msg = realm.error_to_string(&e);
                     host::report_error(realm, &e, url);
                     Err(msg)
@@ -1034,9 +1106,9 @@ impl ScriptHost {
 
     /// The response for a `blob:` URL created by this realm
     /// (`URL.createObjectURL`), e.g. to navigate a frame to it.
-    pub fn blob_url_response(&self, url: &str) -> Option<rabbithole_net::Response> {
+    pub fn blob_url_response(&self, url: &str, requester: &str) -> Option<rabbithole_net::Response> {
         let _s = StateGuard::enter(self.state.clone());
-        fetch::blob_url_response(url)
+        fetch::blob_entry(url, requester)
     }
 
     pub fn mark_script_ran(&mut self, node: NodeId) {
@@ -1131,6 +1203,17 @@ impl ScriptHost {
         })
     }
 
+    /// Make the frame element `node` fullscreen, or end that, on behalf of
+    /// the document in it, with the events of the fullscreen steps.
+    pub fn frame_fullscreen(&mut self, env: &mut dyn HostEnv, node: NodeId, on: bool) {
+        self.enter(env, |realm| {
+            let Some(f) = state().borrow().factories.get("frameFullscreen").cloned() else { return };
+            let element = host::wrap(realm, host::NodeRef::main(node));
+            host::call_logged(realm, &f, Value::Undefined, &[element, Value::Bool(on)], "fullscreen");
+            shadow::flush(realm);
+        })
+    }
+
     /// Run a request from a same-origin ancestor's realm in this realm
     /// (see [`FrameCall`]). Microtasks it queues run at the caller's next
     /// microtask checkpoint ([`HostEnv::frame_checkpoint`]).
@@ -1184,14 +1267,15 @@ impl ScriptHost {
             let mut items = Vec::with_capacity(records.len());
             for r in records {
                 let o = realm.new_object();
+                let detail = r.detail.as_ref();
                 for (key, value) in [
-                    ("name", Value::str(&r.name)), ("url", Value::str(&r.url)), ("initiatorType", Value::str(r.initiator_type)),
+                    ("name", Value::str(&r.name)), ("initiatorType", Value::str(r.initiator_type)),
                     ("renderBlocking", Value::Bool(r.render_blocking)),
                     ("startTime", Value::Number(r.start_ms - origin)), ("responseStart", Value::Number(r.response_ms - origin)),
-                    ("status", Value::Number(r.status as f64)), ("responseType", Value::str(r.response_type)), ("redirected", Value::Bool(r.redirected)), ("crossOriginRedirect", Value::Bool(r.cross_origin_redirect)),
-                    ("contentType", Value::str(&r.content_type)), ("contentEncoding", Value::str(&r.content_encoding)),
-                    ("contentLength", r.content_length.map_or(Value::Null, |n| Value::Number(n as f64))),
-                    ("timingAllowOrigin", r.timing_allow_origin.as_deref().map_or(Value::Null, Value::str)),
+                    ("status", Value::Number(r.status as f64)), ("contentType", Value::str(&r.content_type)),
+                    ("detailed", Value::Bool(detail.is_some())), ("redirected", Value::Bool(detail.is_some_and(|d| d.redirected))),
+                    ("contentEncoding", Value::str(detail.map_or("", |d| &d.content_encoding))),
+                    ("size", Value::Number(detail.map_or(0, |d| d.body_size) as f64)),
                 ] {
                     realm.define_property(o, key, value, rabbithole_js::ALL);
                 }
@@ -1213,7 +1297,7 @@ impl ScriptHost {
     pub fn invalidate_animated_box(&mut self, doc: &Document, node: NodeId, local_transform: impl FnOnce() -> bool) {
         let mut st = self.state.borrow_mut();
         let r = &mut st.render;
-        if !r.active || r.dirty {
+        if !r.active || r.dirty == natives::RenderDirt::Invalid {
             return;
         }
         let affected = |&target: &NodeId| {
@@ -1227,20 +1311,22 @@ impl ScriptHost {
             }
             false
         };
-        r.dirty = r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected));
+        if r.transform_targets.as_ref().is_none_or(|targets| !local_transform() || targets.iter().any(affected)) {
+            r.invalidate();
+        }
     }
 
     /// Something that observers depend on changed outside of scripts
     /// (e.g. an inner scroll container scrolled): run the "update the
     /// rendering" hook (IntersectionObserver / ResizeObserver) soon.
     pub fn invalidate_rendering(&mut self) {
-        self.state.borrow_mut().render.dirty = true;
+        self.state.borrow_mut().render.invalidate();
     }
 
     /// Dispatch an event on `window` (`load`, `resize`, `scroll`, ...).
     pub fn dispatch_window_event(&mut self, env: &mut dyn HostEnv, event_type: &str) -> DispatchResult {
         if matches!(event_type, "scroll" | "resize") {
-            self.state.borrow_mut().render.dirty = true;
+            self.state.borrow_mut().render.invalidate();
         }
         if event_type == "scroll" {
             // Viewport scrolling fires `scroll` at the Document, bubbling
@@ -1556,6 +1642,7 @@ impl ScriptHost {
                     let st = state();
                     let mut st = st.borrow_mut();
                     st.last_frame = now_ms;
+                    st.frame_serial += 1;
                     std::mem::take(&mut st.rafs)
                 };
                 let origin = state().borrow().time_origin;
@@ -1675,6 +1762,11 @@ impl ScriptHost {
         self.state.borrow().hidden
     }
 
+    /// Number of animation frames run so far.
+    pub fn frame_serial(&self) -> u64 {
+        self.state.borrow().frame_serial
+    }
+
     /// Earliest time (ms, same clock as `now_ms`) at which a timer or
     /// animation frame is due, if any.
     pub fn next_due(&self) -> Option<f64> {
@@ -1748,15 +1840,19 @@ impl ScriptHost {
 
     /// Does any node listen for `event_type` (anywhere), or the window?
     pub fn any_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listener_counts.iter().any(|((_, t), c)| t == event_type && *c > 0)
+        self.state.borrow().listened().types.contains(event_type)
     }
 
     /// Does a listener that may cancel `event_type` (not passive) exist
     /// anywhere? (Wheel input must wait for those before scrolling.)
     pub fn any_blocking_listener_for(&self, event_type: &str) -> bool {
-        let st = self.state.borrow();
-        st.listeners.values().flatten().any(|l| l.ty == event_type && !l.passive && !l.removed.get())
+        self.state.borrow().listened().blocking.contains(event_type)
+    }
+
+    /// How often the listener tables were read through for the questions
+    /// about any listener of the page.
+    pub fn listener_table_reads(&self) -> u64 {
+        self.state.borrow().listened_reads.get()
     }
 
     /// `(blocking, any)` for touch input: a non-passive `touchstart` or
@@ -1764,21 +1860,7 @@ impl ScriptHost {
     /// `pointer*` listener exists. Handlers set through `on<type>`
     /// count as non-passive except on the window.
     pub fn touch_listeners(&self) -> (bool, bool) {
-        let st = self.state.borrow();
-        let mut any = false;
-        let mut blocking = false;
-        for ((key, ty), count) in &st.listener_counts {
-            if *count == 0 { continue; }
-            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
-            if ty != "touchstart" && ty != "touchmove" { continue; }
-            let registered: Vec<_> = st.listeners.get(key).map(|l| l.iter().filter(|l| l.ty == *ty && !l.removed.get()).collect()).unwrap_or_default();
-            if registered.iter().any(|l| !l.passive) {
-                blocking = true;
-            } else if *count > registered.len() && !matches!(key, TargetKey::Window) {
-                blocking = true;
-            }
-        }
-        (blocking, any)
+        self.state.borrow().listened().touch
     }
 
     /// Does the element have a callable `on<ty>` handler property set by script?
@@ -1858,7 +1940,7 @@ impl ScriptHost {
     pub fn csp_blocks_script(&mut self, env: &mut dyn HostEnv, node: NodeId, url: Option<&Url>, source: &str) -> bool {
         let n = NodeRef { doc: 0, node };
         self.enter(env, |realm| match url {
-            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, false),
+            Some(url) => crate::csp::blocks_script_element(realm, n, url, true, None),
             None => crate::csp::blocks_inline_script(realm, n, source, true),
         })
     }
@@ -1876,7 +1958,12 @@ impl ScriptHost {
     /// e.g. `img-src`) at the element; returns whether a policy blocks it.
     pub fn csp_report_url(&mut self, env: &mut dyn HostEnv, effective: &str, node: NodeId, url: &Url) -> bool {
         let n = NodeRef { doc: 0, node };
-        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, false, Some(n)))
+        self.enter(env, |realm| crate::csp::blocks(realm, effective, url, None, Some(n)))
+    }
+
+    /// Report a form's navigation that a redirect ended.
+    pub fn csp_report_refused_form(&mut self, env: &mut dyn HostEnv, refused: &rabbithole_net::csp::RefusedForm) {
+        self.enter(env, |realm| crate::csp::report_refused_form(realm, refused));
     }
 
     /// Report the Content Security Policy violations of a stylesheet:
@@ -1941,7 +2028,7 @@ impl ScriptHost {
         }
         self.location_override()
             .and_then(|href| rabbithole_net::Url::parse_absolute(&href))
-            .filter(|url| url.origin() == document_url.origin())
+            .filter(|url| can_rewrite_url(&document_url, url))
             .unwrap_or(document_url)
     }
 
@@ -1956,12 +2043,14 @@ impl ScriptHost {
     /// Force a garbage collection.
     pub fn gc(&mut self) {
         self.agent.realm_mut().gc();
+        canvas2d::reap();
     }
 
     /// Garbage collector work in idle time (no script running) until
     /// `deadline`; returns whether collector work remains (see
     /// `Realm::gc_idle`).
     pub fn gc_idle(&mut self, deadline: std::time::Instant) -> bool {
+        canvas2d::reap();
         self.agent.realm_mut().gc_idle(deadline)
     }
 
@@ -2022,7 +2111,10 @@ impl Drop for ScriptHost {
         if let Some(e) = agent::table_mut(self.agent.realm_mut()).and_then(|t| t.entries.get_mut(self.index as usize)).and_then(Option::as_mut) {
             e.attached = false;
         }
-        if self.shares_agent() {
+        let alone = !self.shares_agent();
+        let nodes: Vec<_> = self.state.borrow().wrappers.values().copied().collect();
+        canvas2d::document_gone(self.agent.realm_mut(), self.serial, &nodes, alone);
+        if !alone {
             agent::release_document(&self.state);
             agent::make_weak(self.agent.realm_mut(), self.index, &self.state);
         }

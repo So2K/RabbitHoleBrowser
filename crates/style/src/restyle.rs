@@ -19,9 +19,10 @@
 //! selectors whose required ancestors cannot be present.
 
 use crate::cascade::{compute_element, DeclCache, ElementOut, IndexedRule, MatchCtx, Matched, ScopeIndex, ShareCache, Vars};
+use crate::carousel::{self, CarouselStates, CarouselStyles, Origin};
 use crate::computed::*;
 use crate::{FontFace, MediaEnv, StyleOptions, StyledTree, Stylesheet};
-use rabbithole_css::selector::{Combinator, Compound, Pseudo, Selector, SelectorMatcher};
+use rabbithole_css::selector::{carousel_state as state, CarouselPart, Combinator, Compound, Pseudo, Selector, SelectorMatcher};
 use rabbithole_css::MatchState;
 use rabbithole_dom::{Document, Mutation, MutationLog, NodeId};
 use std::collections::{HashMap, HashSet};
@@ -173,26 +174,16 @@ struct InvalidationMap {
     active: StateDeps,
     focus: StateDeps,
     target: u8,
-    /// `:first-child` / `:only-child`: an insertion flips the next
-    /// element sibling at most.
-    first: u8,
-    /// `:last-child` / `:only-child`: the previous element sibling.
-    last: u8,
-    /// `:nth-child()`, `:nth-of-type()`, `:*-of-type`: every following
-    /// sibling.
-    nth_fwd: u8,
-    /// `:nth-last-child()`, `:nth-last-of-type()`, `:*-of-type`: every
-    /// preceding sibling.
-    nth_back: u8,
+    /// `:target-current`, `:target-before` and `:target-after` on links.
+    scroll_marker: u8,
+    /// Compounds whose match depends on the element's siblings.
+    structural: StructuralDeps,
+    /// Compounds with a state that other controls of the form decide:
+    /// `:default`, `:indeterminate`, `:valid`, `:invalid`.
+    form_state: CompoundDeps,
     empty: u8,
     /// Subject features of the `:empty` relations.
     empty_dep: Dep,
-    /// Subject features of the structural relations (`first`, `last`,
-    /// `nth_*`, `sibling_follow`).
-    structural: Dep,
-    /// Relation of compounds right of a `+`/`~` combinator (elements whose
-    /// match changes when a previous sibling is inserted or removed).
-    sibling_follow: u8,
     /// `:defined`.
     defined: u8,
     /// Some selector uses `:has()`.
@@ -238,6 +229,9 @@ enum Feature {
     Attr(String),
     /// An attribute selector with a value (`[class*=x]`, `[type=a]`).
     AttrValue(rabbithole_css::selector::AttrSelector),
+    /// The styled elements are below the ones with the feature: the parts
+    /// of a shadow host, the elements assigned to a slot.
+    Below(Box<Feature>),
 }
 
 impl Feature {
@@ -272,6 +266,7 @@ impl Feature {
                 let v = el.attrs.iter().find(|(n, _)| n.eq_ignore_ascii_case(&a.name)).map(|(_, v)| v.as_str());
                 rabbithole_css::selector::attr_value_matches(a, v)
             }
+            Feature::Below(f) => f.matches(el),
         }
     }
 }
@@ -344,8 +339,9 @@ impl InvalidationMap {
     /// Record a rule's selector (its subject compound gives the feature of
     /// the elements it styles).
     fn add_top_selector(&mut self, sel: &Selector) {
-        self.subject = sel.compounds.last().and_then(Feature::of);
-        self.add_selector(sel, R_SELF, false, &[]);
+        let below = sel.compounds.last().is_some_and(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_) | Pseudo::Part(_))));
+        self.subject = sel.compounds.last().and_then(Feature::of).map(|f| if below { Feature::Below(Box::new(f)) } else { f });
+        self.add_selector(sel, if below { R_SELF | R_DESC } else { R_SELF }, false, &[]);
         self.subject = None;
     }
 
@@ -359,11 +355,12 @@ impl InvalidationMap {
 
     /// Can inserting or removing the subtree at `root` change what some
     /// `:has()` matches?
-    fn may_affect_has(&self, doc: &Document, root: NodeId) -> bool {
+    /// (`left`: see [`any_in_subtree`].)
+    fn may_affect_has(&self, doc: &Document, root: NodeId, left: &HashMap<NodeId, Vec<NodeId>>) -> bool {
         if self.has_any {
             return true;
         }
-        doc.descendants(root).any(|n| {
+        any_in_subtree(doc, root, left, &mut |n| {
             let Some(el) = doc.element(n) else { return false };
             let [tags, ids, classes, attrs] = &self.has_features;
             tags.contains(el.tag.as_str())
@@ -414,12 +411,15 @@ impl InvalidationMap {
             if i > 0 {
                 let before = sel.combinators[i - 1];
                 if matches!(before, Combinator::NextSibling | Combinator::SubsequentSibling) {
-                    self.sibling_follow |= rel;
-                    self.structural.add(rel, self.subject.as_ref());
+                    self.structural.follow.add(c, rel, self.subject.as_ref());
                     self.has_adjacent |= in_has && before == Combinator::NextSibling;
                 }
             }
+            // The compound with the feature of `Feature::Below` may lose it:
+            // everything below its element is restyled.
+            let below = if i == last && matches!(self.subject, Some(Feature::Below(_))) { self.subject.take() } else { None };
             self.add_compound(c, rel, in_has, if i == last { same } else { &[] });
+            self.subject = below.or(self.subject.take());
         }
     }
 
@@ -454,6 +454,9 @@ impl InvalidationMap {
             }
             for a in &c.attrs {
                 attrs.insert(a.name.clone());
+                if let Some(exact) = &a.exact_name {
+                    attrs.insert(exact.to_string());
+                }
             }
         }
         let subject = self.subject.clone();
@@ -465,44 +468,50 @@ impl InvalidationMap {
             self.ids.entry(id.to_string()).or_default().add(rel, subject);
         }
         for a in &c.attrs {
-            let sels = self.attr_sels.entry(a.name.clone()).or_default();
-            if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
-                e.1.add(rel, subject);
-            } else {
-                let mut d = Dep::default();
-                d.add(rel, subject);
-                sels.push((a.clone(), d));
+            let mut keys = vec![a.name.clone()];
+            if let Some(exact) = &a.exact_name {
+                keys.push(exact.to_string());
+            }
+            for key in keys {
+                let sels = self.attr_sels.entry(key).or_default();
+                if let Some(e) = sels.iter_mut().find(|(s, _)| s == a) {
+                    e.1.add(rel, subject);
+                } else {
+                    let mut d = Dep::default();
+                    d.add(rel, subject);
+                    sels.push((a.clone(), d));
+                }
             }
         }
         for p in &c.pseudos {
-            if matches!(
-                p,
-                Pseudo::FirstChild | Pseudo::LastChild | Pseudo::OnlyChild | Pseudo::NthChildOf(..) | Pseudo::NthLastChildOf(..) | Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType | Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType | Pseudo::OnlyOfType
-            ) {
-                self.structural.add(rel, subject);
+            if matches!(p, Pseudo::Default | Pseudo::Indeterminate | Pseudo::Valid | Pseudo::Invalid | Pseudo::UserValid | Pseudo::UserInvalid) {
+                self.form_state.add(c, rel, subject);
             }
             match p {
                 Pseudo::Hover => self.hover.add(c, rel, self.subject.as_ref()),
                 Pseudo::Active => self.active.add(c, rel, self.subject.as_ref()),
                 Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin => self.focus.add(c, rel, self.subject.as_ref()),
                 Pseudo::Target => self.target |= rel,
-                Pseudo::FirstChild => self.first |= rel,
-                Pseudo::LastChild => self.last |= rel,
+                Pseudo::ScrollMarker(_) => self.scroll_marker |= rel,
+                Pseudo::FirstChild => self.structural.first.add(c, rel, subject),
+                Pseudo::LastChild => self.structural.last.add(c, rel, subject),
                 Pseudo::OnlyChild => {
-                    self.first |= rel;
-                    self.last |= rel;
+                    self.structural.first.add(c, rel, subject);
+                    self.structural.last.add(c, rel, subject);
                 }
                 Pseudo::NthChildOf(_, _, list) | Pseudo::NthLastChildOf(_, _, list) => {
-                    if matches!(p, Pseudo::NthChildOf(..)) { self.nth_fwd |= rel; } else { self.nth_back |= rel; }
+                    if matches!(p, Pseudo::NthChildOf(..)) { self.structural.nth_fwd.add(c, rel, subject); } else { self.structural.nth_back.add(c, rel, subject); }
                     // A filter change can alter sibling membership, including
                     // complex selectors depending on ancestors or :has().
                     for s in list { self.add_selector_unscoped(s, R_GLOBAL, false, &[]); }
                 }
-                Pseudo::NthChild(..) | Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.nth_fwd |= rel,
-                Pseudo::NthLastChild(..) | Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.nth_back |= rel,
+                Pseudo::NthChild(..) => self.structural.nth_fwd.add(c, rel, subject),
+                Pseudo::NthLastChild(..) => self.structural.nth_back.add(c, rel, subject),
+                Pseudo::NthOfType(..) | Pseudo::FirstOfType => self.structural.type_fwd.add(c, rel, subject),
+                Pseudo::NthLastOfType(..) | Pseudo::LastOfType => self.structural.type_back.add(c, rel, subject),
                 Pseudo::OnlyOfType => {
-                    self.nth_fwd |= rel;
-                    self.nth_back |= rel;
+                    self.structural.type_fwd.add(c, rel, subject);
+                    self.structural.type_back.add(c, rel, subject);
                 }
                 Pseudo::Empty => {
                     self.empty |= rel;
@@ -510,7 +519,9 @@ impl InvalidationMap {
                 }
                 Pseudo::Defined => self.defined |= rel,
                 Pseudo::Link | Pseudo::AnyLink => add_attr_dep(&mut self.attrs, "href", rel, subject),
-                Pseudo::Enabled | Pseudo::Disabled => add_attr_dep(&mut self.attrs, "disabled", rel, subject),
+                // A fieldset or select ancestor disables controls, options
+                // and optgroups, so the attribute reaches descendants.
+                Pseudo::Enabled | Pseudo::Disabled => add_attr_dep(&mut self.attrs, "disabled", rel | R_DESC, subject),
                 // Form states read the value, checkedness and validation
                 // attributes of the element, and (`:invalid` forms and
                 // fieldsets, radio groups, `:default` buttons) of other
@@ -532,10 +543,14 @@ impl InvalidationMap {
                 | Pseudo::Open => {
                     let rel = if matches!(p, Pseudo::Valid | Pseudo::Invalid | Pseudo::Indeterminate | Pseudo::Default) { rel | R_HAS } else { rel };
                     for a in ["value", "checked", "placeholder", "required", "readonly", "disabled", "type", "min", "max", "selected", "data-rh-indeterminate", "data-rh-custom-validity", "data-rh-user-validity", "open", "contenteditable"] {
+                        // (A disabled fieldset bars the controls in it from
+                        // validation and makes them read-only.)
+                        let rel = if a == "disabled" { rel | R_DESC } else { rel };
                         add_attr_dep(&mut self.attrs, a, rel, subject);
                     }
                 }
                 Pseudo::PopoverOpen => add_attr_dep(&mut self.attrs, "popover", rel, subject),
+                Pseudo::State(_) => add_attr_dep(&mut self.attrs, rabbithole_css::selector::STATES_ATTR, rel, subject),
                 Pseudo::ActiveViewTransition | Pseudo::ActiveViewTransitionType(_) => {
                     add_attr_dep(&mut self.attrs, rabbithole_dom::VIEW_TRANSITION_ATTR, rel, subject)
                 }
@@ -646,6 +661,116 @@ fn auto_dir_ancestor(doc: &Document, mut node: NodeId) -> Option<NodeId> {
 #[derive(Default, Debug)]
 struct StateDeps {
     deps: HashMap<(Option<std::sync::Arc<str>>, Option<Box<str>>, Box<[std::sync::Arc<str>]>), Dep>,
+}
+
+/// Dependencies of compounds, found by the most selective of their id,
+/// first class and tag. Like [`StateDeps`] they answer for a superset of the
+/// elements a compound can match (names compare without case, attributes and
+/// pseudo-classes are ignored).
+#[derive(Default, Debug)]
+struct CompoundDeps {
+    /// Compounds without tag, id or class.
+    any: Dep,
+    by_key: HashMap<String, Vec<KeyedDep>>,
+    /// Every relation recorded.
+    rel: u8,
+}
+
+#[derive(Debug)]
+struct KeyedDep {
+    tag: Option<std::sync::Arc<str>>,
+    id: Option<Box<str>>,
+    classes: Box<[std::sync::Arc<str>]>,
+    dep: Dep,
+}
+
+impl CompoundDeps {
+    fn add(&mut self, c: &Compound, rel: u8, subject: Option<&Feature>) {
+        self.rel |= rel;
+        let tag = c.tag.clone().filter(|t| &**t != "*");
+        let key = if let Some(id) = &c.id {
+            format!("#{}", id.to_ascii_lowercase())
+        } else if let Some(cls) = c.classes.first() {
+            format!(".{}", cls.to_ascii_lowercase())
+        } else if let Some(t) = &tag {
+            t.to_ascii_lowercase()
+        } else {
+            self.any.add(rel, subject);
+            return;
+        };
+        let list = self.by_key.entry(key).or_default();
+        match list.iter_mut().find(|k| k.tag == tag && k.id == c.id && k.classes == c.classes) {
+            Some(k) => k.dep.add(rel, subject),
+            None => {
+                let mut dep = Dep::default();
+                dep.add(rel, subject);
+                list.push(KeyedDep { tag, id: c.id.clone(), classes: c.classes.clone(), dep });
+            }
+        }
+    }
+
+    /// Merge into `out` the dependencies of the compounds `el` may match.
+    fn collect(&self, el: &rabbithole_dom::ElementData, out: &mut Dep) {
+        if self.rel == 0 {
+            return;
+        }
+        out.merge(&self.any);
+        if self.by_key.is_empty() {
+            return;
+        }
+        let classes: Vec<&str> = el.attr("class").map(|c| c.split_ascii_whitespace().collect()).unwrap_or_default();
+        let mut look = |key: &str| {
+            for k in self.by_key.get(key).into_iter().flatten() {
+                if k.tag.as_ref().is_none_or(|t| t.eq_ignore_ascii_case(&el.tag))
+                    && k.id.as_ref().is_none_or(|i| el.id().is_some_and(|v| v.eq_ignore_ascii_case(i)))
+                    && k.classes.iter().all(|c| classes.iter().any(|h| h.eq_ignore_ascii_case(c)))
+                {
+                    out.merge(&k.dep);
+                }
+            }
+        };
+        look(&el.tag.to_ascii_lowercase());
+        if let Some(id) = el.id() {
+            look(&format!("#{}", id.to_ascii_lowercase()));
+        }
+        for c in &classes {
+            look(&format!(".{}", c.to_ascii_lowercase()));
+        }
+    }
+}
+
+/// Compounds whose match depends on the siblings of the element, by what
+/// can flip them when a sibling is inserted or removed.
+#[derive(Default, Debug)]
+struct StructuralDeps {
+    /// `:first-child` / `:only-child`: an insertion flips the next element
+    /// sibling at most.
+    first: CompoundDeps,
+    /// `:last-child` / `:only-child`: the previous element sibling.
+    last: CompoundDeps,
+    /// `:nth-child()`: every following sibling.
+    nth_fwd: CompoundDeps,
+    /// `:nth-last-child()`: every preceding sibling.
+    nth_back: CompoundDeps,
+    /// `:nth-of-type()`, `:first-of-type`, `:only-of-type`: the following
+    /// siblings of the same type.
+    type_fwd: CompoundDeps,
+    /// `:nth-last-of-type()`, `:last-of-type`, `:only-of-type`: the
+    /// preceding siblings of the same type.
+    type_back: CompoundDeps,
+    /// Compounds right of a `+` / `~` combinator (their match changes when a
+    /// previous sibling is inserted or removed, or flips itself).
+    follow: CompoundDeps,
+}
+
+impl StructuralDeps {
+    fn rel(&self) -> u8 {
+        self.first.rel | self.last.rel | self.back_rel() | self.nth_fwd.rel | self.type_fwd.rel | self.follow.rel
+    }
+
+    fn back_rel(&self) -> u8 {
+        self.last.rel | self.nth_back.rel | self.type_back.rel
+    }
 }
 
 /// How a change of a feature (class, attribute, dynamic state) of an
@@ -998,7 +1123,7 @@ impl Marks<'_> {
         }
         let doc = self.doc;
         let up = |n: NodeId| if self.shadow { doc.parent(n).or_else(|| doc.shadow_host(n)) } else { doc.parent(n) };
-        let mut found: Vec<NodeId> = Vec::new();
+        let mut found: Vec<(NodeId, u8)> = Vec::new();
         for &root in scoped.keys() {
             if !doc.is_connected(root) {
                 continue;
@@ -1024,8 +1149,15 @@ impl Marks<'_> {
                     active.extend(fs.iter());
                 }
                 if let Some(el) = doc.element(n) {
-                    if active.iter().any(|f| f.matches(el)) {
-                        found.push(n);
+                    let mut flag = 0;
+                    for f in &active {
+                        let own = if matches!(f, Feature::Below(_)) { N_SUBTREE } else { N_SELF };
+                        if flag & own == 0 && f.matches(el) {
+                            flag |= own;
+                        }
+                    }
+                    if flag != 0 {
+                        found.push((n, flag));
                     }
                 }
                 let len = active.len();
@@ -1044,8 +1176,8 @@ impl Marks<'_> {
             let roots: Vec<String> = scoped.iter().map(|(n, fs)| format!("<{}> {:?}", doc.tag(*n).unwrap_or("?"), fs)).take(6).collect();
             eprintln!("[incr] {} elements restyled for features: {roots:?}", found.len());
         }
-        for n in found {
-            self.mark(n, N_SELF);
+        for (n, flag) in found {
+            self.mark(n, flag);
         }
     }
 
@@ -1054,7 +1186,8 @@ impl Marks<'_> {
     /// sibling combinator, their preceding siblings). Where a `:has()` whose
     /// compound relates to other elements flipped, restyle those as well.
     fn has_scope(&mut self, node: NodeId) {
-        let mut cur = Some(node);
+        // (The children of a shadow root changed: see below.)
+        let mut cur = if self.doc.is_shadow_root(node) { self.doc.shadow_host(node) } else { Some(node) };
         while let Some(a) = cur {
             self.has_subject(a, false);
             if self.has_sib {
@@ -1108,80 +1241,147 @@ impl Marks<'_> {
         }
     }
 
-    /// After `child` was inserted: mark its following (`forward`) or
-    /// preceding element siblings with `all`, and the nearest one with
-    /// `nearest` as well.
-    /// With `feats`, a relation beyond the element itself restyles only
-    /// the elements with one of them in its subtree (queued in `scoped`).
-    fn siblings(&mut self, child: NodeId, forward: bool, all: u8, nearest: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if all | nearest == 0 {
-            return;
-        }
-        if (all | nearest) & R_GLOBAL != 0 {
-            self.global = true;
-
-            self.why = "sibling relation (R_GLOBAL)";
-        }
+    /// `child` was inserted (once, and nothing else happened to it): restyle
+    /// what the match of its siblings can change.
+    fn sibling_inserted(&mut self, parent: NodeId, child: NodeId, sd: &StructuralDeps, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
         let doc = self.doc;
-        let step = |n: NodeId| if forward { doc.next_sibling(n) } else { doc.prev_sibling(n) };
-        let mut cur = step(child);
-        let mut first = true;
-        while let Some(s) = cur {
-            cur = step(s);
-            if self.doc.element(s).is_none() {
-                continue;
+        let Some(tag) = doc.element(child).map(|e| e.tag.as_str()) else { return };
+        let mut has = 0;
+        if sd.first.rel | sd.nth_fwd.rel | sd.type_fwd.rel | sd.follow.rel != 0 {
+            let mut nearest = true;
+            let mut cur = doc.next_sibling(child);
+            while let Some(s) = cur {
+                cur = doc.next_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                if nearest {
+                    sd.first.collect(el, &mut dep);
+                }
+                sd.nth_fwd.collect(el, &mut dep);
+                if el.tag.eq_ignore_ascii_case(tag) {
+                    sd.type_fwd.collect(el, &mut dep);
+                }
+                sd.follow.collect(el, &mut dep);
+                nearest = false;
+                has |= self.apply_structural(s, &dep, scoped);
+                if sd.nth_fwd.rel | sd.type_fwd.rel | sd.follow.rel == 0 {
+                    break;
+                }
             }
-            let rel = if first { all | nearest } else { all };
-            first = false;
-            if rel == 0 {
-                break;
-            }
-            self.mark_related(s, rel, feats, scoped);
         }
+        if sd.back_rel() != 0 {
+            // The farthest preceding sibling that flips for a compound left
+            // of a `+` / `~`: those after it may match differently too.
+            let mut relates: Option<NodeId> = None;
+            let mut nearest = true;
+            let mut cur = doc.prev_sibling(child);
+            while let Some(s) = cur {
+                cur = doc.prev_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                if nearest {
+                    sd.last.collect(el, &mut dep);
+                }
+                sd.nth_back.collect(el, &mut dep);
+                if el.tag.eq_ignore_ascii_case(tag) {
+                    sd.type_back.collect(el, &mut dep);
+                }
+                nearest = false;
+                if (dep.rel | dep.has_rel) & R_SIB != 0 {
+                    relates = Some(s);
+                }
+                has |= self.apply_structural(s, &dep, scoped);
+                if sd.nth_back.rel | sd.type_back.rel == 0 {
+                    break;
+                }
+            }
+            let mut cur = relates.and_then(|s| doc.next_sibling(s));
+            while let Some(s) = cur.filter(|&s| s != child) {
+                cur = doc.next_sibling(s);
+                let Some(el) = doc.element(s) else { continue };
+                let mut dep = Dep::default();
+                sd.follow.collect(el, &mut dep);
+                has |= self.apply_structural(s, &dep, scoped);
+            }
+        }
+        self.structural_has(parent, has);
     }
 
-    /// Mark `node`, whose structural match may have flipped, and what
-    /// relates to it by `rel` (its subtree; see [`Marks::siblings`]).
-    fn mark_related(&mut self, node: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if rel & !R_SELF == 0 {
-            self.mark(node, N_SELF);
-            return;
+    /// The child elements of `parent` changed in some way: restyle what the
+    /// structural match of any of them can change. `tags`: the types of the
+    /// elements that came or went.
+    fn children_changed(&mut self, parent: NodeId, tags: &[&str], sd: &StructuralDeps, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
+        let doc = self.doc;
+        let mut has = 0;
+        for k in doc.child_elements(parent) {
+            let Some(el) = doc.element(k) else { continue };
+            let mut dep = Dep::default();
+            for d in [&sd.first, &sd.last, &sd.nth_fwd, &sd.nth_back, &sd.follow] {
+                d.collect(el, &mut dep);
+            }
+            if tags.iter().any(|t| el.tag.eq_ignore_ascii_case(t)) {
+                sd.type_fwd.collect(el, &mut dep);
+                sd.type_back.collect(el, &mut dep);
+            }
+            has |= self.apply_structural(k, &dep, scoped);
         }
-        match feats {
-            Some(fs) => {
-                self.mark(node, N_SELF);
+        self.structural_has(parent, has);
+    }
+
+    /// The structural match of `node` may have flipped for compounds with
+    /// dependency `dep`. Related following siblings are not marked here:
+    /// they are right of a combinator, so the sweep of the siblings finds
+    /// them by [`StructuralDeps::follow`]. Returns the relations of compounds
+    /// inside `:has()` arguments, for [`Marks::structural_has`].
+    fn apply_structural(&mut self, node: NodeId, dep: &Dep, scoped: &mut HashMap<NodeId, Vec<Feature>>) -> u8 {
+        if (dep.rel | dep.has_rel) & R_GLOBAL != 0 {
+            self.global = true;
+            self.why = "structural relation (R_GLOBAL)";
+        }
+        if dep.rel & R_SELF != 0 {
+            self.mark(node, N_SELF);
+        }
+        if dep.rel & R_DESC != 0 {
+            if dep.desc_all {
+                self.mark(node, N_SUBTREE);
+            } else {
                 let v = scoped.entry(node).or_default();
-                for f in fs {
+                for f in &dep.desc {
                     add_feature(v, f);
                 }
             }
-            None => self.mark(node, N_SUBTREE),
         }
+        dep.has_rel
     }
 
-    /// Mark the element children of `parent` with `rel` (structural and
-    /// sibling-combinator dependencies after a child list change).
-    fn children(&mut self, parent: NodeId, rel: u8, feats: Option<&[Feature]>, scoped: &mut HashMap<NodeId, Vec<Feature>>) {
-        if rel == 0 {
+    /// Elements among the children of `parent` flipped for compounds inside
+    /// `:has()` arguments with relation `rel`: check the possible subjects
+    /// (the ancestors, the children and, for compounds that are not the last
+    /// one of an argument, those below).
+    fn structural_has(&mut self, parent: NodeId, rel: u8) {
+        if rel & R_HAS == 0 {
             return;
         }
-        if rel & R_GLOBAL != 0 {
-            self.global = true;
-
-            self.why = "child relation (R_GLOBAL)";
-        }
+        self.has_scope(parent);
         let kids: Vec<NodeId> = self.doc.child_elements(parent).collect();
-        if rel & !R_SELF != 0 && feats.is_some() {
-            for k in kids {
-                self.mark_related(k, rel, feats, scoped);
+        for &k in &kids {
+            self.has_subject(k, false);
+            if self.has_sib {
+                self.has_subject(k, true);
             }
-            return;
         }
-        let flag = if rel & !R_SELF != 0 { N_SUBTREE } else { N_SELF };
-        for k in kids {
-            self.mark(k, flag);
+        if rel & (R_DESC | R_SIB) != 0 {
+            self.has_stale.push((parent, false));
+            if self.has_subjects.is_some() {
+                self.has_subtrees.push(parent);
+            } else {
+                for k in kids {
+                    self.mark(k, N_SUBTREE);
+                }
+            }
         }
     }
+
 }
 
 // ------------------------------------------------------------ the engine
@@ -1194,6 +1394,9 @@ pub struct StyleChange {
     pub new: Option<Rc<ComputedStyle>>,
     /// `::before` / `::after` / `::marker` changed.
     pub pseudo_changed: bool,
+    /// The styles the pseudo-elements that changed had before (the new ones
+    /// are in the tree); `::backdrop` shares the marker slot.
+    pub pseudo_old: Vec<(rabbithole_css::PseudoElement, Option<Rc<ComputedStyle>>)>,
 }
 
 /// What [`StyleEngine::update`] did.
@@ -1253,6 +1456,11 @@ pub struct StyleEngine {
     vars_memo: Vec<Option<Rc<crate::cascade::VarsMemo>>>,
     /// Element uses `inherit` on a non-inherited property.
     inherit_dep: Vec<bool>,
+    /// Some value of the element (or of its pseudo-elements) was computed
+    /// from its `sibling-index()` or `sibling-count()`.
+    sibling_dep: Vec<bool>,
+    /// Some element has `sibling_dep` (or had it once).
+    any_sibling_dep: bool,
     need: Vec<u8>,
     decls: DeclCache,
     /// Dynamic state the current styles were computed with.
@@ -1303,12 +1511,122 @@ fn state_chain(doc: &Document, node: Option<NodeId>) -> Vec<NodeId> {
     chain
 }
 
+/// Does `f` hold for a node in the subtree at `root`, or for one that was in it
+/// and was taken out since the last restyle (`left`: the children taken out, by
+/// their former parent)?
+fn any_in_subtree(doc: &Document, root: NodeId, left: &HashMap<NodeId, Vec<NodeId>>, f: &mut dyn FnMut(NodeId) -> bool) -> bool {
+    if left.is_empty() {
+        return doc.descendants(root).any(f);
+    }
+    let mut roots = vec![root];
+    let mut seen = HashSet::from([root]);
+    while let Some(root) = roots.pop() {
+        for n in doc.descendants(root) {
+            if f(n) {
+                return true;
+            }
+            roots.extend(left.get(&n).into_iter().flatten().copied().filter(|&c| seen.insert(c)));
+        }
+    }
+    false
+}
+
+/// The elements whose `:default`, `:indeterminate`, `:valid` or `:invalid` can
+/// flip because a control was inserted or removed: the submit buttons of its
+/// form, the radio buttons of its group, and the forms, fieldsets and select
+/// these controls are (or were) in.
+fn form_state_flips(doc: &Document, log: &MutationLog, left: &HashMap<NodeId, Vec<NodeId>>) -> HashSet<NodeId> {
+    let is_type = |e: &rabbithole_dom::ElementData, types: &[&str]| e.attr("type").is_some_and(|t| types.iter().any(|k| t.trim().eq_ignore_ascii_case(k)));
+    let submits = |e: &rabbithole_dom::ElementData| e.tag == "button" && !is_type(e, &["button", "reset"]) || e.tag == "input" && is_type(e, &["submit", "image"]);
+    let mut out = HashSet::new();
+    let mut looked: HashSet<(NodeId, NodeId)> = HashSet::new();
+    // Whole trees with radio groups that changed, by their names, and forms
+    // whose first submit button may be another. (Forms can nest through
+    // scripts: the outermost one.)
+    let mut groups: HashMap<NodeId, HashSet<&str>> = HashMap::new();
+    let mut forms: HashSet<NodeId> = HashSet::new();
+    let owners = |from: NodeId, out: &mut HashSet<NodeId>| {
+        let (mut root, mut form, mut cur) = (from, None, Some(from));
+        while let Some(p) = cur {
+            if matches!(doc.tag(p), Some("form" | "fieldset" | "select")) {
+                out.insert(p);
+                form = Some(p).filter(|&p| doc.is_element(p, "form")).or(form);
+            }
+            root = p;
+            cur = doc.parent(p);
+        }
+        (root, form)
+    };
+    for mu in &log.entries {
+        let Mutation::Children { parent, child } = mu else { continue };
+        if doc.element(*child).is_none() || !doc.is_connected(*parent) || !looked.insert((*parent, *child)) {
+            continue;
+        }
+        let (mut any, mut submit, mut names) = (false, false, HashSet::new());
+        any_in_subtree(doc, *child, left, &mut |d| {
+            let Some(e) = doc.element(d) else { return false };
+            any |= matches!(e.tag.as_str(), "input" | "button" | "select" | "textarea" | "option");
+            submit |= submits(e);
+            if e.tag == "input" && is_type(e, &["radio"]) {
+                names.extend(e.attr("name").filter(|n| !n.is_empty()));
+            }
+            false
+        });
+        if !any {
+            continue;
+        }
+        let (root, form) = owners(*parent, &mut out);
+        if !names.is_empty() {
+            groups.entry(root).or_default().extend(names);
+        }
+        forms.extend(form.filter(|_| submit));
+    }
+    for form in forms {
+        out.extend(doc.descendants(form).filter(|&d| doc.element(d).is_some_and(submits)));
+    }
+    for (root, names) in groups {
+        let radios = doc.descendants(root).filter(|&d| {
+            doc.element(d).is_some_and(|e| e.tag == "input" && is_type(e, &["radio"]) && e.attr("name").is_some_and(|n| names.contains(n)))
+        });
+        for radio in radios {
+            owners(radio, &mut out);
+            out.insert(radio);
+        }
+    }
+    out.retain(|&e| doc.is_connected(e));
+    out
+}
+
 fn state_chains(doc: &Document, state: &MatchState) -> [Vec<NodeId>; 3] {
     [state_chain(doc, state.hovered), state_chain(doc, state.active), state_chain(doc, state.focused)]
 }
 
 fn env_eq(a: &MediaEnv, b: &MediaEnv) -> bool {
     a.width == b.width && a.height == b.height && a.screen == b.screen && a.scripting == b.scripting
+}
+
+/// The custom properties of an element at some moment. Two are equal when
+/// nothing recomputed them in between.
+#[derive(Clone)]
+pub struct ElementVars(Rc<Vars>);
+
+impl PartialEq for ElementVars {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for ElementVars {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ElementVars({:p})", self.0)
+    }
+}
+
+impl ElementVars {
+    /// The computed values of the properties `names`.
+    pub fn values(&self, names: &[Rc<str>]) -> Vec<Option<Vec<rabbithole_css::Token>>> {
+        names.iter().map(|name| crate::cascade::resolve_custom_property(name, &self.0)).collect()
+    }
 }
 
 /// Parent change bits passed down the walk.
@@ -1328,6 +1646,19 @@ impl StyleEngine {
     pub fn custom_property(&self, node: rabbithole_dom::NodeId, name: &str) -> Option<Vec<rabbithole_css::Token>> {
         let vars = self.vars.get(node)?.as_ref()?;
         crate::cascade::resolve_custom_property(name, vars)
+    }
+
+    /// The custom properties in the computed style of an element or one of
+    /// its pseudo-elements, sorted: those declared or inherited, and the
+    /// registered ones with an initial value (CSSOM lists them all).
+    pub fn custom_property_names(&self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Vec<Rc<str>> {
+        let vars = pseudo.and_then(|p| self.pseudo_vars.get(&node).and_then(|values| values.iter().find(|(kind, _)| *kind == p)).map(|(_, v)| v))
+            .or_else(|| self.vars.get(node).and_then(Option::as_ref));
+        let mut names: std::collections::BTreeSet<Rc<str>> = vars.into_iter().flat_map(|vars| {
+            vars.names().into_iter().filter(|name| crate::cascade::resolve_custom_property(name, vars).is_some())
+        }).collect();
+        names.extend(crate::registered::active().iter().filter(|(_, r)| r.initial.is_some()).map(|(name, _)| Rc::from(&**name)));
+        names.into_iter().collect()
     }
 
     /// `value` with its `var()` references substituted: names `lookup`
@@ -1383,6 +1714,8 @@ impl StyleEngine {
             pseudo_vars: HashMap::new(),
             vars_memo: Vec::new(),
             inherit_dep: Vec::new(),
+            sibling_dep: Vec::new(),
+            any_sibling_dep: false,
             need: Vec::new(),
             decls: DeclCache::default(),
             state: MatchState::default(),
@@ -1436,7 +1769,7 @@ impl StyleEngine {
         scope: Option<NodeId>,
         declarations: &'a [rabbithole_css::Declaration],
     ) -> std::borrow::Cow<'a, [rabbithole_css::Declaration]> {
-        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value)) {
+        if !declarations.iter().any(|decl| rabbithole_css::value_uses_custom_function(&decl.value) || crate::cascade::uses_tree_counting(&decl.value)) {
             return std::borrow::Cow::Borrowed(declarations);
         }
         let empty = Vars::empty();
@@ -1445,9 +1778,23 @@ impl StyleEngine {
         std::borrow::Cow::Owned(crate::cascade::resolve_keyframe_functions(doc, node, scope, declarations, vars, &self.index, &self.env, &self.state, &source))
     }
 
+    /// The custom properties of an element or pseudo-element as of now.
+    pub fn element_vars(&self, node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> ElementVars {
+        let of_pseudo = pseudo.and_then(|p| self.pseudo_vars.get(&node)?.iter().find(|(kind, _)| *kind == p)).map(|(_, vars)| vars.clone());
+        ElementVars(of_pseudo.or_else(|| self.vars.get(node).cloned().flatten()).unwrap_or_else(Vars::empty))
+    }
+
+    /// `declarations` of a keyframe with `var()` and `env()` resolved for an
+    /// element with the custom properties `vars`. `custom`: in the values of
+    /// custom properties too.
+    pub fn resolve_keyframe_vars(&self, doc: &Document, node: NodeId, vars: &ElementVars, declarations: &[rabbithole_css::Declaration], custom: bool) -> Vec<rabbithole_css::Declaration> {
+        crate::registered::activate(&self.index.registrations);
+        crate::cascade::resolve_keyframe_vars(doc, node, declarations, &vars.0, custom)
+    }
+
     /// Does any rule use `:hover`/`:focus`/`:active`/`:target`?
     pub fn has_dynamic_rules(&self) -> bool {
-        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0
+        !self.inval.hover.is_empty() || !self.inval.focus.is_empty() || !self.inval.active.is_empty() || self.inval.target != 0 || self.inval.scroll_marker != 0
     }
 
     /// Style the whole document from scratch.
@@ -1467,6 +1814,8 @@ impl StyleEngine {
         self.pseudo_vars.clear();
         self.vars_memo = (0..n).map(|_| None).collect();
         self.inherit_dep = vec![false; n];
+        self.sibling_dep = vec![false; n];
+        self.any_sibling_dep = false;
         self.need = vec![0; n];
         self.state = opts.state.clone();
         self.state_chains = state_chains(doc, opts.state);
@@ -1512,7 +1861,15 @@ impl StyleEngine {
         crate::color_profile::set_names(self.color_profiles.clone());
         tree.keyframes.clear();
         tree.position_tries.clear();
+        // Layers order across the sheets by first appearance: a rule in a
+        // later layer (or outside any layer) replaces an earlier one.
+        let mut appearance = Vec::new();
         for sheet in author {
+            sheet.layer_appearance(&mut appearance);
+        }
+        let ranks = rabbithole_css::rank_layers(appearance);
+        let mut all_kf = Vec::new();
+        for (n, sheet) in author.iter().enumerate() {
             let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
             let mut tries = Vec::new();
             sheet.position_tries(&self.env, &mut tries);
@@ -1521,16 +1878,20 @@ impl StyleEngine {
                     tree.position_tries.entry(*scope).or_default().insert(name.into(), declarations.to_vec());
                 }
             }
-            let mut kf = Vec::new();
-            sheet.keyframes(&self.env, &mut kf);
-            let base_url: Option<Rc<str>> = if kf.is_empty() { None } else { sheet.base_url.as_deref().map(Rc::from) };
-            for (name, frames) in kf {
-                let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
-                for scope in scopes {
-                    tree.keyframes.entry(*scope).or_default().insert(name.into(), crate::Keyframes {
-                        frames: frames.clone(), base_url: base_url.clone(),
-                    });
-                }
+            for (layer, rule) in sheet.keyframes_layered(&self.env) {
+                all_kf.push((layer.map_or(u32::MAX, |l| ranks.get(l).copied().unwrap_or(0)), n, rule));
+            }
+        }
+        all_kf.sort_by_key(|(rank, n, _)| (*rank, *n));
+        for (_, n, (name, frames)) in all_kf {
+            let sheet = &author[n];
+            let scopes = if sheet.shadow_scopes.is_empty() { &[Document::ROOT][..] } else { &sheet.shadow_scopes };
+            let base_url: Option<Rc<str>> = sheet.base_url.as_deref().map(Rc::from);
+            let frames: Rc<[_]> = frames.iter().map(|f| (f.offsets.clone(), f.declarations.clone())).collect();
+            for scope in scopes {
+                tree.keyframes.entry(*scope).or_default().insert(name.into(), crate::Keyframes {
+                    frames: frames.clone(), base_url: base_url.clone(),
+                });
             }
         }
         self.aux_dirty = false;
@@ -1631,6 +1992,14 @@ impl StyleEngine {
             let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
             return RestyleOutcome { full: true, previous, ..Default::default() };
         }
+        // The root element is gone (replaced by one that is not `html` or
+        // `svg`): no pass visits what still has a style.
+        if doc.html_element().or_else(|| doc.svg_root()).is_none() && tree.styles.iter().any(Option::is_some) {
+            self.has_cache.clear();
+            self.forced.clear();
+            let previous = std::mem::replace(tree, self.full(doc, author, opts)).styles;
+            return RestyleOutcome { full: true, previous, ..Default::default() };
+        }
         if self.aux_dirty {
             self.collect_aux(tree, author, opts);
         }
@@ -1639,8 +2008,8 @@ impl StyleEngine {
         // not tell the animation engine).
         let keyframes_changed = std::mem::take(&mut self.keyframes_changed);
         if !keyframes_changed.is_empty() {
-            let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.contains(&a.name)));
-            if [&tree.styles, &tree.before, &tree.after].iter().any(|v| v.iter().any(names)) {
+            let names = |s: &Option<Rc<ComputedStyle>>| s.as_ref().is_some_and(|s| s.animations.iter().any(|a| keyframes_changed.iter().any(|k| k == crate::props::misc::plain_keyframes_name(&a.name))));
+            if [&tree.styles, &tree.before, &tree.after, &tree.marker, &tree.first_letter, &tree.first_line].iter().any(|v| v.iter().any(names)) {
                 self.has_cache.clear();
                 self.forced.clear();
                 self.pending_roots.clear();
@@ -1658,6 +2027,7 @@ impl StyleEngine {
             self.vars.resize(n, None);
             self.vars_memo.resize_with(n, || None);
             self.inherit_dep.resize(n, false);
+            self.sibling_dep.resize(n, false);
         }
         self.need.clear();
         self.need.resize(n, 0);
@@ -1742,17 +2112,43 @@ impl StyleEngine {
         // content children than changes, the element was not empty before
         // and is not now.
         let empty_may_flip = |p: NodeId| !has_more_content_children(doc, p, content_changes.get(&p).copied().unwrap_or(0));
-        let structural = inval.first | inval.last | inval.nth_fwd | inval.nth_back | inval.sibling_follow;
-        // Features of the subjects related to elements whose structural
-        // match flips (none known: their whole subtrees restyle).
         let sd = &inval.structural;
-        let sfeats: Vec<Feature> = if structural != 0 { sd.desc.iter().chain(sd.sib.iter()).cloned().collect() } else { Vec::new() };
-        let structural_feats: Option<&[Feature]> = ((sd.rel | sd.has_rel) & (R_HAS | R_GLOBAL) == 0 && !sd.desc_all && !sd.sib_all).then_some(&sfeats[..]);
-        if structural != 0 {
+        // Element children that came or went, per parent. One that is not
+        // there now and was logged an even number of times (every entry is
+        // one insertion or one removal) was not there before either: its
+        // siblings match what they matched.
+        let passing = |parent: NodeId, child: NodeId, times: u32| times % 2 == 0 && doc.parent(child) != Some(parent);
+        let mut toggles: HashMap<(NodeId, NodeId), u32> = HashMap::new();
+        let mut came_or_went: HashMap<NodeId, Vec<&str>> = HashMap::new();
+        // Children taken out, by their former parent: a subtree that was moved
+        // or removed may have held them.
+        let mut left: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
+        if inval.has_has || inval.form_state.rel != 0 {
+            for mu in &log.entries {
+                if let Mutation::Children { parent, child } = mu {
+                    if doc.element(*child).is_some() && doc.parent(*child) != Some(*parent) {
+                        left.entry(*parent).or_default().push(*child);
+                    }
+                }
+            }
+        }
+        let sibling_dep = self.any_sibling_dep.then_some(&self.sibling_dep[..]);
+        if sd.rel() != 0 || sibling_dep.is_some() {
             for mu in &log.entries {
                 if let Mutation::Children { parent, child } = mu {
                     *moved.entry(*child).or_default() += 1;
-                    *per_parent.entry(*parent).or_default() += 1;
+                    if doc.element(*child).is_some() {
+                        *toggles.entry((*parent, *child)).or_default() += 1;
+                    }
+                }
+            }
+            for (&(parent, child), &times) in &toggles {
+                if !passing(parent, child, times) {
+                    *per_parent.entry(parent).or_default() += times;
+                    let tags = came_or_went.entry(parent).or_default();
+                    if let Some(tag) = doc.tag(child).filter(|t| !tags.contains(t)) {
+                        tags.push(tag);
+                    }
                 }
             }
         }
@@ -1761,6 +2157,7 @@ impl StyleEngine {
         let mut swept: HashSet<NodeId> = HashSet::new();
         let mut has_done: HashSet<NodeId> = HashSet::new();
         let mut parent_done: HashSet<NodeId> = HashSet::new();
+        let mut counted: HashSet<NodeId> = HashSet::new();
         let has_slot = |n: NodeId| doc.element(n).is_some() && doc.descendants(n).any(|d| doc.is_element(d, "slot"));
         let host_of_tree = |n: NodeId| doc.containing_shadow_root(n).and_then(|r| doc.shadow_host(r));
         for mu in &log.entries {
@@ -1826,7 +2223,15 @@ impl StyleEngine {
                     if !doc.is_connected(node) {
                         continue;
                     }
-                    m.mark(node, N_SELF);
+                    // (`exportparts` renames the parts of nested shadow trees.)
+                    m.mark(node, if name == "exportparts" { N_SUBTREE } else { N_SELF });
+                    if name == "dir" {
+                        // `dir=auto` skips the content of descendants with
+                        // a `dir` of their own.
+                        if let Some(a) = doc.parent(node).and_then(|p| auto_dir_ancestor(doc, p)) {
+                            m.apply(a, inval.dir_auto | R_SELF);
+                        }
+                    }
                     let mut dep = inval.attrs.get(&*crate::cascade::selector_name(name)).cloned().unwrap_or_default();
                     let new = doc.attr(node, name);
                     if let Some(sels) = inval.attr_sels.get(&*crate::cascade::selector_name(name)) {
@@ -1873,13 +2278,15 @@ impl StyleEngine {
                         continue;
                     }
                     if inval.has_has && !has_done.contains(&parent)
-                        && ((inval.has_adjacent && doc.element(child).is_some()) || inval.may_affect_has(doc, child))
+                        && ((inval.has_adjacent && doc.element(child).is_some()) || inval.may_affect_has(doc, child, &left))
                     {
                         // A new or removed child can match an argument itself,
                         // or change which existing elements are adjacent.
                         has_done.insert(parent);
                         m.has_scope(parent);
-                        m.children(parent, R_SELF, None, &mut scoped);
+                        for k in doc.child_elements(parent) {
+                            m.mark(k, N_SELF);
+                        }
                         if inval.has_sib {
                             // Inserted or removed: any child may be a subject
                             // whose `:has(~ ...)` / `:has(+ ...)` changed.
@@ -1889,29 +2296,48 @@ impl StyleEngine {
                             }
                         }
                     }
-                    if doc.element(child).is_some() && structural != 0 && !swept.contains(&parent) {
+                    // Values with `sibling-index()` or `sibling-count()`: the
+                    // count is another for every sibling, on both sides.
+                    if let Some(dep) = sibling_dep {
+                        if doc.element(child).is_some() && came_or_went.contains_key(&parent) && counted.insert(parent) {
+                            for k in doc.child_elements(parent) {
+                                if dep.get(k).copied().unwrap_or(false) {
+                                    m.mark(k, N_SELF);
+                                }
+                            }
+                        }
+                    }
+                    // The controls in the first legend of a disabled fieldset
+                    // are not disabled: another legend may be the first now.
+                    if doc.is_element(child, "legend") && doc.is_element(parent, "fieldset") && doc.attr(parent, "disabled").is_some() {
+                        if let Some(dep) = inval.attrs.get("disabled") {
+                            m.apply_state(parent, dep, &mut scoped);
+                            // (An argument of `:has()` may match below.)
+                            m.structural_has(parent, if dep.has_rel != 0 { R_HAS | R_DESC } else { 0 });
+                        }
+                    }
+                    if doc.element(child).is_some() && sd.rel() != 0 && !swept.contains(&parent)
+                        && !passing(parent, child, toggles.get(&(parent, child)).copied().unwrap_or(1))
+                    {
                         let many = per_parent.get(&parent).is_some_and(|&c| c > 4);
                         if !many && doc.parent(child) == Some(parent) && moved.get(&child).is_none_or(|&c| c < 2) {
                             // Inserted: only siblings after it change their
                             // index, only those before it their index from
                             // the end.
-                            m.siblings(child, true, inval.nth_fwd | inval.sibling_follow, inval.first, structural_feats, &mut scoped);
-                            m.siblings(child, false, inval.nth_back, inval.last, structural_feats, &mut scoped);
+                            m.sibling_inserted(parent, child, sd, &mut scoped);
                         } else {
                             // (Marks a superset of what the sweeps above do.)
                             swept.insert(parent);
-                            m.children(parent, structural, structural_feats, &mut scoped);
+                            m.children_changed(parent, came_or_went.get(&parent).map(Vec::as_slice).unwrap_or(&[]), sd, &mut scoped);
                         }
                     }
                     if parent_done.insert(parent) {
                         if inval.empty != 0 && empty_may_flip(parent) {
                             m.apply_state(parent, &inval.empty_dep, &mut scoped);
                         }
-                        if inval.dir_auto != 0 {
-                            // Content of a `dir=auto` element: its direction.
-                            if let Some(a) = auto_dir_ancestor(doc, parent) {
-                                m.apply(a, inval.dir_auto);
-                            }
+                        // Content of a `dir=auto` element: its direction.
+                        if let Some(a) = auto_dir_ancestor(doc, parent) {
+                            m.apply(a, inval.dir_auto | R_SELF);
                         }
                     }
                     if doc.element(child).is_none() && doc.element(parent).is_some() {
@@ -1924,9 +2350,9 @@ impl StyleEngine {
                         if inval.empty != 0 && doc.is_connected(p) && empty_may_flip(p) {
                             m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
-                        if inval.dir_auto != 0 && doc.is_connected(p) {
+                        if doc.is_connected(p) {
                             if let Some(a) = auto_dir_ancestor(doc, p) {
-                                m.apply(a, inval.dir_auto);
+                                m.apply(a, inval.dir_auto | R_SELF);
                             }
                         }
                     }
@@ -1946,6 +2372,16 @@ impl StyleEngine {
                             m.apply_state(p, &inval.empty_dep, &mut scoped);
                         }
                     }
+                }
+            }
+        }
+        if inval.form_state.rel != 0 {
+            for e in form_state_flips(doc, log, &left) {
+                let Some(el) = doc.element(e) else { continue };
+                let mut dep = Dep::default();
+                inval.form_state.collect(el, &mut dep);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
                 }
             }
         }
@@ -1976,11 +2412,40 @@ impl StyleEngine {
                 }
             }
         }
+        // The focus moved to an ancestor or a descendant: both chains hold
+        // the element, but only one of them matches `:focus` on it.
+        if old_state.focused != new_state.focused && !inval.focus.is_empty() {
+            for (e, chain) in [(old_state.focused, &new_chains[2]), (new_state.focused, &self.state_chains[2])] {
+                let Some(e) = e.filter(|e| chain.contains(e) && doc.is_connected(*e)) else { continue };
+                let dep = inval.focus.relation(doc, e);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
+                }
+            }
+        }
+        // `:focus-visible` can flip with the same element focused (a key
+        // press after a pointer focus).
+        if old_state.focus_visible != new_state.focus_visible && !inval.focus.is_empty() {
+            if let Some(e) = new_state.focused.or(old_state.focused).filter(|&e| doc.is_connected(e)) {
+                let dep = inval.focus.relation(doc, e);
+                if dep.rel | dep.has_rel != 0 {
+                    m.apply_state(e, &dep, &mut scoped);
+                }
+            }
+        }
         // Links that became visited (or not): `:link` / `:visited` flip.
         if old_state.visited != new_state.visited {
             for &e in old_state.visited.symmetric_difference(&new_state.visited) {
                 if e < doc.nodes.len() && doc.is_connected(e) {
                     m.apply(e, R_SELF | R_DESC | R_SIB);
+                }
+            }
+        }
+        // `content-visibility: auto` elements that start or stop skipping.
+        if old_state.content_relevant != new_state.content_relevant {
+            for &n in old_state.content_relevant.symmetric_difference(&new_state.content_relevant) {
+                if n < doc.nodes.len() && doc.is_connected(n) {
+                    m.mark(n, N_SUBTREE);
                 }
             }
         }
@@ -1998,6 +2463,14 @@ impl StyleEngine {
             for &n in new.keys() {
                 if !old.contains_key(&n) && n < doc.nodes.len() && doc.is_connected(n) {
                     m.mark(n, N_SUBTREE);
+                }
+            }
+        }
+        if old_state.scroll_markers != new_state.scroll_markers && inval.scroll_marker != 0 {
+            let (old, new) = (&old_state.scroll_markers, &new_state.scroll_markers);
+            for &e in old.keys().chain(new.keys()) {
+                if old.get(&e) != new.get(&e) && e < doc.nodes.len() && doc.is_connected(e) {
+                    m.apply(e, inval.scroll_marker);
                 }
             }
         }
@@ -2093,6 +2566,21 @@ impl StyleEngine {
         let global = m.global;
         if global && debug_enabled() {
             eprintln!("[incr] full restyle: {}", if m.why.is_empty() { "other" } else { m.why });
+        }
+        if shadow {
+            // Moved to where nothing is rendered (a child of a host without
+            // a slot for it, the fallback content of a slot in use): the
+            // walk does not come there.
+            for mu in &log.entries {
+                if let Mutation::Children { child, .. } = mu {
+                    let fallback_unused = || doc.parent(*child).is_some_and(|p| doc.is_element(p, "slot") && !doc.assigned_nodes(p).is_empty());
+                    if doc.element(*child).is_some() && doc.is_connected(*child) && tree.styles.get(*child).is_some_and(Option::is_some)
+                        && (fallback_unused() || !doc.flat_parent(*child).is_some_and(|p| p == Document::ROOT || tree.styles.get(p).is_some_and(Option::is_some)))
+                    {
+                        clear_styles(doc, tree, *child);
+                    }
+                }
+            }
         }
         // Removed subtrees lose their styles (unless re-inserted, which
         // marked them for restyle above).
@@ -2223,6 +2711,8 @@ impl StyleEngine {
                 let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: (!sampling).then_some(&bloom), style_source: Some(&so_far) };
                 let out: ElementOut = compute_element(doc, node, &parent, &pvars, root_fs, &cx, &mut decls, Some(&mut share), &mut candidates, &mut matched, Some(&mut self.vars_memo[node]));
                 self.inherit_dep[node] = out.inherit_dep;
+                self.sibling_dep[node] = out.sibling_dep;
+                self.any_sibling_dep |= out.sibling_dep;
                 if node == html {
                     if old.as_ref().map(|o| o.font_size != out.style.font_size).unwrap_or(false) {
                         // rem units everywhere depend on it.
@@ -2234,6 +2724,11 @@ impl StyleEngine {
                 // Container queries by name (and style queries) of the whole
                 // subtree select among the ancestors' names.
                 if old.as_ref().is_some_and(|o| o.container_names != out.style.container_names) {
+                    force = true;
+                }
+                // A style query compares lengths in the font units of the
+                // container it asks, which can be any ancestor.
+                if self.index.has_style_queries && old.as_ref().is_some_and(|o| o.font_size != out.style.font_size || o.line_height_px() != out.style.line_height_px()) {
                     force = true;
                 }
                 let style = match &old {
@@ -2283,17 +2778,21 @@ impl StyleEngine {
                 }
                 let hidden = style.display.is_none();
                 let mut pseudo_changed = false;
-                for (slot, new) in [
-                    (&mut tree.before[node], if hidden { None } else { out.before }),
-                    (&mut tree.after[node], if hidden { None } else { out.after }),
-                    (&mut tree.marker[node], if hidden { None } else { out.marker }),
-                    (&mut tree.first_letter[node], if hidden { None } else { out.first_letter }),
-                    (&mut tree.first_line[node], if hidden { None } else { out.first_line }),
+                let mut pseudo_old = Vec::new();
+                for (which, slot, new) in [
+                    (rabbithole_css::PseudoElement::Before, &mut tree.before[node], if hidden { None } else { out.before }),
+                    (rabbithole_css::PseudoElement::After, &mut tree.after[node], if hidden { None } else { out.after }),
+                    (rabbithole_css::PseudoElement::Marker, &mut tree.marker[node], if hidden { None } else { out.marker }),
+                    (rabbithole_css::PseudoElement::FirstLetter, &mut tree.first_letter[node], if hidden { None } else { out.first_letter }),
+                    (rabbithole_css::PseudoElement::FirstLine, &mut tree.first_line[node], if hidden { None } else { out.first_line }),
                 ] {
                     match (slot.as_ref(), new) {
                         (Some(o), Some(nw)) if Rc::ptr_eq(o, &nw) || **o == *nw => {}
                         (None, None) => {}
                         (_, nw) => {
+                            if !all {
+                                pseudo_old.push((which, slot.clone()));
+                            }
                             *slot = nw;
                             pseudo_changed = true;
                         }
@@ -2302,14 +2801,16 @@ impl StyleEngine {
                 // (Layout looks these up only once any element has one.)
                 tree.any_first_letter |= tree.first_letter[node].is_some();
                 tree.any_first_line |= tree.first_line[node].is_some();
-                tree.any_position_area |= style.needs_anchor_layout();
+                tree.any_position_area |= style.needs_anchor_layout()
+                    || tree.before[node].as_ref().is_some_and(|s| s.needs_anchor_layout())
+                    || tree.after[node].as_ref().is_some_and(|s| s.needs_anchor_layout());
                 tree.any_reading_flow |= style.reading_flow.applies(style.display);
                 tree.any_cis_auto |= style.contain_intrinsic_width_auto || style.contain_intrinsic_height_auto;
                 tree.any_motion_path |= style.has_motion_path() || tree.before[node].as_ref().is_some_and(|s| s.has_motion_path())
                     || tree.after[node].as_ref().is_some_and(|s| s.has_motion_path());
                 let changed = !old.as_ref().map(|o| Rc::ptr_eq(o, &style)).unwrap_or(false);
                 if !all && (changed || pseudo_changed) {
-                    changes.push(StyleChange { node, old: old.clone(), new: Some(style.clone()), pseudo_changed });
+                    changes.push(StyleChange { node, old: old.clone(), new: Some(style.clone()), pseudo_changed, pseudo_old });
                 }
                 tree.styles[node] = Some(style.clone());
                 (style, vars)
@@ -2623,19 +3124,236 @@ impl StyleEngine {
                 out.color_components = o.color_components.clone();
             }
         }
+        // `background-color: currentcolor` is the highlight's own color,
+        // whatever that turned out to be on this element.
+        if raw.1.iter().any(|d| d == "background-color:currentcolor") {
+            out.background_color = out.color;
+        }
         Some(Rc::new(out))
+    }
+
+    /// Whether the `view-transition-name` of element `node` belongs to the
+    /// document tree, so that a document view transition sees it: names are
+    /// tree-scoped (CSS View Transitions 2 §tree-scoped names). An element
+    /// of a shadow tree has one only through a `::part()` rule of the
+    /// document.
+    pub fn document_view_transition_declares(&self, doc: &Document, state: &MatchState, node: NodeId, property: &str) -> bool {
+        let Some(root) = doc.containing_shadow_root(node) else { return true };
+        let Some(host) = doc.shadow_host(root).filter(|&h| doc.containing_shadow_root(h).is_none()) else { return false };
+        if doc.element(node).is_none_or(|e| e.attr("part").is_none()) {
+            return false;
+        }
+        let matcher = SelectorMatcher::new(doc, state);
+        let index = self.index.for_scope(None);
+        index.part.iter().any(|&i| {
+            let r = &index.rules[i];
+            r.decls.iter().any(|d| d.name.eq_ignore_ascii_case(property)) && rabbithole_css::selector::matches_part(&matcher, &r.selector, doc, node, host, false)
+        })
+    }
+
+    /// The styles of the view transition pseudo-element tree of `root` (the
+    /// root element) for `groups`, from the user-agent and author rules
+    /// (CSS View Transitions 1 §3 and §6). Each part inherits from the one
+    /// above it: `::view-transition`, group, image pair, old / new.
+    pub fn view_transition_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, groups: &[crate::VtGroupSpec]) -> Option<crate::VtStyles> {
+        use rabbithole_css::selector::{vt_pseudo, VtKind};
+        let origin = tree.get(root)?.clone();
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(root).cloned().flatten().unwrap_or_else(Vars::empty);
+        let part = |parent: &ComputedStyle, kind: VtKind, name: &str, classes: &[String], only_child: bool, extra: &[rabbithole_css::Declaration]| -> Rc<ComputedStyle> {
+            let accept = |p: Option<rabbithole_css::PseudoElement>| match p {
+                Some(rabbithole_css::PseudoElement::ViewTransition(a)) => {
+                    let d = vt_pseudo(a);
+                    d.kind == kind
+                        && (kind == VtKind::Root
+                            || (d.name.as_deref().map_or(true, |n| n == name)
+                                && d.classes.iter().all(|c| classes.contains(c))
+                                && (!d.only_child || only_child)))
+                }
+                _ => false,
+            };
+            match crate::cascade::pseudo_style_authored(doc, root, parent, &vars, tree.root_font_size, &cx, &accept, extra, true) {
+                Some((mut st, _, _)) => {
+                    // Font metrics and the text color follow the originating element.
+                    st.font_size = origin.font_size;
+                    st.line_height = origin.line_height;
+                    st.line_height_number = origin.line_height_number;
+                    Rc::new(st)
+                }
+                None => Rc::new(parent.clone()),
+            }
+        };
+        let names = |list: &[&str]| {
+            let mut value = Vec::new();
+            for name in list {
+                if !value.is_empty() {
+                    value.extend([rabbithole_css::Token::Comma, rabbithole_css::Token::Whitespace]);
+                }
+                value.push(rabbithole_css::Token::Ident(name.to_string()));
+            }
+            rabbithole_css::Declaration { name: "animation-name".into(), value, important: false }
+        };
+        let top = part(&origin, VtKind::Root, "", &[], false, &[]);
+        let mut out: Vec<crate::VtGroupStyles> = Vec::with_capacity(groups.len());
+        for g in groups {
+            // (The group moves only between two states: CSS View Transitions 1
+            // §update pseudo-element styles.)
+            let both = g.old.is_some() && g.new.is_some();
+            let mut anim = Vec::new();
+            if both {
+                anim.push(names(&[&format!("-ua-view-transition-group-anim-{}", g.name)]));
+            }
+            if let Some(((w, h), m)) = g.geometry {
+                use rabbithole_css::{Declaration, Tokenizer};
+                let tokens = |css: String| Tokenizer::tokenize(&css);
+                let about = crate::vt_group_transform(w, h, m);
+                anim.push(Declaration { name: "width".into(), value: tokens(format!("{w}px")), important: false });
+                anim.push(Declaration { name: "height".into(), value: tokens(format!("{h}px")), important: false });
+                anim.push(Declaration { name: "transform".into(), value: tokens(format!("matrix({}, {}, {}, {}, {}, {})", about[0], about[1], about[2], about[3], about[4], about[5])), important: false });
+            }
+            anim.extend(g.copied.iter().map(|&(name, value)| rabbithole_css::Declaration { name: name.into(), value: rabbithole_css::Tokenizer::tokenize(value), important: false }));
+            // (A nested group inherits from the box holding it.)
+            let above = g.parent.and_then(|p| out.get(p)).and_then(|p| p.children.clone()).unwrap_or_else(|| top.clone());
+            let group = part(&above, VtKind::Group, &g.name, &g.group_classes, false, &anim);
+            let children = g.children_box.as_ref().map(|(w, radius)| {
+                use rabbithole_css::{Declaration, Tokenizer};
+                let ua = |name: &str, css: String| Declaration { name: name.into(), value: Tokenizer::tokenize(&css), important: false };
+                let mut extra = vec![ua("box-sizing", "border-box".into()), ua("border-style", "solid".into()), ua("border-color", "transparent".into()), ua("border-width", format!("{}px {}px {}px {}px", w[0], w[1], w[2], w[3]))];
+                if !radius.is_empty() {
+                    extra.push(ua("border-radius", radius.clone()));
+                }
+                part(&group, VtKind::Children, &g.name, &g.group_classes, false, &extra)
+            });
+            let mut pair = part(&group, VtKind::ImagePair, &g.name, &g.group_classes, false, &[]);
+            // (Inheriting its timing from the group copied the group's animation names.)
+            if pair.animations.iter().any(|a| a.name != "none") {
+                let mut st = (*pair).clone();
+                st.animations.iter_mut().for_each(|a| a.name = "none".into());
+                pair = Rc::new(st);
+            }
+            let only = g.old.is_some() != g.new.is_some();
+            let fade = |name: &str| if both { names(&[name, "-ua-mix-blend-mode-plus-lighter"]) } else { names(&[name]) };
+            // (The blend animation runs with the fade's inherited timing.)
+            let timed = |mut st: Rc<ComputedStyle>| {
+                if let [first, blend] = st.animations.as_slice() {
+                    if blend.name == "-ua-mix-blend-mode-plus-lighter" {
+                        let blend = crate::Animation { name: blend.name.clone(), ..first.clone() };
+                        let st = Rc::make_mut(&mut st);
+                        st.animations[1] = blend;
+                        st.animation_timing_shared = true;
+                    }
+                }
+                st
+            };
+            let old = g.old.as_ref().map(|_| part(&pair, VtKind::Old, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-out")]));
+            let new = g.new.as_ref().map(|_| part(&pair, VtKind::New, &g.name, &g.group_classes, only, &[fade("-ua-view-transition-fade-in")]));
+            let (old, new) = (old.map(timed), new.map(timed));
+            out.push(crate::VtGroupStyles { group, pair, old, new, children });
+        }
+        Some(crate::VtStyles { root: top, groups: out })
+    }
+
+    /// Whether any rule styles a carousel pseudo-element.
+    pub fn has_carousel(&self) -> bool {
+        self.index.has_carousel
+    }
+
+    /// The styles of the carousel pseudo-elements of every rendered element
+    /// (CSS Overflow 5 §3), in the given states.
+    pub fn carousel_styles(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, states: &CarouselStates) -> HashMap<NodeId, CarouselStyles> {
+        let mut out = HashMap::new();
+        if !self.index.has_carousel {
+            return out;
+        }
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        for (node, style) in tree.styles.iter().enumerate() {
+            let Some(style) = style.as_ref().filter(|s| !s.display.is_none()) else { continue };
+            if doc.element(node).is_none() || !doc.is_connected(node) {
+                continue;
+            }
+            let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+            let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+            let states_of = |part| states.get(&(node, part)).copied().unwrap_or(0);
+            let generated = |part, states| {
+                let s = carousel::pseudo_style(&origin, &cx, part, states);
+                (matches!(s.content, Content::Items(_)) && !s.display.is_none()).then(|| Rc::new(s))
+            };
+            let mut found = CarouselStyles::default();
+            found.target_group = crate::props::keyword_props::declared(style, "scroll-target-group") == Some("auto");
+            if crate::props::keyword_props::declared(style, "scroll-marker-group").is_some() {
+                let s = carousel::pseudo_style(&origin, &cx, CarouselPart::Group, states_of(CarouselPart::Group));
+                found.group = (!s.display.is_none()).then(|| Rc::new(s));
+            }
+            found.marker = generated(CarouselPart::Marker, states_of(CarouselPart::Marker));
+            for direction in carousel::button_directions(style) {
+                let part = CarouselPart::Button(direction);
+                let mut states = states_of(part);
+                if states & state::DISABLED == 0 {
+                    states |= state::ENABLED;
+                }
+                if let Some(s) = generated(part, states) {
+                    found.buttons.push((direction, s));
+                }
+            }
+            let column = states_of(CarouselPart::ColumnMarker) & !state::TARGET_CURRENT;
+            if let Some(normal) = generated(CarouselPart::ColumnMarker, column) {
+                let current = generated(CarouselPart::ColumnMarker, column | state::TARGET_CURRENT).unwrap_or_else(|| normal.clone());
+                found.column_marker = Some((normal, current));
+            }
+            if found != CarouselStyles::default() {
+                out.insert(node, found);
+            }
+        }
+        out
+    }
+
+    /// `getComputedStyle(node, "::scroll-marker")` and the like.
+    pub fn carousel_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, part: CarouselPart, states: &CarouselStates) -> Option<Rc<ComputedStyle>> {
+        let style = tree.get(node)?;
+        let matcher = SelectorMatcher::new(doc, opts.state);
+        let so_far = crate::cascade::StyledSoFar { styles: &tree.styles, vars: &self.vars, overlay: None };
+        crate::registered::activate(&self.index.registrations);
+        let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
+        let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
+        let origin = Origin { doc, node, style, vars: &vars, root_font_size: tree.root_font_size };
+        let part = match part {
+            CarouselPart::Button(d) => CarouselPart::Button(carousel::physical_direction(style, d)?),
+            p => p,
+        };
+        Some(Rc::new(carousel::pseudo_style(&origin, &cx, part, states.get(&(node, part)).copied().unwrap_or(0))))
+    }
+
+    /// `getComputedStyle(root, "::view-transition-group(name)")` and the
+    /// like: the style the rules give the pseudo-element described by the
+    /// `atom` (see [`rabbithole_css::selector::vt_atom`]), as if both an old
+    /// and a new image existed for the name.
+    pub fn view_transition_computed(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, root: NodeId, atom: u16) -> Option<Rc<ComputedStyle>> {
+        use rabbithole_css::selector::{vt_pseudo, VtKind};
+        let d = vt_pseudo(atom);
+        let spec = crate::VtGroupSpec { name: d.name.clone().unwrap_or_else(|| "*".into()), group_classes: d.classes.clone(), old: Some(d.classes.clone()), new: Some(d.classes.clone()), geometry: None, parent: None, children_box: (d.kind == VtKind::Children).then(|| ([0.0; 4], String::new())), copied: Vec::new() };
+        let styles = self.view_transition_styles(doc, opts, tree, root, std::slice::from_ref(&spec))?;
+        let g = styles.groups.into_iter().next()?;
+        Some(match d.kind {
+            VtKind::Root => styles.root,
+            VtKind::Group => g.group,
+            VtKind::Children => g.children?,
+            VtKind::ImagePair => g.pair,
+            VtKind::Old => g.old?,
+            VtKind::New => g.new?,
+        })
     }
 
     /// The style of `::before`, `::after` or `::backdrop` of `node` when it
     /// has no box (no `content`, `display: none`, an originating element
     /// that is not rendered): what `getComputedStyle(node, "::before")`
-    /// reports. `None` when no rule styles it.
+    /// reports. Without a rule it only inherits.
     pub fn pseudo_computed_without_box(&self, doc: &Document, opts: &StyleOptions, tree: &StyledTree, node: NodeId, which: rabbithole_css::PseudoElement) -> Option<Rc<ComputedStyle>> {
-        // (Only container queries depend on the originating element's
-        // state in a way the plain computed-style fallback cannot follow.)
-        if !self.index.has_container_queries || !self.has_pseudo_rules(which) {
-            return None;
-        }
         let origin = match tree.get(node) {
             Some(s) => s.clone(),
             None => self.style_chain_from(doc, opts, node, Some(tree))?,
@@ -2645,7 +3363,12 @@ impl StyleEngine {
         crate::registered::activate(&self.index.registrations);
         let cx = MatchCtx { scopes: &self.index, env: &self.env, opts, matcher: &matcher, bloom: None, style_source: Some(&so_far as &dyn rabbithole_css::container::StyleSource) };
         let vars = self.vars.get(node).cloned().flatten().unwrap_or_else(Vars::empty);
-        crate::cascade::highlight_pseudo_style(doc, node, &origin, &vars, tree.root_font_size, &cx, which, true).map(|(s, _)| Rc::new(s))
+        let mut style = crate::cascade::highlight_pseudo_style(doc, node, &origin, &vars, tree.root_font_size, &cx, which, true)
+            .map_or_else(|| ComputedStyle::inherit_from(&origin), |(s, _)| s);
+        if style.display == Display::Inline && matches!(origin.display, Display::Flex | Display::InlineFlex | Display::Grid | Display::InlineGrid) {
+            style.display = Display::Block;
+        }
+        Some(Rc::new(style))
     }
 
     /// Highlight pseudo-element (`::selection`, `::highlight(name)`)

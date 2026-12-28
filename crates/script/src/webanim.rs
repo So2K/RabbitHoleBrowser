@@ -19,6 +19,74 @@ use rabbithole_js::{JsResult, Realm, Value, V};
 use crate::env::with_env;
 use crate::host::*;
 
+/// An animation target that is a pseudo-element is keyed by its originating
+/// element and the pseudo-element in the top bits of one `NodeId`; an
+/// element keeps its plain id.
+// (The codes above the CSS2 pseudo-elements name view transition parts by
+// their interned atom; see `rabbithole_css::selector::vt_atom`.)
+const PSEUDO_SHIFT: u32 = usize::BITS - if usize::BITS >= 64 { 17 } else { 11 };
+/// The first code of a view transition pseudo-element.
+const VT_CODE: usize = 8;
+
+fn pseudo_code(pseudo: rabbithole_css::PseudoElement) -> Option<usize> {
+    use rabbithole_css::PseudoElement::*;
+    Some(match pseudo {
+        Before => 1,
+        After => 2,
+        Marker => 3,
+        FirstLetter => 4,
+        FirstLine => 5,
+        Backdrop => 6,
+        ViewTransition(atom) => Some(VT_CODE + atom as usize).filter(|c| *c >> (usize::BITS - PSEUDO_SHIFT) == 0)?,
+        _ => return None,
+    })
+}
+
+/// The animation target key of `node`, or of its pseudo-element (`None`
+/// when the pseudo-element cannot be animated).
+pub fn pseudo_key(node: NodeId, pseudo: Option<rabbithole_css::PseudoElement>) -> Option<NodeId> {
+    match pseudo {
+        None => Some(node),
+        Some(p) => pseudo_code(p).map(|c| node | (c << PSEUDO_SHIFT)),
+    }
+}
+
+/// The element of an animation target key.
+pub fn key_node(key: NodeId) -> NodeId {
+    key & ((1usize << PSEUDO_SHIFT) - 1)
+}
+
+/// The pseudo-element of an animation target key, if it names one.
+pub fn key_pseudo(key: NodeId) -> Option<rabbithole_css::PseudoElement> {
+    use rabbithole_css::PseudoElement::*;
+    match key >> PSEUDO_SHIFT {
+        1 => Some(Before),
+        2 => Some(After),
+        3 => Some(Marker),
+        4 => Some(FirstLetter),
+        5 => Some(FirstLine),
+        6 => Some(Backdrop),
+        c if c >= VT_CODE => Some(ViewTransition((c - VT_CODE) as u16)),
+        _ => None,
+    }
+}
+
+/// The selector of an animatable pseudo-element (`effect.pseudoElement`,
+/// the `pseudoElement` of animation and transition events).
+pub fn pseudo_name(pseudo: rabbithole_css::PseudoElement) -> &'static str {
+    use rabbithole_css::PseudoElement::*;
+    match pseudo {
+        Before => "::before",
+        After => "::after",
+        Marker => "::marker",
+        FirstLetter => "::first-letter",
+        FirstLine => "::first-line",
+        Backdrop => "::backdrop",
+        ViewTransition(atom) => rabbithole_css::selector::vt_pseudo_text(atom),
+        _ => "",
+    }
+}
+
 /// One keyframe of a script effect.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WebAnimKeyframe {
@@ -266,6 +334,21 @@ fn anim_frames(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
     let id = num(realm, arg(args, 0))? as u64;
     let node = element_node(realm, &arg(args, 1));
     let list = arg(args, 2);
+    // The effect's pseudo-element: its target key replaces the element's. One
+    // that cannot be animated (or styled here) has no effect on rendering.
+    let pseudo = if arg(args, 3).is_undefined() { String::new() } else { let v = arg(args, 3); realm.to_rust_string(v)? };
+    let node = match pseudo.as_str() {
+        "" => node,
+        "::before" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Before))),
+        "::after" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::After))),
+        "::marker" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Marker))),
+        "::first-letter" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLetter))),
+        "::first-line" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::FirstLine))),
+        "::backdrop" => node.and_then(|n| pseudo_key(n, Some(rabbithole_css::PseudoElement::Backdrop))),
+        // (Only the document element originates view transition parts here.)
+        text if text.starts_with("::view-transition") => node.and_then(|n| pseudo_key(n, rabbithole_css::selector::parse_view_transition_pseudo(text))),
+        _ => None,
+    };
     let mut frames = Vec::new();
     for i in 0..length(realm, &list)? {
         let f = get_index(realm, &list, i)?;
@@ -437,7 +520,9 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
         return object_from(realm, vec![("id", Value::Number(info.id as f64)), ("ended", Value::Bool(true))]);
     }
     let origin = state().borrow().time_origin;
-    let target = wrap_main(realm, info.node);
+    // (A pseudo-element's animation targets its originating element.)
+    let target = wrap_main(realm, key_node(info.node));
+    let pseudo = key_pseudo(info.node).map_or(Value::Null, |p| Value::str(pseudo_name(p)));
     let opt = |v: Option<f64>| v.map(Value::Number).unwrap_or(Value::Null);
     let mut frames = Vec::new();
     for (offset, easing, composite, props) in &info.keyframes {
@@ -487,6 +572,7 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
             ("timeline", timeline),
             ("id", Value::Number(info.id as f64)),
             ("target", target),
+            ("pseudo", pseudo),
             ("transition", Value::Bool(info.transition)),
             ("name", Value::str(&info.name)),
             ("startTime", opt(info.start_time.map(|s| s - origin))),
@@ -509,6 +595,7 @@ fn info_object(realm: &mut Realm, info: CssAnimationInfo) -> Value {
 
 /// `cssAnimations()`: the main document's CSS animations and transitions.
 fn css_animations(realm: &mut Realm, _this: Value, _args: &[Value]) -> JsResult<Value> {
+    crate::cssom::flush_pending_sheets(realm)?;
     let infos = with_env(|env| env.css_animations());
     let list: Vec<Value> = infos.into_iter().map(|i| info_object(realm, i)).collect();
     Ok(array(realm, list))
@@ -557,7 +644,7 @@ pub(crate) fn install(realm: &mut Realm, o: rabbithole_js::ObjectId) {
     realm.define_method(o, "animSetActive", 1, anim_set_active);
     realm.define_method(o, "animWatch", 1, anim_watch);
     realm.define_method(o, "animWake", 0, anim_wake);
-    realm.define_method(o, "animFrames", 3, anim_frames);
+    realm.define_method(o, "animFrames", 4, anim_frames);
     realm.define_method(o, "animProgress", 5, anim_progress);
     realm.define_method(o, "animDrop", 1, anim_drop);
     realm.define_method(o, "animCommit", 3, anim_commit);

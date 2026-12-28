@@ -1,6 +1,8 @@
 //! The content thread of a tab: owns the engine and the page, runs loads,
 //! scripts, timers and input handling, and paints frames.
 
+use crate::profile::EntrySource;
+use rabbithole_engine::net::ReferrerPolicy;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::Arc;
@@ -8,7 +10,10 @@ use std::time::{Duration, Instant};
 
 use rabbithole_engine::dom::{ControlDirection, ControlSelection, Document, NodeId};
 use rabbithole_engine::gfx::{Canvas, Color, Rect};
+use rabbithole_engine::layout::tree::clamp_scroll;
 use rabbithole_engine::layout::{DisplayItem, DisplayList, LayerKind, LayerPlan, LayoutBox};
+use rabbithole_engine::net::csp::RefusedForm;
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::script::EventInit;
 use rabbithole_engine::scripting::{input_event_init, input_init, key_fires_keypress, key_init, plain_init};
@@ -57,9 +62,11 @@ const AHEAD_STEP: f32 = 0.25;
 const AHEAD_KEEP: f32 = 0.75;
 /// When a scroll has ended, top the margins up to the rest margin unless this fraction of it is painted both ways.
 const REST_KEEP: f32 = 0.9;
-/// Speeds are estimated from scroll messages at least this far apart; a longer gap restarts the estimate.
+/// Speeds are estimated from scroll messages at least this far apart; a gap as long as the one that
+/// ends a scroll restarts the estimate. (Shorter gaps are the tab's own turns: the messages of a
+/// long one are read in one burst after it, and the next burst's first message measures them.)
 const VEL_MIN_DT: Duration = Duration::from_millis(4);
-const VEL_MAX_DT: Duration = Duration::from_millis(150);
+const VEL_MAX_DT: Duration = SCROLL_DIR_TTL;
 const VEL_ALPHA: f32 = 0.4;
 
 /// Largest margin ahead, in viewport heights. A tile row of the A50 (1080 px
@@ -313,6 +320,19 @@ struct CachedLayer {
     layer: Arc<PageLayer>,
 }
 
+/// A fixed layer that reads what is below it, with the pixels it read:
+/// reused while both its items and those pixels are the same.
+struct CachedBackdrop {
+    /// Raster size, scale and font generation.
+    key: (u32, u32, f32, (u64, u64)),
+    items: Vec<DisplayItem>,
+    /// Where the page was, and the layers under this one.
+    at: ((f32, f32), (f32, f32)),
+    under: Vec<Arc<PageLayer>>,
+    read: Vec<u32>,
+    layer: Arc<PageLayer>,
+}
+
 /// Paint statistics (tests, `RH_DEBUG_CONTENT`).
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct PaintStats {
@@ -324,6 +344,12 @@ pub(crate) struct PaintStats {
     pub nanos: u64,
     /// Fixed layers rastered from their items (not reused or moved).
     pub layer_rasters: u64,
+    /// Of those, fixed layers brought up to date by painting only the damaged rectangles again.
+    pub layer_patches: u64,
+    /// Device pixels the fixed layer rasters covered (a whole layer, or the rectangles of a patch).
+    pub layer_raster_area: u64,
+    /// Fixed layers with a backdrop effect rastered.
+    pub backdrop_rasters: u64,
     /// Paints whose frame equalled the one already sent, so none was sent.
     pub skipped: u64,
     /// Paints made while animation steps were throttled (the paint before it saw no change).
@@ -462,6 +488,9 @@ pub(super) fn run(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink, rx
 mod remote;
 
 struct Worker {
+    /// Tests: who waits for the tab to be idle (see `ToContent::TestIdle`).
+    #[cfg(test)]
+    idle_waiters: Vec<(std::sync::mpsc::Sender<Result<(), &'static str>>, bool)>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     remote: remote::State,
     tab_id: u64,
@@ -478,10 +507,18 @@ struct Worker {
     pending: Option<(Url, bool)>,
     /// Local realm operation; it is never sent to a loader/network thread.
     service_worker_navigation: Option<rabbithole_engine::PendingServiceWorkerNavigation>,
+    /// Who started the navigation a service worker is answering.
+    navigation_initiator: Initiator,
+    /// Who asked for the document being loaded, for its history entry.
+    committing: EntrySource,
     navigation_client: Option<(u64, rabbithole_engine::script::ServiceWorkerClient)>,
+    /// The generation of the committed page: its script sources can arrive
+    /// while a later navigation still waits for its answer.
+    document_generation: u64,
     /// The committed page waits for its script sources.
     awaiting_scripts: bool,
-    /// Load-time scripts are running in slices (since when).
+    /// Load-time scripts are running in slices (since when). They rest while
+    /// a navigation waits for its answer (see [`Worker::load_scripts_due`]).
     running_scripts: Option<Instant>,
     /// The last turn skipped running timers to paint first.
     tick_deferred: bool,
@@ -502,6 +539,8 @@ struct Worker {
     press: Option<Press>,
     find: Find,
     last_scroll_dispatch: Instant,
+    /// Positions sent to the UI that it has not repeated yet.
+    asked_scrolls: std::collections::VecDeque<(f32, f32)>,
     settle_pending: Option<SettlePending>,
     /// When the last document was committed, until its first frame is sent
     /// (Android memory diagnostics).
@@ -524,6 +563,9 @@ struct Worker {
     /// (the last position of a gesture must reach scroll listeners and
     /// IntersectionObservers).
     scroll_event_pending: bool,
+    /// Containers scrolled since the last rendering update, in the order
+    /// first scrolled: each is owed one `scroll` event.
+    scrolled_containers: Vec<NodeId>,
     /// Vertical direction of the last page scroll (-1 up, 1 down, 0 none)
     /// and when it happened: the overscan is biased ahead of it.
     scroll_dir: i8,
@@ -578,6 +620,10 @@ struct Worker {
     compositor: bool,
     anim_follow: Option<AnimFollow>,
     layer_cache: Vec<CachedLayer>,
+    /// The fixed runs the mobile layer budget last turned down.
+    #[cfg(any(test, target_os = "android"))]
+    over_budget: Option<OverBudget>,
+    backdrop_cache: Vec<CachedBackdrop>,
     fixed_trace: Option<&'static str>,
     paint_stats: PaintStats,
     /// Node outlined for the devtools Elements view.
@@ -630,6 +676,7 @@ impl Worker {
         engine.loader.defer_scripts = true;
         engine.console_to_stderr = config.console_to_stderr;
         engine.share_local_storage(config.local_storage.clone());
+        engine.share_session_storage(config.session_storage.clone());
         engine.indexed_db = config.indexed_db.clone();
         if let Err(error) = engine.service_workers.configure_cache_storage(config.cache_storage.clone()) {
             eprintln!("RabbitHole tab Cache Storage: {error}");
@@ -661,7 +708,12 @@ impl Worker {
             generation: 0,
             pending: None,
             service_worker_navigation: None,
+            navigation_initiator: Initiator::default(),
+            committing: EntrySource::default(),
             navigation_client: None,
+            #[cfg(test)]
+            idle_waiters: Vec::new(),
+            document_generation: 0,
             awaiting_scripts: false,
             running_scripts: None,
             tick_deferred: false,
@@ -677,6 +729,7 @@ impl Worker {
             press: None,
             find: Find::default(),
             last_scroll_dispatch: Instant::now(),
+            asked_scrolls: Default::default(),
             settle_pending: None,
             #[cfg(target_os = "android")]
             commit_at: None,
@@ -686,6 +739,7 @@ impl Worker {
             post_navigation_due: None,
             reclaim_retry: None,
             scroll_event_pending: false,
+            scrolled_containers: Vec::new(),
             scroll_dir: 0,
             scroll_dir_at: Instant::now(),
             scroll_v: 0.0,
@@ -717,6 +771,9 @@ impl Worker {
             compositor: fake_compositor(),
             anim_follow: None,
             layer_cache: Vec::new(),
+            #[cfg(any(test, target_os = "android"))]
+            over_budget: None,
+            backdrop_cache: Vec::new(),
             fixed_trace: None,
             paint_stats: PaintStats::default(),
             inspect: None,
@@ -787,7 +844,8 @@ impl Worker {
                 },
                 }
             };
-            self.busy.store(now_ms(), Ordering::Relaxed);
+            self.busy.store(now_ms(), Ordering::SeqCst);
+            super::hang::task_started();
             let timed_out = first.is_none();
             let mut batch: Vec<Inbox> = first.into_iter().collect();
             while let Ok(m) = rx.try_recv() {
@@ -796,17 +854,29 @@ impl Worker {
             let t0 = Instant::now();
             let cpu0 = if debug_content() { rabbithole_js::realm::thread_cpu_time() } else { None };
             let mut messages_start = t0;
+            // At most one animation frame per turn: scrolling must not
+            // start one where this counter has already moved.
+            let frames = self.animation_frames();
+            let mut scrolls_delivered = false;
             if self.tick_deferred {
                 // Timers held back last turn (a frame went out first) run
                 // before anything that arrived since.
                 self.tick_deferred = false;
-                self.tick_if_due(true);
+                if self.scrolled_containers.is_empty() {
+                    self.tick_if_due(true);
+                } else {
+                    self.deliver_container_scrolls();
+                    scrolls_delivered = true;
+                }
                 if debug_content() {
                     messages_start = Instant::now();
                 }
             }
             for m in coalesce(batch) {
                 match m {
+                    // (Not through `handle`: waiting changes nothing about the page or its frames.)
+                    #[cfg(test)]
+                    Inbox::Ui(ToContent::TestIdle { reply, timers }) => self.idle_waiters.push((reply, timers)),
                     Inbox::Ui(msg) => {
                         if is_user_input(&msg) {
                             self.interacted = true;
@@ -826,19 +896,31 @@ impl Worker {
                 }
             }
             self.poll_service_worker_navigation();
+            // Every queued scroll step has been applied: the containers get
+            // their events and one rendering update, unless a frame already
+            // ran in this turn (then in the next one).
+            if !self.scrolled_containers.is_empty() && self.animation_frames() == frames {
+                self.deliver_container_scrolls();
+                scrolls_delivered = true;
+            }
             let t1 = Instant::now();
             self.flush_scroll_event();
             let t2 = Instant::now();
-            if self.running_scripts.is_some() && t1 - t0 < SCRIPT_SLICE {
+            if self.load_scripts_due() && t1 - t0 < SCRIPT_SLICE {
                 self.continue_scripts();
             }
             // After a long stretch of event handlers or scripts, paint and
             // send a frame first: due timers run at the start of the next
             // turn, before the messages that arrived meanwhile.
-            if t0.elapsed() < SCRIPT_SLICE {
-                self.tick_if_due(timed_out);
-            } else {
+            if t0.elapsed() >= SCRIPT_SLICE {
                 self.tick_deferred = true;
+            } else {
+                if !scrolls_delivered || self.animation_frames() == frames {
+                    self.tick_if_due(timed_out);
+                }
+                if timed_out && !self.find.query.is_empty() && self.page.as_ref().and_then(|p| p.find_retry_in()).is_some_and(|d| d.is_zero()) {
+                    self.refresh_find(false);
+                }
             }
             self.consent_tick();
             self.send_session_changes();
@@ -871,6 +953,45 @@ impl Worker {
                     ms(t3, Instant::now()),
                     ms(t0, messages_start)
                 );
+            }
+            #[cfg(test)]
+            self.answer_idle_waiters();
+        }
+    }
+
+    /// Tests: what is still to be done before the frame the UI has is the last one.
+    #[cfg(test)]
+    fn not_idle(&self, timers: bool) -> Option<&'static str> {
+        let page = self.page.as_ref();
+        let shown = self.active && page.is_some();
+        // What makes the loop come back at once (a script slice, a deferred tick, and whatever else is
+        // added to `next_wakeup`). Without `timers`, not for a timer or frame that is due.
+        let timer_due = self.tick_deferred || page.and_then(|p| p.next_script_due()).is_some_and(|due| due <= self.engine.start.elapsed().as_secs_f64() * 1000.0);
+        let due_now = self.next_wakeup() == Some(Duration::ZERO) && (timers || !timer_due);
+        [
+            (due_now, "work due at once"),
+            (self.running_scripts.is_some() || self.awaiting_scripts, "scripts"),
+            (self.pending.is_some() || self.service_worker_navigation.is_some(), "a navigation"),
+            (self.load_phase.is_some() || self.remaining_load_phase().is_some(), "loading (images still in flight)"),
+            (self.scroll_event_pending, "a scroll event"),
+            (timers && page.is_some_and(|p| p.next_script_due().is_some()), "a timer or an animation frame"),
+            (shown && self.dirty, "a paint"),
+            (shown && self.tiles_wake, "tiles to take in"),
+            (shown && self.tiles.pending() > 0, "tiles rastering in the background"),
+            (shown && self.tiles.retry_in().is_some(), "margin tiles not started"),
+            (shown && self.ahead_on && self.scroll_dir != 0, "the margins after a scroll"),
+            (shown && self.scale_anim_until.is_some(), "a scale animation"),
+        ]
+        .into_iter()
+        .find_map(|(left, what)| left.then_some(what))
+    }
+
+    #[cfg(test)]
+    fn answer_idle_waiters(&mut self) {
+        for (reply, timers) in std::mem::take(&mut self.idle_waiters) {
+            let left = self.not_idle(timers);
+            if reply.send(left.map_or(Ok(()), Err)).is_ok() && left.is_some() {
+                self.idle_waiters.push((reply, timers));
             }
         }
     }
@@ -996,7 +1117,7 @@ impl Worker {
     fn settle_step(&self) -> SettleStep {
         match &self.settle_pending {
             None => SettleStep::Wait,
-            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.running_scripts.is_some() || self.tick_deferred || self.teardown_more),
+            Some(p) => settle_step(p.since.elapsed(), self.last_input.elapsed(), self.gc_more, self.load_scripts_due() || self.tick_deferred || self.teardown_more),
         }
     }
 
@@ -1061,7 +1182,7 @@ impl Worker {
 
     /// How long to wait for messages before running timers.
     fn next_wakeup(&self) -> Option<Duration> {
-        if self.running_scripts.is_some() || self.tick_deferred {
+        if self.load_scripts_due() || self.tick_deferred || (!self.scrolled_containers.is_empty() && self.page.is_some()) {
             return Some(Duration::ZERO);
         }
         let mut wait: Option<f64> = self.service_worker_navigation.as_ref().map(|_| 10.0);
@@ -1106,6 +1227,11 @@ impl Worker {
         if self.ahead_on && self.scroll_dir != 0 && self.active && self.page.is_some() {
             // Come back when the scroll has ended, to prepaint the margins of a page at rest.
             let ms = SCROLL_DIR_TTL.saturating_sub(self.scroll_dir_at.elapsed()).as_secs_f64() * 1000.0 + 1.0;
+            wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
+        }
+        // A search has a change in skipped contents to read later.
+        if let Some(d) = self.page.as_ref().filter(|_| !self.find.query.is_empty()).and_then(|p| p.find_retry_in()) {
+            let ms = d.as_secs_f64() * 1000.0;
             wait = Some(wait.map(|w| w.min(ms)).unwrap_or(ms));
         }
         if self.scroll_event_pending {
@@ -1158,15 +1284,30 @@ impl Worker {
         };
         if scrolled {
             self.dirty = true;
-            // The container fires `scroll` (not bubbling); its
-            // IntersectionObservers re-check.
-            if let Some(node) = container {
-                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
-                self.after_script_activity();
+            // The container fires `scroll` in the next rendering update,
+            // once however many steps were queued.
+            if let Some(node) = container.filter(|n| !self.scrolled_containers.contains(n)) {
+                self.scrolled_containers.push(node);
             }
-        } else {
+        } else if !self.page.as_ref().is_some_and(|page| self.engine.overscroll_contained(page, doc, (x, y), dx, dy)) {
             self.send(FromContent::ScrollBy { dx, dy, precise });
         }
+    }
+
+    fn animation_frames(&self) -> u64 {
+        self.page.as_ref().map_or(0, |p| p.animation_frame_serial())
+    }
+
+    /// The rendering update owed to scrolled containers: one `scroll` event
+    /// (not bubbling) each, then their IntersectionObservers re-check.
+    fn deliver_container_scrolls(&mut self) {
+        // Taken first: a handler that scrolls again is served by a later turn.
+        for node in std::mem::take(&mut self.scrolled_containers) {
+            if self.page.as_ref().is_some_and(|p| p.doc.is_connected(node)) {
+                self.dispatch_to(node, "scroll", EventInit::simple(false, false));
+            }
+        }
+        self.after_script_activity();
     }
 
     fn remaining_load_phase(&self) -> Option<&'static str> {
@@ -1205,6 +1346,7 @@ impl Worker {
         let media = page.media_active();
         if !fullscreen {
             rabbithole_engine::script::clear_orientation_lock();
+            rabbithole_engine::script::clear_keyboard_lock();
         }
         let orientation = if fullscreen { OrientationLock::parse(rabbithole_engine::script::orientation_lock().as_deref()) } else { OrientationLock::None };
         let console_lines = lines;
@@ -1214,6 +1356,7 @@ impl Worker {
             focus_control: self.embedded_control(),
             has_selection: self.has_selection(), wheel_listeners, wheel_blocking, touch_blocking, touch_listeners, scroll_lock_x, scroll_lock_y,
             inner_scroll_target, blocked: self.blocked_here(), fullscreen, media, orientation,
+            keyboard_lock: fullscreen && rabbithole_engine::script::keyboard_lock(),
         };
         if !console_lines.is_empty() {
             self.send(FromContent::Console(console_lines));
@@ -1229,7 +1372,8 @@ impl Worker {
         }
         if matches!(self.load_phase, Some("Loading images" | "Loading")) && self.remaining_load_phase().is_none() {
             self.load_phase = None;
-            self.send(FromContent::Loading(None));
+            // (The loading line is the navigation's now.)
+            if !self.navigating() { self.send(FromContent::Loading(None)); }
         }
         if self.active && self.scale_anim_until.is_some_and(|t| Instant::now() >= t) {
             self.dirty = true;
@@ -1302,6 +1446,16 @@ impl Worker {
                 self.apply_outcome(out);
             }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FrameGrant(features) => self.engine.set_remote_grant(features),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteFullscreen { id, navigation, on } => {
+                let Some(page) = self.page.as_mut() else { return };
+                if self.engine.set_remote_frame_fullscreen(page, id, navigation, on) {
+                    self.dirty = true;
+                    self.after_script_activity();
+                }
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => self.engine.set_remote_siblings(origin, peers),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => {
@@ -1312,18 +1466,18 @@ impl Worker {
             ToContent::ContextNavigate { id, ticket, request, replace, blank, javascript_origin } => {
                 let Some(binding) = self.config.window_context.clone().filter(|binding| binding.id == id) else { return };
                 if !binding.acknowledge(ticket) { return; }
-                if let Some(seed) = blank {
+                if blank.is_some() {
                     self.generation += 1;
                     self.service_worker_navigation = None;
                     self.navigation_client = None;
                     self.pending = None;
-                    if !binding.prepare_blank(seed) { return; }
+                    if !binding.prepare_blank(ticket) { return; }
                     self.show_html("<!doctype html><html><head></head><body></body></html>", request.url, !replace);
                 } else {
                     // The owner already checked scheme/familiarity and bounded
                     // this command. Avoid moving large URLs into the UI queue.
                     if request.url.scheme == "javascript" {
-                        if javascript_origin.as_ref().is_some_and(|key| binding.allow_javascript(key)) { self.handle(ToContent::JavascriptUrl(request.url)); }
+                        if javascript_origin.is_some() && binding.allow_javascript(ticket) { self.handle(ToContent::JavascriptUrl(request.url)); }
                     }
                     else { self.send(FromContent::Loading(Some("Loading"))); self.navigate(request, !replace); }
                 }
@@ -1341,14 +1495,18 @@ impl Worker {
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
                 self.pending = None;
+                self.committing = EntrySource::default();
                 self.show_html(&html, url, push_history);
             }
             ToContent::TraverseSameDocument(url) => self.traverse_same_document(url),
             ToContent::Stop => {
                 self.service_worker_navigation = None;
                 self.navigation_client = None;
-                if self.pending.take().is_some() || self.awaiting_scripts || self.load_phase.is_some() {
+                let navigating = self.pending.take().is_some();
+                if navigating || self.awaiting_scripts || self.load_phase.is_some() {
                     self.generation += 1;
+                    // (What a navigation held back is stopped with it.)
+                    if navigating { self.running_scripts = None; }
                     self.awaiting_scripts = false;
                     self.load_phase = None;
                     self.send(FromContent::Loading(None));
@@ -1368,6 +1526,11 @@ impl Worker {
                 self.settle_pending = Some(SettlePending { since: t, request: t.elapsed() });
             }
             ToContent::MemReport(label) => self.mem_report(label),
+            ToContent::ForgetStorage => {
+                for store in [&self.engine.local_storage, &self.engine.session_storage] {
+                    if let Ok(mut store) = store.lock() { store.forget(); }
+                }
+            }
             ToContent::Resize(view) => self.resize(view),
             ToContent::SetActive(active) => {
                 self.active = active;
@@ -1376,6 +1539,11 @@ impl Worker {
                     self.reset_scale_tracking();
                 }
                 self.apply_offscreen();
+                if !active {
+                    // What the hidden tab gives up below stays resident in the
+                    // allocator (S8 idle renderers held ~20 MB free) until a purge.
+                    crate::gui::memlog::purge_later();
+                }
                 if active {
                     self.dirty = true;
                 }
@@ -1398,6 +1566,9 @@ impl Worker {
                 }
             }
             ToContent::Scroll { x, y } => self.on_ui_scroll(x, y),
+            ToContent::ScrollHeld(held) => {
+                if let Some(page) = self.page.as_mut() { self.engine.hold_user_scroll(page, held); }
+            }
             ToContent::PointerMove { x, y, mods } => self.pointer_move(x, y, mods),
             ToContent::PointerLeave { mods } => self.pointer_leave(mods),
             ToContent::PointerDown { x, y, button, mods, click_count } => self.pointer_down(x, y, button, mods, click_count),
@@ -1496,6 +1667,8 @@ impl Worker {
                     self.after_script_activity();
                 }
             }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FormRefused(form) => self.form_refused(&form),
             ToContent::ShortcutLinks => {
                 if let Some(page) = self.page.as_ref() {
                     let links = crate::gui::shortcut::scan_page(page);
@@ -1511,7 +1684,7 @@ impl Worker {
                 self.pending = None;
                 self.show_html(&html, crate::gui::about_page("text"), true);
             }
-            ToContent::ShowReader { source, push_history } => self.show_reader(source, push_history),
+            ToContent::ShowReader { source, push_history, client } => self.show_reader(source, push_history, client),
             ToContent::Settings(s) => self.apply_settings(s),
             ToContent::PrintPdf(path) => self.print_pdf(path),
             ToContent::InspectTree => self.send_dom_tree(),
@@ -1529,22 +1702,26 @@ impl Worker {
                 self.inspect_node(node);
             }
             ToContent::SaveUrl(url) => {
-                let referer = self.page.as_ref().map(|p| p.url.clone());
                 let mut req = Request::get(url);
-                if let Some(r) = referer {
-                    req = req.with_referer(r);
+                if let Some(page) = self.page.as_ref() {
+                    req = req.with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(page.referrer_policy);
                 }
                 self.download(req);
             }
             ToContent::Shutdown => {
                 // Closing the tab unloads its document: pagehide/unload
-                // handlers and fetchLater() requests get their turn.
+                // handlers and fetchLater() requests get their turn. The
+                // script that was running may have been stopped for it.
+                rabbithole_js::StopSignal::clear_here();
+                let _cap = rabbithole_js::realm::WallDeadlineGuard::new(Instant::now() + super::CLOSE_GRACE);
                 if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
                     self.engine.unload_page(page);
                 }
                 self.quit = true;
             }
             ToContent::Crash => panic!("deliberate content thread crash"),
+            #[cfg(test)]
+            ToContent::TestIdle { .. } => unreachable!("taken by the loop"),
             #[cfg(test)]
             ToContent::RepaintEveryScroll => self.legacy_scroll = true,
             #[cfg(test)]
@@ -1685,13 +1862,16 @@ impl Worker {
     /// "Print": rasterize the page into A4 pages and write a PDF.
     fn print_pdf(&mut self, path: std::path::PathBuf) {
         let Some(page) = self.page.as_mut() else { return };
-        // Everything is printed: no painted-area shortcut.
+        // Everything is printed: no painted-area shortcut, and nothing
+        // left out for being far from view.
+        self.engine.render_whole_page(page, true);
         page.incr.present_area = None;
-        self.engine.present(page);
+        self.engine.present_everything(page);
         let t = Instant::now();
         let pages = crate::gui::pdf::paginate(&page.display_list, &page.fonts, page.viewport.width, page.content_height(), page.background, 2.0);
         let title = if page.title.trim().is_empty() { page.url.to_string() } else { page.title.trim().to_string() };
         let pdf = crate::gui::pdf::write_pdf(&pages, crate::gui::pdf::A4, &title);
+        self.engine.render_whole_page(page, false);
         debug_time("print to PDF", t);
         let msg = match std::fs::write(&path, pdf) {
             Ok(()) => format!("Saved PDF ({} page{}): {}", pages.len(), if pages.len() == 1 { "" } else { "s" }, path.display()),
@@ -1734,16 +1914,15 @@ impl Worker {
         if let Some(page) = self.page.as_mut() {
             if page.has_scripts() {
                 let _ = self.engine.dispatch_window_event(page, "beforeunload");
-                self.engine.unload_page(page);
             }
         }
+        // It stays, whole, until the answer brings a document: a download or
+        // a response without content leaves it as it was.
         self.generation += 1;
         self.service_worker_navigation = None;
         self.navigation_client = None;
         self.pending = Some((request.url.clone(), push_history));
-        self.awaiting_scripts = false;
-        self.running_scripts = None;
-        self.load_phase = None;
+        self.committing = EntrySource::of(&request);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.config.embedding.is_some() {
             // The browser validates the grant and response before releasing
@@ -1756,7 +1935,11 @@ impl Worker {
             return;
         }
         match self.engine.begin_service_worker_navigation(request.clone(), self.view.viewport) {
-            Ok(Some(navigation)) => { self.service_worker_navigation = Some(navigation); return; }
+            Ok(Some(navigation)) => {
+                self.navigation_initiator = request.client().clone();
+                self.service_worker_navigation = Some(navigation);
+                return;
+            }
             Ok(None) => {},
             Err(error) => { self.on_load(self.generation, LoadResult::Loaded(Err(error.to_string()))); return; }
         }
@@ -1766,11 +1949,23 @@ impl Worker {
     fn poll_service_worker_navigation(&mut self) {
         let Some(mut navigation) = self.service_worker_navigation.take() else { return };
         match self.engine.poll_service_worker_navigation(&mut navigation) {
-            std::task::Poll::Pending => self.service_worker_navigation = Some(navigation),
+            std::task::Poll::Pending => {
+                let site = self.config.site.as_deref();
+                let away = navigation.redirected().filter(|(url, _)| site.is_some_and(|site| crate::gui::ipc::sites::key_for_url(url) != site));
+                let Some((url, referrer_policy)) = away.map(|(url, policy)| (url.clone(), policy)) else {
+                    self.service_worker_navigation = Some(navigation);
+                    return;
+                };
+                // The browser goes on with it, in a process for that site.
+                let console = navigation.take_console();
+                if !console.is_empty() { self.send(FromContent::Console(console)); }
+                self.pending = None;
+                self.send(FromContent::Redirected { url, referrer_policy });
+            }
             std::task::Poll::Ready(Ok(result)) => {
                 let console = navigation.take_console();
                 if !console.is_empty() { self.send(FromContent::Console(console)); }
-                let request = Request::get(result.response.url.clone());
+                let request = Request::get(result.response.url.clone()).from_client(self.navigation_initiator.clone());
                 self.navigation_client = Some((self.generation, result.client));
                 self.spawn_navigation_loader(request, Some(result.response));
             }
@@ -1801,7 +1996,8 @@ impl Worker {
     }
 
     fn on_load(&mut self, generation: u64, result: LoadResult) {
-        if generation != self.generation {
+        let current = if matches!(result, LoadResult::Scripts(_)) { self.document_generation } else { self.generation };
+        if generation != current {
             return; // stale (stopped or superseded)
         }
         match result {
@@ -1812,6 +2008,7 @@ impl Worker {
                     return;
                 }
                 let push = self.pending.take().map(|(_, p)| p).unwrap_or(true);
+                self.leave_page();
                 let t = Instant::now();
                 let mut page = self.engine.build_page_unscripted(*loaded, self.view.viewport);
                 if let Some((generation, client)) = self.navigation_client.take() {
@@ -1823,7 +2020,13 @@ impl Worker {
                 // First paint now, before the scripts arrive and run.
                 self.flush();
             }
-            LoadResult::Loaded(Ok(LoadOutcome::Download)) => {
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            LoadResult::Loaded(Ok(LoadOutcome::NoContent)) if self.config.embedding.is_some() => {
+                // (The frame's process has nothing else to show.)
+                let (url, push) = self.pending.take().unwrap_or_else(|| (crate::gui::about_url(), true));
+                self.show_html("<!doctype html>", url, push);
+            }
+            LoadResult::Loaded(Ok(outcome @ (LoadOutcome::Download | LoadOutcome::NoContent))) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 if self.config.embedding.is_some() {
                     self.reject_embedding();
@@ -1831,8 +2034,10 @@ impl Worker {
                 }
                 self.navigation_client = None;
                 let url = self.pending.take().map(|(u, _)| u.to_string()).unwrap_or_default();
-                self.send(FromContent::Loading(None));
-                self.send(FromContent::Status(format!("Downloading {url}")));
+                self.send(FromContent::NoDocument);
+                // The page goes on where it was.
+                self.send(FromContent::Loading(self.load_phase));
+                if matches!(outcome, LoadOutcome::Download) { self.send(FromContent::Status(format!("Downloading {url}"))); }
             }
             LoadResult::Loaded(Err(e)) if e.contains(loader::MOVED_MARKER) => {
                 // The browser moved this navigation to another process: it
@@ -1840,6 +2045,13 @@ impl Worker {
                 // this content).
                 self.navigation_client = None;
                 self.pending = None;
+            }
+            LoadResult::Loaded(Err(e)) if self.config.embedding.is_none() && RefusedForm::parse(&e).is_some() => {
+                self.navigation_client = None;
+                self.pending = None;
+                self.send(FromContent::NoDocument);
+                self.send(FromContent::Loading(self.load_phase));
+                if let Some(form) = RefusedForm::parse(&e) { self.form_refused(&form); }
             }
             LoadResult::Loaded(Err(e)) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1857,13 +2069,32 @@ impl Worker {
                     return;
                 }
                 self.awaiting_scripts = false;
-                self.send(FromContent::Loading(Some("Running scripts")));
+                self.load_phase = Some("Running scripts");
+                if !self.navigating() { self.send(FromContent::Loading(self.load_phase)); }
                 let Some(page) = self.page.as_mut() else { return };
                 page.scripts = scripts;
                 self.engine.start_page_load_scripts(page);
                 self.running_scripts = Some(Instant::now());
                 self.continue_scripts();
             }
+        }
+    }
+
+    /// A navigation waits for its answer.
+    fn navigating(&self) -> bool {
+        self.pending.is_some() || self.service_worker_navigation.is_some()
+    }
+
+    /// Load-time scripts are to run now: not those of a page that is about to
+    /// be left, unless it stays after all.
+    fn load_scripts_due(&self) -> bool {
+        self.running_scripts.is_some() && !self.navigating()
+    }
+
+    /// Another document takes the place of this one.
+    fn leave_page(&mut self) {
+        if let Some(page) = self.page.as_mut().filter(|page| page.has_scripts()) {
+            self.engine.unload_page(page);
         }
     }
 
@@ -1901,6 +2132,7 @@ impl Worker {
 
     /// Show generated HTML (internal and error pages).
     fn show_html(&mut self, html: &str, url: Url, push_history: bool) {
+        self.leave_page();
         let page = self.engine.load_html(html, url, self.view.viewport);
         self.awaiting_scripts = false;
         self.install(page, push_history);
@@ -1926,6 +2158,7 @@ impl Worker {
         if self.fast_images_active {
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             self.tiles.reset();
             self.layer_tiles.reset();
         }
@@ -1956,6 +2189,7 @@ impl Worker {
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.painted = None;
         self.dirty = true;
     }
@@ -1997,7 +2231,8 @@ impl Worker {
         let (cn, cb, cun, cub) = self.engine.loader.image_cache_stats();
         let (ff, fb, gn, gb) = self.engine.fonts.memory_report();
         let paint = self.cache.as_ref().map(|c| c.canvas.bytes()).unwrap_or(0);
-        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum();
+        let layers: usize = self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>()
+            + self.backdrop_cache.iter().map(|c| c.layer.approx_bytes() + c.read.len() * 4).sum::<usize>();
         crate::gui::memlog::log_line(&format!("{label} tab={} caches {}", self.tab_id, self.engine.loader.cache_report()));
         if let Some(page) = self.page.as_mut().filter(|_| crate::gui::memlog::census_enabled()) {
             // On demand only (a report was asked for): walks the whole heap.
@@ -2013,8 +2248,8 @@ impl Worker {
             }
         }
         crate::gui::memlog::log_line(&format!(
-            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} live_pages={} live_realms={} thread_net={} proc_live={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
-            self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots,
+            "{label} tab={} page_images={} px={} anim={} cache_images={cn} cache={} cache_unref={cun}/{} js_live={} js_slots={} msg_modules={} live_pages={} live_realms={} thread_net={} proc_live={} fonts={ff}/{} glyphs={gn}/{} paint_canvas={} layers~{} dl_items={}",
+            self.tab_id, m.images, fmt_mb(m.image_bytes), fmt_mb(m.anim_bytes), fmt_mb(cb), fmt_mb(cub), m.js_live_objects, m.js_slots, fmt_mb(m.message_module_bytes),
             rabbithole_engine::LIVE_PAGES.load(Ordering::Relaxed), rabbithole_engine::LIVE_REALMS.load(Ordering::Relaxed),
             fmt_mb(m.thread_bytes.max(0) as usize), fmt_mb(m.process_bytes.max(0) as usize), fmt_mb(fb), fmt_mb(gb), fmt_mb(paint), fmt_mb(layers), m.display_items
         ));
@@ -2031,6 +2266,7 @@ impl Worker {
             page.pointer.touch_compat = true;
             page
         };
+        self.document_generation = self.generation;
         self.running_scripts = None;
         // The old page's settle is moot; the new load asks again.
         self.settle_pending = None;
@@ -2040,10 +2276,13 @@ impl Worker {
         self.find.matches.clear();
         self.find.current = 0;
         self.scroll = (0.0, 0.0);
+        self.scrolled_containers.clear();
+        self.asked_scrolls.clear();
         self.painted = None;
         self.reset_scale_tracking();
         self.cache = None;
         self.layer_cache.clear();
+        self.backdrop_cache.clear();
         self.fixed_trace = None;
         self.inspect = None;
         self.sent_hover = ("default", None);
@@ -2064,7 +2303,7 @@ impl Worker {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         self.remote.reset();
-        self.send(FromContent::Committed { url: page.url.clone(), title, push_history });
+        self.send(FromContent::Committed { url: page.url.clone(), title, push_history, source: self.committing.clone(), opaque: matches!(page.client(), rabbithole_engine::net::Initiator::Opaque(_)) });
         self.send(FromContent::Hover { cursor: "default", link: None });
         let fragment = page.url.fragment.clone();
         self.consent = self.consent_choice(&page).map(|c| ConsentDriver::new(c, Instant::now()));
@@ -2141,7 +2380,7 @@ impl Worker {
                 }
                 self.apply_outcome(outcome);
                 match action {
-                    ClickAction::Navigate { url, new_tab: false } => self.follow_link(url, false),
+                    ClickAction::Navigate { url, new_tab: false, referrer_policy } => self.follow_link(url, false, referrer_policy),
                     ClickAction::Submit { form, submitter } => self.submit_form(submitter.unwrap_or(form), submitter),
                     _ => {}
                 }
@@ -2166,18 +2405,20 @@ impl Worker {
     /// Reader view of `source` (see `gui::reader_page`): extracted from the
     /// page when it is the original document, from the cache on reloads;
     /// without either, the original page is loaded instead.
-    fn show_reader(&mut self, source: Url, push_history: bool) {
+    fn show_reader(&mut self, source: Url, push_history: bool, client: Initiator) {
         use crate::gui::reader_page as rp;
         let html = match rp::resolve(self.page.as_ref(), &source) {
             rp::Reader::Article(a) => rp::article_html(&a, &source),
             rp::Reader::Unavailable => rp::unavailable_html(&source),
-            rp::Reader::Missing => return self.navigate(Request::get(source), push_history),
+            rp::Reader::Missing => return self.navigate(Request::get(source).from_client(client), push_history),
         };
         let Some(address) = Url::parse(&rp::address(&source)) else { return };
         self.generation += 1;
         self.service_worker_navigation = None;
         self.navigation_client = None;
         self.pending = None;
+        // Loading this entry again is still for whoever asked.
+        self.committing = EntrySource { client, referrer: None };
         self.show_html(&html, address, push_history);
     }
 
@@ -2203,7 +2444,7 @@ impl Worker {
             if !self.active || !keyboard_shrink(before, view) { return false; }
             let Some(page) = self.page.as_ref() else { return false };
             let visible = Rect::new(self.scroll.0, self.scroll.1, before.viewport.width, before.viewport.height);
-            page.layout.near_scrollports(&page.doc, node, visible, 0.0)
+            page.layout.near_scrollports(&page.doc, node, visible, 0.0, self.scroll)
         });
         let scale_changed = (view.device_scale - self.view.device_scale).abs() > 1e-4;
         let screen_changed = view.screen_css() != self.view.screen_css();
@@ -2261,18 +2502,25 @@ impl Worker {
         self.set_scroll(x, target);
     }
 
-    fn max_scroll(&self) -> (f32, f32) {
-        let vp = self.view.viewport;
-        match self.page.as_ref() {
-            Some(p) => ((p.content_width() - vp.width).max(0.0), (p.content_height() - vp.height).max(0.0)),
-            None => (0.0, 0.0),
-        }
+    /// The far end of the page's scroll range on each axis; the origin is 0.
+    /// Negative on x for `vertical-rl` documents: clamp with `clamp_scroll`.
+    fn scroll_end(&self) -> (f32, f32) {
+        self.page.as_ref().map_or((0.0, 0.0), |p| p.viewport_scroll_end())
     }
 
     /// The UI scrolled the page.
     fn on_ui_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
+        // The UI repeats what the page asked for. A repetition with a newer
+        // request behind it is out of date, and none is a scroll of the user.
+        let echo = self.asked_scrolls.iter().position(|&asked| asked == (x, y));
+        if let Some(i) = echo {
+            self.asked_scrolls.drain(..=i);
+            if !self.asked_scrolls.is_empty() {
+                return;
+            }
+        }
         if (x, y) == self.scroll {
             return;
         }
@@ -2291,7 +2539,11 @@ impl Worker {
         }
         self.scroll = (x, y);
         if let Some(page) = self.page.as_mut() {
-            self.engine.set_page_scroll(page, x, y);
+            if echo.is_some() {
+                self.engine.set_page_scroll(page, x, y);
+            } else {
+                self.engine.user_scroll_page(page, x, y);
+            }
         }
         if self.needs_repaint_at_scroll() {
             self.dirty = true;
@@ -2302,8 +2554,8 @@ impl Worker {
     /// Scroll requested by the page itself (keys, find, focus, scripts):
     /// apply it and tell the UI.
     fn set_scroll(&mut self, x: f32, y: f32) {
-        let (mx, my) = self.max_scroll();
-        let (x, y) = (x.clamp(0.0, mx), y.clamp(0.0, my));
+        let (end_x, end_y) = self.scroll_end();
+        let (x, y) = (clamp_scroll(x, end_x), clamp_scroll(y, end_y));
         if (x, y) == self.scroll {
             return;
         }
@@ -2312,12 +2564,21 @@ impl Worker {
             self.engine.set_page_scroll(page, x, y);
         }
         self.dirty = true;
-        self.send(FromContent::ScrollTo { x, y });
+        self.ask_scroll(x, y);
         // Coordinates change now; scroll is an event-loop notification. A
         // handler can request another position after >16ms: dispatching here
         // would recursively enter it again from apply_outcome, before input,
         // painting or load-time script continuation can get another turn.
         self.scroll_event_pending = true;
+    }
+
+    /// Ask the UI to scroll the page; it repeats the position as a `Scroll`.
+    fn ask_scroll(&mut self, x: f32, y: f32) {
+        if self.asked_scrolls.len() == 8 {
+            self.asked_scrolls.pop_front();
+        }
+        self.asked_scrolls.push_back((x, y));
+        self.send(FromContent::ScrollTo { x, y });
     }
 
     fn dispatch_scroll_event(&mut self) {
@@ -2472,7 +2733,7 @@ impl Worker {
         }
         self.scroll = (x, y);
         self.dirty = true;
-        self.send(FromContent::ScrollTo { x, y });
+        self.ask_scroll(x, y);
     }
 
     /// Ensure a document rect is visible (vertically).
@@ -2488,7 +2749,8 @@ impl Worker {
 
     fn scroll_to_fragment(&mut self, fragment: &str) {
         // An element named by the fragment wins over the special `top`.
-        if let Some(y) = self.page.as_ref().and_then(|p| p.fragment_scroll(fragment)) {
+        let engine = &self.engine;
+        if let Some(y) = self.page.as_mut().and_then(|p| engine.fragment_scroll(p, fragment)) {
             self.set_scroll(0.0, y);
         }
     }
@@ -2612,6 +2874,7 @@ impl Worker {
             self.paint_stats.scale_cache_drops += 1;
             self.cache = None;
             self.layer_cache.clear();
+            self.backdrop_cache.clear();
             // Tiles drawn with the quicker scaling (pool or tab thread: the set goes with the raster jobs)
             // must not outlive it either: they are rastered exact again.
             self.tiles.reset();
@@ -2709,7 +2972,7 @@ impl Worker {
                     && !plan.layers.iter().any(|l| matches!(l.0, LayerKind::FixedBackdrop | LayerKind::StickyBackdrop(_)))
                     && self.layer_tiles.would_take(&tiled_layer_input(page, &plan.layers, s, (w, self.view.height), (w, h), origin, None));
                 if !tiled {
-                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache)?;
+                    staged = stage_mobile_layers(&page.display_list, &plan, self.view, &page.fonts, &self.layer_cache, &mut self.paint_stats, &mut self.over_budget)?;
                 }
             }
             Ok(plan)
@@ -3016,7 +3279,15 @@ impl Worker {
                         regions.push(Rect::new(0.0, top as f32, w as f32, (bottom - top) as f32));
                     }
                     let full = Rect::new(0.0, 0.0, w as f32, h as f32);
-                    let regions: Vec<Rect> = rabbithole_engine::layout::merge_damage(regions)
+                    let mut regions = rabbithole_engine::layout::merge_damage(regions);
+                    if dy != 0 || old_h != h {
+                        // The rows a scroll exposes may cut a 3D group, which is painted in one piece.
+                        let css = |r: &Rect| Rect::new(r.x / s, r.y / s, r.w / s, r.h / s);
+                        let kept = Rect::new(0.0, -dy as f32, w as f32, old_h as f32);
+                        regions = rabbithole_engine::layout::hold_groups_moved(&page.display_list.items[..base_end], regions.iter().map(css).collect(), origin, Some((css(&kept), css(&full))))
+                            .map_or(vec![full], |held| held.iter().map(|r| Rect::new(r.x * s, r.y * s, r.w * s, r.h * s)).collect());
+                    }
+                    let regions: Vec<Rect> = regions
                         .into_iter()
                         .map(|r| r.intersect(&full))
                         .filter(|r| !r.is_empty())
@@ -3135,6 +3406,7 @@ impl Worker {
         let pp_layers_t = Instant::now();
         let mut layers = Vec::new();
         let mut cache = Vec::new();
+        let mut backdrops = std::mem::take(&mut self.backdrop_cache);
         if let Some(frames) = &tile_layers {
             // Tiled layers: bands over the canvas, or tiles in the frame.
             if !transport {
@@ -3157,17 +3429,45 @@ impl Worker {
                 let items = &page.display_list.items[range.clone()];
                 let kind = *kind;
                 if kind == LayerKind::FixedBackdrop {
-                    // Depends on the pixels below: painted every frame.
+                    // Depends on the pixels below: painted again when they change.
                     let t = Instant::now();
                     let bd_t = Instant::now();
-                    let below = match &below_tiles {
+                    let key = (w, self.view.height, s, fonts);
+                    let at = (origin, (sx, sy));
+                    let old = backdrops.iter().position(|c| c.key == key && DisplayList::same_fixed_items(&c.items, items)).map(|i| backdrops.swap_remove(i));
+                    // Nothing changed below it: neither the page's pixels nor its place nor the layers between.
+                    let untouched = no_pixel_damage && partial_paint && video_paint.is_none() && !video_update
+                        && old.as_ref().is_some_and(|c| c.at == at && c.under.len() == layers.len() && c.under.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+                    let below = || match &below_tiles {
                         Some(tf) => viewport_below_tiles(tf, background, origin, (sx, sy), s, (w, self.view.height), &layers),
                         None => viewport_below(&cv, background, origin, (sx, sy), s, self.view.height, &layers),
                     };
-                    let layer = PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below);
-                    debug_time("fixed backdrop layer", t);
+                    let (how, cached) = match old {
+                        Some(c) if untouched => {
+                            if verify_backdrops() {
+                                assert!(PageLayer::fixed_backdrop_reads(items, s, &below()) == c.read, "the page changed under a backdrop layer without damage");
+                            }
+                            ("fixed backdrop layer, untouched", c)
+                        }
+                        old => {
+                            let below = below();
+                            let read = PageLayer::fixed_backdrop_reads(items, s, &below);
+                            let (how, layer) = match old {
+                                Some(c) if c.read == read => ("fixed backdrop layer, same below", c.layer),
+                                old => {
+                                    self.paint_stats.backdrop_rasters += 1;
+                                    let before = old.as_ref().map(|c| &*c.layer);
+                                    (if before.is_some() { "fixed backdrop layer, effects only" } else { "fixed backdrop layer" },
+                                        Arc::new(PageLayer::fixed_backdrop(items, w, self.view.height, s, &page.fonts, &below, before)))
+                                }
+                            };
+                            (how, CachedBackdrop { key, items: items.to_vec(), at, under: layers.clone(), read, layer })
+                        }
+                    };
+                    debug_time(how, t);
                     pp.backdrop_us += bd_t.elapsed().as_micros() as u64;
-                    if !layer.is_empty() { layers.push(Arc::new(layer)); }
+                    if !cached.layer.is_empty() { layers.push(cached.layer.clone()); }
+                    self.backdrop_cache.push(cached);
                     continue;
                 }
                 if let LayerKind::StickyBackdrop(n) = kind {
@@ -3208,12 +3508,18 @@ impl Worker {
                     .map(|c| c.layer.clone()));
                 // The display list changed but no pixel did (the damage of this
                 // paint is empty, and the cached layers are the previous paint's,
-                // one for one): the same raster still shows the layer.
+                // one for one): the same raster still shows the layer. That damage is
+                // what the page's canvas shows of it: a fixed run lies on the viewport,
+                // outside the canvas once the page has scrolled, so what its own items
+                // changed there is looked at too.
                 let no_damage_reuse = |reuse: Option<Arc<PageLayer>>| -> Option<Arc<PageLayer>> {
                     if reuse.is_some() || !no_pixel_damage || kind != LayerKind::Fixed { return reuse; }
                     let old = self.layer_cache.get(cache.len())?;
                     let animated = items.iter().any(|i| matches!(i, DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } if image.is_animated()));
-                    (old.kind == kind && old.motion == motion && old.key == key && !animated).then(|| old.layer.clone())
+                    if old.kind != kind || old.motion != motion || old.key != key || animated { return None; }
+                    let seen = Rect::new(-2.0 / s, -2.0 / s, (w as f32 + 4.0) / s, (self.view.height as f32 + 4.0) / s);
+                    let unseen = |r: &Rect| r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite() && r.intersect(&seen).is_empty();
+                    rabbithole_engine::layout::items_damage(&old.items, items, (0.0, 0.0))?.iter().all(unseen).then(|| old.layer.clone())
                 };
                 let reuse = no_damage_reuse(reuse);
                 let moved = || -> Option<Arc<PageLayer>> {
@@ -3227,14 +3533,14 @@ impl Worker {
                     let own = if reusable && independent_before && !nested_sticky && old_origin == Some(old.key.4) {
                         scroll_layer_rows((&old.items, old.key.4, old.key.1), (items, origin, h), s)
                     } else { None };
-                    let (dy, mut rows) = if let Some(shift) = own {
+                    let (dy, rows) = if let Some(shift) = own {
                         shift
                     } else {
                         let (dy, regions) = layer_update.filter(|_| old.key.1 == h)?;
                         let rows = regions.iter().map(|r| (r.y.max(0.0) as u32, (r.bottom().ceil().max(0.0) as u32).min(h))).filter(|r| r.0 < r.1).collect();
                         (*dy, rows)
                     };
-                    merge_layer_rows(&mut rows);
+                    let rows = hold_group_rows(items, rows, origin, dy, (old.key.1, h), w, s)?;
                     Some(Arc::new(old.layer.shifted(w, h, dy, &rows, |canvas, a, b| {
                         PageLayer::paint_scroll_rows(items, canvas, a, b, s, &page.fonts, origin, fixed_origin);
                     })))
@@ -3257,7 +3563,27 @@ impl Worker {
                 let reuse = reuse.or_else(|| { let moved = sticky_moved(); if moved.is_some() { how = "sticky-moved"; } moved });
                 let layer = match reuse {
                     Some(layer) => layer,
-                    None if motion == LayerMotion::Fixed => { how = "fixed"; self.paint_stats.layer_rasters += 1; Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts)) }
+                    None if motion == LayerMotion::Fixed => {
+                        self.paint_stats.layer_rasters += 1;
+                        // Only what changed since the cached raster of this run, when that gives the same pixels.
+                        let patched = self.layer_cache.get(cache.len())
+                            .filter(|c| c.kind == kind && c.motion == motion && c.key == key)
+                            .and_then(|c| c.layer.fixed_patched(&c.items, items, w, self.view.height, s, &page.fonts));
+                        match patched {
+                            Some((layer, area)) => {
+                                how = "patched";
+                                self.paint_stats.layer_patches += 1;
+                                self.paint_stats.layer_raster_area += area;
+                                if scrollstats::on() { scrollstats::trace(&format!("layer patched area={area} of={}", u64::from(w) * u64::from(self.view.height))); }
+                                Arc::new(layer)
+                            }
+                            None => {
+                                how = "fixed";
+                                self.paint_stats.layer_raster_area += u64::from(w) * u64::from(self.view.height);
+                                Arc::new(PageLayer::fixed(items, w, self.view.height, s, &page.fonts))
+                            }
+                        }
+                    }
                     None => match moved() {
                         Some(layer) => { how = "moved"; layer }
                         None => { how = "raster"; Arc::new(PageLayer::scrolling(items, w, h, s, &page.fonts, origin, fixed_origin, motion)) }
@@ -3383,6 +3709,7 @@ impl Worker {
             // on what this process keeps between paints.
             if self.layer_cache.iter().map(|c| c.layer.approx_bytes()).sum::<usize>() > FLATTENED_CACHE_BYTES {
                 self.layer_cache.clear();
+                self.backdrop_cache.clear();
             }
             (Some(Pixels::from_canvas(&mut canvas)), true)
         } else {
@@ -3487,6 +3814,7 @@ impl Worker {
             scale: s,
             scroll: (sx, sy),
             content: (page.content_width(), page.content_height()),
+            min_scroll_x: page.viewport_scroll_end().0.min(0.0),
             background: if page.background.a > 0 { page.background } else { Color::WHITE },
             scroll_containers: Arc::new(containers),
             blocked_buttons: Arc::new(blocked_buttons),
@@ -3724,17 +4052,18 @@ impl Worker {
                 self.engine.set_page_scroll(page, x, y);
             }
             let (x, y) = self.scroll;
-            let (mx, my) = self.max_scroll();
-            if x > mx || y > my {
-                self.set_scroll(x.min(mx), y.min(my));
+            let (end_x, end_y) = self.scroll_end();
+            let (nx, ny) = (clamp_scroll(x, end_x), y.min(end_y));
+            if (nx, ny) != (x, y) {
+                self.set_scroll(nx, ny);
             }
             if !self.find.query.is_empty() {
                 self.refresh_find(false);
             }
             self.update_title();
         }
-        for u in out.new_windows {
-            self.send(FromContent::OpenTab(u));
+        for request in out.new_windows {
+            self.send(FromContent::OpenTab(request));
         }
         for d in out.dialogs {
             let note = match d.kind {
@@ -3996,7 +4325,7 @@ impl Worker {
             return;
         };
         match up.action {
-            ClickAction::Navigate { url, new_tab } => self.follow_link(url, new_tab),
+            ClickAction::Navigate { url, new_tab, referrer_policy } => self.follow_link(url, new_tab, referrer_policy),
             ClickAction::Submit { form, submitter } => self.submit_form(submitter.unwrap_or(form), submitter),
             ClickAction::FocusControl(c) => match self.page.as_ref().map(|p| p.control_kind(c)) {
                 Some(ControlKind::Select) => self.open_select_dropdown(c),
@@ -4008,15 +4337,14 @@ impl Worker {
         }
     }
 
-    fn follow_link(&mut self, link: Url, new_tab: bool) {
+    fn follow_link(&mut self, link: Url, new_tab: bool, referrer_policy: Option<ReferrerPolicy>) {
+        let Some(page) = self.page.as_ref() else { return };
+        // The link's `rel=noreferrer` or `referrerpolicy` over the document's.
+        let request = Request::get(link).with_referer(page.navigation_source_url()).from_client(page.client()).with_referrer_policy(referrer_policy.unwrap_or(page.referrer_policy));
         if new_tab {
-            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-            if self.config.embedding.is_some() { return; }
-            self.send(FromContent::OpenTab(link));
+            self.send(FromContent::OpenTab(request));
             return;
         }
-        let Some(page) = self.page.as_ref() else { return };
-        let request = Request::get(link).with_referer(page.url.clone()).with_referrer_policy(page.referrer_policy);
         if self.navigate_to_fragment(&request, true, true) {
             return;
         }
@@ -4059,7 +4387,7 @@ impl Worker {
                 self.apply_outcome(out);
             }
             // Not this document after all: load the entry.
-            None => self.send(FromContent::Navigate { request: Request::get(url), push_history: false }),
+            None => self.send(FromContent::ReloadEntry(url)),
         }
     }
 
@@ -4304,6 +4632,10 @@ impl Worker {
         self.dirty = true;
     }
 
+    fn form_refused(&mut self, form: &RefusedForm) {
+        let _ = self.page_op(|engine, page| ((), engine.report_refused_form(page, form)));
+    }
+
     /// Submit the form containing `control`.
     fn submit_form(&mut self, control: NodeId, submitter: Option<NodeId>) {
         let _ = self.page_op(|engine, page| {
@@ -4530,9 +4862,9 @@ impl Worker {
                     self.apply_outcome(out);
                     return;
                 }
-                let link = self.page.as_ref().and_then(|p| p.link_of(n));
-                if let Some(l) = link {
-                    self.follow_link(l, ctrl);
+                let link = self.page.as_ref().and_then(|p| Some((p.link_of(n)?, p.link_referrer_policy_of(n))));
+                if let Some((l, policy)) = link {
+                    self.follow_link(l, ctrl, policy);
                 } else if let Some(kind) = self.page.as_ref().map(|p| p.control_kind(n)) {
                     match kind {
                         ControlKind::Checkbox | ControlKind::Radio => self.toggle_control_with_events(n),
@@ -4560,9 +4892,10 @@ impl Worker {
     // ---------------------------------------------------------------- find
 
     fn refresh_find(&mut self, scroll: bool) {
-        let matches = match self.page.as_ref() {
-            Some(p) if !self.find.query.is_empty() => p.find_text(&p.fonts, &self.find.query),
-            _ => Vec::new(),
+        // (An empty query ends the search of skipped contents.)
+        let matches = match self.page.as_mut() {
+            Some(p) => self.engine.find_in_page(p, &self.find.query),
+            None => Vec::new(),
         };
         self.find.current = self.find.current.min(matches.len().saturating_sub(1));
         self.find.matches = matches;
@@ -4633,6 +4966,7 @@ fn tiled_layer_input<'a>(page: &'a Page, runs: &'a [(LayerKind, std::ops::Range<
         scrollers: &page.display_list.scrollers,
         animated,
         content: (page.content_width(), page.content_height()),
+        min_scroll_x: page.viewport_scroll_end().0.min(0.0),
         page_scroll: page.page_scroll,
         viewport_css: (page.viewport.width, page.viewport.height),
     }
@@ -4741,10 +5075,42 @@ fn mobile_layers_fit(layers: &[Arc<PageLayer>]) -> bool {
     layers.iter().all(|layer| budget.charge(layer).is_some())
 }
 
+/// Fixed runs that did not fit the mobile layer budget. Finding that out takes a raster of the
+/// whole viewport, so the answer is kept for as long as only the pictures in the runs change (a
+/// canvas that draws every frame): the paint goes straight to the single canvas. (Pixels that
+/// would now fit only mean the canvas goes on being used: the same picture.)
+#[cfg(any(test, target_os = "android"))]
+struct OverBudget {
+    key: (u32, u32, f32, (u64, u64), (f32, f32), (f32, f32)),
+    /// The runs, their pictures replaced by an empty one (not to keep old pixels alive).
+    runs: Vec<Vec<DisplayItem>>,
+}
+
+/// The same items but for the pixels of the pictures they draw.
+#[cfg(any(test, target_os = "android"))]
+fn same_but_pictures(a: &[DisplayItem], b: &[DisplayItem]) -> bool {
+    use DisplayItem as D;
+    a.len() == b.len() && a.iter().zip(b).all(|pair| match pair {
+        (D::Image { rect: r1, src: s1, opacity: o1, zoom: z1, pixelated: p1, .. }, D::Image { rect: r2, src: s2, opacity: o2, zoom: z2, pixelated: p2, .. }) =>
+            (r1, s1, o1, z1, p1) == (r2, s2, o2, z2, p2),
+        (D::ImageTiled { area: a1, origin: g1, tile: t1, repeat_x: x1, repeat_y: y1, opacity: o1, zoom: z1, pixelated: p1, .. },
+         D::ImageTiled { area: a2, origin: g2, tile: t2, repeat_x: x2, repeat_y: y2, opacity: o2, zoom: z2, pixelated: p2, .. }) =>
+            (a1, g1, t1, x1, y1, o1, z1, p1) == (a2, g2, t2, x2, y2, o2, z2, p2),
+        (a, b) => DisplayList::same_fixed_items(std::slice::from_ref(a), std::slice::from_ref(b)),
+    })
+}
+
+/// (`RH_NO_BUDGET_MEMORY=1` rasters the fixed runs every time.)
+#[cfg(any(test, target_os = "android"))]
+fn budget_memory_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("RH_NO_BUDGET_MEMORY").is_some())
+}
+
 /// Budget the fixed runs of potentially large overlays before painting
 /// the base. Keep the runs in reverse order for popping, including cache hits.
 #[cfg(any(test, target_os = "android"))]
-fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer])
+fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fonts: &rabbithole_engine::gfx::FontContext, cache: &[CachedLayer], stats: &mut PaintStats, over_budget: &mut Option<OverBudget>)
     -> Result<Vec<Arc<PageLayer>>, &'static str>
 {
     let vp = view.viewport;
@@ -4755,21 +5121,54 @@ fn stage_mobile_layers(list: &DisplayList, plan: &LayerPlan, view: ViewSize, fon
     }) {
         return Ok(Vec::new());
     }
+    // A run that reads what is below it rules layers out: say so before rastering the others.
+    let off = budget_memory_off();
+    if !off && plan.layers.iter().any(|l| l.0 == LayerKind::FixedBackdrop) { return Err("large-backdrop"); }
     let key = (view.width.max(1), view.height, view.scale, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0));
+    let runs = || plan.layers.iter().filter(|l| l.0 == LayerKind::Fixed).map(|l| &list.items[l.1.clone()]);
+    if !off && over_budget.as_ref().is_some_and(|o| o.key == key && o.runs.len() == runs().count() && o.runs.iter().zip(runs()).all(|(a, b)| same_but_pictures(a, b))) {
+        return Err("large-overlay");
+    }
+    let turned_down = || {
+        let empty = Arc::new(rabbithole_engine::gfx::Image::new(1, 1, vec![0; 4]));
+        let runs = runs().map(|run| run.iter().cloned().map(|mut item| {
+            if let DisplayItem::Image { image, .. } | DisplayItem::ImageTiled { image, .. } = &mut item { *image = empty.clone(); }
+            item
+        }).collect()).collect();
+        Some(OverBudget { key, runs })
+    };
     let mut budget = super::MobileLayerBudget::new();
     let mut staged = Vec::new();
+    // The fixed runs of the previous paint, in order.
+    let mut previous = cache.iter().filter(|c| c.kind == LayerKind::Fixed);
     for (kind, range) in &plan.layers {
         if *kind == LayerKind::FixedBackdrop { return Err("large-backdrop"); }
         if *kind != LayerKind::Fixed { continue; }
         let items = &list.items[range.clone()];
         let reuse = cache.iter().find(|c| c.motion == LayerMotion::Fixed && c.key == key && DisplayList::same_fixed_items(&c.items, items));
+        let previous = previous.next().filter(|c| c.motion == LayerMotion::Fixed && c.key == key);
         let layer = match reuse {
             Some(c) => c.layer.clone(),
-            None => Arc::new(PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()).ok_or("large-overlay")?),
+            None => match previous.and_then(|c| c.layer.fixed_patched(&c.items, items, key.0, key.1, key.2, fonts)) {
+                Some((layer, area)) => {
+                    if scrollstats::on() { scrollstats::trace(&format!("staged layer patched area={area}")); }
+                    stats.layer_patches += 1;
+                    stats.layer_raster_area += area;
+                    Arc::new(layer)
+                }
+                None => {
+                    stats.layer_raster_area += u64::from(key.0) * u64::from(key.1);
+                    match PageLayer::fixed_bounded(items, key.0, key.1, key.2, fonts, budget.remaining()) {
+                        Some(layer) => Arc::new(layer),
+                        None => { *over_budget = turned_down(); return Err("large-overlay"); }
+                    }
+                }
+            },
         };
-        budget.charge(&layer).ok_or("large-overlay")?;
+        if budget.charge(&layer).is_none() { *over_budget = turned_down(); return Err("large-overlay"); }
         staged.push(layer);
     }
+    *over_budget = None;
     staged.reverse();
     Ok(staged)
 }
@@ -4868,7 +5267,7 @@ fn large_fixed_tint_keeps_scrollable_layers_with_bounded_composition_work() {
         ..Default::default()
     };
     let plan = list.layer_plan().unwrap();
-    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[]).unwrap();
+    let layers = stage_mobile_layers(&list, &plan, view, &fonts, &[], &mut PaintStats::default(), &mut None).unwrap();
     assert_eq!(layers.len(), 1);
     let tint = &layers[0];
     assert!(!tint.is_empty() && tint.approx_bytes() < 1024);
@@ -4898,7 +5297,7 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
     };
     let sparse = make(32.0);
     let plan = sparse.layer_plan().unwrap();
-    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[]).unwrap();
+    let mut staged = stage_mobile_layers(&sparse, &plan, view, &fonts, &[], &mut PaintStats::default(), &mut None).unwrap();
     assert_eq!(staged.len(), 2);
     let layer = staged.pop().unwrap();
     assert_eq!(layer.approx_bytes(), 1080 * 64 * 4);
@@ -4909,14 +5308,91 @@ fn large_fixed_bounds_only_spend_the_mobile_budget_on_visible_rows() {
         key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
         items: sparse.items[4..].to_vec(), layer: last.clone(),
     }];
-    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached).unwrap();
+    let reused = stage_mobile_layers(&sparse, &plan, view, &fonts, &cached, &mut PaintStats::default(), &mut None).unwrap();
     assert!(Arc::ptr_eq(&reused[0], &last));
     // Both layers individually fit. Together they would exceed 8 MiB.
     let larger = make(900.0);
-    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
-    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &[], &mut PaintStats::default(), &mut None).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&larger, &plan, view, &fonts, &cached, &mut PaintStats::default(), &mut None).unwrap_err(), "large-overlay");
     let opaque = make(960.0);
-    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[]).unwrap_err(), "large-overlay");
+    assert_eq!(stage_mobile_layers(&opaque, &plan, view, &fonts, &[], &mut PaintStats::default(), &mut None).unwrap_err(), "large-overlay");
+}
+
+#[test]
+fn a_small_change_in_a_staged_fixed_run_is_patched() {
+    let view = ViewSize::new(1080, 1920, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let full = Rect::new(0.0, 0.0, 540.0, 960.0);
+    let make = |color| DisplayList {
+        items: vec![
+            DisplayItem::PushFixed,
+            DisplayItem::Rect { rect: Rect::new(0.0, 0.0, 260.0, 300.0), color: Color::WHITE, radius: 0.0 },
+            DisplayItem::Rect { rect: Rect::new(20.0, 40.0, 50.0, 50.0), color, radius: 0.0 },
+            DisplayItem::PopFixed,
+        ],
+        fixed_bounds: vec![full],
+        ..Default::default()
+    };
+    let (old, new) = (make(Color::BLACK), make(Color::rgb(200, 0, 0)));
+    let plan = old.layer_plan().unwrap();
+    let mut stats = PaintStats::default();
+    let first = stage_mobile_layers(&old, &plan, view, &fonts, &[], &mut stats, &mut None).unwrap().remove(0);
+    let cached = [CachedLayer {
+        kind: LayerKind::Fixed, motion: LayerMotion::Fixed,
+        key: (1080, 1920, 2.0, fonts.selection_generation(), (0.0, 0.0), (0.0, 0.0)),
+        items: old.items.clone(), layer: first,
+    }];
+    let mut stats = PaintStats::default();
+    let patched = stage_mobile_layers(&new, &plan, view, &fonts, &cached, &mut stats, &mut None).unwrap().remove(0);
+    assert_eq!(stats.layer_patches, 1);
+    assert!(stats.layer_raster_area < 120 * 120);
+    let want = stage_mobile_layers(&new, &plan, view, &fonts, &[], &mut stats, &mut None).unwrap().remove(0);
+    let show = |layer: &PageLayer| {
+        let mut canvas = Canvas::new(1080, 1920);
+        layer.paint(&mut canvas, Rect::new(0.0, 0.0, 1080.0, 1920.0), (0.0, 0.0));
+        canvas.data
+    };
+    assert_eq!(show(&patched), show(&want));
+}
+
+#[test]
+fn a_fixed_run_over_budget_is_not_rastered_again_for_a_new_picture() {
+    let view = ViewSize::new(1080, 2400, 2.0);
+    let fonts = rabbithole_engine::gfx::FontContext::new();
+    let full = Rect::new(0.0, 0.0, 540.0, 1200.0);
+    // (One column short of the width: its rows are no single colour to store compactly.)
+    let picture = |v: u8, height: f32| DisplayItem::Image {
+        rect: Rect::new(0.0, 0.0, 539.0, height), src: Rect::new(0.0, 0.0, 2.0, 2.0),
+        image: Arc::new(rabbithole_engine::gfx::Image::new(2, 2, vec![v; 16])), opacity: 1.0, zoom: 1.0, pixelated: false,
+    };
+    let make = |v, backdrop: bool, height: f32| {
+        let mut items = vec![DisplayItem::PushFixed, picture(v, height), DisplayItem::PopFixed];
+        if backdrop {
+            items.extend([DisplayItem::Rect { rect: full, color: Color::BLACK, radius: 0.0 }, DisplayItem::PushFixed,
+                DisplayItem::BackdropFilter { rect: Rect::new(0.0, 0.0, 540.0, 60.0), radii: [(0.0, 0.0); 4], filters: vec![rabbithole_engine::style::FilterOp::Blur(4.0)], svg: None },
+                DisplayItem::PopFixed]);
+        }
+        DisplayList { items, fixed_bounds: vec![full], ..Default::default() }
+    };
+    let mut stats = PaintStats::default();
+    let mut memory = None;
+    let mut ask = |list: &DisplayList, stats: &mut PaintStats| {
+        let plan = list.layer_plan().unwrap();
+        stage_mobile_layers(list, &plan, view, &fonts, &[], stats, &mut memory).map(|l| l.len())
+    };
+    let screen = 1080 * 2400;
+    assert_eq!(ask(&make(1, false, 1200.0), &mut stats), Err("large-overlay"));
+    assert_eq!(stats.layer_raster_area, screen);
+    assert_eq!(ask(&make(200, false, 1200.0), &mut stats), Err("large-overlay"));
+    assert_eq!(stats.layer_raster_area, screen, "rastered again to be turned down again");
+    // Another geometry is measured again.
+    assert_eq!(ask(&make(200, false, 40.0), &mut stats), Ok(1));
+    assert_eq!(stats.layer_raster_area, 2 * screen);
+    // A run that reads the pixels below it rules layers out before any raster.
+    let mut stats = PaintStats::default();
+    let with_backdrop = make(1, true, 40.0);
+    assert_eq!(ask(&with_backdrop, &mut stats), Err("large-backdrop"));
+    assert_eq!(stats.layer_raster_area, 0);
 }
 
 #[test]
@@ -5023,6 +5499,69 @@ fn scroll_layer_matches_a_full_paint_when_the_overlap_and_display_list_change() 
     for to in [(0., 600.), (1., 0.), (0., 1.25)] {
         assert!(scroll_layer_rows((&items, (0., 0.), 600), (&items, to, 400), 1.).is_none());
     }
+}
+
+/// Rows are as wide as the layer: a 3D group beside the damage was cut by them, once per damaged
+/// strip, and sampled on another grid than in a whole paint.
+#[test]
+fn rows_of_a_layer_do_not_cut_the_3d_groups_beside_the_damage() {
+    use rabbithole_engine::gfx::{mat4, FontContext};
+    use rabbithole_engine::layout::{planes_painted, Group3d};
+    let fonts = FontContext::new();
+    let w = 400;
+    let rect = |x, y, w, h, color| DisplayItem::Rect { rect: Rect::new(x, y, w, h), color, radius: 0. };
+    // A card of 160 x `h` at (200, y), turned about its middle and seen in perspective.
+    let card = |y: f32, h: f32, color| {
+        let (cx, cy) = (280.0, y + h / 2.0);
+        let turned = mat4::mul(&mat4::perspective(Some(500.0)), &mat4::rotate(0.0, 1.0, 0.0, 0.8));
+        let matrix = mat4::mul(&mat4::translate(cx, cy, 0.0), &mat4::mul(&turned, &mat4::translate(-cx, -cy, 0.0)));
+        let stripes = (0..12).map(|i| rect(200., y + i as f32 * h / 12., 160., h / 24., Color::rgb(i * 20, 90, 160)));
+        DisplayItem::Transform3d(Box::new(Group3d { matrix, backface_hidden: false, preserve: false, blend: 0, items: std::iter::once(rect(200., y, 160., h, color)).chain(stripes).collect() }))
+    };
+    let list = |a, b| vec![rect(0., 0., 60., 900., Color::rgb(230, 230, 240)), card(20., 300., Color::WHITE), card(420., 90., Color::WHITE), card(560., 200., Color::WHITE), rect(10., 60., 40., 20., a), rect(10., 200., 40., 20., b)];
+    let (before, now) = (list(Color::WHITE, Color::WHITE), list(Color::BLACK, Color::rgb(200, 0, 0)));
+    for s in [1.0, 2.0, 2.625] {
+        let device = |v: f32| (v * s).round() as u32;
+        for (from, to, old_h, h) in [(0., 0., 640., 640.), (0., 40., 640., 640.), (80., 0., 640., 640.), (0., 0., 480., 640.), (0., 0., 640., 480.)] {
+            let (from, to, old_h, h, w) = ((0., from), (0., to), device(old_h), device(h), device(w as f32));
+            let paint = |items: &[DisplayItem], height, origin| PageLayer::scrolling(items, w, height, s, &fonts, origin, (0., 0.), LayerMotion::Scroll);
+            let pixels = |layer: PageLayer| {
+                let mut cv = Canvas::new(w, h);
+                layer.paint(&mut cv, Rect::new(0., 0., w as f32, h as f32), (0., 0.));
+                cv.data
+            };
+            let old = paint(&before, old_h, from);
+            let n = planes_painted();
+            let want = pixels(paint(&now, h, to));
+            let whole = planes_painted() - n;
+            let (dy, rows) = scroll_layer_rows((&before, from, old_h), (&now, to, h), s).unwrap();
+            let rows = hold_group_rows(&now, rows, to, dy, (old_h, h), w, s).unwrap();
+            let n = planes_painted();
+            let got = pixels(old.shifted(w, h, dy, &rows, |cv, a, b| PageLayer::paint_scroll_rows(&now, cv, a, b, s, &fonts, to, (0., 0.))));
+            let planes = planes_painted() - n;
+            assert!(planes <= whole, "scale {s}, {from:?} to {to:?}: {planes} planes for rows {rows:?}, {whole} for the whole layer");
+            let bad = got.iter().zip(&want).filter(|(a, b)| a != b).count();
+            assert_eq!(bad, 0, "scale {s}, {from:?} to {to:?}, rows {rows:?}: pixels that differ from a whole paint");
+        }
+    }
+    // Damage that meets no group paints none.
+    let (dy, rows) = scroll_layer_rows((&before, (0., 330.), 60), (&list(Color::WHITE, Color::WHITE), (0., 330.), 60), 1.).unwrap();
+    assert!(hold_group_rows(&before, rows, (0., 330.), dy, (60, 60), w, 1.).unwrap().is_empty());
+}
+
+/// The rows to paint of a layer with 3D groups: rows are as wide as the layer and may cut a group
+/// that lies beside the damage, which is painted in one piece or not at all. `None`: paint the
+/// layer whole. (`heights`: of the old layer and of the new one, which starts `dy` rows further down.)
+fn hold_group_rows(items: &[DisplayItem], mut rows: Vec<(u32, u32)>, origin: (f32, f32), dy: i64, heights: (u32, u32), w: u32, s: f32) -> Option<Vec<(u32, u32)>> {
+    merge_layer_rows(&mut rows);
+    let band = |a: f32, b: f32| Rect::new(0.0, a / s, w as f32 / s, (b - a) / s);
+    let rects: Vec<Rect> = rows.iter().map(|&(a, b)| band(a as f32, b as f32)).collect();
+    let windows = (band(-dy as f32, heights.0 as f32 - dy as f32), band(0.0, heights.1 as f32));
+    let held = rabbithole_engine::layout::hold_groups_moved(items, rects.clone(), origin, (dy != 0 || heights.0 != heights.1).then_some(windows))?;
+    if held == rects { return Some(rows); }
+    rows.extend(held.iter().map(|r| ((r.y * s).floor().max(0.0) as u32, ((r.bottom() * s).ceil().max(0.0) as u32).min(heights.1))).filter(|r| r.0 < r.1));
+    merge_layer_rows(&mut rows);
+    Some(rows)
 }
 
 fn merge_layer_rows(rows: &mut Vec<(u32, u32)>) {
@@ -5148,7 +5687,7 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     let dy = at.1 as i64;
     let width = w as usize;
@@ -5163,6 +5702,13 @@ fn viewport_below(cv: &Canvas, background: Color, origin: (f32, f32), scroll: (f
         layer.paint(&mut below, area, layer.position(area, at, at, scroll, s));
     }
     below
+}
+
+/// Tests and debug builds, and runs with `RH_VERIFY_BACKDROPS=1`: read what is under a backdrop
+/// layer also when nothing is said to have changed there, and compare.
+fn verify_backdrops() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(any(test, debug_assertions)) || std::env::var("RH_VERIFY_BACKDROPS").is_ok_and(|v| v == "1"))
 }
 
 /// Whether a plan with backdrop layers may travel as tiles (`RH_NO_BACKDROP_TILES=1`: as a canvas).
@@ -5190,7 +5736,7 @@ fn viewport_below_tiles(tf: &super::tiles::TiledFrame, background: Color, origin
     if background.a > 0 {
         below.fill_rect(Rect::new(0.0, 0.0, w as f32, height as f32), background);
     }
-    let at = (((origin.0 - scroll.0) * s).round(), ((origin.1 - scroll.1) * s).round());
+    let at = (((origin.0 - scroll.0) * s).round(), super::frame::canvas_offset(origin.1, scroll.1, s));
     // (The canvas is as wide as the viewport and starts at its left.)
     tf.blit(0, &mut below, 0, at.1 as i32, (0, 0, w as i32, tf.tree.layers[0].size_dev.1 as i32));
     let area = Rect::new(0.0, 0.0, w as f32, height as f32);
@@ -5605,7 +6151,12 @@ mod settle_tests {
 /// 0 off, 1 phase timings, 2 also per-item-kind costs of the base raster (adds overhead).
 fn paint_prof_level() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("RH_PAINT_PROF").ok().map_or(0, |v| v.parse().unwrap_or(1)))
+    *ON.get_or_init(|| {
+        let v = std::env::var("RH_PAINT_PROF").ok();
+        #[cfg(target_os = "android")]
+        let v = v.or_else(|| Some(crate::gui::memlog::system_property("debug.rabbithole.paintprof")).filter(|p| !p.is_empty()));
+        v.map_or(0, |v| v.parse().unwrap_or(1))
+    })
 }
 
 /// One paint's cost split (diagnostics, `RH_PAINT_PROF`): numbers and kinds only.
@@ -5631,6 +6182,9 @@ impl PaintProf {
                 line += &format!(" | {name} n={n} ms={:.2}", *us as f64 / 1e3);
             }
         }
+        #[cfg(target_os = "android")]
+        log::info!("{line}");
+        #[cfg(not(target_os = "android"))]
         eprintln!("{line}");
     }
 }

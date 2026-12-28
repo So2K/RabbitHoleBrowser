@@ -512,7 +512,7 @@
     if (v instanceof CSSMathNegate) return open('-' + serializeMath(v.value, true, false));
     if (v instanceof CSSMathProduct) {
       const items = [...v.values];
-      let s = items[0] instanceof CSSMathInvert ? '1 / ' + serializeMath(items[0].value, true, false) : serializeMath(items[0], true, false);
+      let s = serializeMath(items[0], true, false);
       for (const item of items.slice(1)) {
         if (item instanceof CSSMathInvert) s += ' / ' + serializeMath(item.value, true, false);
         else s += ' * ' + serializeMath(item, true, false);
@@ -830,7 +830,7 @@
   };
 
   class CSSColorValue extends CSSStyleValue {
-    constructor(token) {
+    constructor(token = undefined) {
       if (token !== INTERNAL) ILLEGAL();
       super(INTERNAL);
     }
@@ -876,12 +876,13 @@
       },
     }[name];
     for (const [p, kind] of props) {
-      defineProperty(C.prototype, p, {
-        get() { return this[S][p]; },
-        set(value) { this[S][p] = channelOf(value, kind, false); },
-        enumerable: true, configurable: true,
-      });
+      // (Object literal accessors are named `get r` / `set r`.)
+      defineProperty(C.prototype, p, Object.getOwnPropertyDescriptor({
+        get [p]() { return this[S][p]; },
+        set [p](value) { this[S][p] = channelOf(value, kind, false); },
+      }, p));
     }
+    defineProperty(C, 'length', { value: 3, configurable: true });
     tag(C, name);
     return C;
   }
@@ -893,7 +894,7 @@
   const CSSOKLab = defineColor('CSSOKLab', 'oklab', [['l', 'pct'], ['a', 'any'], ['b', 'any'], ['alpha', 'pct']]);
   const CSSOKLCH = defineColor('CSSOKLCH', 'oklch', [['l', 'pct'], ['c', 'any'], ['h', 'angle'], ['alpha', 'pct']]);
   class CSSColor extends CSSColorValue {
-    constructor(colorSpace, channels, alpha) {
+    constructor(colorSpace, channels, alpha = undefined) {
       super(INTERNAL);
       const space = typeof colorSpace === 'string' ? new CSSKeywordValue(colorSpace) : colorSpace;
       if (!(space instanceof CSSKeywordValue)) throw new TypeError('Invalid color space');
@@ -902,8 +903,9 @@
     get colorSpace() { return this[S].space; }
     set colorSpace(v) { this[S].space = typeof v === 'string' ? new CSSKeywordValue(v) : v; }
     get channels() { return this[S].channels; }
+    set channels(v) { const slots = this[S]; slots.channels = Array.from(v, (c) => channelOf(c, 'any', false)); }
     get alpha() { return this[S].alpha; }
-    set alpha(v) { this[S].alpha = channelOf(v, 'pct', false); }
+    set alpha(v) { const slots = this[S]; if (!slots) throw new TypeError('Illegal invocation'); slots.alpha = channelOf(v, 'pct', false); }
     toString() { return `color(${this[S].space} ${this[S].channels.join(' ')} / ${this[S].alpha})`; }
   }
   tag(CSSColor, 'CSSColor');
@@ -973,7 +975,16 @@
     entries() { return this[S].members.entries(); }
     keys() { return this[S].members.keys(); }
     values() { return this[S].members.values(); }
-    toString() { return this[S].members.map(String).join(''); }
+    // (A comment keeps two members from being read back as one token.)
+    toString() {
+      let out = '';
+      for (const m of this[S].members) {
+        const text = String(m);
+        if (/[\w\-\u0080-\uffff]$/.test(out) && /^[\w\-\u0080-\uffff]/.test(text)) out += '/**/';
+        out += text;
+      }
+      return out;
+    }
   }
   tag(CSSUnparsedValue, 'CSSUnparsedValue');
 
@@ -1022,11 +1033,18 @@
   const isAngle = (v) => v instanceof CSSNumericValue && sameExponents(v[S].type, typeOfUnit('deg'));
   const isNumber = (v) => v instanceof CSSNumericValue && sameExponents(v[S].type, emptyType());
 
+  const TEXT = Symbol('cssText');
+  const component = (v) => {
+    if (!(v instanceof CSSTransformComponent) || !v[S]) throw new TypeError('Illegal invocation');
+    return v;
+  };
   class CSSTransformComponent {
     constructor(token = undefined) { if (token !== INTERNAL) ILLEGAL(); }
     get is2D() { return this[S].is2D; }
     set is2D(v) { this[S].is2D = !!v; }
+    toString() { return component(this)[TEXT](); }
     toMatrix() {
+      component(this);
       if (typeof DOMMatrix !== 'function') throw new TypeError('DOMMatrix is not available');
       return new DOMMatrix(this.toString());
     }
@@ -1042,7 +1060,7 @@
     get x() { return this[S].x; } set x(v) { if (!isLengthish(v)) throw new TypeError('Not a length'); this[S].x = v; }
     get y() { return this[S].y; } set y(v) { if (!isLengthish(v)) throw new TypeError('Not a length'); this[S].y = v; }
     get z() { return this[S].z; } set z(v) { if (!isLength(v)) throw new TypeError('Not a length'); this[S].z = v; }
-    toString() { const { x, y, z, is2D } = this[S]; return is2D ? `translate(${x}, ${y})` : `translate3d(${x}, ${y}, ${z})`; }
+    [TEXT]() { const { x, y, z, is2D } = this[S]; return is2D ? `translate(${x}, ${y})` : `translate3d(${x}, ${y}, ${z})`; }
   }
   tag(CSSTranslate, 'CSSTranslate');
   class CSSRotate extends CSSTransformComponent {
@@ -1062,7 +1080,7 @@
     get y() { return this[S].y; } set y(v) { v = numberish(v); if (!isNumber(v)) throw new TypeError('Not a number'); this[S].y = v; }
     get z() { return this[S].z; } set z(v) { v = numberish(v); if (!isNumber(v)) throw new TypeError('Not a number'); this[S].z = v; }
     get angle() { return this[S].angle; } set angle(v) { if (!isAngle(v)) throw new TypeError('Not an angle'); this[S].angle = v; }
-    toString() { const { x, y, z, angle, is2D } = this[S]; return is2D ? `rotate(${angle})` : `rotate3d(${x}, ${y}, ${z}, ${angle})`; }
+    [TEXT]() { const { x, y, z, angle, is2D } = this[S]; return is2D ? `rotate(${angle})` : `rotate3d(${x}, ${y}, ${z}, ${angle})`; }
   }
   tag(CSSRotate, 'CSSRotate');
   class CSSScale extends CSSTransformComponent {
@@ -1076,7 +1094,7 @@
     get x() { return this[S].x; } set x(v) { v = numberish(v); if (!isNumber(v)) throw new TypeError('Not a number'); this[S].x = v; }
     get y() { return this[S].y; } set y(v) { v = numberish(v); if (!isNumber(v)) throw new TypeError('Not a number'); this[S].y = v; }
     get z() { return this[S].z; } set z(v) { v = numberish(v); if (!isNumber(v)) throw new TypeError('Not a number'); this[S].z = v; }
-    toString() { const { x, y, z, is2D } = this[S]; return is2D ? `scale(${x}, ${y})` : `scale3d(${x}, ${y}, ${z})`; }
+    [TEXT]() { const { x, y, z, is2D } = this[S]; return is2D ? `scale(${x}, ${y})` : `scale3d(${x}, ${y}, ${z})`; }
   }
   tag(CSSScale, 'CSSScale');
   class CSSSkew extends CSSTransformComponent {
@@ -1088,21 +1106,21 @@
     get ax() { return this[S].ax; } set ax(v) { if (!isAngle(v)) throw new TypeError('Not an angle'); this[S].ax = v; }
     get ay() { return this[S].ay; } set ay(v) { if (!isAngle(v)) throw new TypeError('Not an angle'); this[S].ay = v; }
     get is2D() { return true; } set is2D(v) {}
-    toString() { const { ax, ay } = this[S]; return ay instanceof CSSUnitValue && ay.value === 0 ? `skew(${ax})` : `skew(${ax}, ${ay})`; }
+    [TEXT]() { const { ax, ay } = this[S]; return ay instanceof CSSUnitValue && ay.value === 0 ? `skew(${ax})` : `skew(${ax}, ${ay})`; }
   }
   tag(CSSSkew, 'CSSSkew');
   class CSSSkewX extends CSSTransformComponent {
     constructor(ax) { super(INTERNAL); if (!isAngle(ax)) throw new TypeError('CSSSkewX needs an angle'); this[S] = { ax, is2D: true }; }
     get ax() { return this[S].ax; } set ax(v) { if (!isAngle(v)) throw new TypeError('Not an angle'); this[S].ax = v; }
     get is2D() { return true; } set is2D(v) {}
-    toString() { return `skewX(${this[S].ax})`; }
+    [TEXT]() { return `skewX(${this[S].ax})`; }
   }
   tag(CSSSkewX, 'CSSSkewX');
   class CSSSkewY extends CSSTransformComponent {
     constructor(ay) { super(INTERNAL); if (!isAngle(ay)) throw new TypeError('CSSSkewY needs an angle'); this[S] = { ay, is2D: true }; }
     get ay() { return this[S].ay; } set ay(v) { if (!isAngle(v)) throw new TypeError('Not an angle'); this[S].ay = v; }
     get is2D() { return true; } set is2D(v) {}
-    toString() { return `skewY(${this[S].ay})`; }
+    [TEXT]() { return `skewY(${this[S].ay})`; }
   }
   tag(CSSSkewY, 'CSSSkewY');
   class CSSPerspective extends CSSTransformComponent {
@@ -1113,9 +1131,26 @@
       this[S] = { length, is2D: false };
     }
     get length() { return this[S].length; }
-    set length(v) { if (!(v instanceof CSSKeywordValue) && !isLength(v)) throw new TypeError('Not a length'); this[S].length = v; }
+    set length(v) {
+      if (typeof v === 'string') v = new CSSKeywordValue(v);
+      if (v instanceof CSSKeywordValue ? v.value !== 'none' : !isLength(v)) throw new TypeError('Not a length');
+      this[S].length = v;
+    }
     get is2D() { return false; } set is2D(v) {}
-    toString() { return `perspective(${this[S].length})`; }
+    // (A negative length is only valid inside calc().)
+    [TEXT]() {
+      const v = this[S].length;
+      return v instanceof CSSUnitValue && v.value < 0 ? `perspective(calc(${v}))` : `perspective(${v})`;
+    }
+    toMatrix() {
+      component(this);
+      const v = this[S].length;
+      if (v instanceof CSSKeywordValue) return new DOMMatrix();
+      let px;
+      try { px = v.to('px').value; } catch (e) { throw new TypeError('The length is not absolute'); }
+      // (Distances below 1px are clamped to 1px, CSS Transforms 2.)
+      return new DOMMatrix([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -1 / Math.max(1, px), 0, 0, 0, 1]);
+    }
   }
   tag(CSSPerspective, 'CSSPerspective');
   class CSSMatrixComponent extends CSSTransformComponent {
@@ -1126,8 +1161,12 @@
     }
     get matrix() { return this[S].matrix; }
     set matrix(m) { this[S].matrix = m; }
-    toMatrix() { return DOMMatrix.fromMatrix ? DOMMatrix.fromMatrix(this[S].matrix) : this[S].matrix; }
-    toString() {
+    toMatrix() {
+      const { matrix: m, is2D } = this[S];
+      if (is2D && !m.is2D) return new DOMMatrix([m.m11, m.m12, m.m21, m.m22, m.m41, m.m42]);
+      return DOMMatrix.fromMatrix ? DOMMatrix.fromMatrix(m) : m;
+    }
+    [TEXT]() {
       const m = this[S].matrix;
       if (this[S].is2D) return `matrix(${[m.a, m.b, m.c, m.d, m.e, m.f].map(fmt).join(', ')})`;
       return `matrix3d(${[m.m11, m.m12, m.m13, m.m14, m.m21, m.m22, m.m23, m.m24, m.m31, m.m32, m.m33, m.m34, m.m41, m.m42, m.m43, m.m44].map(fmt).join(', ')})`;
@@ -1247,6 +1286,21 @@
   const COMPOUND = new Set(['background', 'margin', 'padding', 'border', 'border-radius',
     'border-width', 'border-style', 'border-color', 'border-top', 'border-right', 'border-bottom', 'border-left',
     'border-inline', 'border-inline-start', 'border-inline-end', 'border-block', 'border-block-start', 'border-block-end']);
+  // Shorthands and properties Typed OM has no typed form for: every value
+  // but a CSS-wide keyword is a plain CSSStyleValue (CSS Typed OM §5.7).
+  const UNTYPED = new Set(['flex-flow', 'grid-area', 'grid-gap', 'offset', 'mask', 'marker', 'scroll-margin',
+    'scroll-padding', 'transition', 'font', 'font-variant', 'font-family', 'text-decoration', 'grid-template',
+    'vertical-align', 'column-rule-width', 'border-top-left-radius', 'border-top-right-radius',
+    'border-bottom-left-radius', 'border-bottom-right-radius']);
+  // Computed values that are lists or four sides: no typed form there, though
+  // a single declared value has one.
+  const COMPUTED_OPAQUE = new Set(['column-rule-width', 'column-rule-style', 'border-image-width',
+    'border-image-outset', 'border-image-slice', 'border-image-repeat']);
+  // List properties Typed OM does not split: a list is one opaque value.
+  const WHOLE_LIST = new Set(['transition', 'transition-property', 'will-change', 'text-shadow']);
+  // A named color is as opaque as a color function; currentcolor is a keyword.
+  const isColorName = (property, name) => /color$|^fill$|^stroke$/.test(property) &&
+    !/^(?:currentcolor|auto|none|context-fill|context-stroke)$/i.test(name) && g.CSS.supports('color', name);
   const GRID_LINES = new Set(['grid-row-start', 'grid-row-end', 'grid-column-start', 'grid-column-end']);
   const GRID_TRACKS = new Set(['grid-auto-rows', 'grid-auto-columns', 'grid-template-rows', 'grid-template-columns']);
 
@@ -1290,19 +1344,30 @@
   // One value of `property` as a typed value.
   function reifyOne(property, text, source) {
     text = text.trim();
-    if (property.startsWith('--')) return reifyCustom(property, text);
     if (hasVariable(text)) return unparsedFrom(text);
     if (WIDE.has(text.toLowerCase())) return new CSSKeywordValue(text.toLowerCase());
+    if (source?.computed && COMPUTED_OPAQUE.has(property)) return opaque(text, property);
     // A paint sequence can serialize as just its first operation.
     // Only normal and an explicitly assigned keyword are identifiers.
     if (property === 'paint-order' && text !== 'normal' && !source?.paintKeyword(text)) return opaque(text, property);
-    if (COMPOUND.has(property)) return opaque(text, property);
+    // (A math function set on a corner radius keeps its typed form.)
+    if (COMPOUND.has(property) || (UNTYPED.has(property) && !(/-radius$/.test(property) && /^calc\(/i.test(text))))
+      return opaque(text, property);
+    if ((property === 'transition-property' && text !== 'none') || (property === 'will-change' && text !== 'auto'))
+      return opaque(text, property);
     // Named paint colors are as opaque to Typed OM as functional colors.
     if ((property === 'fill' || property === 'stroke' || property === 'fill-color' || property === 'stroke-color') &&
         !/^(?:currentcolor|none|context-fill|context-stroke)$/i.test(text)) return opaque(text, property);
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
-    if (tokens.length === 1 && tokens[0].type === 'ident') return new CSSKeywordValue(tokens[0].name);
-    const numeric = parseNumeric(tokens);
+    if (tokens.length === 1 && tokens[0].type === 'ident') {
+      return isColorName(property, tokens[0].name) ? opaque(text, property) : new CSSKeywordValue(tokens[0].name);
+    }
+    let numeric = parseNumeric(tokens);
+    // A single size serializes with its implied `auto` second value.
+    if (!numeric && (property === 'background-size' || property === 'mask-size')) {
+      const one = /^(.*\S)\s+auto$/i.exec(text);
+      if (one) numeric = parseNumeric(tokenize(one[1]).filter((t) => t.type !== 'ws'));
+    }
     if (numeric) return GRID_LINES.has(property) ? opaque(text, property) : numeric;
     if (property === 'transform') {
       const t = transformFrom(text);
@@ -1315,36 +1380,67 @@
     }
     return opaque(text, property);
   }
-  // A custom property's value: typed as its registered syntax when that
-  // is a single type, else unparsed.
-  function reifyCustom(property, text) {
-    const syntax = N.cssomRegisteredSyntax(property);
-    if (!syntax || hasVariable(text)) return unparsedFrom(text);
+  // A registered custom property's computed value is typed by the first
+  // component of its syntax that the value matches (CSS Properties and
+  // Values API §6); specified values are always unparsed.
+  function reifyComponent(property, name, text) {
     const tokens = tokenize(text).filter((t) => t.type !== 'ws');
-    switch (syntax) {
-      case '<length>': case '<number>': case '<percentage>': case '<length-percentage>': case '<angle>':
-      case '<time>': case '<resolution>': case '<integer>':
-        return parseNumeric(tokens) || unparsedFrom(text);
-      case '<custom-ident>':
-        return tokens.length === 1 && tokens[0].type === 'ident' ? new CSSKeywordValue(tokens[0].name) : unparsedFrom(text);
-      case '<transform-function>': case '<transform-list>':
-        return transformFrom(text) || unparsedFrom(text);
-      case '<image>': case '<url>':
-        if (/^url\(/i.test(text)) {
-          const v = new CSSImageValue(INTERNAL);
-          v[S] = { text, property };
-          return v;
-        }
-        return opaque(text, property);
-      case '<color>': case '<string>':
-        return opaque(text, property);
-      default:
-        return unparsedFrom(text);
+    if (name[0] !== '<') {
+      return tokens.length === 1 && tokens[0].type === 'ident' && tokens[0].name === name ? new CSSKeywordValue(name) : null;
     }
+    const type = name.slice(1, -1);
+    switch (type) {
+      case 'length': case 'number': case 'percentage': case 'length-percentage': case 'angle':
+      case 'time': case 'resolution': case 'integer': {
+        const v = parseNumeric(tokens);
+        if (!v) return null;
+        const t = v[S].type;
+        const only = (k) => BASE.every((b) => t[b] === (b === k ? 1 : 0));
+        const fits = type === 'number' || type === 'integer' ? only(null)
+          : type === 'percentage' ? only('percent')
+          : type === 'length-percentage' ? BASE.every((b) => b === 'length' || b === 'percent' || !t[b]) && (t.length || t.percent)
+          : only(type);
+        return fits ? v : null;
+      }
+      case 'custom-ident':
+        return tokens.length === 1 && tokens[0].type === 'ident' ? new CSSKeywordValue(tokens[0].name) : null;
+      case 'transform-function': case 'transform-list':
+        return transformFrom(text);
+      case 'image': case 'url': case 'string': case 'color': {
+        const url = /^url\(/i.test(text);
+        const fits = type === 'url' ? url : type === 'string' ? /^["']/.test(text)
+          : type === 'color' ? g.CSS.supports('color', text) : url || /^[a-z-]+\(/i.test(text);
+        if (!fits) return null;
+        if (type !== 'image' || !url) return opaque(text, property);
+        const v = new CSSImageValue(INTERNAL);
+        v[S] = { text, property };
+        return v;
+      }
+      default:
+        return null;
+    }
+  }
+  function reifyCustom(property, text, source) {
+    const syntax = source?.computed && N.cssomRegisteredSyntax(property);
+    if (!syntax || syntax === '*' || hasVariable(text)) return [unparsedFrom(text)];
+    for (const component of syntax.split('|').map((c) => c.trim())) {
+      const repeat = /[+#]$/.exec(component)?.[0];
+      const name = repeat ? component.slice(0, -1) : component;
+      const items = repeat === '#' ? splitTopLevel(text, ',')
+        : repeat === '+' ? splitTopLevel(text, ' ').filter(Boolean) : [text];
+      const values = items.map((item) => reifyComponent(property, name, item));
+      if (values.every(Boolean)) return values;
+    }
+    return [unparsedFrom(text)];
   }
 
   function reify(property, text, source) {
-    if (LIST_VALUED.has(property) && !hasVariable(text)) return splitTopLevel(text, ',').map((t) => reifyOne(property, t));
+    if (property.startsWith('--')) return reifyCustom(property, text.trim(), source);
+    if (LIST_VALUED.has(property) && !hasVariable(text)) {
+      const items = splitTopLevel(text, ',');
+      if (items.length > 1 && WHOLE_LIST.has(property)) return [opaque(text, property)];
+      return items.map((t) => reifyOne(property, t, source));
+    }
     return [reifyOne(property, text, source)];
   }
 
@@ -1352,6 +1448,7 @@
     property = String(property);
     if (!property.startsWith('--')) property = property.toLowerCase();
     cssText = String(cssText).trim();
+    if (property.startsWith('--') && !cssText) throw new TypeError('Invalid property value');
     if (!property.startsWith('--') && !g.CSS.supports(property, 'initial')) throw new TypeError(`Unknown property '${property}'`);
     if (!property.startsWith('--') && !g.CSS.supports(property, cssText)) throw new TypeError(`'${cssText}' is not a valid value for '${property}'`);
     if (property === 'paint-order' || N.isAlphaProperty(property)) {
@@ -1541,7 +1638,7 @@
         const d = getDecl();
         const names = new Set();
         for (let i = 0; i < d.length; i++) names.add(d.item(i));
-        return [...names].sort((a, b) => (a.startsWith('--') - b.startsWith('--')) || (a < b ? -1 : a > b ? 1 : 0));
+        return [...names];
       },
       clear: () => { getDecl().cssText = ''; },
     };
@@ -1565,17 +1662,21 @@
     computedStyleMap(el) {
       const map = new StylePropertyMapReadOnly(INTERNAL);
       map[S] = {
+        computed: true,
         paintKeyword: (text) => N.hasPaintKeyword(el.style) && el.style.getPropertyValue('paint-order') === text,
         // (Properties without a computed serialization fall back to the
         // declared value.)
         // (currentcolor stays a keyword for the SVG color properties, which
         // getComputedStyle resolves.)
-        read: (p) => (['fill-color', 'stroke-color', 'stop-color', 'flood-color', 'lighting-color'].includes(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || N.computedValue(el, p, true) || el.style.getPropertyValue(p),
+        read: (p) => (p !== 'color' && /-color$/.test(p) && /^\s*currentcolor\s*$/i.test(el.style.getPropertyValue(p)) ? 'currentcolor' : '') || N.computedValue(el, p, true) || el.style.getPropertyValue(p),
         names: () => {
           const cs = g.getComputedStyle(el);
           const names = [];
           for (let i = 0; i < cs.length; i++) names.push(cs.item ? cs.item(i) : cs[i]);
-          return names;
+          // Standard properties, then prefixed, then custom ones, each in
+          // UTF-16 code unit order (as Chrome sorts them).
+          const rank = (n) => (n.startsWith('--') ? 2 : n.startsWith('-') ? 1 : 0);
+          return names.sort((a, b) => rank(a) - rank(b) || (a === b ? 0 : a < b ? -1 : 1));
         },
       };
       return map;
@@ -1592,6 +1693,11 @@
     defineProperty(C.prototype, Symbol.iterator, { value: Array.prototype.values, writable: true, configurable: true });
   }
   defineProperty(StylePropertyMapReadOnly.prototype.forEach, 'length', { value: 1 });
+  for (const k of ['entries', 'keys', 'values', 'forEach']) {
+    defineProperty(StylePropertyMapReadOnly.prototype, k, { enumerable: true });
+  }
+  defineProperty(StylePropertyMapReadOnly.prototype, Symbol.iterator,
+    { value: StylePropertyMapReadOnly.prototype.entries, writable: true, configurable: true });
 
   define('CSSStyleValue', CSSStyleValue);
   define('CSSNumericValue', CSSNumericValue);

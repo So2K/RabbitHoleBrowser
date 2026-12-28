@@ -226,6 +226,8 @@ impl Drop for WindowRef {
 struct Job {
     window: Option<WindowRef>,
     canvas: Vec<u32>,
+    /// The paint `canvas` holds.
+    holds: u64,
     size: (usize, usize),
     full: (usize, usize),
     origin: (usize, usize),
@@ -235,6 +237,8 @@ struct Job {
     dirty: Damage,
     /// The GPU presenter was wanted when the frame was queued.
     gpu: bool,
+    /// Uncovers the window once this frame is posted.
+    reveal: Option<fn()>,
     /// What the GPU draws of the page itself (the canvas holds only the chrome).
     scene: Option<super::gpu::ui::SceneJob>,
 }
@@ -280,12 +284,15 @@ impl Sink for NativeSink {
     }
 }
 
+/// A canvas buffer and which paint it holds (see [`Presenter::holds`]).
+type Painted = (Vec<u32>, u64);
+
 #[derive(Default)]
 struct Slots {
     /// The newest frame not yet taken by the present thread.
     pending: Option<Job>,
     /// Buffers the present thread finished with.
-    spare: Vec<Vec<u32>>,
+    spare: Vec<Painted>,
     /// The present thread is copying a frame.
     busy: bool,
     /// The UI wanted a buffer and got none: redraw once one is back.
@@ -293,6 +300,8 @@ struct Slots {
     /// A frame could not be posted (no surface, or another format): the UI
     /// presents the next one itself.
     failed: bool,
+    /// The reveal of a frame that could not be posted, for the next one.
+    reveal: Option<fn()>,
     /// The UI asks the present thread to give back whatever it holds of the
     /// native window (the GPU surface), before the window goes away.
     release_requested: bool,
@@ -316,6 +325,10 @@ pub struct Presenter {
     shared: Option<Arc<Shared>>,
     /// The UI canvas holds no buffer (it was handed over).
     lent: bool,
+    /// The paint the UI canvas's buffer holds.
+    holds: u64,
+    /// The rows that alone changed in the frame about to be queued.
+    rows: Option<std::ops::Range<usize>>,
     /// The second buffer exists (the first is the UI canvas's own).
     second: bool,
     /// Starting the present thread failed.
@@ -325,6 +338,8 @@ pub struct Presenter {
     parked: bool,
     /// Compares frames when presenting with damage is on.
     tracker: DamageTracker,
+    /// The window has no posted frame: what uncovers it after the first.
+    cover: Option<fn()>,
     /// What the GPU draws of the page in the frame being painted (taken by `queue`).
     scene: Option<super::gpu::ui::SceneJob>,
     #[cfg(test)]
@@ -363,6 +378,19 @@ impl Presenter {
         self.parked = false;
     }
 
+    /// The window has no frame yet (the app started, or its surface went
+    /// away): `reveal` runs after one is posted.
+    pub fn cover(&mut self, reveal: fn()) {
+        self.cover = Some(reveal);
+    }
+
+    /// The UI thread posted a frame itself.
+    pub fn posted_by_ui(&mut self) {
+        if let Some(reveal) = self.cover.take() {
+            reveal();
+        }
+    }
+
     /// False when the present thread could not be started.
     pub fn available(&self) -> bool {
         !self.no_thread
@@ -391,7 +419,7 @@ impl Presenter {
             Some(buffer) => buffer,
             None if !self.second => {
                 self.second = true;
-                Vec::new()
+                Painted::default()
             }
             // Both buffers are queued or being presented.
             None => {
@@ -402,7 +430,8 @@ impl Presenter {
             }
         };
         drop(slots);
-        take_buffer(canvas, buffer);
+        take_buffer(canvas, buffer.0);
+        self.holds = buffer.1;
         self.lent = false;
         true
     }
@@ -430,32 +459,51 @@ impl Presenter {
         // saves); the CPU path keeps its opt-in.
         let gpu = super::gpu::enabled();
         let scene = self.scene.take();
+        let rows = self.rows.take();
         let dirty = if present_damage::enabled() || gpu {
             let key = [full.0, full.1, origin.0, origin.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v as u64).wrapping_mul(0x100_0000_01b3));
-            super::gpu::ui::window_damage(&mut self.tracker, &canvas.data, size, key, scene.as_ref())
+            super::gpu::ui::window_damage(&mut self.tracker, &canvas.data, size, key, scene.as_ref(), rows)
         } else {
             None
         };
-        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), size, full, origin, bg, dirty, gpu, scene };
+        let reveal = self.cover.take();
+        let mut job = Job { window, canvas: std::mem::take(&mut canvas.data), holds: self.holds, size, full, origin, bg, dirty, gpu, reveal, scene };
         let mut slots = shared.slots();
         // A frame replaced before it was shown leaves its changes to this one.
         if let Some(old) = &slots.pending {
             job.dirty = if old.size == job.size { present_damage::union(job.dirty, old.dirty) } else { None };
+            job.reveal = job.reveal.or(old.reveal);
         }
         let reuse = match slots.pending.replace(job) {
             Some(old) => {
                 scrollstats::count(Stat::UiDropped);
-                Some(old.canvas)
+                Some((old.canvas, old.holds))
             }
             None => slots.spare.pop(),
         };
         drop(slots);
         shared.work.notify_one();
         match reuse {
-            Some(buffer) => take_buffer(canvas, buffer),
+            Some((buffer, holds)) => {
+                take_buffer(canvas, buffer);
+                self.holds = holds;
+            }
             None => self.lent = true,
         }
         true
+    }
+
+    /// Which paint the canvas holds: what [`Self::set_holds`] said of its
+    /// buffer (0: unknown). The buffers take turns, so it can be an older one.
+    pub fn holds(&self) -> u64 {
+        self.holds
+    }
+
+    /// The canvas now holds `paint`, whole. `rows`: it differs from the frame
+    /// queued last in these rows only.
+    pub fn set_holds(&mut self, paint: u64, rows: Option<std::ops::Range<usize>>) {
+        self.holds = paint;
+        self.rows = rows;
     }
 
     /// The page of the frame about to be queued is drawn by the GPU from
@@ -466,7 +514,11 @@ impl Presenter {
 
     /// Whether a frame failed since the last call.
     pub fn take_failed(&mut self) -> bool {
-        self.shared.as_ref().is_some_and(|s| std::mem::take(&mut s.slots().failed))
+        let Some(shared) = &self.shared else { return false };
+        let mut slots = shared.slots();
+        // A frame that was to uncover the window was not posted.
+        self.cover = self.cover.or(slots.reveal.take());
+        std::mem::take(&mut slots.failed)
     }
 
     /// Wait up to `limit` until no frame is pending or being presented,
@@ -506,7 +558,9 @@ impl Presenter {
         let mut spare = spare.into_iter();
         if self.lent {
             // A buffer still in flight comes back as a spare later.
-            take_buffer(canvas, spare.next().unwrap_or_default());
+            let (buffer, holds) = spare.next().unwrap_or_default();
+            take_buffer(canvas, buffer);
+            self.holds = holds;
             self.lent = false;
         }
         if release {
@@ -617,13 +671,21 @@ fn run(shared: &Shared, redraw: fn(), mut sink: impl Sink) {
         }
         let posted = sink.present(&job);
         last_posted = posted;
-        let Job { window, canvas, .. } = job;
+        let Job { window, canvas, holds, reveal, .. } = job;
         drop(window);
+        let reveal = match reveal {
+            Some(reveal) if posted => {
+                reveal();
+                None
+            }
+            reveal => reveal,
+        };
         let wake = {
             let mut slots = shared.slots();
             slots.busy = false;
-            slots.spare.push(canvas);
+            slots.spare.push((canvas, holds));
             slots.failed |= !posted;
+            slots.reveal = slots.reveal.or(reveal);
             let wake = std::mem::take(&mut slots.waiting) || !posted;
             shared.idle.notify_all();
             wake
@@ -719,33 +781,48 @@ mod tests {
 
     #[test]
     fn frames_queued_faster_than_the_present_thread_runs_are_coalesced() {
-        static COUNT: AtomicUsize = AtomicUsize::new(0);
-        fn counted(job: &Job) -> bool {
-            COUNT.fetch_add(1, SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        /// Whether presents may finish, and the first pixel of every job taken.
+        static BLOCK: Mutex<(bool, Vec<u32>)> = Mutex::new((false, Vec::new()));
+        static BLOCK_CV: Condvar = Condvar::new();
+        fn blocked(job: &Job) -> bool {
+            let mut block = BLOCK.lock().unwrap();
+            block.1.push(job.canvas[0]);
+            BLOCK_CV.notify_all();
+            while !block.0 {
+                block = BLOCK_CV.wait(block).unwrap();
+            }
             job.canvas[1] == 0
         }
-        set_gate(true);
-        let mut p = Presenter { present: Some(counted), ..Default::default() };
+        let mut p = Presenter { present: Some(blocked), ..Default::default() };
         let mut canvas = Canvas::new(4, 2);
-        let (mut produced, mut accepted) = (0, 0);
-        let start = std::time::Instant::now();
-        // A producer that never waits: it only paints when `begin` hands it a canvas.
-        while start.elapsed() < std::time::Duration::from_millis(300) {
-            produced += 1;
-            if p.begin(&mut canvas, true, redraw) {
-                paint(&mut canvas, 7);
-                p.queue(None, &mut canvas, (4, 2), (0, 0), 0, redraw);
-                accepted += 1;
-            }
-            std::thread::yield_now();
+        let queue = |p: &mut Presenter, canvas: &mut Canvas, value: u32| {
+            assert!(p.begin(canvas, true, redraw), "no buffer for frame {value}");
+            paint(canvas, value);
+            assert!(p.queue(None, canvas, (4, 2), (0, 0), 0, redraw));
+        };
+        queue(&mut p, &mut canvas, 1);
+        // The present thread has taken frame 1 and stays on it.
+        let mut block = BLOCK.lock().unwrap();
+        while block.1.is_empty() {
+            block = BLOCK_CV.wait(block).unwrap();
         }
-        p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
-        let presented = COUNT.load(SeqCst);
-        assert!(presented <= accepted, "{presented} presented of {accepted}");
-        assert!(produced > presented, "{produced} attempts, {presented} presents");
-        // The present job costs 5 ms: at most one present per 5 ms however fast frames come.
-        assert!(presented <= 300 / 5 + 2, "{presented} presents");
+        drop(block);
+        queue(&mut p, &mut canvas, 2);
+        // Both buffers are out: the UI is turned away at once, however often it asks.
+        for _ in 0..100 {
+            assert!(!p.begin(&mut canvas, true, redraw));
+            assert!(p.parked());
+        }
+        // With a buffer to paint into (a third one, for this test), each new
+        // frame takes the place of the waiting one and hands its buffer back.
+        p.shared(redraw).slots().spare.push(Default::default());
+        for value in 3..=100 {
+            queue(&mut p, &mut canvas, value);
+        }
+        BLOCK.lock().unwrap().0 = true;
+        BLOCK_CV.notify_all();
+        p.drain(&mut canvas, false, std::time::Duration::from_secs(60));
+        assert_eq!(BLOCK.lock().unwrap().1, [1, 100], "only the newest of the waiting frames is presented");
     }
 
     #[test]
@@ -827,11 +904,46 @@ mod tests {
             assert!(p.queue(None, &mut canvas, (w, h), (0, 0), 0, redraw));
         }
         p.drain(&mut canvas, false, std::time::Duration::from_secs(10));
-        let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(b)).sum();
+        let spare: usize = p.shared.as_ref().unwrap().slots().spare.iter().map(|b| resident_bytes(&b.0)).sum();
         let total = resident + spare + p.tracker.retained_bytes();
         // Three window-sized buffers used to be resident (30 MB); now only the
         // painted rows of each (about 3 x 29 % of one window here).
         assert!(total <= 3 * painted + 24 * 4096, "{total} bytes resident, window is {window}");
         assert!(total < window, "{total} of {window}");
+    }
+
+    #[test]
+    fn the_window_is_uncovered_only_after_a_frame_is_posted() {
+        static REVEALS: AtomicUsize = AtomicUsize::new(0);
+        fn reveal() {
+            REVEALS.fetch_add(1, SeqCst);
+        }
+        // The canvas' first pixel says whether the sink posts the frame.
+        fn sink(job: &Job) -> bool {
+            job.canvas[0] != 0
+        }
+        let mut p = Presenter { present: Some(sink), ..Default::default() };
+        let mut canvas = Canvas::new(4, 2);
+        let show = |p: &mut Presenter, canvas: &mut Canvas, posts: u32| {
+            while !p.begin(canvas, true, redraw) {
+                std::thread::yield_now();
+            }
+            paint(canvas, posts);
+            assert!(p.queue(None, canvas, (4, 2), (0, 0), 0, redraw));
+            p.drain(canvas, false, std::time::Duration::from_secs(10));
+        };
+        p.cover(reveal);
+        assert_eq!(REVEALS.load(SeqCst), 0);
+        show(&mut p, &mut canvas, 0);
+        assert_eq!(REVEALS.load(SeqCst), 0, "nothing was posted");
+        assert!(p.take_failed());
+        show(&mut p, &mut canvas, 1);
+        assert_eq!(REVEALS.load(SeqCst), 1);
+        show(&mut p, &mut canvas, 1);
+        assert_eq!(REVEALS.load(SeqCst), 1, "once per cover");
+        // The surface went away: the next one is covered again.
+        p.cover(reveal);
+        p.posted_by_ui();
+        assert_eq!(REVEALS.load(SeqCst), 2);
     }
 }

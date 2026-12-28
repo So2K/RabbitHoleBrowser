@@ -11,8 +11,8 @@
 [![CI](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/i234dev/RabbitHoleBrowser/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 
-> **This is a fork, paused since 2026-12-23 and free to take over.** What was
-> added, what is still broken and how to build it:
+> **This is a fork** aimed at everyday use on Windows, up to date with 0.2.83 of
+> the original. What it adds, what is still broken and how to build it:
 > [docs/fork-status.md](docs/fork-status.md).
 
 **A web browser written from scratch in Rust.** Its own HTML, CSS, layout,
@@ -156,17 +156,17 @@ process failure affects the tabs it hosts. The start-up log and
   pages), so Linux has no H.264 for now. See
   [media codec support](docs/media.md).
 
-## Status (v0.2.79)
+## Status (v0.2.83)
 
-This release composes cross-origin iframes under translucent page layers,
-including rotated and scaled frames, keeps Android scrolling on tiles for
-pages with blurred headers and `backdrop-filter`, and adds more of CSS
-sizing, backgrounds, flexbox and container queries. It also uses less
-memory for fonts, style sheets, canvas buffers and hidden Android tabs, and
-fixes an access violation in forced-JIT runs on Windows. On the official
-CSS tests the named assertions passing rose from 94.26 % to 94.82 % against
-the 0.2.78 code on the same laptop (see the table below). See the
-[release notes](CHANGELOG.md#0279) for the full list and known limits.
+This release keeps the page on show when a link brings only a download, shows
+the page at once on returning to the Android app, and draws WebGL with less
+waste. Frames of the same site can be transparent, and scroll snap settles
+after a scroll by the user. On the official CSS tests the named assertions
+passing rose from 97.24 % to 97.54 % against 0.2.82 on the same machine (see
+the table below). Speedometer 3.1 against 0.2.78, the last release measured
+before it, is 1.2 % faster on macOS, where one workload stalls less often,
+1.2 % slower on Linux and 1.7 % slower on Windows. See the
+[release notes](CHANGELOG.md#0283) for the full list and known limits.
 
 | Phase | Scope | Status | Exit criteria |
 |---|---|---|---|
@@ -184,18 +184,26 @@ See [the roadmap](docs/ROADMAP.md) for each phase in detail and
 
 | Measure | Result | Date and revision | Corpus and conditions |
 |---|---|---|---|
-| test262 | 99.99 % (46,060 / 46,064 run) | 2026-11-30, 0.2.57 candidate `5ab2d9b4` | Corpus `2e58f87`, profile ci, 8 workers, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
-| WPT testharness | 95.5 % of subtests (2,072,621 / 2,169,334; 38,242 pages); 0.2.64: 2,049,634 / 2,167,309 | 2026-12-20, 0.2.78 engine code `123783b42` | WPT `831baf28`, native manifest, wptserve-only variants excluded, two runners of 8 workers, i7-12700H under WSL2. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-20-v0.2.78.md) |
-| WPT CSS reftests | 90.2 % (17,713 / 19,627) | 2026-12-20, 0.2.78 engine code `123783b42` | WPT `831baf28`, 6 workers, 20 s timeout, automatic mouse actions, i7-12700H under WSL2. [Record](docs/benchmarks/wpt-reftests-2026-12-20-v0.2.78.md) |
+| test262 | 99.99 % (46,405 / 46,410 run) | 2026-12-26, 0.2.83 candidate `aad94685` (same JavaScript code as 0.2.83) | Corpus `2e58f87`, profile ci, 8 workers, Rust 1.101.0, interpreter and forced JIT. [Record](docs/benchmarks/compatibility-2026-12-26-v0.2.83.md) |
+| WPT testharness | 95.9 % of subtests (2,080,063 / 2,169,924; 38,242 pages); 0.2.78: 2,072,621 / 2,169,334, on another machine | 2026-12-26, 0.2.83 candidate `c6d60ba2` | WPT `831baf28`, native manifest, wptserve-only variants excluded, one runner of 8 workers, Mac M3 Pro. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-2026-12-26-v0.2.83.md) |
+| WPT CSS reftests | 91.3 % (17,922 / 19,627); 0.2.78: 17,713 | 2026-12-26, 0.2.83 candidate `c6d60ba2` | WPT `831baf28`, 28 directories, 6 workers, 20 s timeout, automatic mouse actions, i7-12700H under WSL2. [Record](docs/benchmarks/wpt-2026-12-26-v0.2.83.md) |
 | Official CSS testharness | 94.26 % of named assertions (184,563 / 195,795; 8,211 pages); 5,441 pages with every assertion passing. 0.2.77 on the same corpus: 89.59 % (175,384 / 195,757); 4,619 pages | 2026-12-20, 0.2.78, `eb845574` | WPT `831baf28`, Mac M3 Pro, JIT on. Our own run, not comparable to wpt.fyi. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | CSS visual reftests | 82.13 % (21,425 / 26,087); all visual reftests 23,006 / 29,390. 0.2.77: 77.72 % (20,275 / 26,087); 21,825 / 29,390 | 2026-12-20, 0.2.78, `eb845574` | Same corpus, machine and conditions as the row above; +1,254 passes, 73 losses. [Record](docs/benchmarks/wpt-css-2026-12-20-v0.2.78.md) |
 | Official CSS testharness, 0.2.79 | 94.82 % of named assertions (185,664 / 195,795); 5,586 pages with every assertion passing. 0.2.78 code on the same laptop: 94.26 % (184,559); 5,440 pages | 2026-12-21, `d43b6c1b` vs `eb845574` | WPT `831baf28`, i7-12700H laptop under WSL2, JIT on. A different machine from the rows above. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
 | CSS visual reftests, 0.2.79 | 82.35 % (21,482 / 26,087); all visual reftests 23,063 / 29,390. 0.2.78 code on the same laptop: 82.20 % (21,443); 23,024 | 2026-12-21, `d43b6c1b` vs `eb845574` | Same corpus, machine and conditions as the row above; +39 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-21-v0.2.79.md) |
-| WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-11-30, `5ab2d9b4` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) |
+| Official CSS testharness, 0.2.80 | 95.56 % of named assertions (187,292 / 195,986; 8,211 pages); 5,926 pages with every assertion passing. 0.2.79 code on the same machine: 94.83 % (185,669 / 195,795); 5,587 pages | 2026-12-22, `9587cff4` vs 0.2.80 candidate `a28416bb` | WPT `831baf28`, Mac M3 Pro, JIT on. A different machine from the 0.2.79 rows above. [Record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md) |
+| CSS visual reftests, 0.2.80 | 83.44 % (21,766 / 26,087); all visual reftests 23,348 / 29,390. 0.2.79 code on the same machine: 82.27 % (21,462); 23,043 | 2026-12-22, `9587cff4` vs `a28416bb` | Same corpus, machine and conditions as the row above; +306 passes, one loss. [Record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md) |
+| Official CSS testharness, 0.2.81 | 95.85 % of named assertions (187,571 / 195,691; 8,211 pages); 5,991 pages with every assertion passing. Published 0.2.80 on the same machine: 95.56 % (186,996 / 195,690); 5,902 pages | 2026-12-24, `b4cada13` vs 0.2.81 candidate `c2bff453` | WPT `831baf28`, Mac M5, JIT on, runner's own server. A different machine from the 0.2.80 rows above. [Record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md) |
+| CSS visual reftests, 0.2.81 | 84.06 % (21,929 / 26,087); all visual reftests 23,518 / 29,390. Published 0.2.80 on the same machine: 83.44 % (21,767); 23,349 | 2026-12-24, `b4cada13` vs `c2bff453` | Same corpus, machine and conditions as the row above; +169 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md) |
+| Official CSS testharness, 0.2.82 | 97.22 % of named assertions (190,262 / 195,705; 8,211 pages); 6,452 pages with every assertion passing. Published 0.2.81 on the same machine: 95.85 % (187,578 / 195,691); 5,996 pages | 2026-12-25, `82ca33a3` vs 0.2.82 candidate `d0cf7e4c` | WPT `831baf28`, Mac M3 Pro, JIT on, runner's own server. A different machine from the 0.2.81 rows above, and a newer runner for 0.2.81. [Record](docs/benchmarks/wpt-css-2026-12-25-v0.2.82.md) |
+| CSS visual reftests, 0.2.82 | 85.57 % (22,322 / 26,087); all visual reftests 23,912 / 29,390. Published 0.2.81 on the same machine: 84.06 % (21,929); 23,518 | 2026-12-25, `82ca33a3` vs `d0cf7e4c` | Same corpus, machine and conditions as the row above; +400 passes, six losses. [Record](docs/benchmarks/wpt-css-2026-12-25-v0.2.82.md) |
+| Official CSS testharness, 0.2.83 | 97.54 % of named assertions (191,180 / 195,997; 8,211 pages); 6,617 pages with every assertion passing. Published 0.2.82 on the same machine: 97.24 % (190,581 / 195,997); 6,476 pages | 2026-12-26, 0.2.82 engine with the new runner `fdbbc71a` vs 0.2.83 candidate `c6d60ba2` | WPT `831baf28`, Mac M3 Pro, JIT on, runner's own server. A newer runner than in the 0.2.82 rows above, for both versions. [Record](docs/benchmarks/wpt-css-2026-12-26-v0.2.83.md) |
+| CSS visual reftests, 0.2.83 | 85.58 % (22,325 / 26,087); all visual reftests 23,922 / 29,390. Published 0.2.82 on the same machine: 85.57 % (22,322); 23,912 | 2026-12-26, `fdbbc71a` vs `c6d60ba2` | Same corpus, machine and conditions as the row above; +10 passes, no losses. [Record](docs/benchmarks/wpt-css-2026-12-26-v0.2.83.md) |
+| WebAssembly spec testsuite | 100 % (66,757 / 66,757) | 2026-12-26, `aad94685` | Corpus `92a3d806`, spec_full. [Record](docs/benchmarks/compatibility-2026-12-26-v0.2.83.md) |
 | WebGL Khronos conformance | `conformance` 80,708 / 80,881 subtests; `conformance2` 256,925 / 257,004; 1,696 of 1,891 pages without failures, 97 pages not finishing in 30 s | 2026-12-03, 0.2.61 `83d3dfa1` | KhronosGroup/WebGL `39443210`, deqp excluded, MacBook Air M5. Subtest counts are not conformance; Three.js compatibility is not established. [Record](docs/webgl.md#conformance-record) |
-| Speedometer 3.1 | 0.2.78 against 0.2.77, median paired score ratio: macOS 0.979 (2.1 % slower), Linux 1.013 (1.3 % faster), Windows 1.000 | 2026-12-20/21, CI build of `123783b42` (0.2.78 engine code) vs the 0.2.77 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Air M5 (macOS 27.2.1), i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-21-v0.2.78.md) |
-| Acid2 and Acid3 | Acid2: 0 pixels different from the reference; Acid3: 100 / 100 | 2026-11-29, 0.2.56 candidate `51dc6a1c` | Both JIT modes. [Record](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
-| html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-11-30, `5ab2d9b4`; 2026-11-29, `51dc6a1c` | WPT `831baf28`, profile ci. [html5lib](docs/benchmarks/compatibility-2026-11-29-v0.2.57.md#integrated-conformance-on-30-november) · [URL](docs/benchmarks/conformance-2026-11-29-v0.2.56.md) |
+| Speedometer 3.1 | 0.2.83 against 0.2.78 (the last release measured before it), median paired score ratio: macOS 1.01239 (1.2 % faster), Linux 0.98762 (1.2 % slower), Windows 0.98276 (1.7 % slower) | 2026-12-26, release build of `c6d60ba2` vs the 0.2.78 release | Corpus `1386415be8fe`, `ui-bench` 1280 × 900, 3 iterations, 20 alternating pairs per platform; MacBook Pro M3 Pro, i7-12700H under WSL2 and Windows 11. Ratios are not comparable between platforms. [Record](docs/benchmarks/speedometer-2026-12-26-v0.2.83.md) |
+| Acid2 and Acid3 | Acid2: 2 / 2 checks; Acid3: 100 / 100 | 2026-12-26, 0.2.83 candidate `c6d60ba2` | Both JIT modes. [Record](docs/benchmarks/compatibility-2026-12-26-v0.2.83.md) |
+| html5lib tree construction; WHATWG URL | 1,945 / 1,945; 899 / 899 (+ 278 / 278 setters) | 2026-12-26, `c6d60ba2`; `aad94685` | WPT `831baf28`, profile ci. [Record](docs/benchmarks/compatibility-2026-12-26-v0.2.83.md) |
 
 [Desktop checks for 0.2.69](docs/benchmarks/desktop-checks-2026-12-14.md) compare Linux CSS pixel tests,
 test262, interpreter and JIT outcomes, and selected WPT pages with 0.2.68.
@@ -262,8 +270,8 @@ every visible difference, is in [docs/compare.md](docs/compare.md).
   loads. When it is exceeded the task receives an ordinary, catchable
   `Error("Script execution timed out")`; if it is still running 5 s later (or
   its budget, if shorter) it is stopped without running `catch` or `finally`.
-  `RH_TASK_BUDGET_MS` and `RH_TASK_GRACE_MS` change both values. There is no
-  "page unresponsive" prompt yet.
+  `RH_TASK_BUDGET_MS` and `RH_TASK_GRACE_MS` change both values. A page that
+  hangs brings up a bar that offers to stop it.
 - Memory use on heavy pages is high; reducing it is part of the current phase,
   especially on Android. On a 4 GB phone with more than a hundred tabs, a
   heavy page can stay blank for minutes while the app is short of memory.
@@ -318,6 +326,8 @@ claude mcp add rabbithole -- /path/to/rabbithole mcp             # MCP server
 
 The MCP server gives agents a semantic snapshot of the page with element refs,
 actions on those refs and a read mode; see [docs/AI_INTERFACE.md](docs/AI_INTERFACE.md).
+By default agent mode only reaches public web addresses: add `--allow-local` for
+a local development server and `--allow-file` for local files.
 Keyboard shortcuts, all CLI commands and the MCP tool list are in
 [docs/usage.md](docs/usage.md). The full feature list is in
 [docs/features.md](docs/features.md).

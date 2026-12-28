@@ -163,3 +163,40 @@ fn gui_manual_redirects_apply_response_policy_and_preserve_cross_site_taint(){
     assert!(!headers.contains("strict=one")&&!headers.contains("referer:")&&!headers.contains("secret-value"),"redirect chain privacy/cookie taint lost: {headers}");
     let hop=b.requests.lock().unwrap();assert!(hop.iter().filter(|(path,_)|path=="/app/hop").all(|(_,headers)|!headers.to_ascii_lowercase().contains("referer:")),"HTTP redirect hop must not send referrer: {hop:?}");
 }
+
+#[test]
+fn gui_response_cookies_are_not_readable_by_page_or_worker_script(){
+    let worker=r#"var seen=[];function note(k,r){seen.push(k+':'+r.headers.get('set-cookie')+':'+r.headers.getSetCookie().length+':'+[...r.headers.keys()].includes('set-cookie2')+':'+r.headers.get('x-mark'));return r;}
+    onactivate=e=>e.waitUntil(clients.claim());onfetch=e=>{const p=new URL(e.request.url).pathname;if(p==='/app/seen')e.respondWith(new Response(seen.join(';')));else if(p==='/app/next'||p==='/app/data')e.respondWith(fetch(e.request).then(r=>note(p.slice(5),r)));};"#;
+    let next="<!doctype html><title>Next</title><script>var out=[];function xhr(async){return new Promise(done=>{const x=new XMLHttpRequest();x.open('GET','data',async);x.onload=()=>{out.push(x.getResponseHeader('set-cookie')+':'+/set-cookie/i.test(x.getAllResponseHeaders())+':'+x.getResponseHeader('x-mark'));done();};x.send();});}fetch('data').then(r=>out.push(r.headers.get('set-cookie')+':'+r.headers.getSetCookie().length+':'+r.headers.get('x-mark'))).then(()=>xhr(true)).then(()=>xhr(false)).then(()=>fetch('seen')).then(r=>r.text()).then(t=>{window.done=out.join(';')+'|'+t;});</script>";
+    let mark:&[(&str,&str)]=&[("Set-Cookie","sid=1; Path=/"),("Set-Cookie2","two=2"),("X-Mark","m")];
+    let server=Server::new(&[("/app/start",200,"text/html",START,&[]),("/app/sw.js",200,"text/javascript",worker,&[]),("/app/next",200,"text/html",next,mark),("/app/data",200,"text/plain","d",mark)]);
+    let (sink,rx)=sink();let h=spawn(76,&sink);navigate(&h,&format!("{}/app/start",server.origin));committed(&rx,76,"Start");until(&h,&rx,76,"controlled===true");
+    navigate(&h,&format!("{}/app/next",server.origin));committed(&rx,76,"Next");until(&h,&rx,76,"typeof done==='string'");
+    assert_eq!(eval(&h,&rx,76,"done"),"null:0:m;null:false:m;null:false:m|next:null:0:false:m;data:null:0:false:m;data:null:0:false:m;data:null:0:false:m");
+}
+
+#[test]
+fn a_resource_policy_holds_for_what_a_service_worker_fetches_caches_and_serves(){
+    let worker=r#"const opaque=u=>new Request(u,{mode:'no-cors'});
+      onactivate=e=>e.waitUntil(clients.claim());
+      onmessage=e=>e.waitUntil(caches.open('other').then(async c=>{const out=[];for(const u of e.data)out.push(await fetch(opaque(u)).then(r=>c.put(opaque(u),r).then(()=>r.type),()=>'refused'));e.source.postMessage(out.join());}));
+      onfetch=e=>{if(e.request.mode==='no-cors'&&!e.request.url.startsWith(location.origin))e.respondWith(caches.match(e.request).then(r=>r||fetch(e.request)));};"#;
+    let own:&[(&str,&str)]=&[("Cross-Origin-Resource-Policy","same-origin")];
+    let other=Server::new(&[("/own",200,"text/javascript","var own=1;",own),("/free",200,"text/javascript","var free=1;",&[("Cross-Origin-Resource-Policy","cross-origin")])]);
+    let server=Server::new(&[("/app/start",200,"text/html",START,&[]),("/app/sw.js",200,"text/javascript",worker,&[])]);
+    let(sink,rx)=sink();let h=spawn(77,&sink);navigate(&h,&format!("{}/app/start",server.origin));committed(&rx,77,"Start");until(&h,&rx,77,"controlled===true");
+    let(own,free)=(format!("{}/own",other.origin),format!("{}/free",other.origin));
+    eval(&h,&rx,77,&format!("var cached='';navigator.serviceWorker.onmessage=e=>cached=e.data;navigator.serviceWorker.controller.postMessage(['{own}','{free}']);"));
+    until(&h,&rx,77,"cached!==''");
+    assert_eq!(eval(&h,&rx,77,"cached"),"refused,opaque");
+    let asked=||other.requests.lock().unwrap().iter().filter(|(p,_)|p=="/free").count();
+    let before=asked();
+    eval(&h,&rx,77,&format!("var got='';(async()=>{{const out=[];for(const u of ['{own}','{free}'])out.push(await fetch(u,{{mode:'no-cors'}}).then(r=>r.type,()=>'refused'));got=out.join();}})();"));
+    until(&h,&rx,77,"got!==''");
+    assert_eq!(eval(&h,&rx,77,"got"),"refused,opaque");
+    assert_eq!(asked(),before,"served from the worker's cache");
+    eval(&h,&rx,77,&format!("got='';(async()=>{{const out=[];for(const u of ['{own}','{free}'])out.push(await new Promise(done=>{{const s=document.createElement('script');s.src=u;s.onload=()=>done('load');s.onerror=()=>done('error');document.head.append(s);}}));got=out.join()+typeof own+typeof free;}})();"));
+    until(&h,&rx,77,"got!==''");
+    assert_eq!(eval(&h,&rx,77,"got"),"error,loadundefinednumber");
+}

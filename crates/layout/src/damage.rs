@@ -63,6 +63,9 @@ pub(crate) fn item_eq(a: &DisplayItem, b: &DisplayItem) -> bool {
             r1 == r2 && m1 == m2 && o1 == o2 && nested_eq(i1, i2)
         }
         (D::Isolated { bounds: r1, items: i1 }, D::Isolated { bounds: r2, items: i2 }) => r1 == r2 && nested_eq(i1, i2),
+        (D::Transform3d(g1), D::Transform3d(g2)) => {
+            g1.matrix == g2.matrix && g1.backface_hidden == g2.backface_hidden && g1.preserve == g2.preserve && g1.blend == g2.blend && nested_eq(&g1.items, &g2.items)
+        }
         _ => false,
     }
 }
@@ -175,7 +178,8 @@ impl State {
         }
     }
 
-    fn raw_device(&self, r: Rect, scroll: (f32, f32)) -> Option<Rect> {
+    /// Local coordinates at this position to device space.
+    fn matrix(&self, scroll: (f32, f32)) -> rabbithole_gfx::Matrix {
         let mut m = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
         for t in &self.transforms {
             m = rabbithole_style::multiply_matrix(m, *t);
@@ -183,6 +187,11 @@ impl State {
         if !self.fixed {
             m = rabbithole_style::multiply_matrix([1.0, 0.0, 0.0, 1.0, -scroll.0, -scroll.1], m);
         }
+        m
+    }
+
+    fn raw_device(&self, r: Rect, scroll: (f32, f32)) -> Option<Rect> {
+        let m = self.matrix(scroll);
         if m.iter().any(|v| !v.is_finite()) {
             return None;
         }
@@ -203,6 +212,17 @@ impl State {
         self.raw_device(r, scroll).map(|d| self.cut(d, self.clips.len()))
     }
 
+    /// Device bounds of a 3D group at this position, cut like
+    /// [`State::to_device`].
+    fn group_device(&self, g: &crate::display_list::Group3d, scroll: (f32, f32)) -> Option<Rect> {
+        let m = self.matrix(scroll);
+        if m.iter().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let b = crate::paint3d::front_bounds(g, &m)?;
+        (b.x.is_finite() && b.y.is_finite() && b.w.is_finite() && b.h.is_finite()).then(|| self.cut(b, self.clips.len()))
+    }
+
     /// Device bounds of the `i`th open layer, cut to the clips that were open
     /// around it (a clip inside the layer does not limit its composite).
     fn layer_device(&self, i: usize, scroll: (f32, f32)) -> Option<Rect> {
@@ -217,7 +237,7 @@ pub fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
         return None;
     }
     let mut out = Vec::new();
-    if !range_damage_in(items, 0, items.len(), scroll, &mut out, false) {
+    if !range_damage_in(items, 0, items.len(), scroll, &mut out, &mut Walk::new(State::default())) {
         return None;
     }
     Some(out.into_iter().reduce(|a, b| a.union(&b)).unwrap_or(Rect::new(0.0, 0.0, 0.0, 0.0)))
@@ -225,15 +245,42 @@ pub fn run_bounds(items: &[DisplayItem], scroll: (f32, f32)) -> Option<Rect> {
 
 /// Bounds of `items[from..to]` given the state before `from`.
 fn range_damage(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>) -> bool {
-    range_damage_in(items, from, to, scroll, out, true)
+    range_damage_in(items, from, to, scroll, out, &mut Walk::new(State::clipped(scroll)))
 }
 
-/// [`range_damage`]; `clip`: cut the bounds to the clips around them.
-fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>, clip: bool) -> bool {
-    let mut st = if clip { State::clipped(scroll) } else { State::default() };
-    for it in &items[..from] {
-        st.step(it);
+/// The state before the item `at` of a list. Ranges asked for in list order
+/// go on from the end of the one before instead of from the first item: a
+/// change in every row of a long list walks the list once.
+struct Walk {
+    start: State,
+    st: State,
+    at: usize,
+}
+
+impl Walk {
+    fn new(start: State) -> Walk {
+        Walk { st: start.clone(), start, at: 0 }
     }
+
+    fn go(&mut self, items: &[DisplayItem], to: usize) {
+        if to < self.at {
+            self.st = self.start.clone();
+            self.at = 0;
+        }
+        for it in &items[self.at..to] {
+            self.st.step(it);
+        }
+        self.at = to;
+    }
+}
+
+/// [`range_damage`] with the state kept by `walk`, which says whether the
+/// bounds are cut to the clips around them. `walk` ends at `to` when the
+/// bounds are known.
+fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, f32), out: &mut Vec<Rect>, walk: &mut Walk) -> bool {
+    let clip = walk.start.clip_scroll.is_some();
+    walk.go(items, from);
+    let st = &mut walk.st;
     // A changed item inside a layer changes the composite of the layer.
     for i in 0..st.layers.len() {
         match st.layer_device(i, scroll) {
@@ -269,8 +316,12 @@ fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, 
                 }
             }
         }
-        if let DisplayItem::Transform3d(_) = it {
-            return false;
+        if let DisplayItem::Transform3d(g) = it {
+            // (The bounds of a run place a layer: those stay unknown.)
+            match st.group_device(g, scroll).filter(|_| clip) {
+                Some(r) => out.push(r),
+                None => return false,
+            }
         }
         st.step(it);
         // A clip paints nothing: the items it clips (all inside the balanced
@@ -285,6 +336,7 @@ fn range_damage_in(items: &[DisplayItem], from: usize, to: usize, scroll: (f32, 
             }
         }
     }
+    walk.at = to;
     true
 }
 
@@ -428,6 +480,80 @@ pub fn video_damage(old: &DisplayList, new: &DisplayList, scroll: (f32, f32)) ->
 }
 
 fn damage_by(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
+    let rects = changed_rects(a, b, scroll, equal)?;
+    if rects.is_empty() { return Some(rects); }
+    hold_groups(b, rects, scroll)
+}
+
+/// Does the item paint a 3D group (itself, or in a group that is composited
+/// from its own pixels)?
+fn has_group3d(it: &DisplayItem) -> bool {
+    use DisplayItem as D;
+    match it {
+        D::Transform3d(_) => true,
+        D::Filtered { items, .. } | D::Isolated { items, .. } | D::Blended { items, .. } | D::LayerMask(items) => items.iter().any(has_group3d),
+        D::MaskComposite(layers) => layers.iter().any(|(items, ..)| items.iter().any(has_group3d)),
+        _ => false,
+    }
+}
+
+/// Grow the rectangles that meet a 3D group until they hold what shows of
+/// it: a group is one texture sampled over its visible part, so painting a
+/// piece of it alone would resample it on another grid (and draw its vector
+/// pictures again at another size).
+fn hold_groups(items: &[DisplayItem], rects: Vec<Rect>, scroll: (f32, f32)) -> Option<Vec<Rect>> {
+    hold_groups_moved(items, rects, scroll, None)
+}
+
+/// [`hold_groups`] for the rectangles an embedder is about to paint, once it
+/// has widened them to rows, joined them or added what a scroll exposes.
+/// `windows`: what the kept pixels show and what they are to show now, both
+/// relative to `scroll`. A group that the edge of either cuts was painted
+/// from another part of itself and is painted again. `None`: a group has no
+/// bounds, paint everything.
+pub fn hold_groups_moved(items: &[DisplayItem], mut rects: Vec<Rect>, scroll: (f32, f32), windows: Option<(Rect, Rect)>) -> Option<Vec<Rect>> {
+    if !items.iter().any(has_group3d) {
+        return Some(rects);
+    }
+    let mut st = State::clipped(scroll);
+    let mut groups = Vec::new();
+    for it in items {
+        if let DisplayItem::Transform3d(g) = it {
+            groups.push(st.group_device(g, scroll)?);
+        } else if has_group3d(it) {
+            groups.push(st.to_device(item_bounds(it)?, scroll)?);
+        }
+        st.step(it);
+    }
+    let groups = groups.into_iter().filter(|g| !g.is_empty()).map(|g| Rect::new(g.x - 2.0, g.y - 2.0, g.w + 4.0, g.h + 4.0));
+    let groups: Vec<Rect> = match windows {
+        None => groups.collect(),
+        Some((old, new)) => groups.filter_map(|g| {
+            let shows = g.intersect(&new);
+            if shows.is_empty() { return None; }
+            if g.intersect(&old) != shows { rects.push(shows); }
+            Some(shows)
+        }).collect(),
+    };
+    loop {
+        let mut grown = false;
+        for r in &mut rects {
+            for g in &groups {
+                let holds = g.x > r.x - 0.5 && g.y > r.y - 0.5 && g.right() < r.right() + 0.5 && g.bottom() < r.bottom() + 0.5;
+                if !holds && !r.intersect(g).is_empty() {
+                    *r = r.union(g);
+                    grown = true;
+                }
+            }
+        }
+        if !grown {
+            return Some(rects);
+        }
+        rects = merge_rects(rects);
+    }
+}
+
+fn changed_rects(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: impl Fn(&DisplayItem, &DisplayItem) -> bool) -> Option<Vec<Rect>> {
     // A layer that only changed its opacity keeps the structure of the list
     // (the same group opens and closes): lists are lined up ignoring the
     // opacity, and the layer's own rectangle is damage. Else one fading
@@ -443,81 +569,82 @@ fn damage_by(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equal: im
     while suf < n - pre && aligned(&a[a.len() - 1 - suf], &b[b.len() - 1 - suf]) {
         suf += 1;
     }
-    let runs = changed_runs(a, b, pre, suf, &aligned);
-    let mut faded = Vec::new();
-    {
-        // Pairs of lined-up layer ends whose opacity differs.
-        let mut seg = |ia: usize, ib: usize, len: usize| {
-            for k in 0..len {
-                if let (DisplayItem::PopLayer(x), DisplayItem::PopLayer(y)) = (&a[ia + k], &b[ib + k]) {
-                    if x != y {
-                        faded.push(ia + k);
-                    }
-                }
-            }
-        };
-        let (mut ca, mut cb) = (0, 0);
-        for &(af, at, _, bt) in &runs {
-            seg(ca, cb, af - ca);
-            (ca, cb) = (at, bt);
-        }
-        seg(ca, cb, a.len() - suf - ca);
-        seg(a.len() - suf, b.len() - suf, suf);
-    }
-    let mut out = Vec::new();
-    if !faded.is_empty() {
-        let mut st = State::clipped(scroll);
-        let mut next = faded.iter().copied().peekable();
-        for (i, it) in a.iter().enumerate() {
-            if next.peek().is_none() {
-                break;
-            }
-            if next.peek() == Some(&i) {
-                next.next();
-                if st.layers.is_empty() {
-                    return None;
-                }
-                out.push(st.layer_device(st.layers.len() - 1, scroll)?);
-            }
-            st.step(it);
-        }
-    }
-    if pre == a.len() && pre == b.len() {
-        return if out.is_empty() { Some(Vec::new()) } else { Some(merge_rects(out.into_iter().filter(|r| !r.is_empty()).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect())) };
-    }
     let margin = |v: Vec<Rect>| -> Vec<Rect> { v.into_iter().filter(|r| !r.is_empty()).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect() };
-    // One picture replaced by another of the same size and place (a video
-    // frame, an iframe's raster): only the pixels that differ.
-    if a.len() - suf == pre + 1 && b.len() - suf == pre + 1 {
-        if let Some(area) = changed_picture_area(a, b, pre, scroll) {
-            let mut rects = margin(out);
-            rects.extend(area.map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)));
-            return Some(merge_rects(rects));
-        }
-    }
-    // Lists of one length whose scopes all match differ in single items
-    // (images arriving, text updates): damage is just those items, not
-    // everything between the first and the last.
+    // Lists of one length are compared item by item first. Lining them up
+    // (`changed_runs`) tries many places for each change, is only needed when
+    // their scopes do not match, and leaves out of the lined-up parts what
+    // lies between two changes, a layer that fades there included.
     if a.len() == b.len() {
+        let all = [(0, 0, a.len())];
+        if pre == a.len() {
+            return Some(merge_rects(margin(faded_layers(a, b, &all, scroll)?)));
+        }
+        // One picture replaced by another of the same size and place (a video
+        // frame, an iframe's raster): only the pixels that differ.
+        if a.len() - suf == pre + 1 {
+            if let Some(area) = changed_picture_area(a, b, pre, scroll) {
+                let mut rects = margin(faded_layers(a, b, &all, scroll)?);
+                rects.extend(area.map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)));
+                return Some(merge_rects(rects));
+            }
+        }
+        // Lists whose scopes all match differ in single items (images
+        // arriving, text updates): damage is just those items, not
+        // everything between the first and the last.
         if let Some(rects) = pairwise_damage(a, b, scroll, &aligned) {
             let mut rects = margin(rects);
-            rects.extend(margin(out.clone()));
+            rects.extend(margin(faded_layers(a, b, &all, scroll)?));
             return Some(merge_rects(rects));
         }
     }
+    let runs = changed_runs(a, b, pre, suf, &aligned);
+    let mut lined_up = Vec::new();
+    let (mut ca, mut cb) = (0, 0);
+    for &(af, at, _, bt) in &runs {
+        lined_up.push((ca, cb, af - ca));
+        (ca, cb) = (at, bt);
+    }
+    lined_up.push((ca, cb, a.len() - ca));
+    let mut out = faded_layers(a, b, &lined_up, scroll)?;
     // Changes at several places of the list (an image arriving near the
     // viewport, a filtered one far below, painted in a later group) are
     // separate runs: one run from the first to the last would cover the
     // page in between. Each run that opens or closes a scope outside it
     // grows to the whole enclosing scope.
+    let (mut walk_a, mut walk_b) = (Walk::new(State::clipped(scroll)), Walk::new(State::clipped(scroll)));
     for (af, at, bf, bt) in runs {
         let (Some((af, at)), Some((bf, bt))) = (balanced(a, af, at), balanced(b, bf, bt)) else { return None };
-        if !range_damage(a, af, at, scroll, &mut out) || !range_damage(b, bf, bt, scroll, &mut out) {
+        if !range_damage_in(a, af, at, scroll, &mut out, &mut walk_a) || !range_damage_in(b, bf, bt, scroll, &mut out, &mut walk_b) {
             return None;
         }
     }
     // Anti-aliasing margin, then merge into a few rectangles.
     Some(merge_rects(margin(out)))
+}
+
+/// Bounds of the layers whose opacity differs between the lists, looking at
+/// the stretches (start in `a`, start in `b`, length) that line up. `None`:
+/// a layer without bounds, paint everything.
+fn faded_layers(a: &[DisplayItem], b: &[DisplayItem], lined_up: &[(usize, usize, usize)], scroll: (f32, f32)) -> Option<Vec<Rect>> {
+    let mut faded = Vec::new();
+    for &(ia, ib, len) in lined_up {
+        for (k, pair) in a[ia..ia + len].iter().zip(&b[ib..ib + len]).enumerate() {
+            if matches!(pair, (DisplayItem::PopLayer(x), DisplayItem::PopLayer(y)) if x != y) {
+                faded.push(ia + k);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut st = State::clipped(scroll);
+    let mut from = 0;
+    for i in faded {
+        for it in &a[from..i] {
+            st.step(it);
+        }
+        from = i;
+        out.push(st.layer_device(st.layers.len().checked_sub(1)?, scroll)?);
+    }
+    Some(out)
 }
 
 /// Items that must match again, and the furthest each list is searched for
@@ -575,15 +702,18 @@ fn pairwise_damage(a: &[DisplayItem], b: &[DisplayItem], scroll: (f32, f32), equ
             st.step(x);
             continue;
         }
-        let leaf = |i: &DisplayItem| !opens(i) && !closes(i) && !matches!(i, D::Transform3d(_) | D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_));
+        let leaf = |i: &DisplayItem| !opens(i) && !closes(i) && !matches!(i, D::LayerMask(_) | D::MaskComposite(_) | D::LayerBlend(_));
         if !leaf(x) || !leaf(y) {
             return None;
         }
-        let (bx, by) = (item_bounds(x)?, item_bounds(y)?);
+        let bounds = |i: &DisplayItem| match i {
+            D::Transform3d(g) => st.group_device(g, scroll),
+            _ => st.to_device(item_bounds(i)?, scroll),
+        };
+        let (dx, dy) = (bounds(x)?, bounds(y)?);
         for i in 0..st.layers.len() {
             out.push(st.layer_device(i, scroll)?);
         }
-        let (dx, dy) = (st.to_device(bx, scroll)?, st.to_device(by, scroll)?);
         out.push(dx);
         out.push(dy);
     }
@@ -1360,5 +1490,197 @@ mod clip_tests {
     fn the_window_follows_the_scroll() {
         let d = damage(&page(0.0), &page(-2.5), (0.0, 50.0)).unwrap();
         assert!(d.iter().all(|r| r.y >= 40.0 && r.bottom() <= 760.0), "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    use super::*;
+    use rabbithole_gfx::Color;
+    use std::cell::Cell;
+
+    fn rect(y: f32, w: f32, color: Color) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(0.0, y, w, 10.0), color, radius: 0.0 }
+    }
+
+    /// Most rows of a long list change at once (every entry of a list is
+    /// marked as done): finding what to paint takes a few looks at each item.
+    #[test]
+    fn a_change_of_every_row_is_compared_item_by_item() {
+        let list = |color| (0..400).flat_map(|i| [rect(i as f32 * 40.0, 300.0, Color::WHITE), rect(i as f32 * 40.0 + 20.0, 100.0, color)]).collect::<Vec<_>>();
+        let (a, b) = (list(Color::WHITE), list(Color::BLACK));
+        let looks = Cell::new(0usize);
+        let rects = changed_rects(&a, &b, (0.0, 0.0), |x, y| {
+            looks.set(looks.get() + 1);
+            item_eq(x, y)
+        }).unwrap();
+        assert!(!rects.is_empty() && rects.iter().all(|r| r.right() <= 102.0), "{rects:?}");
+        assert!(looks.get() <= 4 * a.len(), "{} comparisons for {} items", looks.get(), a.len());
+    }
+
+    /// Every row gets one item more, inside clips, moved boxes and layers: the
+    /// places found on one walk of the lists are those found from the start.
+    #[test]
+    fn a_new_item_in_every_row_is_found_on_one_walk() {
+        let list = |more: bool| {
+            let mut l = Vec::new();
+            for i in 0..60 {
+                let y = i as f32 * 60.0;
+                l.push(rect(y, 400.0, Color::WHITE));
+                l.push(DisplayItem::PushClip(Rect::new(0.0, y, 300.0 - i as f32, 50.0)));
+                l.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 10.0, 5.0]));
+                if i % 7 == 3 { l.push(DisplayItem::PushLayer(Rect::new(0.0, y, 250.0, 40.0))); }
+                l.push(rect(y, 200.0, Color::WHITE));
+                if more { l.push(rect(y + 20.0, 500.0, Color::BLACK)); }
+                if i % 7 == 3 { l.push(DisplayItem::PopLayer(0.5)); }
+                l.push(DisplayItem::PopTransform);
+                l.push(DisplayItem::PopClip);
+                for k in 0..8 { l.push(rect(y + 50.0 + k as f32, 400.0, Color::WHITE)); }
+            }
+            l
+        };
+        let (a, b) = (list(false), list(true));
+        for scroll in [(0.0, 0.0), (15.0, 900.0)] {
+            let runs = changed_runs(&a, &b, 0, 0, &item_eq);
+            assert!(runs.len() >= 50, "{}", runs.len());
+            let mut out = Vec::new();
+            for (af, at, bf, bt) in runs {
+                let ((af, at), (bf, bt)) = (balanced(&a, af, at).unwrap(), balanced(&b, bf, bt).unwrap());
+                assert!(range_damage(&a, af, at, scroll, &mut out) && range_damage(&b, bf, bt, scroll, &mut out));
+            }
+            let out = out.into_iter().filter(|r| !r.is_empty()).map(|r| Rect::new(r.x - 2.0, r.y - 2.0, r.w + 4.0, r.h + 4.0)).collect();
+            assert_eq!(items_damage(&a, &b, scroll).unwrap(), merge_rects(out));
+        }
+    }
+
+    /// A layer fades between two changed items that lie outside it.
+    #[test]
+    fn a_layer_that_fades_between_changed_items_is_damage() {
+        let list = |color, opacity| vec![
+            rect(0.0, 100.0, color),
+            DisplayItem::PushLayer(Rect::new(0.0, 500.0, 100.0, 10.0)),
+            rect(500.0, 100.0, Color::WHITE),
+            DisplayItem::PopLayer(opacity),
+            rect(1000.0, 100.0, color),
+        ];
+        let d = items_damage(&list(Color::WHITE, 0.5), &list(Color::BLACK, 0.8), (0.0, 0.0)).unwrap();
+        for y in [0.0, 500.0, 1000.0] {
+            assert!(d.iter().any(|r| r.y <= y && r.bottom() >= y + 10.0 && r.right() >= 100.0), "{y}: {d:?}");
+        }
+        assert!(d.iter().all(|r| r.h < 20.0), "{d:?}");
+    }
+}
+
+#[cfg(test)]
+mod group3d_tests {
+    use super::*;
+    use crate::display_list::Group3d;
+    use rabbithole_gfx::{mat4, Color};
+
+    fn rect(x: f32, y: f32, color: Color) -> DisplayItem {
+        DisplayItem::Rect { rect: Rect::new(x, y, 100.0, 50.0), color, radius: 0.0 }
+    }
+
+    /// A row, a clipped 3D group turned about a vertical axis at y = 200, and a row below.
+    fn list(turn: f32, inside: Color, below: Color) -> Vec<DisplayItem> {
+        let turned = mat4::mul(&mat4::translate(50.0, 0.0, 0.0), &mat4::mul(&mat4::rotate(0.0, 1.0, 0.0, turn as _), &mat4::translate(-50.0, 0.0, 0.0)));
+        vec![
+            rect(0.0, 0.0, Color::WHITE),
+            DisplayItem::PushClip(Rect::new(0.0, 200.0, 300.0, 50.0)),
+            DisplayItem::Transform3d(Box::new(Group3d { matrix: turned, backface_hidden: false, preserve: false, blend: 0, items: vec![rect(0.0, 200.0, inside)] })),
+            DisplayItem::PopClip,
+            rect(0.0, 1000.0, below),
+        ]
+    }
+
+    /// A list built again with the same 3D group in it asked for a repaint
+    /// of everything, whatever had changed.
+    #[test]
+    fn an_unchanged_group_is_no_damage() {
+        let a = list(0.7, Color::WHITE, Color::WHITE);
+        assert_eq!(items_damage(&a, &list(0.7, Color::WHITE, Color::WHITE), (0.0, 0.0)).unwrap(), Vec::<Rect>::new());
+        let d = items_damage(&a, &list(0.7, Color::WHITE, Color::BLACK), (0.0, 0.0)).expect("bounded");
+        assert!(!d.is_empty() && d.iter().all(|r| r.y > 900.0), "{d:?}");
+    }
+
+    #[test]
+    fn a_changed_group_damages_what_shows_of_it() {
+        let a = list(0.7, Color::WHITE, Color::WHITE);
+        for b in [list(0.2, Color::WHITE, Color::WHITE), list(0.7, Color::BLACK, Color::WHITE)] {
+            let d = items_damage(&a, &b, (0.0, 0.0)).expect("bounded");
+            assert!(d.iter().any(|r| r.y <= 200.0 && r.bottom() >= 250.0 && r.x <= 12.0 && r.right() >= 88.0), "{d:?}");
+            assert!(d.iter().all(|r| r.y > 190.0 && r.bottom() < 260.0), "{d:?}");
+        }
+        // Added next to unchanged items.
+        let mut without = a.clone();
+        without.remove(2);
+        let d = items_damage(&without, &a, (0.0, 0.0)).expect("bounded");
+        assert!(d.iter().all(|r| r.y > 190.0 && r.bottom() < 260.0) && !d.is_empty(), "{d:?}");
+    }
+
+    /// A plane that reaches behind the viewer has no bounds: a change of it
+    /// repaints everything, an unchanged one is still no damage.
+    #[test]
+    fn a_group_behind_the_viewer_is_not_bounded() {
+        let near = |color, below| {
+            let mut l = list(0.7, color, below);
+            let DisplayItem::Transform3d(g) = &mut l[2] else { unreachable!() };
+            g.matrix = mat4::mul(&mat4::perspective(Some(20.0)), &g.matrix);
+            l
+        };
+        let a = near(Color::WHITE, Color::WHITE);
+        assert_eq!(items_damage(&a, &near(Color::WHITE, Color::WHITE), (0.0, 0.0)).unwrap(), Vec::<Rect>::new());
+        assert!(items_damage(&a, &near(Color::BLACK, Color::WHITE), (0.0, 0.0)).is_none());
+    }
+
+    /// Every input of the group counts.
+    #[test]
+    fn each_part_of_a_group_is_compared() {
+        let a = list(0.7, Color::WHITE, Color::WHITE);
+        let changes: [fn(&mut Group3d); 5] = [
+            |g| g.matrix[14] += 1.0,
+            |g| g.backface_hidden = true,
+            |g| g.preserve = true,
+            |g| g.blend = 1,
+            |g| g.items.push(rect(0.0, 200.0, Color::BLACK)),
+        ];
+        for (n, change) in changes.iter().enumerate() {
+            let mut b = a.clone();
+            let DisplayItem::Transform3d(g) = &mut b[2] else { unreachable!() };
+            change(g);
+            assert!(items_damage(&a, &b, (0.0, 0.0)).is_none_or(|d| !d.is_empty()), "change {n}");
+        }
+    }
+
+    /// Damage that meets a group holds all that shows of it.
+    #[test]
+    fn damage_over_a_part_of_a_group_holds_the_group() {
+        let with = |color| {
+            let mut l = list(0.7, Color::WHITE, Color::WHITE);
+            l.push(DisplayItem::Rect { rect: Rect::new(45.0, 220.0, 4.0, 4.0), color, radius: 0.0 });
+            l
+        };
+        let d = items_damage(&with(Color::WHITE), &with(Color::BLACK), (0.0, 0.0)).expect("bounded");
+        assert!(d.iter().any(|r| r.y <= 200.0 && r.bottom() >= 250.0 && r.x <= 12.0 && r.right() >= 88.0), "{d:?}");
+        assert!(d.iter().all(|r| r.y > 190.0 && r.bottom() < 260.0), "{d:?}");
+    }
+
+    /// Rectangles widened or joined after the damage was found hold the
+    /// groups they meet, and a group cut by the edge of what is kept is
+    /// painted again.
+    #[test]
+    fn widened_rectangles_hold_the_groups_they_meet() {
+        let l = list(0.7, Color::WHITE, Color::WHITE);
+        let strip = Rect::new(-1000.0, 210.0, 3000.0, 5.0);
+        let held = hold_groups_moved(&l, vec![strip], (0.0, 0.0), None).unwrap();
+        assert!(held.len() == 1 && held[0].y <= 200.0 && held[0].bottom() >= 250.0, "{held:?}");
+        let inside = vec![DisplayItem::Filtered { bounds: Rect::new(0.0, 200.0, 100.0, 50.0), filters: Vec::new(), svg: None, items: l[1..4].to_vec() }];
+        let held = hold_groups_moved(&inside, vec![strip], (0.0, 0.0), None).unwrap();
+        assert!(held[0].y <= 200.0 && held[0].bottom() >= 250.0, "in a filter: {held:?}");
+        let below = vec![Rect::new(-1000.0, 300.0, 3000.0, 5.0)];
+        assert_eq!(hold_groups_moved(&l, below.clone(), (0.0, 0.0), None).unwrap(), below);
+        let window = |y: f32| Rect::new(0.0, y, 300.0, 400.0);
+        assert_eq!(hold_groups_moved(&l, Vec::new(), (0.0, 0.0), Some((window(100.0), window(0.0)))).unwrap(), Vec::new());
+        assert_eq!(hold_groups_moved(&l, Vec::new(), (0.0, 0.0), Some((window(220.0), window(0.0)))).unwrap().len(), 1);
     }
 }

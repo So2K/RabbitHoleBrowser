@@ -136,6 +136,11 @@ fn eval_size_calc(c: &crate::color_calc::Calc, base: f32, size: f32) -> f32 {
 /// depends on an unknown intrinsic size.
 pub fn calc_size_value(node: &(CalcSizeBasis, crate::color_calc::Calc), base: Option<f32>, intrinsic: Option<f32>) -> Option<f32> {
     let (basis, expr) = node;
+    // (With an indefinite base, a percentage basis makes the whole value
+    // behave as `auto`: CSS Values 5 §calc-size().)
+    if base.is_none() && matches!(basis, CalcSizeBasis::Length(c) if c.has_percentage() || matches!(c, crate::color_calc::Calc::Key(k) if k == "%")) {
+        return intrinsic;
+    }
     let size = match basis {
         CalcSizeBasis::Any => 0.0,
         CalcSizeBasis::Keyword("stretch") => base.or(intrinsic)?,
@@ -586,6 +591,18 @@ pub enum WhiteSpace {
 }
 
 impl ComputedStyle {
+    /// The computed border widths: unlike `border_width`, not zeroed for a
+    /// side whose style is `none` or `hidden` (CSS Backgrounds 4).
+    pub fn computed_border_widths(&self) -> Edges<f32> {
+        self.computed_border_width
+    }
+
+    /// Are the contents skipped (CSS Contain 2 §4): hidden, or `auto` and
+    /// not relevant now? It does not apply to boxless and inline boxes.
+    pub fn skips_contents(&self) -> bool {
+        self.content_visibility_hidden && !matches!(self.display, Display::Inline | Display::Contents)
+    }
+
     /// Set `white-space-collapse` and/or `text-wrap-mode` (the other keeps its
     /// value) and derive the layout keyword.
     pub fn set_white_space_parts(&mut self, collapse: Option<u8>, nowrap: Option<bool>) {
@@ -750,6 +767,10 @@ pub enum VerticalAlign {
     Super,
     /// Offset in px above the baseline.
     Length(f32),
+    /// The center of the box on the center of the line box. Never a
+    /// computed `vertical-align`: it comes from `baseline-shift: center`
+    /// through [`ComputedStyle::layout_vertical_align`].
+    Center,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1190,7 +1211,7 @@ pub struct GradientStop {
     /// (`color` is its sRGB clip); `None` for legacy sRGB colors.
     pub wide: Option<crate::Wide>,
     /// Unclipped color in its original coordinate system for CSSOM.
-    pub components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub components: Option<std::sync::Arc<crate::ComputedColor>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1216,9 +1237,27 @@ pub enum RadialSize {
     Explicit(Length, Length),
 }
 
+/// An `image-set()`: the candidate for this display, and every option (the
+/// computed value keeps them all, CSS Images 4 §2.4).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSet {
+    pub used: BackgroundImage,
+    pub options: Vec<ImageSetOption>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImageSetOption {
+    pub image: BackgroundImage,
+    /// In dppx.
+    pub resolution: f32,
+    /// The argument of `type()`.
+    pub mime: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum BackgroundImage {
     None,
+    Set(Box<ImageSet>),
     /// Resolved-as-written URL string (the engine resolves it against the
     /// stylesheet / document base).
     Url(String),
@@ -1234,7 +1273,7 @@ pub enum BackgroundImage {
     CrossFade(Vec<(BackgroundImage, Option<f32>)>),
     /// A `<color>` operand of `cross-fade()`: a solid image with no natural
     /// size (and the color's own notation, for CSSOM).
-    Solid(Color, Option<std::rc::Rc<crate::ComputedColor>>),
+    Solid(Color, Option<std::sync::Arc<crate::ComputedColor>>),
     LinearGradient {
         direction: GradientDirection,
         stops: Vec<GradientStop>,
@@ -1263,10 +1302,26 @@ pub enum BackgroundImage {
 }
 
 impl BackgroundImage {
+    /// The image to show: an `image-set()`'s chosen candidate.
+    pub fn used(&self) -> &BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.used(),
+            other => other,
+        }
+    }
+
+    pub fn into_used(self) -> BackgroundImage {
+        match self {
+            BackgroundImage::Set(set) => set.used.into_used(),
+            other => other,
+        }
+    }
+
     /// Calls `f` with every URL the image may show.
     pub fn for_each_url(&self, f: &mut dyn FnMut(&String)) {
         match self {
             BackgroundImage::Url(u) | BackgroundImage::ScaledUrl(u, _) => f(u),
+            BackgroundImage::Set(set) => set.used.for_each_url(f),
             BackgroundImage::Fallback(list) => list.iter().for_each(|i| i.for_each_url(f)),
             BackgroundImage::CrossFade(list) => list.iter().for_each(|(i, _)| i.for_each_url(f)),
             _ => {}
@@ -1331,6 +1386,17 @@ rabbithole_tls::thread_local! {
 /// element: no allocation each time).
 pub fn default_block_ellipsis() -> std::rc::Rc<str> {
     DEFAULT_BLOCK_ELLIPSIS.with(|e| e.clone())
+}
+
+/// The `continue` property. `-webkit-legacy` clamps only a vertical
+/// `display: -webkit-box`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Continuation {
+    #[default]
+    Normal,
+    Discard,
+    Collapse,
+    Legacy,
 }
 
 /// The font metric `font-size-adjust` keeps constant.
@@ -1526,12 +1592,15 @@ pub struct BackgroundSpec {
     pub size: Option<Vec<BackgroundSize>>,
     pub pos_x: Option<Vec<Length>>,
     pub pos_y: Option<Vec<Length>>,
+    /// `background-blend-mode`, as blend mode indexes; `None` when every
+    /// layer is `normal`. (Not set per layer: it survives layer changes.)
+    pub blend: Option<Vec<u8>>,
 }
 
 impl BackgroundSpec {
     pub fn is_empty(&self) -> bool {
         self.attachment.is_none() && self.clip.is_none() && self.origin.is_none() && self.repeat.is_none()
-            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none()
+            && self.size.is_none() && self.pos_x.is_none() && self.pos_y.is_none() && self.blend.is_none()
     }
 }
 
@@ -1572,7 +1641,14 @@ pub struct BackgroundLayer {
     pub mask_composite: u8,
     /// `mask-mode` of a mask layer: match-source, alpha, luminance.
     pub mask_mode: u8,
+    /// A `mask-origin` / `mask-clip` keyword [`BoxArea`] does not name, as
+    /// an index into [`MASK_BOXES`] plus one (0: the box of `origin` /
+    /// `clip`, which also says how a CSS box renders the keyword).
+    pub mask_origin_box: u8,
+    pub mask_clip_box: u8,
 }
+
+pub const MASK_BOXES: [&str; 4] = ["fill-box", "stroke-box", "view-box", "no-clip"];
 
 /// `mask-composite` keywords by value.
 pub const MASK_COMPOSITE: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -1594,6 +1670,8 @@ impl Default for BackgroundLayer {
             fixed: false,
             mask_composite: 0,
             mask_mode: 0,
+            mask_origin_box: 0,
+            mask_clip_box: 0,
         }
     }
 }
@@ -1738,6 +1816,9 @@ pub struct GapAxis {
     pub style: Vec<GapEntry<u8>>,
     /// `*-rule-color` (`None` = currentcolor).
     pub color: Vec<GapEntry<Option<Color>>>,
+    /// The colors the list was given in other spaces than sRGB bytes, for
+    /// serialization, with the `color` list they were made from.
+    pub modern: Option<std::rc::Rc<ModernGapColors>>,
     /// `*-rule-break`: 0 `none`, 1 `normal`, 2 `intersection`.
     pub brk: u8,
     /// `*-rule-visibility-items`: 0 `all`, 1 `around`, 2 `between`, 3 `normal`.
@@ -1752,12 +1833,16 @@ impl Default for GapAxis {
             width: vec![GapEntry::One(3.0)],
             style: vec![GapEntry::One(0)],
             color: vec![GapEntry::One(None)],
+            modern: None,
             brk: 1,
             visibility: 3,
             inset: [GapInset::Len(Length::Px(0.0)); 4],
         }
     }
 }
+
+/// See [`GapAxis::modern`].
+pub type ModernGapColors = (Vec<GapEntry<Option<Color>>>, Vec<GapEntry<Option<std::sync::Arc<crate::ComputedColor>>>>);
 
 /// The CSS Gaps 1 properties of a container.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1900,11 +1985,43 @@ impl ComputedStyle {
 }
 
 impl ComputedStyle {
+    /// The alignment layout applies to this box: `vertical-align`, with a
+    /// `baseline-shift` (CSS Inline 3 section 4.2) taking the place of a
+    /// `baseline` alignment or adding to a length one.
+    #[inline]
+    pub fn layout_vertical_align(&self) -> VerticalAlign {
+        if self.rare.is_none() {
+            return self.vertical_align;
+        }
+        self.shifted_vertical_align()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn shifted_vertical_align(&self) -> VerticalAlign {
+        use crate::props::keyword_props::BaselineShift as B;
+        let Some(shift) = crate::props::keyword_props::baseline_shift(self) else { return self.vertical_align };
+        let raise = match shift {
+            B::Length(v) => v,
+            B::Percent(p) => self.line_height_px() * p / 100.0,
+            B::Sub => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Sub } else { self.vertical_align },
+            B::Super => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Super } else { self.vertical_align },
+            B::Top => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Top } else { self.vertical_align },
+            B::Bottom => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Bottom } else { self.vertical_align },
+            B::Center => return if self.vertical_align == VerticalAlign::Baseline { VerticalAlign::Center } else { self.vertical_align },
+        };
+        match self.vertical_align {
+            VerticalAlign::Baseline => VerticalAlign::Length(raise),
+            VerticalAlign::Length(v) => VerticalAlign::Length(v + raise),
+            other => other,
+        }
+    }
+
     /// Baseline adjustments that move an entire inline subtree by a
     /// fixed amount, before positioning groups aligned to a line edge.
     pub fn inline_baseline_raise(&self) -> f32 {
         if self.display != Display::Inline { return 0.0; }
-        match self.vertical_align {
+        match self.layout_vertical_align() {
             VerticalAlign::Sub => -0.25 * self.font_size,
             VerticalAlign::Super => 0.35 * self.font_size,
             VerticalAlign::Length(v) => v,
@@ -2174,7 +2291,12 @@ pub enum ObjectFit {
     Cover,
     None,
     ScaleDown,
+    /// `cover scale-down`: the smaller of `none` and `cover`.
+    CoverScaleDown,
 }
+
+/// `image-rendering` keywords by value.
+pub const IMAGE_RENDERING: [&str; 5] = ["auto", "smooth", "high-quality", "pixelated", "crisp-edges"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Direction {
@@ -2219,6 +2341,18 @@ pub enum ShapeBox {
     Fill,
     Stroke,
     View,
+}
+
+/// `border-shape` (CSS Borders 4 §"border-shape"): with one shape the
+/// border is stroked along it; with two, the border fills the area between
+/// them and the background stays inside the second.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BorderShape {
+    /// The shape and its reference box ([`ClipPath::Shape`]).
+    pub outer: ClipPath,
+    pub inner: Option<ClipPath>,
+    /// Whether the outer and inner shape wrote their `at` position.
+    pub explicit_at: [bool; 2],
 }
 
 /// `<shape-radius>` of `circle()` / `ellipse()`.
@@ -2353,7 +2487,16 @@ pub enum ClipPath {
     Box(ShapeBox),
     /// `url(#id)`: an SVG `<clipPath>` element of the document.
     Url(String),
+    /// `shape-outside: <image>`: the shape follows its alpha channel
+    /// (CSS Shapes 1 §3.2). No other property takes one.
+    Image(BackgroundImage),
 }
+
+/// Paint threads share computed shapes.
+const _: fn() = || {
+    fn shared<T: Send + Sync>() {}
+    shared::<ClipPath>();
+};
 
 /// `writing-mode` (`sideways-rl` is treated as `vertical-rl`: Latin text
 /// is set sideways in both).
@@ -2568,6 +2711,8 @@ pub struct Animation {
     /// Tree scope of the declaration that supplied the name.
     pub name_scope: Option<rabbithole_dom::NodeId>,
     pub duration: f32,
+    /// `animation-duration: auto` was given (`duration` is then zero).
+    pub duration_auto: bool,
     pub delay: f32,
     pub timing: String,
     /// `None` = infinite
@@ -2704,6 +2849,10 @@ pub struct ComputedStyle {
     pub position_try_fallbacks: Option<std::rc::Rc<[crate::props::anchor::TryOption]>>,
     pub float: Float,
     pub clear: Clear,
+    /// `float` / `clear` were given as `inline-start` / `inline-end` (the
+    /// computed value keeps the keyword; layout takes the side).
+    pub float_logical: bool,
+    pub clear_logical: bool,
     pub flex_direction: FlexDirection,
 
     pub width: Length,
@@ -2731,8 +2880,8 @@ pub struct ComputedStyle {
 
     pub color: Color,
     pub background_color: Color,
-    pub color_components: Option<std::rc::Rc<crate::ComputedColor>>,
-    pub background_color_components: Option<std::rc::Rc<crate::ComputedColor>>,
+    pub color_components: Option<std::sync::Arc<crate::ComputedColor>>,
+    pub background_color_components: Option<std::sync::Arc<crate::ComputedColor>>,
     /// Resolved URL string of `background-image: url(...)`, if any.
     pub background_image: Option<String>,
     pub opacity: f32,
@@ -2933,9 +3082,8 @@ pub struct ComputedStyle {
     /// Names of the properties declared `!important` for an element with
     /// animations (they do not override them); `None` otherwise.
     pub important: Option<std::rc::Rc<Vec<String>>>,
-    /// `border-shape` with a single shape: the box's background and border
-    /// are clipped to it (`None` = `none`).
-    pub border_shape: Option<std::sync::Arc<ClipPath>>,
+    /// `border-shape` (`None` = `none`).
+    pub border_shape: Option<std::sync::Arc<BorderShape>>,
     /// `corner-shape` (top-left, top-right, bottom-right, bottom-left).
     pub corner_shape: [CornerShape; 4],
     /// Legacy `clip: rect(top, right, bottom, left)` offsets from the
@@ -3069,6 +3217,9 @@ pub struct ComputedStyle {
     /// `content-visibility: hidden` turned on, which a later winning value
     /// turns off again.
     pub cv_contain: u8,
+    /// A replaced box of a vertical writing mode, laid out as horizontal:
+    /// its `contain: inline-size` contains the physical height.
+    pub inline_size_is_height: bool,
     /// `overflow-anchor: none`: the box and its contents are never chosen
     /// as a scroll anchor.
     pub overflow_anchor_none: bool,
@@ -3108,6 +3259,8 @@ pub struct ComputedStyle {
     pub container_inline: bool,
     /// `container-type: scroll-state`: a scroll-state query container.
     pub container_scroll_state: bool,
+    /// `container-type: anchored`: an anchored query container.
+    pub container_anchored: bool,
     /// `container-name`s.
     pub container_names: Option<std::rc::Rc<Vec<String>>>,
     /// `contain-intrinsic-width` / `-height` (px; `None` = `none`): the
@@ -3117,9 +3270,13 @@ pub struct ComputedStyle {
     /// The `auto` keyword of `contain-intrinsic-width` / `-height`.
     pub contain_intrinsic_width_auto: bool,
     pub contain_intrinsic_height_auto: bool,
-    /// `line_clamp` came from `-webkit-line-clamp` (applies only to
-    /// `display: -webkit-box` with `-webkit-box-orient: vertical`).
-    pub line_clamp_prefixed: bool,
+    /// `max-lines` as declared (CSS Overflow 4 §4.2): the line count and
+    /// the `auto` keyword. `line_clamp` and `line_clamp_auto` are what is
+    /// used, which also depends on `continue`.
+    pub max_lines: Option<u32>,
+    pub max_lines_auto: bool,
+    /// The `continue` property (CSS Overflow 4 §4.4).
+    pub continuation: Continuation,
     /// `line-clamp: auto`: clamp after the last line that fits in the
     /// box's (max-)height (`line_clamp` is then `Some(u32::MAX)`).
     pub line_clamp_auto: bool,
@@ -3178,6 +3335,9 @@ pub struct ComputedStyle {
     /// `image-rendering: pixelated | crisp-edges` (nearest-neighbour
     /// scaling). Inherited.
     pub image_rendering_pixelated: bool,
+    /// The `image-rendering` keyword as computed: an index into
+    /// [`IMAGE_RENDERING`].
+    pub image_rendering: u8,
     /// `image-orientation: none`: EXIF orientation is not applied.
     pub image_orientation_none: bool,
     /// `accent-color` (`None` = auto). Inherited.
@@ -3214,6 +3374,9 @@ pub struct ComputedStyle {
     pub interpolate_size_keywords: bool,
     pub transitions: Vec<Transition>,
     pub animations: Vec<Animation>,
+    /// One value of each timing longhand serves all of `animations` (a view
+    /// transition image and its blend animation).
+    pub animation_timing_shared: bool,
     pub animation_composition: Option<std::rc::Rc<[AnimationComposition]>>,
     /// Scroll-driven animation properties (`None` = all initial); see
     /// `props::timeline`.
@@ -3296,6 +3459,8 @@ impl ComputedStyle {
             position_try_fallbacks: None,
             float: Float::None,
             clear: Clear::None,
+            float_logical: false,
+            clear_logical: false,
             flex_direction: FlexDirection::Row,
             width: Length::Auto,
             height: Length::Auto,
@@ -3488,6 +3653,7 @@ impl ComputedStyle {
             content_visibility_hidden: false,
             content_visibility_auto: false,
             cv_contain: 0,
+            inline_size_is_height: false,
             overflow_anchor_none: false,
             overscroll_x: Overscroll::Auto,
             overscroll_y: Overscroll::Auto,
@@ -3505,12 +3671,15 @@ impl ComputedStyle {
             container_size: false,
             container_inline: false,
             container_scroll_state: false,
+            container_anchored: false,
             container_names: None,
             contain_intrinsic_width: None,
             contain_intrinsic_height: None,
             contain_intrinsic_width_auto: false,
             contain_intrinsic_height_auto: false,
-            line_clamp_prefixed: false,
+            max_lines: None,
+            max_lines_auto: false,
+            continuation: Continuation::Normal,
             line_clamp_auto: false,
             block_ellipsis: Some(default_block_ellipsis()),
             webkit_box: false,
@@ -3533,6 +3702,7 @@ impl ComputedStyle {
             aspect_ratio_terms: None,
             aspect_ratio_auto: false,
             image_rendering_pixelated: false,
+            image_rendering: 0,
             image_orientation_none: false,
             accent_color: None,
             color_scheme_dark: false,
@@ -3551,6 +3721,7 @@ impl ComputedStyle {
             interpolate_size_keywords: false,
             transitions: Vec::new(),
             animations: Vec::new(),
+            animation_timing_shared: false,
             animation_composition: None,
             timelines: None,
             scroll_margin_top: 0.0,
@@ -3574,7 +3745,7 @@ impl ComputedStyle {
         self.contain_layout || self.contain_paint || self.contain_size || self.contain_inline_size || self.contain_style || self.container_inline
     }
 
-    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::rc::Rc<crate::ComputedColor>> {
+    pub(crate) fn resolve_color_components(&self, tokens: &[rabbithole_css::Token]) -> Option<std::sync::Arc<crate::ComputedColor>> {
         if crate::values::is_ident(tokens, "currentcolor") {
             self.color_components.clone()
         } else {
@@ -3658,6 +3829,7 @@ impl ComputedStyle {
             font_features: parent.font_features.clone(),
             font_variation_settings: parent.font_variation_settings.clone(),
             image_rendering_pixelated: parent.image_rendering_pixelated,
+            image_rendering: parent.image_rendering,
             image_orientation_none: parent.image_orientation_none,
             accent_color: parent.accent_color,
             color_scheme_dark: parent.color_scheme_dark,
@@ -3713,6 +3885,7 @@ impl ComputedStyle {
             && self.font_monospace_only == o.font_monospace_only
             && self.font_size_keyword == o.font_size_keyword
             && self.font_size == o.font_size
+            && self.computed_font_size() == o.computed_font_size()
             && self.font_weight == o.font_weight
             && self.font_stretch == o.font_stretch
             && self.font_style == o.font_style
@@ -3753,6 +3926,9 @@ impl ComputedStyle {
             && self.ws_nowrap == o.ws_nowrap
             && self.list_style_type == o.list_style_type
             && self.list_style_position == o.list_style_position
+            && self.list_style_image == o.list_style_image
+            && self.text_emphasis_auto == o.text_emphasis_auto
+            && self.interpolate_size_keywords == o.interpolate_size_keywords
             && self.visibility == o.visibility
             && self.visibility_collapse == o.visibility_collapse
             && self.cursor == o.cursor
@@ -3773,6 +3949,7 @@ impl ComputedStyle {
             && self.font_features == o.font_features
             && self.font_variation_settings == o.font_variation_settings
             && self.image_rendering_pixelated == o.image_rendering_pixelated
+            && self.image_rendering == o.image_rendering
             && self.image_orientation_none == o.image_orientation_none
             && self.accent_color == o.accent_color
             && self.color_scheme_dark == o.color_scheme_dark
@@ -3844,7 +4021,10 @@ impl ComputedStyle {
             (!self.position_area.is_none() || self.position_try_fallbacks.is_some() || self.has_anchor_lengths()
                 || self.justify_self_flags.has(AlignFlags::ANCHOR_CENTER) || self.align_self_flags.has(AlignFlags::ANCHOR_CENTER)
                 || self.position_visibility.no_overflow || self.position_visibility.anchors_valid
-                || (self.position_visibility.anchors_visible && self.position_anchor.is_some()))
+                || (self.position_visibility.anchors_visible && self.position_anchor.as_deref().is_some_and(|n| n.starts_with("--")))
+                // A valid default anchor makes a scroll container's scrollable
+                // overflow area the containing block (CSS Position 4).
+                || self.position_anchor.as_deref().is_some_and(|n| n.starts_with("--")))
     }
 
     pub fn has_transform(&self) -> bool {
@@ -3933,6 +4113,7 @@ impl ComputedStyle {
             && self.clip_rect.is_none()
             && self.mask_layers.iter().all(|l| matches!(l.image, BackgroundImage::None))
             && !self.contain_paint
+            && !crate::props::keyword_props::has_view_transition_name(self)
     }
 
     /// `backface-visibility: hidden`.
@@ -4206,14 +4387,29 @@ fn zoom_image(image: &mut BackgroundImage, ratio: f32) {
         Fallback(list) => list.iter_mut().for_each(|img| zoom_image(img, ratio)),
         CrossFade(list) => list.iter_mut().for_each(|(img, _)| zoom_image(img, ratio)),
         None | Url(_) | ScaledUrl(..) | Solid(..) => {}
+        Set(set) => {
+            zoom_image(&mut set.used, ratio);
+            set.options.iter_mut().for_each(|o| zoom_image(&mut o.image, ratio));
+        }
     }
 }
 
 fn zoom_shape(clip: &mut Option<std::sync::Arc<ClipPath>>, ratio: f32) {
     let Some(clip) = clip else { return };
+    if matches!(**clip, ClipPath::Image(_)) {
+        if let ClipPath::Image(image) = std::sync::Arc::make_mut(clip) {
+            zoom_image(image, ratio);
+        }
+        return;
+    }
     // A reference or an SVG path contains no computed CSS lengths.
     if matches!(**clip, ClipPath::Url(_) | ClipPath::Box(_) | ClipPath::Shape(BasicShape::Path { .. }, _)) { return; }
-    let ClipPath::Shape(shape, _) = std::sync::Arc::make_mut(clip) else { return };
+    zoom_clip(std::sync::Arc::make_mut(clip), ratio);
+}
+
+fn zoom_clip(clip: &mut ClipPath, ratio: f32) {
+    let ClipPath::Shape(shape, _) = clip else { return };
+    if matches!(shape, BasicShape::Path { .. }) { return; }
     let length = |v: &mut Length| zoom_length(v, ratio);
     let pair = |p: &mut (Length, Length)| zoom_pair(p, ratio);
     let radius = |r: &mut ShapeRadius| if let ShapeRadius::Len(v) = r { length(v); };
@@ -4270,8 +4466,15 @@ fn zoom_explicit_lengths(s: &mut ComputedStyle, ratio: f32) {
     for layer in s.background_layers.iter_mut().chain(s.mask_layers.iter_mut()) {
         zoom_image(&mut layer.image, ratio);
     }
-    for shape in [&mut s.clip_path, &mut s.shape_outside, &mut s.border_shape] {
+    for shape in [&mut s.clip_path, &mut s.shape_outside] {
         zoom_shape(shape, ratio);
+    }
+    if let Some(shape) = s.border_shape.as_mut() {
+        let shape = std::sync::Arc::make_mut(shape);
+        zoom_clip(&mut shape.outer, ratio);
+        if let Some(inner) = shape.inner.as_mut() {
+            zoom_clip(inner, ratio);
+        }
     }
     if let Some(m) = s.motion.as_mut() {
         zoom_shape(&mut m.path, ratio);

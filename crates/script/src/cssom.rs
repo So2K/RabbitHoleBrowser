@@ -3,6 +3,7 @@
 use crate::element::{get_attribute, make_proxy, set_attribute};
 use rabbithole_js::V;
 use crate::env::with_env;
+use std::rc::Rc;
 use crate::host::*;
 use rabbithole_css::{parse_declaration_list, Declaration, PseudoElement, Token};
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
@@ -14,6 +15,7 @@ mod border_image;
 use rabbithole_style::props::background::BORDER_IMAGE;
 pub(crate) mod corners;
 use rabbithole_style::props::corners as corner_groups;
+mod effect_values;
 mod effects;
 mod font_props;
 mod fonts;
@@ -26,6 +28,7 @@ mod images;
 mod svg;
 mod timeline;
 mod keywords;
+mod mask;
 mod shapes;
 mod textdecor;
 mod ui;
@@ -188,6 +191,8 @@ fn canonical_property_name(name: String) -> String {
         "-webkit-appearance" => "appearance".into(),
         // `font-width` is the new name of `font-stretch`.
         "font-width" => "font-stretch".into(),
+        // CSS Text 3 §5.5: `word-wrap` is a legacy name alias of `overflow-wrap`.
+        "word-wrap" => "overflow-wrap".into(),
         // Prefixed aliases of the transform properties.
         // (-webkit-transform and -webkit-perspective keep their name: they take unitless perspective.)
         "-moz-transform" | "-ms-transform" | "-o-transform" => "transform".into(),
@@ -279,6 +284,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
             (BORDER_IMAGE[3], None), (BORDER_IMAGE[4], None)],
         "flex" => &[("flex-grow", None), ("flex-shrink", None), ("flex-basis", None)],
         "flex-flow" => &[("flex-direction", Some("row")), ("flex-wrap", Some("nowrap"))],
+        "text-box" => &[("text-box-trim", None), ("text-box-edge", None)],
         "overflow" => &[("overflow-x", None), ("overflow-y", None)],
         "marker" => &[("marker-start", None), ("marker-mid", None), ("marker-end", None)],
         "-webkit-text-stroke" => &[("-webkit-text-stroke-width", Some("0px")), ("-webkit-text-stroke-color", Some("currentcolor"))],
@@ -289,7 +295,7 @@ fn simple_longhands(name: &str) -> Option<&'static [(&'static str, Option<&'stat
 }
 
 fn simple_shorthand_of(longhand: &str) -> Option<&'static str> {
-    ["overflow", "outline", "list-style", "marker", "flex", "flex-flow", "-webkit-text-stroke", "border-image"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
+    ["overflow", "outline", "list-style", "marker", "flex", "flex-flow", "-webkit-text-stroke", "border-image", "text-box"].into_iter().find(|s| simple_longhands(s).is_some_and(|l| l.iter().any(|(n, _)| *n == longhand)))
 }
 
 /// The longhands of a box shorthand: four sides (top, right, bottom,
@@ -783,7 +789,8 @@ fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     if position != "normal" {
         parts.push(position);
     }
-    let rotate_default = rotate == "auto" || rotate == "auto 0deg";
+    // (`auto` with any zero angle is the initial value.)
+    let rotate_default = rotate == "auto" || rotate.strip_prefix("auto ").is_some_and(|a| a.trim_end_matches(|c: char| c.is_ascii_alphabetic()) == "0");
     if path != "none" || distance != "0px" || !rotate_default {
         parts.push(path);
     }
@@ -801,8 +808,51 @@ fn offset_shorthand(get: &dyn Fn(&str) -> Option<String>) -> Option<String> {
     Some(out)
 }
 
+/// Whether the `all` shorthand sets `name`: every property except
+/// `direction`, `unicode-bidi` and custom properties (CSS Cascade §3.2).
+fn covered_by_all(name: &str) -> bool {
+    !name.starts_with("--") && name != "direction" && name != "unicode-bidi"
+}
+
 impl DeclList {
+    /// The `all` declaration and its priority, if the block has one.
+    fn all(&self) -> Option<(&str, bool)> {
+        self.items.iter().find(|(k, _, _)| k == "all").map(|(_, v, imp)| (v.as_str(), *imp))
+    }
+
     fn push(&mut self, name: String, value: String, important: bool) {
+        if name == "all" {
+            // `all` replaces what it sets (but important declarations only
+            // when it is important too).
+            if !important && self.all().is_some_and(|(_, imp)| imp) { return; }
+            self.items.retain(|(k, _, imp)| !covered_by_all(k) || (*imp && !important && k != "all"));
+            self.items.push((name, value, important));
+            return;
+        }
+        self.push_property(name, value, important);
+        // A declaration that only repeats `all` adds nothing to it.
+        if let Some((all, imp)) = self.all().map(|(v, imp)| (v.to_string(), imp)) {
+            self.items.retain(|(k, v, i)| k == "all" || !covered_by_all(k) || *v != all || *i != imp);
+        }
+    }
+
+    fn push_property(&mut self, name: String, value: String, important: bool) {
+        // (Kept under its own name only while it waits for substitution.)
+        if let Some(longhand) = page_break_longhand(&name) {
+            let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+            if !rabbithole_style::specified_math::pending_substitution(&tokens) {
+                if let Some(value) = page_break_value(&name, &value) {
+                    self.items.retain(|(n, _, _)| n != &name);
+                    self.push_property(longhand.into(), value, important);
+                }
+                return;
+            }
+        }
+        // Setting line-clamp replaces what its longhands said (CSS Overflow 4 §4).
+        if name == "line-clamp" || name == "-webkit-line-clamp" {
+            self.items.retain(|(n, _, i)| (*i && !important) || n == &name
+                || !matches!(n.as_str(), "line-clamp" | "-webkit-line-clamp" | "max-lines" | "continue" | "block-ellipsis"));
+        }
         if name == "marker" {
             for longhand in rabbithole_style::cascade::MARKER_LONGHANDS {
                 self.items.push((longhand.into(), value.clone(), important));
@@ -836,6 +886,20 @@ impl DeclList {
                 return;
             }
         }
+        if name == "text-box" {
+            let values = if css_wide(&value) {
+                Some((value.clone(), value.clone()))
+            } else {
+                let tokens = rabbithole_css::Tokenizer::tokenize(&value);
+                rabbithole_style::props::keyword_props::text_box_values(&rabbithole_style::values::components(&tokens))
+            };
+            if let Some((trim, edge)) = values {
+                self.items.retain(|(n, _, _)| n != "text-box" && n != "text-box-trim" && n != "text-box-edge");
+                self.items.push(("text-box-trim".into(), trim, important));
+                self.items.push(("text-box-edge".into(), edge, important));
+                return;
+            }
+        }
         if name == "flex-flow" {
             if let Some(values) = flex_flow_values(&rabbithole_css::Tokenizer::tokenize(&value)) {
                 self.items.retain(|(n, _, _)| n != "flex-flow" && n != "flex-direction" && n != "flex-wrap");
@@ -862,7 +926,7 @@ impl DeclList {
                 }
             }
         }
-        if let Some(longhands) = background::expand(&name, &value) {
+        if let Some(longhands) = mask::expand(&name, &value).or_else(|| background::expand(&name, &value)) {
             self.items.retain(|(n, _, _)| n != &name);
             for (k, v) in longhands {
                 self.items.retain(|(n, _, _)| n != k);
@@ -929,6 +993,12 @@ impl DeclList {
                 self.items.push((k.into(),v,important));
             }
         } else {
+            // `word-wrap` and `overflow-wrap` are one property: the later
+            // declaration replaces the earlier one (unless that is important).
+            if name == "overflow-wrap" {
+                if !important && self.direct(&name).is_some_and(|(_, i)| i) { return; }
+                self.items.retain(|(n, _, _)| n != "overflow-wrap");
+            }
             self.items.push((name,value,important));
         }
     }
@@ -1018,6 +1088,15 @@ impl DeclList {
         text.map(|v| (v, important))
     }
 
+    /// `mask` from its longhands, when all are set alike.
+    fn mask_shorthand(&self) -> Option<(String, bool)> {
+        let important = self.direct(mask::LONGHANDS[0])?.1;
+        if mask::LONGHANDS.iter().any(|l| self.direct(l).is_none_or(|(_, imp)| imp != important)) {
+            return None;
+        }
+        mask::combine(&|k| self.direct(k).map(|(v, _)| v.to_string())).map(|v| (v, important))
+    }
+
     /// The `transition` shorthand from its longhands, when all five are set
     /// alike.
     fn transition_shorthand(&self) -> Option<(String, bool)> {
@@ -1074,6 +1153,8 @@ impl DeclList {
             border_image::combine(std::array::from_fn(|i| values[i].0))
         } else if prop == "list-style" {
             generated::list_shorthand(values[0].0, values[1].0, values[2].0)
+        } else if prop == "text-box" {
+            rabbithole_style::props::keyword_props::text_box_text(values[0].0, values[1].0)
         } else if prop == "overflow" {
             if values[0].0 == values[1].0 { values[0].0.to_string() } else { format!("{} {}", values[0].0, values[1].0) }
         } else {
@@ -1091,13 +1172,25 @@ impl DeclList {
         Some((text, important))
     }
 
+    /// The declared value of `prop`: its own declaration, else `all`'s.
     fn direct(&self, prop: &str) -> Option<(&str,bool)> {
+        self.own_declaration(prop).or_else(|| self.all().filter(|_| covered_by_all(prop)))
+    }
+
+    fn own_declaration(&self, prop: &str) -> Option<(&str,bool)> {
         self.items.iter().rev().filter(|(k,_,_)| k==prop)
             .find(|(_,_,imp)| *imp).or_else(|| self.items.iter().rev().find(|(k,_,_)| k==prop))
             .map(|(_,v,imp)| (v.as_str(),*imp))
     }
 
     fn value(&self, prop: &str) -> (String,bool) {
+        if let Some(longhand) = page_break_longhand(prop) {
+            return match (self.direct(prop), self.direct(longhand)) {
+                (Some((v, imp)), _) => (v.to_string(), imp),
+                (None, Some((v, imp))) => (page_break_reading(prop, v), imp),
+                (None, None) => (String::new(), false),
+            };
+        }
         // A longhand declared after `font` that the shorthand cannot
         // express (or a CSS-wide keyword) leaves no `font` serialization.
         if prop == "font" {
@@ -1126,7 +1219,20 @@ impl DeclList {
                 }
             }
         }
-        if let Some((v,imp)) = self.direct(prop) {
+        let all = self.all();
+        if let Some((v, imp)) = all {
+            let others = self.items.iter().any(|(k, _, _)| k != "all" && covered_by_all(k));
+            // `all` itself has a value only while nothing it sets says
+            // otherwise; alone it sets every property, shorthands included.
+            if prop == "all" && others {
+                return (String::new(), false);
+            }
+            if covered_by_all(prop) && !others {
+                return (v.into(), imp);
+            }
+        }
+        let shorthand = all.is_some() && (simple_longhands(prop).is_some() || box_longhands(prop).is_some() || border_sides(prop).is_some() || paired_longhands(prop).is_some());
+        if let Some((v,imp)) = if shorthand { self.own_declaration(prop) } else { self.direct(prop) } {
             if keeps_source_text(prop, v) {
                 if let Some(serialized) = specified_color(prop, &rabbithole_css::Tokenizer::tokenize(v)) { return (serialized,imp); }
             }
@@ -1143,6 +1249,9 @@ impl DeclList {
         }
         if prop == "background" || prop == "background-position" {
             return self.background_shorthand(prop).unwrap_or_default();
+        }
+        if prop == "mask" && self.direct("mask").is_none() {
+            return self.mask_shorthand().unwrap_or_default();
         }
         if prop == "offset" {
             let important = self.direct("offset-path").map(|(_, imp)| imp);
@@ -1245,6 +1354,23 @@ impl DeclList {
                 }
                 if emitted { continue; }
             }
+            if property == "row-gap" || property == "column-gap" {
+                if let (Some((row, row_important)), Some((column, column_important))) = (self.direct("row-gap"), self.direct("column-gap")) {
+                    // A substitution or a CSS-wide keyword stands for the
+                    // whole shorthand only when both longhands share it.
+                    let opaque = |v: &str| v.contains("var(") || matches!(v, "initial" | "inherit" | "unset" | "revert" | "revert-layer");
+                    if row_important == *important && column_important == *important && (row == column && !row.contains("var(") || !opaque(row) && !opaque(column)) {
+                        done.extend(["row-gap", "column-gap"]);
+                        if !out.is_empty() { out.push(' '); }
+                        out.push_str("gap: ");
+                        out.push_str(row);
+                        if row != column { out.push(' '); out.push_str(column); }
+                        if *important { out.push_str(" !important"); }
+                        out.push(';');
+                        continue;
+                    }
+                }
+            }
             let mut emitted = false;
             for shorthand in timeline::shorthands_of(property) {
                 if let Some((v,_)) = self.timeline_shorthand(shorthand).filter(|(_,imp)| imp == important) {
@@ -1280,6 +1406,16 @@ impl DeclList {
                     }
                 }
                 if emitted { continue; }
+            }
+            if mask::LONGHANDS.contains(&property) {
+                if let Some((v, _)) = self.mask_shorthand().filter(|(v, imp)| imp == important && !v.is_empty()) {
+                    done.extend(mask::LONGHANDS);
+                    if !out.is_empty() { out.push(' '); }
+                    out.push_str("mask: "); out.push_str(&v);
+                    if *important { out.push_str(" !important"); }
+                    out.push(';');
+                    continue;
+                }
             }
             if TRANSITION_LONGHANDS.contains(&property) {
                 if let Some((v, _)) = self.transition_shorthand().filter(|(_, imp)| imp == important) {
@@ -1355,6 +1491,14 @@ impl DeclList {
 
     fn remove(&mut self, prop: &str) {
         if self.typed != 0 { self.typed &= !typed_bit(prop); }
+        if prop == "all" {
+            self.items.retain(|(k, _, _)| !covered_by_all(k));
+            return;
+        }
+        if let Some(longhand) = page_break_longhand(prop) {
+            self.items.retain(|(k, _, _)| k != prop && k != longhand);
+            return;
+        }
         if let Some(group) = corner_groups::shorthand(prop) {
             self.items.retain(|(k, _, _)| k != prop && !group.longhands().any(|name| name == k));
             return;
@@ -1362,6 +1506,10 @@ impl DeclList {
         if prop == "background" || prop == "background-position" {
             let longhands: &[&str] = if prop == "background" { &background::LONGHANDS } else { &["background-position-x", "background-position-y"] };
             self.items.retain(|(k, _, _)| k != prop && !longhands.contains(&k.as_str()));
+            return;
+        }
+        if prop == "mask" {
+            self.items.retain(|(k, _, _)| k != prop && !mask::LONGHANDS.contains(&k.as_str()));
             return;
         }
         if prop == "offset" {
@@ -1384,6 +1532,39 @@ impl DeclList {
     }
 }
 
+/// The longhand a legacy `page-break-*` shorthand sets (CSS
+/// Fragmentation 3 §3.4).
+fn page_break_longhand(name: &str) -> Option<&'static str> {
+    match name {
+        "page-break-before" => Some("break-before"),
+        "page-break-after" => Some("break-after"),
+        "page-break-inside" => Some("break-inside"),
+        _ => None,
+    }
+}
+
+/// The longhand value of a `page-break-*` value; `None` when invalid.
+fn page_break_value(name: &str, value: &str) -> Option<String> {
+    let value = value.trim().to_ascii_lowercase();
+    let inside = name == "page-break-inside";
+    match value.as_str() {
+        "auto" | "avoid" => Some(value),
+        "left" | "right" if !inside => Some(value),
+        "always" if !inside => Some("page".into()),
+        _ => css_wide(&value).then_some(value),
+    }
+}
+
+/// How a `break-*` value reads through its `page-break-*` shorthand:
+/// empty when the shorthand cannot express it.
+fn page_break_reading(name: &str, value: &str) -> String {
+    match value {
+        "page" if name != "page-break-inside" => "always".into(),
+        "always" => String::new(),
+        _ => page_break_value(name, value).unwrap_or_default(),
+    }
+}
+
 /// CSS property names are ASCII case-insensitive, except custom
 /// properties (`--fooBar`), which keep their case.
 fn prop_name(s: &str) -> String {
@@ -1392,6 +1573,12 @@ fn prop_name(s: &str) -> String {
     } else {
         canonical_property_name(s.to_ascii_lowercase())
     }
+}
+
+/// The flow-relative border color properties.
+fn logical_color(name: &str) -> bool {
+    name.strip_prefix("border-block").or_else(|| name.strip_prefix("border-inline"))
+        .is_some_and(|rest| matches!(rest, "-color" | "-start-color" | "-end-color"))
 }
 
 fn single_color_property(name: &str) -> bool {
@@ -1451,6 +1638,44 @@ fn keeps_source_text(name: &str, value: &str) -> bool {
 
 fn grid_property(name: &str) -> bool {
     rabbithole_style::props::grid_css::is_longhand(name) || rabbithole_style::props::grid_css::longhands(name).is_some()
+}
+
+/// Multi-column and fragmentation properties whose specified value is
+/// validated against the property's own grammar.
+fn fragmentation_property(name: &str) -> bool {
+    matches!(name, "columns" | "column-width" | "column-fill" | "column-span" | "break-before" | "break-after" | "break-inside" | "box-decoration-break")
+}
+
+/// `[<'column-width'> || <'column-count'>] [ / <'column-height'>]?` in its
+/// canonical order, without the `auto`s that add nothing (CSS Multicol 2).
+/// The value has already been validated.
+fn specified_columns(parts: &[&[Token]]) -> String {
+    let text = |c: &[Token]| if matches!(c, [Token::Number(n, _)] if *n == 0.0) { "0px".to_string() } else { tokens_to_css(c) };
+    let slash = parts.iter().position(|c| matches!(c, [Token::Delim('/')]));
+    let (main, height) = parts.split_at(slash.unwrap_or(parts.len()));
+    let (mut width, mut count) = (None, None);
+    for &c in main {
+        if rabbithole_style::values::is_ident(c, "auto") {
+            continue;
+        }
+        // (A nonzero number, or an integer math function, is the count.)
+        if count.is_none() && rabbithole_style::props::multicol::column_count(c).is_some() {
+            count = Some(tokens_to_css(c));
+        } else {
+            width = Some(text(c));
+        }
+    }
+    let mut out: Vec<String> = [width, count].into_iter().flatten().collect();
+    if out.is_empty() {
+        out.push("auto".into());
+    }
+    if let [_, h] = height {
+        if !rabbithole_style::values::is_ident(h, "auto") {
+            out.push("/".into());
+            out.push(text(h));
+        }
+    }
+    out.join(" ")
 }
 
 /// Length properties of columns and gaps that do not take the unitless
@@ -1528,8 +1753,11 @@ fn typed_bit(name: &str) -> u8 {
 /// A non-negative number with a known length unit or `%` (`12px`, `.5em`, `50%`) written for a
 /// plain sizing property: valid as written, so it needs no tokenizing.
 fn plain_size_value(name: &str, value: &str) -> bool {
-    if !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height") { return false; }
+    // (Insets and margins take negative lengths.)
+    let signed = matches!(name, "top" | "right" | "bottom" | "left" | "margin" | "margin-top" | "margin-right" | "margin-bottom" | "margin-left");
+    if !signed && !matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "padding" | "padding-top" | "padding-right" | "padding-bottom" | "padding-left") { return false; }
     let v = value.trim();
+    let v = if signed { v.strip_prefix('-').unwrap_or(v) } else { v };
     let split = v.bytes().position(|b| !(b.is_ascii_digit() || b == b'.')).unwrap_or(v.len());
     let (num, unit) = v.split_at(split);
     num.bytes().any(|b| b.is_ascii_digit()) && num.bytes().filter(|&b| b == b'.').count() <= 1
@@ -1543,9 +1771,13 @@ fn checked_value(name: &str, value: &str) -> bool {
 
 fn checked_property(name: &str) -> bool {
     textprops::handles(name)
+        || rabbithole_style::props::grammar::covers(name)
+        || logical_color(name)
+        || effect_values::handles(name)
         || border_image::handles(name)
         || name == "aspect-ratio"
         || background::handles(name)
+        || name == "mask"
         || border_sides(name).is_some() || matches!(name, "border-width" | "border-style" | "border-color")
         || matches!(name, "object-position" | "paint-order" | "content" | "quotes" | "list-style" | "list-style-type" | "list-style-image" | "list-style-position")
         || matches!(name, "d" | "-webkit-text-stroke" | "-webkit-text-stroke-width")
@@ -1557,13 +1789,16 @@ fn checked_property(name: &str) -> bool {
         || rabbithole_style::SvgGeometry::property(name)
         || rabbithole_style::props::effects::radius_property(name)
         || rabbithole_style::cascade::integer_validator(name).is_some()
-        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size")
+        || matches!(name, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "contain-intrinsic-size" | "top" | "right" | "bottom" | "left" | "overlay")
         || wrap_property(name)
         || font_props::handles(name)
         || matches!(name, "overflow" | "overflow-x" | "overflow-y" | "overflow-block" | "overflow-inline" | "scrollbar-gutter" | "overflow-clip-margin")
         || matches!(name, "display" | "reading-flow" | "reading-order" | "unicode-range" | "animation-timing-function" | "transition-timing-function")
         || transforms::handles(name) || timeline::handles(name) || trigger::is_property(name) || gaps::handles(name) || scroll_edge_property(name)
-        || matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name)
+        || matches!(name, "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
+        || name == "box-shadow-color"
+        || matches!(name, "border-block-width" | "border-inline-width" | "border-block-start-width" | "border-block-end-width" | "border-inline-start-width" | "border-inline-end-width")
+        || matches!(name, "font-palette" | "dynamic-range-limit" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold") || matches!(name, "appearance" | "-webkit-appearance" | "font" | "font-family" | "will-change" | "contain" | "content-visibility" | "container" | "container-name" | "container-type") || logical_validation(name).is_some() || matches!(name, "border-shape" | "shape-outside" | "shape-margin" | "clip-path" | "mask-composite" | "mask-mode" | "mask-type" | "clip-rule" | "mask-origin" | "mask-clip" | "mask-repeat" | "mask-size" | "mask-position" | "clip" | "vector-effect" | "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::motion::property(name) || single_color_property(name) || alpha_bit(name) != 0 || name == "zoom" || grid_property(name) || rabbithole_style::props::flex::alignment_property(name) || multicol_property(name) || fragmentation_property(name) || page_break_longhand(name).is_some()
 }
 
 /// One `contain-intrinsic-*` value at the start of `parts`
@@ -1722,6 +1957,8 @@ fn specified_counters(name: &str, parts: &[&[Token]]) -> Option<String> {
 }
 
 fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
+    // An `env()` with a malformed name argument is a syntax error.
+    if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("env"))) && !rabbithole_css::function::valid_calls(tokens) { return None; }
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random"))) {
         if !rabbithole_css::function::valid_calls(tokens) { return None; }
         return Some(tokens_to_css(&rabbithole_style::cascade::specified_random(name, tokens)?));
@@ -1729,8 +1966,46 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     if tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("random-item"))) {
         return rabbithole_css::function::valid_calls(tokens).then(|| tokens_to_css(tokens));
     }
+    // The strict grammars shared with `@supports`.
+    {
+        use rabbithole_style::props::grammar;
+        match grammar::valid(name, tokens) {
+            Some(false) => return None,
+            Some(true) => {
+                if let Some(text) = grammar::serialization(name, tokens, &tokens_to_css) { return Some(text); }
+            }
+            None => {}
+        }
+    }
+    if logical_color(name) && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
+        // One or two colors, each as the physical longhand writes it.
+        let parts = rabbithole_style::values::components(tokens);
+        // (`-start-color` and `-end-color` are longhands: one color.)
+        if parts.len() > if name.ends_with("-start-color") || name.ends_with("-end-color") { 1 } else { 2 } { return None; }
+        let colors: Option<Vec<String>> = parts.iter().map(|c| specified_color("border-top-color", c)).collect();
+        return colors.filter(|c| !c.is_empty()).map(|c| c.join(" "));
+    }
+    if name == "box-shadow-color" && !rabbithole_style::specified_math::pending_substitution(tokens) {
+        let parts = rabbithole_style::values::components(tokens);
+        let colors: Option<Vec<String>> = rabbithole_style::values::split_commas(&parts).iter().map(|item| {
+            let [c] = item.as_slice() else { return None };
+            specified_color("color", c)
+        }).collect();
+        return colors.map(|c| c.join(", "));
+    }
+    if matches!(name, "overlay" | "table-layout" | "border-collapse" | "border-spacing" | "caption-side" | "empty-cells")
+        && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false) { return None; }
+    // Keyword properties of writing modes; the SVG and prefixed legacy
+    // keywords stay valid.
+    if matches!(name, "direction" | "unicode-bidi" | "writing-mode" | "text-orientation" | "text-combine-upright")
+        && rabbithole_style::cascade::supports_declaration(name, tokens) == Some(false)
+        && !rabbithole_style::values::ident(tokens).is_some_and(|k| k.starts_with("-webkit-") || matches!(k.as_str(), "lr" | "lr-tb" | "rl" | "rl-tb" | "tb" | "tb-rl" | "tb-lr")) {
+        return None;
+    }
+    if let Some(v) = effect_values::specified(name, tokens) { return v; }
     if border_image::handles(name) { return border_image::specified(name, tokens); }
     if let Some(v) = background::specified(name, tokens) { return v; }
+    if let Some(v) = mask::specified(name, tokens) { return v; }
     if let Some(v) = border_specified(name, tokens) { return v; }
     if name == "aspect-ratio" {
         if let Some(k) = rabbithole_style::values::ident(tokens).filter(|k| css_wide(k)) { return Some(k); }
@@ -1755,6 +2030,18 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
     }
     if matches!(name, "flex" | "flex-grow" | "flex-shrink" | "flex-basis") {
         return specified_flex(name, tokens);
+    }
+    if name == "line-height" && !rabbithole_style::specified_math::pending_substitution(tokens) && !matches!(rabbithole_style::values::components(tokens).as_slice(), [[Token::Function(_), ..]]) {
+        let parts = rabbithole_style::values::components(tokens);
+        if let [c] = parts.as_slice() {
+            if let Some(k) = rabbithole_style::values::ident(c).filter(|k| css_wide(k)) { return Some(k); }
+        }
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        if let [c] = parts.as_slice() {
+            if let Some(result) = rabbithole_style::specified_math::specified(name, c, &tokens_to_css) { return result; }
+        }
+        return Some(tokens_to_css(tokens).to_ascii_lowercase());
     }
     if matches!(name, "flex-direction" | "flex-wrap" | "flex-flow") {
         let parts = rabbithole_style::values::components(tokens);
@@ -2101,7 +2388,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::props::misc::container_specified(name, tokens);
     }
-    if matches!(name, "font-palette" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold")
+    if matches!(name, "font-palette" | "dynamic-range-limit" | "hyphenate-limit-chars" | "hyphenate-limit-lines" | "shape-image-threshold")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)))) {
         let parts = rabbithole_style::values::components(tokens);
         if let [c] = parts.as_slice() {
@@ -2116,6 +2403,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
                 [c @ [Token::Function(f), ..]] if f.eq_ignore_ascii_case("palette-mix") => rabbithole_style::props::palette_mix::PaletteMix::parse(c).map(|m| m.serialize(false, &tokens_to_css)),
                 _ => misc::font_palette(&parts).map(|v| v.unwrap_or_else(|| "normal".into())),
             },
+            "dynamic-range-limit" => rabbithole_style::props::dynamic_range::specified(&parts, &tokens_to_css),
             "hyphenate-limit-chars" => misc::hyphenate_limit_chars(&parts).map(hyphenate_chars_css),
             "hyphenate-limit-lines" => misc::hyphenate_limit_lines(&parts).map(|v| v.map_or_else(|| "no-limit".to_string(), |n| n.to_string())),
             _ => misc::shape_image_threshold(&parts).map(|v| match parts.as_slice() {
@@ -2124,7 +2412,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }),
         };
     }
-    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width")
+    if matches!(name, "page" | "touch-action" | "-ms-touch-action" | "scroll-snap-type" | "scroll-snap-align" | "scroll-snap-stop" | "scroll-initial-target" | "scrollbar-color" | "scrollbar-gutter" | "scrollbar-width" | "scroll-axis-lock" | "scroll-marker-group" | "scroll-target-group")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         // Keyword properties without cascade effects: invalid values are
@@ -2140,11 +2428,11 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::props::keyword_props::specified(name, &parts);
     }
-    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor")
+    if matches!(name, "overscroll-behavior" | "overscroll-behavior-x" | "overscroll-behavior-y" | "overscroll-behavior-inline" | "overscroll-behavior-block" | "overflow-anchor" | "scroll-behavior")
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")))
     {
         let parts = rabbithole_style::values::components(tokens);
-        let words: &[&str] = if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
+        let words: &[&str] = if name == "scroll-behavior" { &["auto", "smooth"] } else if name == "overflow-anchor" { &["auto", "none"] } else { &["auto", "contain", "none", "chain"] };
         let max = if name == "overscroll-behavior" { 2 } else { 1 };
         if parts.is_empty() || parts.len() > max {
             return None;
@@ -2183,7 +2471,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         let [c] = parts.as_slice() else { return (!parts.is_empty() && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.eq_ignore_ascii_case("var")))).then(|| tokens_to_css(tokens)) };
         return rabbithole_style::values::ident(c).filter(|k| css_wide(k) || rabbithole_style::props::misc::appearance_keyword(k)).or_else(|| matches!(c.first(), Some(Token::Function(f)) if f.eq_ignore_ascii_case("var")).then(|| tokens_to_css(c)));
     }
-    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if (f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient")) || f.eq_ignore_ascii_case("cross-fade"))))
+    if ((name == "background-image" && tokens.iter().any(|t| matches!(t, Token::Function(f) if (f.len() > 8 && f.as_bytes()[f.len() - 8..].eq_ignore_ascii_case(b"gradient")) || f.eq_ignore_ascii_case("cross-fade") || f.eq_ignore_ascii_case("image"))))
         || (matches!(name, "background-image" | "border-image-source" | "mask-image" | "list-style-image") && tokens.iter().any(|t| matches!(t, Token::Function(f) if f.len() >= 9 && f.as_bytes()[f.len() - 9..].eq_ignore_ascii_case(b"image-set")))))
         && !tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--"))) {
         return images::specified_value(name, tokens);
@@ -2211,10 +2499,19 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         if wide || substituted { return Some(tokens_to_css(tokens)); }
         return value;
     }
-    if matches!(name, "shape-outside" | "shape-margin" | "clip-path") {
+    if matches!(name, "shape-outside" | "shape-margin" | "clip-path" | "border-shape") {
         if rabbithole_style::cascade::supports_declaration(name,tokens) == Some(false) { return None; }
-        if name == "shape-outside" { return Some(shapes::specified(tokens,"margin-box")); }
+        if name == "shape-outside" {
+            let parts = rabbithole_style::values::components(tokens);
+            if let [c] = parts.as_slice() {
+                if background::is_image(c) && !rabbithole_style::values::is_ident(c, "none") {
+                    return background::image_text(c);
+                }
+            }
+            return Some(shapes::specified(tokens,"margin-box"));
+        }
         if name == "clip-path" { return Some(shapes::specified(tokens,"border-box")); }
+        if name == "border-shape" { return Some(shapes::border_specified(tokens)); }
     }
     if rabbithole_style::props::motion::property(name) {
         if rabbithole_style::cascade::supports_declaration(name,tokens) != Some(true) { return None; }
@@ -2276,7 +2573,7 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         }
         return rabbithole_style::color_model::alpha_specified(c);
     }
-    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
+    if matches!(name, "position-area" | "position-try" | "position-try-order" | "position-try-fallbacks" | "position-anchor" | "position-visibility" | "anchor-name" | "anchor-scope") || rabbithole_style::props::flex::alignment_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [value] = parts.as_slice() {
             if let Some(k) = rabbithole_style::values::ident(value).filter(|k| css_wide(k)) {
@@ -2288,7 +2585,8 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             if name == "anchor-name" { return rabbithole_style::props::anchor::names(&parts).map(|names| if names.is_empty() { "none".into() } else { names.join(", ") }); }
             if name == "position-anchor" {
                 let [c] = parts.as_slice() else { return None };
-                return if rabbithole_style::values::is_ident(c,"auto") { Some("auto".into()) } else { rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned) };
+                let keyword = ["normal","none","auto","match-parent"].into_iter().find(|k| rabbithole_style::values::is_ident(c,k));
+                return keyword.map(str::to_owned).or_else(|| rabbithole_style::props::anchor::dashed_ident(c).map(str::to_owned));
             }
             if name == "position-visibility" { return rabbithole_style::props::anchor::PositionVisibility::parse(&parts).map(|v| v.css().into()); }
             if name == "position-try" { return rabbithole_style::props::anchor::TryOrder::shorthand(&parts).map(|(order,list)| order.shorthand_css(&list,false)); }
@@ -2301,13 +2599,21 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             return rabbithole_style::props::flex::specified_alignment(name, &parts);
         }
     }
+    if name.ends_with("-width") && (name.starts_with("border-block") || name.starts_with("border-inline")) {
+        let parts = rabbithole_style::values::components(tokens);
+        if parts.len() <= 2 && !parts.is_empty() && parts.iter().all(|c| matches!(c, [Token::Number(n, _)] if *n == 0.0)) {
+            return Some(vec!["0px"; parts.len()].join(" "));
+        }
+    }
     if let Some((physical, count)) = logical_validation(name) {
         // Each value as valid for the physical associate.
         let parts = rabbithole_style::values::components(tokens);
         let substituted = tokens.iter().any(|t| matches!(t, Token::Function(f) if ["var", "env", "attr", "if"].iter().any(|n| f.eq_ignore_ascii_case(n)) || f.starts_with("--")));
         let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
         if !substituted && !wide {
-            if parts.is_empty() || parts.len() > count {
+            // (A CSS-wide keyword is only valid on its own.)
+            if parts.is_empty() || parts.len() > count
+                || (parts.len() > 1 && parts.iter().any(|c| rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)))) {
                 return None;
             }
             rabbithole_style::install_supports_validator();
@@ -2320,8 +2626,10 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
         return result;
     }
     {
-        let physical = logical_validation(name).map_or(name, |(p, _)| p);
-        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height")
+        // (Shorthands of several values were checked value by value above.)
+        let single = rabbithole_style::values::components(tokens).len() == 1;
+        let physical = match logical_validation(name) { Some((p, count)) if count == 1 || single => p, Some(_) => "", None => name };
+        if matches!(physical, "width" | "height" | "min-width" | "min-height" | "max-width" | "max-height" | "top" | "right" | "bottom" | "left")
             && !rabbithole_style::specified_math::pending_substitution(tokens)
         {
             let parts = rabbithole_style::values::components(tokens);
@@ -2333,12 +2641,28 @@ fn specified_value(name: &str, tokens: &[Token]) -> Option<String> {
             }
         }
     }
+    if page_break_longhand(name).is_some() && !rabbithole_style::specified_math::pending_substitution(tokens)
+        && page_break_value(name, &tokens_to_css(tokens)).is_none()
+    {
+        return None;
+    }
     // (Invalid values, such as unitless lengths, which only some properties
     // accept in quirks mode, are dropped.)
+    if fragmentation_property(name) && !rabbithole_style::specified_math::pending_substitution(tokens) {
+        rabbithole_style::install_supports_validator();
+        if rabbithole_style::cascade::supports_declaration(name, tokens) != Some(true) { return None; }
+        let parts = rabbithole_style::values::components(tokens);
+        let wide = matches!(parts.as_slice(), [c] if rabbithole_style::values::ident(c).is_some_and(|k| css_wide(&k)));
+        if name == "columns" && !wide {
+            return Some(specified_columns(&parts));
+        }
+    }
     if multicol_property(name) {
         let parts = rabbithole_style::values::components(tokens);
         if let [[Token::Number(n, _)]] = parts.as_slice() {
             if *n != 0.0 { return None; }
+            // (Unitless zero serializes with its unit.)
+            if matches!(name, "column-width" | "column-rule-width") { return Some("0px".into()); }
         }
         let gap = matches!(name, "column-gap" | "row-gap");
         if let [[Token::Dimension(v, _) | Token::Percentage(v)]] = parts.as_slice() {
@@ -2354,6 +2678,7 @@ pub(crate) fn cssom_serialize_selector(realm: &mut Realm, _: Value, args: &[Valu
     let selector = rabbithole_css::selector::serialize_type_selectors(&selector, &namespaces);
     let nested = realm.to_boolean(&arg(args, 2));
     let selector = if nested { rabbithole_css::selector::serialize_nested_selectors(&selector) } else { selector };
+    let selector = rabbithole_css::selector::canonical_selector_spacing(&selector);
     Ok(Value::str(&rabbithole_css::selector::canonical_nth(&selector)))
 }
 
@@ -2864,7 +3189,7 @@ fn style_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value>
 
 /// A `background-image` with gradients (canonicalized as specified).
 fn gradient_value(prop: &str, value: &str) -> bool {
-    (prop == "background-image" && value.contains("gradient("))
+    (prop == "background-image" && (value.contains("gradient(") || value.contains("image(")))
         || (matches!(prop, "background-image" | "border-image-source" | "content" | "mask-image" | "list-style-image") && value.contains("image-set("))
 }
 
@@ -2969,7 +3294,12 @@ fn replace_style_prop(realm: &mut Realm, n: NodeRef, prop: &str, value: &str, im
     // dialogs make every declaration important this way) visits them all.
     let old_index = list.items.iter().position(|(k, _, _)| k == prop);
     let old_len = list.items.len();
+    let before = value.is_empty().then(|| list.items.clone());
     list.remove(prop);
+    // Removing what is not there changes no attribute (no mutation record).
+    if before.is_some_and(|items| items == list.items) {
+        return;
+    }
     if !value.is_empty() {
         list.push(prop.to_string(), value.to_string(), important);
         if typed { list.typed |= typed_bit(prop); }
@@ -3128,6 +3458,13 @@ fn px(v: f32) -> String {
     format!("{}px", (v * 1000.0).round() / 1000.0 + 0.0)
 }
 
+/// `calc()` of a percentage and a length: a negative term is subtracted
+/// (CSS Values 4 §10.13).
+fn calc_sum(percent: impl std::fmt::Display, length: f32) -> String {
+    let sign = if length < 0.0 { '-' } else { '+' };
+    format!("calc({percent}% {sign} {})", px(length.abs()))
+}
+
 fn length_css(l: &Length, base: f32) -> String {
     match l {
         Length::Px(v) => px(*v),
@@ -3153,7 +3490,7 @@ fn computed_length_css(l: &Length) -> String {
         Length::Percent(p) => format!("{}%", images::number(*p)),
         Length::Calc(v, p) if *p == 0.0 => px(*v),
         Length::Calc(v, p) if *v == 0.0 => format!("{}%", images::number(*p)),
-        Length::Calc(v, p) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        Length::Calc(v, p) => calc_sum(images::number(*p), *v),
         Length::Math(id) => rabbithole_style::computed::math_node(*id).map_or_else(|| length_css(l, 0.0), |n| n.to_css()),
         l => length_css(l, 0.0),
     }
@@ -3167,7 +3504,7 @@ fn border_image_field(bi: &rabbithole_style::BorderImage, prop: &str) -> String 
         BorderImageWidth::Length(Length::Percent(p)) => format!("{}%", images::number(*p)),
         BorderImageWidth::Length(Length::Calc(v, p)) if *p == 0.0 => px(*v),
         BorderImageWidth::Length(Length::Calc(v, p)) if *v == 0.0 => format!("{}%", images::number(*p)),
-        BorderImageWidth::Length(Length::Calc(v, p)) => format!("calc({}% + {})", images::number(*p), px(*v)),
+        BorderImageWidth::Length(Length::Calc(v, p)) => calc_sum(images::number(*p), *v),
         BorderImageWidth::Length(l) => length_css(l, 0.0),
         BorderImageWidth::Auto => "auto".into(),
     }).collect::<Vec<_>>());
@@ -3248,10 +3585,13 @@ fn computed_display(s: &ComputedStyle) -> String {
     }
 }
 
-fn anchor_style(node: NodeRef, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
+fn anchor_style(node: NodeRef, pseudo: Option<PseudoElement>, prop: &str, frame: Option<u64>, style: std::rc::Rc<ComputedStyle>) -> std::rc::Rc<ComputedStyle> {
     if (rabbithole_style::props::anchor_length::property(prop).is_some() && style.has_anchor_lengths())
-        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop)) {
-        return with_env(|env| env.anchor_style(frame,node.node)).unwrap_or(style);
+        || (style.position_try_fallbacks.is_some() && rabbithole_css::position_try::DESCRIPTORS.contains(&prop))
+        || (matches!(prop,"top" | "right" | "bottom" | "left") && (!style.position_area.is_none()
+            || style.justify_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER)
+            || style.align_self_flags.has(rabbithole_style::AlignFlags::ANCHOR_CENTER))) {
+        return with_env(|env| env.anchor_style(frame,node.node,pseudo)).unwrap_or(style);
     }
     style
 }
@@ -3427,6 +3767,12 @@ fn computed_box_value(s: &ComputedStyle, prop: &str) -> Option<String> {
     use rabbithole_style::Length;
     let length = match prop {
         "transform" => return Some(transforms::computed(s, None)),
+        "border-top-width" => return Some(px(s.computed_border_widths().top)),
+        "border-right-width" => return Some(px(s.computed_border_widths().right)),
+        "border-bottom-width" => return Some(px(s.computed_border_widths().bottom)),
+        "border-left-width" => return Some(px(s.computed_border_widths().left)),
+        // A number inherits and computes as the number.
+        "line-height" => return s.line_height_number.map(|n| n.to_string()),
         "width" => &s.width,
         "height" => &s.height,
         "min-width" => &s.min_width,
@@ -3595,7 +3941,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
         // final-layout query; the other existing frame values use style.
         let s = with_env(|env| env.frame_computed_style(frame, n.node))?;
         if prop == "content" { return Some(generated::computed(&s, Some(n))); }
-        let s = anchor_style(n, prop, Some(frame), s);
+        let s = anchor_style(n, None, prop, Some(frame), s);
         if stage == ValueStage::Computed {
             if let Some(value) = computed_box_value(&s, prop) { return Some(value); }
         }
@@ -3617,7 +3963,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
     if prop == "content" { return Some(generated::computed(&style, Some(n))); }
     // Anchor queries and the winning @position-try rule affect computed
     // values too. Ordinary percentages stay unresolved in Typed OM.
-    let s = anchor_style(n, prop, None, style);
+    let s = anchor_style(n, None, prop, None, style);
     // CSS Flexbox 1 section 4.5: `min-width` / `min-height: auto` is a keyword
     // only for flex and grid items and boxes with an `aspect-ratio`; anywhere
     // else (and without a box) it resolves to 0px. (After the anchor functions
@@ -3659,7 +4005,7 @@ fn computed_value_inner(n: NodeRef, prop: &str, stage: ValueStage) -> Option<Str
             env.ensure_layout();
             (env.computed_style(n.node), ())
         });
-        st.map_or(s, |style| anchor_style(n,prop,None,style))
+        st.map_or(s, |style| anchor_style(n,None,prop,None,style))
     } else {
         s
     };
@@ -3715,6 +4061,63 @@ pub(crate) fn computed_value_of_style(s: &ComputedStyle, prop: &str) -> String {
     if stored_unzoomed(prop) { value } else { unzoom_css(&value, s.effective_zoom) }
 }
 
+/// The resolved value of `prop` on a pseudo-element of `n`: the used value
+/// of the properties CSSOM lists for it when the pseudo-element has a box,
+/// else the computed one.
+fn pseudo_value(n: NodeRef, pseudo: PseudoElement, prop: &str, s: std::rc::Rc<ComputedStyle>) -> String {
+    let name = physical_property(prop, s.writing_mode, s.direction == rabbithole_style::Direction::Rtl).unwrap_or_else(|| prop.to_string());
+    let fixed = |l: &Length| matches!(l, Length::Px(_));
+    let edge = match name.as_str() {
+        "margin-top" => Some((&s.margin.top, true, 0)),
+        "margin-right" => Some((&s.margin.right, true, 1)),
+        "margin-bottom" => Some((&s.margin.bottom, true, 2)),
+        "margin-left" => Some((&s.margin.left, true, 3)),
+        "padding-top" => Some((&s.padding.top, false, 0)),
+        "padding-right" => Some((&s.padding.right, false, 1)),
+        "padding-bottom" => Some((&s.padding.bottom, false, 2)),
+        "padding-left" => Some((&s.padding.left, false, 3)),
+        _ => None,
+    };
+    let used = || with_env(|env| env.pseudo_box(n.node, pseudo));
+    let value = match name.as_str() {
+        size @ ("width" | "height") => {
+            let (border, horizontal) = (&s.border_width, size == "width");
+            match used().filter(|_| s.display != Display::None) {
+                Some(b) => {
+                    let (full, edges) = if horizontal {
+                        (b.rect.w, border.left + border.right + b.padding[1] + b.padding[3])
+                    } else {
+                        (b.rect.h, border.top + border.bottom + b.padding[0] + b.padding[2])
+                    };
+                    px(if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { full } else { (full - edges).max(0.0) })
+                }
+                None => computed_length_css(if horizontal { &s.width } else { &s.height }),
+            }
+        }
+        inset @ ("top" | "right" | "bottom" | "left") => {
+            let start = (pseudo != PseudoElement::Backdrop).then_some(n.node);
+            resolved_inset_of(&s, inset, || used().map(|b| b.rect), || containing_block_from(n, start, s.position, true)).unwrap_or_default()
+        }
+        _ => match edge.filter(|(l, _, _)| !fixed(l)) {
+            Some((l, margin, i)) => match used() {
+                Some(b) => px(if margin { b.margin[i] } else { b.padding[i] }),
+                None => position_css(l),
+            },
+            None => {
+                // (Percentages of these refer to the box itself.)
+                let sized = match prop {
+                    "transform" => !s.transform.is_empty(),
+                    "transform-origin" | "perspective-origin" => true,
+                    _ => false,
+                };
+                let rect = if sized { used().map(|b| b.rect) } else { None };
+                computed_from_style(&s, prop, rect.unwrap_or_default(), Default::default())
+            }
+        },
+    };
+    if s.effective_zoom == 1.0 || stored_unzoomed(prop) { value } else { unzoom_css(&value, s.effective_zoom) }
+}
+
 fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
     if n.doc == 0 {
         return with_env(|env| env.node_rect(n.node));
@@ -3726,6 +4129,14 @@ fn layout_rect(n: NodeRef) -> Option<rabbithole_gfx::Rect> {
 /// without a layout box. Positioned boxes resolve percentages, and relative
 /// and absolutely positioned boxes also expose used values for auto insets.
 fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
+    resolved_inset_of(s, prop, || layout_rect(n), || containing_block(n, s.position, true))
+}
+
+/// The same for a box with the border rectangle `rect` (`None` without a
+/// box) in the containing block `cb`.
+fn resolved_inset_of(
+    s: &ComputedStyle, prop: &str, rect: impl FnOnce() -> Option<rabbithole_gfx::Rect>, cb: impl FnOnce() -> rabbithole_gfx::Rect,
+) -> Option<String> {
     let (value, opposite, vertical, start) = match prop {
         "top" => (&s.inset.top, &s.inset.bottom, true, true),
         "bottom" => (&s.inset.bottom, &s.inset.top, true, false),
@@ -3737,8 +4148,8 @@ fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
         || matches!(value, Length::Px(_)) || (value.is_auto() && s.position == Position::Sticky) {
         return Some(position_css(value));
     }
-    let Some(rect) = layout_rect(n) else { return Some(position_css(value)); };
-    let cb = containing_block(n, s.position, true);
+    let Some(rect) = rect() else { return Some(position_css(value)); };
+    let cb = cb();
     let base = if vertical { cb.h } else { cb.w };
     if !value.is_auto() && !value.is_anchor_query() { return Some(length_css(value, base)); }
     if s.position == Position::Relative {
@@ -3759,6 +4170,13 @@ fn resolved_inset(n: NodeRef, s: &ComputedStyle, prop: &str) -> Option<String> {
 /// of the nearest positioned ancestor for absolute positioning, the
 /// viewport for fixed, else the parent's content box.
 fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbithole_gfx::Rect {
+    let parent = with_doc(n.doc, |doc| doc.flat_parent(n.node));
+    containing_block_from(n, parent, position, sticky_inset)
+}
+
+/// The containing block of a box in the document of `n` whose nearest
+/// element around it is `cur`.
+fn containing_block_from(n: NodeRef, mut cur: Option<rabbithole_dom::NodeId>, position: Position, sticky_inset: bool) -> rabbithole_gfx::Rect {
     let viewport = || {
         let (w, h) = with_env(|env| {
             if n.doc == 0 { env.viewport() } else { frame_id_of(n.doc).and_then(|frame| env.frame_viewport(frame)).unwrap_or_default() }
@@ -3766,7 +4184,6 @@ fn containing_block(n: NodeRef, position: Position, sticky_inset: bool) -> rabbi
         rabbithole_gfx::Rect { x: 0.0, y: 0.0, w, h }
     };
     let out_of_flow = matches!(position, Position::Fixed | Position::Absolute);
-    let mut cur = with_doc(n.doc, |doc| doc.flat_parent(n.node));
     while let Some(p) = cur {
         let is_element = with_doc(n.doc, |doc| doc.element(p).is_some());
         if !is_element {
@@ -3814,7 +4231,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         let parts: Vec<Vec<String>> = sides.iter().map(|side| side.iter().map(|l| computed_from_style(s, l, r, cb)).collect()).collect();
         return if parts.windows(2).all(|w| w[0] == w[1]) && parts[0].iter().all(|v| !v.is_empty()) { parts[0].join(" ") } else { String::new() };
     }
+    if let Some(longhand) = page_break_longhand(prop) {
+        return page_break_reading(prop, &computed_from_style(s, longhand, r, cb));
+    }
     if let Some(value) = background::computed(s, prop) { return value; }
+    if prop == "mask" {
+        let values = ["mask-image", "mask-position", "mask-size", "mask-repeat", "mask-origin", "mask-clip", "mask-composite", "mask-mode"]
+            .map(|l| computed_from_style(s, l, r, cb));
+        return mask::serialize_layers(&values).unwrap_or_default();
+    }
     if let Some(value) = gaps::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::trigger::computed(s, prop) { return value; }
     if let Some(value) = rabbithole_style::props::timeline::computed_css(s, prop) { return value; }
@@ -3870,12 +4295,12 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         }
         "display" => computed_display(s),
         "overlay" => if s.overlay { "auto" } else { "none" }.into(),
-        "content-visibility" => if s.content_visibility_hidden { "hidden" } else if s.content_visibility_auto { "auto" } else { "visible" }.into(),
-        "container-type" => rabbithole_style::props::misc::container_type_css(s.container_size, s.container_inline, s.container_scroll_state),
+        "content-visibility" => if s.content_visibility_auto { "auto" } else if s.content_visibility_hidden { "hidden" } else { "visible" }.into(),
+        "container-type" => rabbithole_style::props::misc::container_type_anchored_css(s.container_size, s.container_inline, s.container_scroll_state, s.container_anchored),
         "container-name" => rabbithole_style::props::misc::container_names_css(s.container_names.as_deref()),
         "container" => {
             let name = rabbithole_style::props::misc::container_names_css(s.container_names.as_deref());
-            let ty = rabbithole_style::props::misc::container_type_css(s.container_size, s.container_inline, s.container_scroll_state);
+            let ty = rabbithole_style::props::misc::container_type_anchored_css(s.container_size, s.container_inline, s.container_scroll_state, s.container_anchored);
             if ty == "normal" { name } else { format!("{name} / {ty}") }
         }
         "reading-flow" => s.reading_flow.keyword().to_string(),
@@ -3945,9 +4370,15 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         },
         "flex" => format!("{} {} {}", effects::num(s.flex_grow), effects::num(s.flex_shrink), computed_from_style(s, "flex-basis", r, cb)),
         "shape-outside" => shapes::computed(s.shape_outside.as_deref(), s.shape_outside_position_explicit, rabbithole_style::ShapeBox::Margin),
-        "shape-margin" => position_css(&s.shape_margin),
+        "shape-margin" => match s.shape_margin {
+            Length::Px(v) => precise_px(v),
+            ref other => position_css(other),
+        },
         "offset-path" => match (&s.motion().ray, s.motion().path.as_deref()) {
             (Some(r), Some(rabbithole_style::ClipPath::Box(b))) => shapes::ray(r, *b),
+            (_, Some(rabbithole_style::ClipPath::Url(url))) => format!("url({})", css_string(url)),
+            // (A `path()` as written keeps its `H`, `V`, `S` and `T`.)
+            (_, Some(rabbithole_style::ClipPath::Shape(rabbithole_style::BasicShape::Path { source: Some(data), .. }, rabbithole_style::ShapeBox::Border))) => shapes::computed_path(data),
             _ => shapes::computed(s.motion().path.as_deref(),s.motion().explicit_center,rabbithole_style::ShapeBox::Border),
         },
         "offset-distance" => position_css(&s.motion().distance),
@@ -3970,7 +4401,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "position-area" => s.position_area.to_css(true),
         "anchor-scope" => s.anchor_scope.to_css(),
         "anchor-name" => s.anchor_names.as_ref().map_or_else(|| "none".into(),|names| names.join(", ")),
-        "position-anchor" => s.position_anchor.as_deref().unwrap_or("auto").into(),
+        "position-anchor" => s.position_anchor.as_deref().unwrap_or("normal").into(),
         "position" => match s.position {
             Position::Static => "static",
             Position::Relative => "relative",
@@ -4080,6 +4511,8 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         .to_string(),
         "box-sizing" => if s.box_sizing == rabbithole_style::BoxSizing::BorderBox { "border-box".into() } else { "content-box".into() },
         "float" => match s.float {
+            rabbithole_style::Float::Left if s.float_logical => "inline-start",
+            rabbithole_style::Float::Right if s.float_logical => "inline-end",
             rabbithole_style::Float::None => "none",
             rabbithole_style::Float::Left => "left",
             rabbithole_style::Float::Right => "right",
@@ -4222,7 +4655,14 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
         "max-width" => if s.max_width.is_auto() { "none".into() } else { min_max_css(&s.max_width, cb.w) },
         "min-height" => min_max_css(&s.min_height, cb.h),
         "max-height" => if s.max_height.is_auto() { "none".into() } else { min_max_css(&s.max_height, cb.h) },
-        "letter-spacing" => if s.letter_spacing == 0.0 { "normal".into() } else { px(s.letter_spacing) },
+        "letter-spacing" => match s.spacing_pct.map(|p| p[0]) {
+            // (An animated value no longer matches its percentage.)
+            Some((v, p)) if p != 0.0 && (v + p * s.font_size / 100.0 - s.letter_spacing).abs() < 1e-3 => {
+                if v == 0.0 { format!("{}%", effects::num(p)) } else { position_css(&Length::Calc(v, p)) }
+            }
+            _ if s.letter_spacing == 0.0 => "normal".into(),
+            _ => px(s.letter_spacing),
+        },
         "text-indent" => {
             // (A mix of a percentage and no length is the percentage.)
             let mut v = match s.text_indent {
@@ -4246,20 +4686,40 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
             if s.text_transform_extra & 2 != 0 { parts.push("full-size-kana"); }
             if parts.is_empty() { "none".to_string() } else { parts.join(" ") }
         }
-        "vertical-align" => match s.vertical_align {
-            rabbithole_style::VerticalAlign::Baseline => "baseline".into(),
-            rabbithole_style::VerticalAlign::Middle => "middle".into(),
-            rabbithole_style::VerticalAlign::Top => "top".into(),
-            rabbithole_style::VerticalAlign::Bottom => "bottom".into(),
-            rabbithole_style::VerticalAlign::TextTop => "text-top".into(),
-            rabbithole_style::VerticalAlign::TextBottom => "text-bottom".into(),
-            rabbithole_style::VerticalAlign::Sub => "sub".into(),
-            rabbithole_style::VerticalAlign::Super => "super".into(),
-            rabbithole_style::VerticalAlign::Length(v) => px(v),
-        },
-        "filter" => effects::filters(&s.filters),
-        "backdrop-filter" => effects::filters(&s.backdrop_filters),
+        "ruby-position" => if s.ruby_under { "under".into() } else { "over".into() },
+        "vertical-align" => {
+            use rabbithole_style::{props::keyword_props::declared, VerticalAlign as V};
+            let align = declared(s, "alignment-baseline").map(String::from).or_else(|| match s.vertical_align {
+                V::Middle => Some("middle".into()),
+                V::TextTop => Some("text-top".into()),
+                V::TextBottom => Some("text-bottom".into()),
+                _ => None,
+            });
+            let shift = declared(s, "baseline-shift").map(String::from).or_else(|| match s.vertical_align {
+                V::Top => Some("top".into()),
+                V::Bottom => Some("bottom".into()),
+                V::Sub => Some("sub".into()),
+                V::Super => Some("super".into()),
+                V::Length(v) => match declared(s, "-rh-vertical-align-shift") {
+                    Some(text) => Some(text.into()),
+                    None if v != 0.0 => Some(px(v)),
+                    None => None,
+                },
+                _ => None,
+            });
+            let words: Vec<String> = declared(s, "baseline-source").map(String::from).into_iter().chain(align).chain(shift).collect();
+            if words.is_empty() { "baseline".into() } else { words.join(" ") }
+        }
+        "filter" | "backdrop-filter" => {
+            let list = if prop == "filter" { &s.filters } else { &s.backdrop_filters };
+            // A value that names `currentcolor` is resolved again when it is
+            // inherited, so its stored colors are right (one mixed with
+            // another color is not the element's color).
+            let named = s.current_color_deps.as_ref().is_some_and(|d| d.iter().any(|(n, _)| *n == prop));
+            effects::filters(list, (!named).then_some(s.color))
+        }
         "box-shadow" => effects::shadows(&s.box_shadow, true),
+        "border-shape" => shapes::border_computed(s.border_shape.as_deref()),
         "clip-path" => match s.clip_path.as_deref() {
             Some(rabbithole_style::ClipPath::Url(id)) if id.contains(':') => format!("url(\"{id}\")"),
             Some(rabbithole_style::ClipPath::Url(id)) => format!("url(\"#{id}\")"),
@@ -4302,7 +4762,7 @@ fn computed_from_style(s: &ComputedStyle, prop: &str, r: rabbithole_gfx::Rect, c
                 rabbithole_style::Length::Px(x) => px(*x),
                 rabbithole_style::Length::Calc(x, p) if *x == 0.0 => format!("{}%", effects::num(*p)),
                 rabbithole_style::Length::Calc(x, p) if *p == 0.0 => px(*x),
-                rabbithole_style::Length::Calc(x, p) => format!("calc({}% + {})", effects::num(*p), px(*x)),
+                rabbithole_style::Length::Calc(x, p) => calc_sum(effects::num(*p), *x),
                 _ => "0px".into(),
             };
             let (a, b) = s.text_decoration_inset;
@@ -4369,7 +4829,9 @@ fn mask_layers_css(layers: &[rabbithole_style::BackgroundLayer], prop: &str) -> 
             "mask-position" => format!("{} {}", position_css(&l.position.0), position_css(&l.position.1)),
             "mask-composite" => rabbithole_style::MASK_COMPOSITE[l.mask_composite as usize % 4].into(),
             "mask-mode" => rabbithole_style::MASK_MODE[l.mask_mode as usize % 3].into(),
+            "mask-origin" if l.mask_origin_box != 0 => rabbithole_style::MASK_BOXES[usize::from(l.mask_origin_box - 1) % 4].into(),
             "mask-origin" => box_area_css(if layers.len() == 1 && *l == initial { rabbithole_style::BoxArea::BorderBox } else { l.origin }).into(),
+            _ if l.mask_clip_box != 0 => rabbithole_style::MASK_BOXES[usize::from(l.mask_clip_box - 1) % 4].into(),
             _ => box_area_css(l.clip).into(),
         }
     };
@@ -4455,27 +4917,44 @@ fn animation_name_css(name: &str) -> String {
     out
 }
 
+/// A keyframes name in a computed value (`none` is the keyword).
+fn computed_animation_name(name: &str) -> String {
+    match name.strip_prefix('"') {
+        Some(string) => format!("\"{string}\""),
+        None if name == "none" => name.to_string(),
+        None => animation_name_css(name),
+    }
+}
+
 /// Computed `transition-*` / `animation-*` longhands for `getComputedStyle`.
 fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
-    let secs = |v: f32| format!("{}s", (v * 1000.0).round() / 1000.0);
+    // (Entries without a property or name are what longer lists of the other
+    // longhands have beyond the transitions or animations there are.)
+    // (Microseconds: `-3.14ms` is `-0.00314s`.)
+    let secs = |v: f32| format!("{}s", (f64::from(v) * 1e6).round() / 1e6);
     let list = |items: Vec<String>, empty: &str| if items.is_empty() { empty.to_string() } else { items.join(", ") };
+    let timed = &s.animations[..if s.animation_timing_shared { s.animations.len().min(1) } else { s.animations.len() }];
     Some(match prop {
-        "transition-property" => list(s.transitions.iter().map(|t| t.property.clone()).collect(), "all"),
+        "transition-property" => list(s.transitions.iter().filter(|t| !t.property.is_empty()).map(|t| t.property.clone()).collect(), "all"),
         "transition-behavior" => list(s.transitions.iter().map(|t| if t.allow_discrete { "allow-discrete".into() } else { "normal".into() }).collect(), "normal"),
         "transition-duration" => list(s.transitions.iter().map(|t| secs(t.duration)).collect(), "0s"),
         "transition-delay" => list(s.transitions.iter().map(|t| secs(t.delay)).collect(), "0s"),
         "transition-timing-function" => list(s.transitions.iter().map(|t| t.timing.clone()).collect(), "ease"),
         "animation-composition" => list(s.animation_composition.as_deref().unwrap_or_default().iter().map(|op| op.css().to_string()).collect(), "replace"),
-        "animation-name" => list(s.animations.iter().map(|a| if a.name.is_empty() { "none".to_string() } else { animation_name_css(&a.name) }).collect(), "none"),
-        "animation-duration" => list(s.animations.iter().map(|a| secs(a.duration)).collect(), "0s"),
-        "animation-delay" => list(s.animations.iter().map(|a| secs(a.delay)).collect(), "0s"),
-        "animation-timing-function" => list(s.animations.iter().map(|a| a.timing.clone()).collect(), "ease"),
-        "animation-iteration-count" => list(s.animations.iter().map(|a| a.iterations.map(|n| format!("{n}")).unwrap_or_else(|| "infinite".into())).collect(), "1"),
-        "animation-direction" => list(s.animations.iter().map(|a| a.direction.clone()).collect(), "normal"),
-        "animation-fill-mode" => list(s.animations.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
-        "animation-play-state" => list(s.animations.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
+        "animation-name" => list(s.animations.iter().filter(|a| !a.name.is_empty()).map(|a| computed_animation_name(&a.name)).collect(), "none"),
+        // (`auto` resolves to 0s only on the document timeline alone.)
+        "animation-duration" => {
+            let time_based = s.timeline_props().animation_timeline == [rabbithole_style::props::timeline::TimelineSpec::Auto];
+            list(timed.iter().map(|a| if a.duration_auto && !time_based { "auto".into() } else { secs(a.duration) }).collect(), "0s")
+        }
+        "animation-delay" => list(timed.iter().map(|a| secs(a.delay)).collect(), "0s"),
+        "animation-timing-function" => list(timed.iter().map(|a| a.timing.clone()).collect(), "ease"),
+        "animation-iteration-count" => list(timed.iter().map(|a| a.iterations.map(|n| format!("{n}")).unwrap_or_else(|| "infinite".into())).collect(), "1"),
+        "animation-direction" => list(timed.iter().map(|a| a.direction.clone()).collect(), "normal"),
+        "animation-fill-mode" => list(timed.iter().map(|a| a.fill_mode.clone()).collect(), "none"),
+        "animation-play-state" => list(timed.iter().map(|a| if a.paused { "paused" } else { "running" }.to_string()).collect(), "running"),
         // Shorthands: the values that differ from the initial ones.
-        "transition" => list(s.transitions.iter().map(|t| {
+        "transition" => list(s.transitions.iter().filter(|t| !t.property.is_empty()).map(|t| {
             let mut parts: Vec<String> = Vec::new();
             if t.property != "all" { parts.push(t.property.clone()); }
             if t.duration != 0.0 || t.delay != 0.0 { parts.push(secs(t.duration)); }
@@ -4484,7 +4963,7 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if t.allow_discrete { parts.push("allow-discrete".into()); }
             if parts.is_empty() { "all".into() } else { parts.join(" ") }
         }).collect(), "all"),
-        "animation" => if !rabbithole_style::props::timeline::animation_reset_initial(s) { String::new() } else { list(s.animations.iter().map(|a| {
+        "animation" => if !rabbithole_style::props::timeline::animation_reset_initial(s) { String::new() } else { list(s.animations.iter().enumerate().filter(|(i, a)| *i == 0 || !a.name.is_empty()).map(|(_, a)| {
             let mut parts: Vec<String> = Vec::new();
             if a.duration != 0.0 || a.delay != 0.0 { parts.push(secs(a.duration)); }
             if a.timing != "ease" { parts.push(a.timing.clone()); }
@@ -4493,7 +4972,22 @@ fn timing_css(s: &ComputedStyle, prop: &str) -> Option<String> {
             if a.direction != "normal" { parts.push(a.direction.clone()); }
             if a.fill_mode != "none" { parts.push(a.fill_mode.clone()); }
             if a.paused { parts.push("paused".into()); }
-            if (!a.name.is_empty() && a.name != "none") || parts.is_empty() { parts.push(if a.name.is_empty() { "none".to_string() } else { a.name.clone() }); }
+            if (!a.name.is_empty() && a.name != "none") || parts.is_empty() {
+                let name = if a.name.is_empty() { "none".to_string() } else { computed_animation_name(&a.name) };
+                // A name that reads as a keyword of a part left out needs
+                // that part written, or it would be taken for it.
+                let slot = rabbithole_style::props::misc::animation_keyword_slot(&rabbithole_css::Tokenizer::tokenize(&name)).filter(|_| name != "none");
+                let left_out = match slot {
+                    Some(1) if a.timing == "ease" => Some("ease"),
+                    Some(3) if a.iterations == Some(1.0) => Some("1"),
+                    Some(4) if a.direction == "normal" => Some("normal"),
+                    Some(5) if a.fill_mode == "none" => Some("none"),
+                    Some(6) if !a.paused => Some("running"),
+                    _ => None,
+                };
+                parts.extend(left_out.map(str::to_string));
+                parts.push(name);
+            }
             parts.join(" ")
         }).collect(), "none") },
         _ => return None,
@@ -4509,6 +5003,8 @@ struct ComputedReference {
 
 struct HeldComputedReference {
     invalid: bool,
+    /// The pseudo-element argument is ill-formed: every property reads empty.
+    empty: bool,
     node: crate::host::HeldNode,
     pseudo: Option<PseudoElement>,
 }
@@ -4607,18 +5103,53 @@ pub(crate) fn resize_box_native(realm: &mut Realm, _: Value, args: &[Value]) -> 
     Ok(Value::Bool(true))
 }
 
+/// Is the element in the skipped contents of an ancestor (CSS Contain 2
+/// §4: no resize observations there)?
+pub(crate) fn in_skipped_contents_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)).filter(|n| n.doc == 0) else { return Ok(Value::Bool(false)) };
+    Ok(Value::Bool(with_env(|env| {
+        let mut ancestors = Vec::new();
+        let mut cur = env.doc().flat_parent(n.node);
+        while let Some(a) = cur.filter(|&a| a != rabbithole_dom::Document::ROOT) {
+            ancestors.push(a);
+            cur = env.doc().flat_parent(a);
+        }
+        // From the root down: nothing below a `display: none` element has a
+        // box to skip the contents of, and a style there is not stored but
+        // computed along the whole chain. (Menus and dialogs hold many
+        // observed elements while they are closed.)
+        for a in ancestors.into_iter().rev() {
+            let Some(s) = env.computed_style(a) else { continue };
+            if s.display.is_none() {
+                return false;
+            }
+            if s.skips_contents() {
+                return true;
+            }
+        }
+        false
+    })))
+}
+
 /// A retained computed declaration observes stylesheet edits in the same task.
 fn read_computed_value(realm: &mut Realm, reference: ComputedReference, property: &str) -> JsResult<Value> {
     read_style_value(realm, reference, property, ValueStage::Resolved)
 }
 
-fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+/// Hand the engine the stylesheet edits a script made in this task, before
+/// reading anything that depends on them.
+pub(crate) fn flush_pending_sheets(realm: &mut Realm) -> JsResult<()> {
     let flush = {
         let host = state();
         let host = host.borrow();
         if host.render.sheets_pending { host.factories.get("flushSheets").cloned() } else { None }
     };
     if let Some(flush) = flush { realm.call(flush, Value::Undefined, &[])?; }
+    Ok(())
+}
+
+fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &str, stage: ValueStage) -> JsResult<Value> {
+    flush_pending_sheets(realm)?;
     let ComputedReference { node, pseudo } = reference;
     if property == "overlay" && pseudo.is_some() {
         return Ok(Value::str("none"));
@@ -4646,7 +5177,8 @@ fn read_style_value(realm: &mut Realm, reference: ComputedReference, property: &
             })
         }
         Some(pseudo) => with_env(|env| env.computed_pseudo_style(node.node, pseudo))
-            .map(|style| computed_from_style(&style, property, Default::default(), Default::default()))
+            .map(|style| anchor_style(node, Some(pseudo), property, None, style))
+            .map(|style| pseudo_value(node, pseudo, property, style))
             .or_else(|| computed_value(node, property)),
         None => style_value(node, property, stage),
     };
@@ -4764,6 +5296,15 @@ pub(crate) fn ex_size_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsR
 fn cs_get(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(value) = declaration_member(realm, args)? { return Ok(value); }
     let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    // A pseudo-element argument that does not parse has no style: every
+    // property reads as the empty string (CSSOM section 2.3).
+    if empty_computed_pseudo(realm, &arg(args, 0)) { return Ok(Value::str("")); }
+    // (Custom properties are listed after the longhands.)
+    if let Ok(i) = key.parse::<usize>() {
+        if i >= computed_longhands().len() {
+            return Ok(computed_item(realm, &arg(args, 0), i)?.map_or(Value::Undefined, |name| Value::str(&name)));
+        }
+    }
     let reference = computed_reference(realm, &arg(args, 0))?;
     let prop = camel_to_kebab(&key);
     read_computed_value(realm, reference, &prop)
@@ -4797,6 +5338,7 @@ fn cs_set_trap(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Valu
 }
 
 fn cs_get_property_value(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    if empty_computed_pseudo(realm, &this) { return Ok(Value::str("")); }
     let reference = computed_reference(realm, &this)?;
     let prop = prop_name(arg_str(realm, args, 0)?.trim());
     read_computed_value(realm, reference, &prop)
@@ -4844,6 +5386,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "background-size",
     "baseline-shift",
     "baseline-source",
+    "block-ellipsis",
     "block-size",
     "border-block-end-color",
     "border-block-end-style",
@@ -4876,6 +5419,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "border-right-color",
     "border-right-style",
     "border-right-width",
+    "border-shape",
     "border-spacing",
     "border-start-end-radius",
     "border-start-start-radius",
@@ -4919,6 +5463,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "container-type",
     "content",
     "content-visibility",
+    "continue",
     "counter-increment",
     "counter-reset",
     "counter-set",
@@ -5032,6 +5577,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "max-block-size",
     "max-height",
     "max-inline-size",
+    "max-lines",
     "max-width",
     "min-block-size",
     "min-height",
@@ -5090,10 +5636,13 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "rotate",
     "row-gap",
     "ruby-align",
+    "ruby-merge",
+    "ruby-overhang",
     "ruby-position",
     "rx",
     "ry",
     "scale",
+    "scroll-axis-lock",
     "scroll-behavior",
     "scroll-margin-block-end",
     "scroll-margin-block-start",
@@ -5103,6 +5652,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "scroll-margin-left",
     "scroll-margin-right",
     "scroll-margin-top",
+    "scroll-marker-group",
     "scroll-padding-block-end",
     "scroll-padding-block-start",
     "scroll-padding-bottom",
@@ -5114,6 +5664,7 @@ const COMPUTED_LONGHANDS: &[&str] = &[
     "scroll-snap-align",
     "scroll-snap-stop",
     "scroll-snap-type",
+    "scroll-target-group",
     "scroll-timeline-axis",
     "scroll-timeline-name",
     "scrollbar-color",
@@ -5221,7 +5772,105 @@ fn cs_length(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let reference = computed_reference(realm, &this)?;
     let display = read_computed_value(realm, reference, "display")?;
     let rendered = realm.to_rust_string(display)?;
-    Ok(Value::Number(if rendered.is_empty() { 0.0 } else { computed_longhands().len() as f64 }))
+    if rendered.is_empty() { return Ok(Value::Number(0.0)); }
+    let custom = computed_custom_names(reference).len();
+    Ok(Value::Number((computed_longhands().len() + custom) as f64))
+}
+
+/// The custom properties of a computed style (listed after the longhands).
+fn computed_custom_names(reference: ComputedReference) -> Vec<Rc<str>> {
+    let ComputedReference { node, pseudo } = reference;
+    if node.doc != 0 { return Vec::new(); }
+    with_env(|env| env.computed_custom_property_names(node.node, pseudo))
+}
+
+/// The name at index `i` of a computed style.
+fn computed_item(realm: &mut Realm, this: &Value, i: usize) -> JsResult<Option<Rc<str>>> {
+    let longhands = computed_longhands();
+    if let Some(name) = longhands.get(i) { return Ok(Some(Rc::from(*name))); }
+    let reference = computed_reference(realm, this)?;
+    Ok(computed_custom_names(reference).get(i - longhands.len()).cloned())
+}
+
+/// Computed styles have a property for every index and every CSS property's
+/// camel-cased name (CSSOM `CSSStyleProperties`).
+fn cs_own_keys(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let target = arg(args, 0);
+    let count = cs_length(realm, target, &[])?;
+    let count = realm.to_number(count)? as usize;
+    let longhands = computed_longhands();
+    let mut keys: Vec<Value> = (0..count).map(|i| Value::str(&i.to_string())).collect();
+    keys.extend(longhands.iter().map(|name| Value::str(&kebab_to_camel(name))));
+    Ok(realm.new_array_value(keys))
+}
+
+fn cs_get_own_property(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(key) = key_of(realm, args) else { return Ok(Value::Undefined) };
+    // (Members of the interfaces, `cssFloat` among them, are inherited.)
+    if let V::Object(id) = arg(args, 0).v() {
+        let property_key = realm.to_property_key(arg(args, 1))?;
+        if realm.has_property(id, &property_key)? {
+            return Ok(Value::Undefined);
+        }
+    }
+    let value = if let Ok(i) = key.parse::<usize>() {
+        let target = arg(args, 0);
+        match computed_item(realm, &target, i)? {
+            Some(name) => Value::str(&name),
+            None => return Ok(Value::Undefined),
+        }
+    } else if !key.starts_with("--") && rabbithole_style::cascade::recognizes_property(&camel_to_kebab(&key)) {
+        cs_get(realm, this, args)?
+    } else {
+        return Ok(Value::Undefined);
+    };
+    let flag = Value::Bool(true);
+    Ok(object_from(realm, vec![("value", value), ("writable", flag.clone()), ("enumerable", flag.clone()), ("configurable", flag)]))
+}
+
+fn empty_computed_pseudo(realm: &Realm, this: &Value) -> bool {
+    host_obj(realm, this).and_then(|id| realm.host_data::<HeldComputedReference>(id)).is_some_and(|s| s.empty)
+}
+
+/// The text of a pseudo-element argument with its CSS escapes resolved.
+fn unescape_pseudo(text: &str) -> String {
+    let mut out = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' { out.push(c); continue; }
+        let mut hex = 0u32;
+        let mut digits = 0;
+        while digits < 6 {
+            let Some(d) = chars.peek().and_then(|c| c.to_digit(16)) else { break };
+            hex = hex * 16 + d;
+            digits += 1;
+            chars.next();
+        }
+        if digits > 0 {
+            if chars.peek().is_some_and(|c| c.is_ascii_whitespace()) { chars.next(); }
+            out.push(char::from_u32(hex).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+        } else if let Some(next) = chars.next() {
+            out.push(next);
+        }
+    }
+    out
+}
+
+/// Whether text is not a pseudo-element selector at all: `::name`, the
+/// legacy `:before` family, or `::name(argument)` with exactly one
+/// non-empty parenthesized argument and nothing after it.
+fn ill_formed_pseudo(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    let body = if let Some(b) = t.strip_prefix("::") { b } else if let Some(b) = t.strip_prefix(':') { b } else { return false }; // no colon: the argument is ignored
+    let name_len = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(body.len());
+    let (name, rest) = body.split_at(name_len);
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { return true; }
+    if rest.is_empty() { return false; }
+    let Some(arg) = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) else { return true };
+    if arg.trim().is_empty() || arg.contains(['(', ')']) { return true; }
+    // The pseudo-elements this engine knows without an argument take none.
+    matches!(name, "before" | "after" | "first-line" | "first-letter" | "marker" | "placeholder" | "backdrop"
+        | "selection" | "target-text" | "search-text" | "spelling-error" | "grammar-error")
 }
 
 fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
@@ -5231,7 +5880,7 @@ fn invalid_computed_pseudo(realm: &Realm, this: &Value) -> bool {
 fn cs_item(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let i = realm.to_uint32(arg(args, 0))? as usize;
     if invalid_computed_pseudo(realm, &this) { return Ok(Value::str("")); }
-    Ok(Value::str(computed_longhands().get(i).copied().unwrap_or("")))
+    Ok(Value::str(computed_item(realm, &this, i)?.as_deref().unwrap_or("")))
 }
 
 fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
@@ -5241,7 +5890,9 @@ fn cs_zero(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
 /// The name in `::highlight(name)` (lowercased input), when it is a
 /// valid custom identifier.
 fn highlight_pseudo_name(text: &str) -> Option<String> {
-    let inner = text.strip_prefix("::highlight(")?.strip_suffix(')')?.trim();
+    // (End of input closes the parenthesis, CSS Syntax §5.4.9.)
+    let rest = text.strip_prefix("::highlight(")?;
+    let inner = rest.strip_suffix(')').unwrap_or(rest).trim();
     let mut chars = inner.chars();
     let first = chars.next()?;
     let ident = (first.is_ascii_alphabetic() || first == '_' || first == '-' || !first.is_ascii())
@@ -5255,28 +5906,58 @@ fn get_computed_style(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResu
     };
     let p = proto("CSSStyleProperties");
     let target = realm.new_object_with_proto(Some(p));
-    let pseudo = if matches!(arg(args, 1).v(), V::Null | V::Undefined) {
-        None
-    } else {
-        match arg_str(realm, args, 1)?.to_ascii_lowercase().as_str() {
-            ":before" | "::before" => Some(PseudoElement::Before),
-            ":after" | "::after" => Some(PseudoElement::After),
-            ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
-            ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
-            "::backdrop" => Some(PseudoElement::Backdrop),
-            "::marker" => Some(PseudoElement::Marker),
-            "::placeholder" => Some(PseudoElement::Placeholder),
-            "::selection" => Some(PseudoElement::Selection),
-            "::target-text" => Some(PseudoElement::TargetText),
-            "::spelling-error" => Some(PseudoElement::SpellingError),
-            "::grammar-error" => Some(PseudoElement::GrammarError),
-            name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
+    // CSSOM `getComputedStyle`: only an argument starting with a colon is
+    // a pseudo-element selector; any other is ignored.
+    let text = if matches!(arg(args, 1).v(), V::Null | V::Undefined) { String::new() } else { arg_str(realm, args, 1)? };
+    let written = text;
+    let text = if written.starts_with(':') { unescape_pseudo(&written) } else { String::new() };
+    let lower = text.to_ascii_lowercase();
+    let pseudo = match lower.as_str() {
+        "" => None,
+        ":before" | "::before" => Some(PseudoElement::Before),
+        ":after" | "::after" => Some(PseudoElement::After),
+        ":first-letter" | "::first-letter" => Some(PseudoElement::FirstLetter),
+        ":first-line" | "::first-line" => Some(PseudoElement::FirstLine),
+        "::backdrop" => Some(PseudoElement::Backdrop),
+        "::marker" => Some(PseudoElement::Marker),
+        "::placeholder" => Some(PseudoElement::Placeholder),
+        "::selection" => Some(PseudoElement::Selection),
+        "::target-text" => Some(PseudoElement::TargetText),
+        "::search-text" => Some(PseudoElement::SearchText),
+        "::spelling-error" => Some(PseudoElement::SpellingError),
+        "::grammar-error" => Some(PseudoElement::GrammarError),
+        name if name.starts_with("::scroll-") || name.starts_with("::column") => PseudoElement::parse_carousel(&written),
+        name if name.starts_with("::view-transition") => {
+            // (As written: an escaped `*` is a name, not the wildcard.)
+            rabbithole_css::selector::parse_view_transition_pseudo(&written)
         }
+        name => highlight_pseudo_name(name).map(|n| PseudoElement::Highlight(rabbithole_css::selector::highlight_atom(&n))),
     };
     // A pseudo-element argument this engine does not know has no style.
-    let pseudo_invalid = pseudo.is_none() && !matches!(arg(args, 1).v(), V::Null | V::Undefined) && !arg_str(realm, args, 1)?.is_empty();
-    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid }));
-    Ok(make_proxy(realm, target, &[("get", cs_get), ("set", cs_set_trap), ("has", cs_has)]))
+    let pseudo_invalid = pseudo.is_none() && !lower.is_empty();
+    // Ill-formed text has no style at all, unlike a well-formed pseudo-element
+    // this engine does not style, which reads as the element itself. An
+    // invalid `::highlight()` name is ill-formed as well.
+    let empty = pseudo_invalid && (ill_formed_pseudo(&lower) || lower.starts_with("::highlight(") || lower.starts_with("::scroll-button("));
+    realm.set_host_data(target, Box::new(HeldComputedReference { node: HeldNode::new(n), pseudo, invalid: pseudo_invalid, empty }));
+    // Every computed style shares one handler object.
+    let cache = crate::agent::shared_private_symbol(realm, "getComputedStyle.handler");
+    let global = realm.global();
+    let cached = realm.obj(global).props.get(&rabbithole_js::PropertyKey::Symbol(cache)).map(|p| p.value.clone());
+    let handler = match cached.as_ref().map(Value::v) {
+        Some(V::Object(handler)) => handler,
+        _ => {
+            let handler = realm.new_object();
+            let traps: [(&str, rabbithole_js::NativeFn); 5] = [("get", cs_get), ("set", cs_set_trap), ("has", cs_has), ("ownKeys", cs_own_keys), ("getOwnPropertyDescriptor", cs_get_own_property)];
+            for (name, f) in traps {
+                realm.define_method(handler, name, 3, f);
+            }
+            realm.define_property(global, cache, Value::Object(handler), 0);
+            handler
+        }
+    };
+    let proxy = realm.alloc(rabbithole_js::heap::Object::new(None, rabbithole_js::ObjectKind::Proxy { target, handler, revoked: false }));
+    Ok(Value::Object(proxy))
 }
 
 // ---------------------------------------------------------------- matchMedia
@@ -5296,7 +5977,7 @@ pub(crate) fn container_parse_native(realm: &mut Realm, _: Value, args: &[Value]
     let text = arg_str(realm, args, 0)?;
     let Some(q) = rabbithole_css::container::parse(&rabbithole_css::Tokenizer::tokenize(&text)) else { return Ok(Value::Null) };
     let unknown = q.has_unknown();
-    let items: Vec<Value> = q.conditions().iter().map(|(n, c)| realm.new_array_value(vec![Value::str(n), Value::str(c), Value::Bool(unknown)])).collect();
+    let items: Vec<Value> = q.conditions().iter().map(|(n, c)| realm.new_array_value(vec![Value::str(n), Value::str(&rabbithole_css::container::keep_style_values(c, &text)), Value::Bool(unknown)])).collect();
     Ok(realm.new_array_value(items))
 }
 
@@ -5324,7 +6005,8 @@ fn mql_noop(_realm: &mut Realm, _this: Value, _: &[Value]) -> JsResult<Value> {
     Ok(Value::Undefined)
 }
 
-fn match_media(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+fn match_media(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
+    crate::window::window_receiver(realm, &this)?;
     let media = arg_str(realm, args, 0)?;
     let p = proto("MediaQueryList");
     let o = realm.new_object_with_proto(Some(p));

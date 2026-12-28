@@ -799,3 +799,152 @@ fn service_worker_posts_ports_to_itself_through_its_registration() {
     advance(&mut env, &mut host, 40);
     assert!(logs(&env).iter().any(|s| s == "got pong-from-self"), "{:?}", logs(&env));
 }
+
+// Response metadata is the engine's own record, never a page property.
+
+#[test]
+fn service_worker_ignores_page_properties_shadowing_response_metadata() {
+    let (mut env, mut host) = controlled_worker(r#"
+        onfetch = event => {
+            const response = new Response('body', { status: 201, statusText: 'Made', headers: { 'x-real': '1' } });
+            for (const [name, value] of Object.entries({ url: 'https://other.test/x', status: 404, statusText: 'No', type: 'cors', redirected: true, headers: new Headers({ 'x-real': '2' }) }))
+                Object.defineProperty(response, name, { value });
+            event.respondWith(event.request.url.endsWith('cloned') ? response.clone() : response);
+        };
+    "#);
+    run(&mut env, &mut host, r#"
+        var seen = [];
+        for (const path of ['direct', 'cloned']) fetch(path).then(async r => seen.push([r.url, r.status, r.statusText, r.type, r.redirected, r.headers.get('x-real'), await r.text()].join(' ')), e => seen.push(e.name));
+    "#);
+    drive_fetch(&mut env, &mut host, 10);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.sort().join('|'));"),
+        ["https://example.test/dir/cloned 201 Made basic false 1 body|https://example.test/dir/direct 201 Made basic false 1 body"]);
+}
+
+#[test]
+fn service_worker_worker_script_origin_is_not_taken_from_page_data() {
+    let (mut env, mut host) = controlled_worker(r#"
+        const script = "postMessage(self.location.href)";
+        const make = () => {
+            const response = new Response(script, { headers: { 'content-type': 'text/javascript' } });
+            Object.defineProperty(response, 'url', { value: 'https://other.test/dir/w.js' });
+            return response;
+        };
+        onfetch = event => {
+            const path = new URL(event.request.url).pathname;
+            if (path.endsWith('direct.js')) event.respondWith(make());
+            else if (path.endsWith('cloned.js')) event.respondWith(make().clone());
+            else if (path.endsWith('cached.js')) event.respondWith(caches.open('w').then(async cache => {
+                await cache.put(event.request, make());
+                return cache.match(event.request);
+            }));
+            else if (path.endsWith('redirected.js')) event.respondWith(Response.redirect('https://other.test/dir/w.js'));
+        };
+    "#);
+    env.fetches.insert("https://other.test/dir/w.js".into(), (200, "text/javascript".into(), "postMessage(self.location.href)".into()));
+    run(&mut env, &mut host, r#"
+        var replies = [];
+        for (const name of ['direct', 'cloned', 'cached', 'redirected']) {
+            const worker = new Worker(name + '.js');
+            worker.onmessage = e => replies.push(name + ' ' + e.data);
+            worker.onerror = () => replies.push(name + ' error');
+        }
+    "#);
+    drive_fetch(&mut env, &mut host, 30);
+    assert_eq!(run(&mut env, &mut host, "console.log(replies.sort().join('|'));"),
+        ["cached https://example.test/dir/cached.js|cloned https://example.test/dir/cloned.js|direct https://example.test/dir/direct.js|redirected error"]);
+}
+
+#[test]
+fn service_worker_cached_responses_keep_their_recorded_metadata() {
+    let (mut env, mut host) = setup("<body></body>");
+    env.fetches.insert("https://example.test/dir/data.txt".into(), (203, "text/plain".into(), "data".into()));
+    let out = run(&mut env, &mut host, r#"
+        (async () => {
+            const cache = await caches.open('meta');
+            await cache.put('data.txt', await fetch('data.txt'));
+            const r = await cache.match('data.txt');
+            console.log(r.url, r.status, r.ok, r.type, r.redirected, r.headers.get('x-test'), Object.keys(r).length);
+            const copy = r.clone();
+            console.log(copy.url, copy.type, await copy.text(), await r.text());
+        })().catch(e => console.log('error', e.name, e.message));
+    "#);
+    assert_eq!(out, ["https://example.test/dir/data.txt 203 true basic false yes 0", "https://example.test/dir/data.txt basic data data"]);
+}
+
+#[test]
+fn service_worker_replies_with_the_bytes_of_its_own_streams() {
+    let (mut env, mut host) = controlled_worker(r#"
+        const make = () => new Response(new ReadableStream({
+            start(c) { c.enqueue(new Uint8Array([111, 110, 101])); setTimeout(() => { c.enqueue(new Uint8Array([44, 116, 119, 111])); c.close(); }, 20); },
+        }), { status: 201, headers: { 'x-made': 'here' } });
+        onfetch = event => {
+            const path = new URL(event.request.url).pathname;
+            if (path.endsWith('direct')) event.respondWith(make());
+            else if (path.endsWith('cloned')) { const r = make(); event.respondWith(r.clone()); event.waitUntil(r.text()); }
+            else if (path.endsWith('failed')) event.respondWith(new Response(new ReadableStream({ start(c) { c.error(new Error('no')); } })));
+        };
+    "#);
+    run(&mut env, &mut host, r#"
+        var seen = [];
+        for (const path of ['direct', 'cloned', 'failed']) fetch(path).then(async r => seen.push([path, r.status, r.headers.get('x-made'), await r.text()].join(' ')), e => seen.push(path + ' ' + e.name));
+    "#);
+    drive_fetch(&mut env, &mut host, 20);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.sort().join('|'));"),
+        ["cloned 201 here one,two|direct 201 here one,two|failed TypeError"]);
+}
+
+#[test]
+fn service_worker_reply_streams_are_limited_and_end_with_the_request() {
+    let (mut env, mut host) = controlled_worker(r#"
+        const note = name => caches.open('notes').then(c => c.put(name, new Response('yes')));
+        const answers = {
+            endless: () => new ReadableStream({ pull(c) { c.enqueue(new Uint8Array(1 << 20)); }, cancel() { note('endless'); } }),
+            silent: () => new ReadableStream({ start(c) { c.enqueue(new Uint8Array(3)); }, cancel(reason) { note('silent-' + reason); } }),
+        };
+        onfetch = event => {
+            const make = answers[new URL(event.request.url).pathname.split('/').pop()];
+            if (make) event.respondWith(new Response(make()));
+        };
+    "#);
+    run(&mut env, &mut host, r#"
+        var seen = [], abort = new AbortController();
+        fetch('endless').then(() => seen.push('answered'), e => seen.push('endless ' + e.name));
+        fetch('silent', { signal: abort.signal }).then(() => seen.push('answered'), e => seen.push('silent ' + e));
+    "#);
+    drive_fetch(&mut env, &mut host, 60);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.join('|'));"), ["endless TypeError"]);
+    run(&mut env, &mut host, "abort.abort('enough');");
+    drive_fetch(&mut env, &mut host, 10);
+    assert_eq!(run(&mut env, &mut host, "console.log(seen.join('|'));"), ["endless TypeError|silent enough"]);
+    assert_eq!(run(&mut env, &mut host, "caches.open('notes').then(c => c.keys()).then(k => console.log(k.map(r => r.url.split('/').pop()).sort().join()));"),
+        ["endless,silent-enough"], "the worker's streams were cancelled");
+    assert!(host.next_due().is_none(), "nothing keeps reading");
+}
+
+#[test]
+fn service_worker_reply_stream_ends_when_its_page_goes_away() {
+    let (mut first, mut first_host) = controlled_worker(r#"
+        onfetch = event => {
+            if (event.request.url.endsWith('silent')) event.respondWith(new Response(new ReadableStream({
+                start(c) { c.enqueue(new Uint8Array(3)); },
+                cancel() { return caches.open('notes').then(c => c.put('cancelled', new Response('yes'))); },
+            })));
+        };
+    "#);
+    let mut second = MockEnv::new("<body></body>");
+    second.url = first.url.clone();
+    second.service_worker_registry = first.service_worker_registry.clone().or_else(|| first_host.service_workers.clone());
+    second.fetches = first.fetches.clone();
+    let mut second_host = ScriptHost::new(&mut second);
+    run(&mut second, &mut second_host, "fetch('silent');");
+    for _ in 0..10 {
+        drive_fetch(&mut second, &mut second_host, 1);
+        drive_fetch(&mut first, &mut first_host, 1);
+    }
+    let noted = "caches.match('cancelled').then(r => console.log(!!r));";
+    assert_eq!(run(&mut first, &mut first_host, noted), ["false"]);
+    drop(second_host);
+    drive_fetch(&mut first, &mut first_host, 10);
+    assert_eq!(run(&mut first, &mut first_host, noted), ["true"]);
+}

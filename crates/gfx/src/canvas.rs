@@ -219,6 +219,23 @@ impl Bounds {
     }
 }
 
+/// The straight RGBA pixel seen as `white` over white and `black` over black.
+fn unmatte(white: u32, black: u32) -> [u8; 4] {
+    let of = |p: u32, shift: u32| (p >> shift & 255) as i32;
+    if white == black {
+        return [of(black, 16) as u8, of(black, 8) as u8, of(black, 0) as u8, 255];
+    }
+    // What of the white comes through, the same in every channel but for
+    // rounding (and blend modes, which have no single answer).
+    let through = [16, 8, 0].map(|s| of(white, s) - of(black, s)).iter().sum::<i32>();
+    let a = 255 - ((through + 1) / 3).clamp(0, 255);
+    if a == 0 {
+        return [0; 4];
+    }
+    let c = |s: u32| ((of(black, s) * 255 + a / 2) / a).min(255) as u8;
+    [c(16), c(8), c(0), a as u8]
+}
+
 /// Gamma lookup applied to glyph coverage for dark text (mild boost that
 /// brings thin stems closer to what GPU/Skia text looks like).
 fn text_gamma_lut() -> &'static [u8; 256] {
@@ -402,13 +419,25 @@ impl Canvas {
         }
         let a = color.a as f32;
         let w = self.width as usize;
+        // The columns covered whole: between the partly covered ones at the
+        // edges, one alpha serves the row.
+        let whole = |x: &i32| span_coverage_len(*x as f32, r.x, r.w) >= 1.0;
+        let x0 = (b.x0..b.x1).find(whole).unwrap_or(b.x1);
+        let x1 = (x0..b.x1).rev().find(whole).map_or(x0, |x| x + 1);
         for y in b.y0..b.y1 {
             let cy = span_coverage_len(y as f32, r.y, r.h);
             if cy <= 0.0 {
                 continue;
             }
             let row = y as usize * w;
-            for x in b.x0..b.x1 {
+            let inner = if mask.is_none() { x0..x1 } else { b.x0..b.x0 };
+            let alpha = (a * cy + 0.5) as u32;
+            if alpha > 0 {
+                for px in &mut self.data[row + inner.start as usize..row + inner.end as usize] {
+                    *px = blend(*px, color, alpha);
+                }
+            }
+            for x in (b.x0..inner.start).chain(inner.end..b.x1) {
                 let cx = span_coverage_len(x as f32, r.x, r.w);
                 let mut alpha = (a * cx * cy + 0.5) as u32;
                 if let Some(mk) = &mask {
@@ -616,6 +645,22 @@ impl Canvas {
                 o[1] = (p >> 8) as u8;
                 o[2] = p as u8;
                 o[3] = 255;
+            }
+        }
+    }
+
+    /// The picture that gives this canvas over white and `black` over black,
+    /// written for the pixels of [x0, x1) × [y0, y1) into `out`, a straight
+    /// RGBA buffer of the canvas' size.
+    pub fn write_unmatted_region(&self, black: &Canvas, out: &mut [u8], (x0, y0, x1, y1): (u32, u32, u32, u32)) {
+        assert_eq!((self.width, self.height), (black.width, black.height), "two canvases of one size");
+        let (w, x1, y1) = (self.width as usize, x1.min(self.width) as usize, y1.min(self.height) as usize);
+        let x0 = (x0 as usize).min(x1);
+        for y in (y0 as usize).min(y1)..y1 {
+            let row = y * w;
+            let pixels = self.data[row + x0..row + x1].iter().zip(&black.data[row + x0..row + x1]);
+            for (o, (&white, &black)) in out[(row + x0) * 4..(row + x1) * 4].chunks_exact_mut(4).zip(pixels) {
+                o.copy_from_slice(&unmatte(white & 0xff_ffff, black & 0xff_ffff));
             }
         }
     }
@@ -917,6 +962,30 @@ mod tests {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The rows' inner run gives what each pixel's own coverage gives.
+    #[test]
+    fn a_translucent_fill_is_the_same_as_one_pixel_at_a_time() {
+        let color = Color { r: 200, g: 30, b: 90, a: 60 };
+        for rect in [
+            Rect::new(0.0, 0.0, 40.0, 9.0), Rect::new(3.0, 2.0, 20.0, 4.0), Rect::new(3.3, 2.6, 20.5, 4.7),
+            Rect::new(5.2, 1.0, 0.5, 3.0), Rect::new(5.6, 1.5, 0.9, 3.0), Rect::new(5.5, 1.5, 1.5, 0.2), Rect::new(-4.5, -2.5, 60.0, 30.0),
+        ] {
+            for clip in [Rect::new(0.0, 0.0, 40.0, 20.0), Rect::new(7.0, 3.0, 9.0, 5.0)] {
+                let mut c = Canvas::new(40, 20);
+                for (i, p) in c.data.iter_mut().enumerate() { *p = (i as u32).wrapping_mul(0x9e37_79b1) & 0x00ff_ffff; }
+                let before = c.data.clone();
+                c.push_clip(clip);
+                c.fill_rect(rect, color);
+                let r = rect.intersect(&clip);
+                for (i, p) in c.data.iter().enumerate() {
+                    let (x, y) = ((i % 40) as f32, (i / 40) as f32);
+                    let alpha = (60.0 * span_coverage_len(x, r.x, r.w) * span_coverage_len(y, r.y, r.h) + 0.5) as u32;
+                    assert_eq!(*p, blend(before[i], color, alpha), "{rect:?} in {clip:?} at {x},{y}");
                 }
             }
         }

@@ -77,7 +77,7 @@ fn api() -> Option<&'static Api> {
     .as_ref()
 }
 
-thread_local! {
+rabbithole_tls::thread_local! {
     static REFUSAL: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 

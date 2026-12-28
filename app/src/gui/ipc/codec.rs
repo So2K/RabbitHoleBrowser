@@ -29,11 +29,12 @@ use rabbithole_engine::consent::{Choice, ConsentOutcome};
 use rabbithole_engine::gfx::{Color, Image, Rect};
 use rabbithole_engine::layout::paint::{LayerMotion, PageLayer, RasterForeground, VideoBackdrop, VideoGroupFilter, VideoPlane, MAX_GROUP_FILTERS, MAX_VIDEO_BACKDROPS};
 use rabbithole_engine::layout::{display_list::StickyAnchor, StickyPatch};
-use rabbithole_engine::net::{
+use rabbithole_engine::net::{Initiator,
     Body, CacheMode, CredentialsMode, Destination, NavigationRedirectContext, NetEvent, Priority, RedirectMode, ReferrerPolicy,
     Request, RequestHeaderValue, RequestMode, Url,
 };
 use rabbithole_engine::net::{FetchError, Response, ResponseType};
+use rabbithole_engine::net::csp::{FormAction, RefusedForm};
 use rabbithole_engine::net::CookieContext;
 use rabbithole_engine::script::{WindowInfo, WindowMessage, WindowOpenRequest};
 use rabbithole_engine::style::{Edges, FilterOp, Length};
@@ -64,10 +65,12 @@ fn known(table: &'static [&'static str], s: &str) -> &'static str {
     table.iter().copied().find(|k| *k == s).unwrap_or(table[0])
 }
 
-/// Does this message cross a process boundary? Downloads and context
-/// handoffs are sent directly to the UI by the browser.
+/// Does this message cross a process boundary? Downloads, context handoffs
+/// and reports of a hanging tab are sent directly to the UI by the browser.
 pub fn crosses_process(msg: &FromContent) -> bool {
-    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. })
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    if matches!(msg, FromContent::Arrived(_)) { return false; }
+    !matches!(msg, FromContent::Download(_) | FromContent::ContextHandoff { .. } | FromContent::Hanging | FromContent::PopupBlocked(_))
 }
 
 /// Enum with explicit tags: the encoder match is exhaustive.
@@ -224,6 +227,29 @@ impl Decode for NavigationRedirectContext {
     }
 }
 
+impl Encode for Initiator {
+    fn encode(&self, w: &mut Writer) {
+        match self {
+            Initiator::Browser => w.u8(0),
+            Initiator::Page(url) => { w.u8(1); url.encode(w); }
+            Initiator::Opaque(from) => { w.u8(2); from.encode(w); }
+        }
+    }
+}
+impl Decode for Initiator {
+    fn decode(r: &mut Reader) -> Result<Self, WireError> {
+        Ok(match r.u8()? {
+            0 => Initiator::Browser,
+            1 => match Initiator::of(&Url::decode(r)?) {
+                page @ Initiator::Page(_) => page,
+                _ => return Err(WireError::Invalid("initiator origin")),
+            },
+            2 => Initiator::Opaque(Option::<Url>::decode(r)?),
+            _ => return Err(WireError::Invalid("initiator tag")),
+        })
+    }
+}
+
 impl Encode for Request {
     fn encode(&self, w: &mut Writer) {
         self.method.encode(w);
@@ -231,7 +257,7 @@ impl Encode for Request {
         self.body.encode(w);
         self.headers.encode(w);
         self.referer.encode(w);
-        self.initiator.encode(w);
+        self.client().encode(w);
         self.navigation_redirect.encode(w);
         self.follow_redirects.encode(w);
         self.dest.encode(w);
@@ -242,7 +268,7 @@ impl Encode for Request {
         self.cache.encode(w);
         self.priority.encode(w);
         self.user_activation.encode(w);
-        self.opaque_client.encode(w);
+        self.form_action.as_ref().map(FormAction::parts).encode(w);
         self.script_encoding.is_some().encode(w);
         if let Some(name) = self.script_encoding {
             w.byte_vec(name.as_bytes());
@@ -251,34 +277,25 @@ impl Encode for Request {
 }
 impl Decode for Request {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        let mut req = Request {
-            method: String::decode(r)?,
-            url: Url::decode(r)?,
-            body: Option::<Body>::decode(r)?,
-            headers: Vec::<(String, RequestHeaderValue)>::decode(r)?,
-            referer: Option::<Url>::decode(r)?,
-            initiator: Option::<Url>::decode(r)?,
-            navigation_redirect: Option::<NavigationRedirectContext>::decode(r)?,
-            follow_redirects: bool::decode(r)?,
-            dest: Destination::decode(r)?,
-            script_encoding: None,
-            mode: Option::<RequestMode>::decode(r)?,
-            credentials: CredentialsMode::decode(r)?,
-            redirect: RedirectMode::decode(r)?,
-            referrer_policy: ReferrerPolicy::decode(r)?,
-            cache: CacheMode::decode(r)?,
-            priority: Option::<Priority>::decode(r)?,
-            user_activation: bool::decode(r)?,
-            opaque_client: bool::decode(r)?,
-            redirect_check: None,
-            redirect_handoff: None,
-            cancel: None,
-            metadata_dest: None,
-            metadata_mode: None,
-            // Resource Timing labelling only; it never crosses the process boundary.
-            beacon: false,
-            render_blocking: false,
-        };
+        let (method, url) = (String::decode(r)?, Url::decode(r)?);
+        let mut req = Request::new(&method, url);
+        req.body = Option::<Body>::decode(r)?;
+        req.headers = Vec::<(String, RequestHeaderValue)>::decode(r)?;
+        req.referer = Option::<Url>::decode(r)?;
+        req.set_client(Initiator::decode(r)?);
+        req.navigation_redirect = Option::<NavigationRedirectContext>::decode(r)?;
+        req.follow_redirects = bool::decode(r)?;
+        req.dest = Destination::decode(r)?;
+        req.mode = Option::<RequestMode>::decode(r)?;
+        req.credentials = CredentialsMode::decode(r)?;
+        req.redirect = RedirectMode::decode(r)?;
+        req.referrer_policy = ReferrerPolicy::decode(r)?;
+        req.cache = CacheMode::decode(r)?;
+        req.priority = Option::<Priority>::decode(r)?;
+        req.user_activation = bool::decode(r)?;
+        req.form_action = Option::<(Vec<(String, Url, bool)>, u64, Url)>::decode(r)?.and_then(FormAction::from_parts);
+        // `beacon` and `render_blocking` label Resource Timing only; neither
+        // crosses the process boundary.
         if bool::decode(r)? {
             // Match borrowed bytes against the fixed table. Never allocate
             // or intern a renderer-supplied label, or accept a non-script hint.
@@ -358,6 +375,7 @@ impl Decode for FetchError {
 impl Encode for Response {
     fn encode(&self, w: &mut Writer) {
         self.url.encode(w);
+        self.opaque.encode(w);
         self.status.encode(w);
         self.content_type.encode(w);
         self.charset.encode(w);
@@ -370,6 +388,7 @@ impl Decode for Response {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
         Ok(Response {
             url: Url::decode(r)?,
+            opaque: bool::decode(r)?,
             status: u16::decode(r)?,
             content_type: String::decode(r)?,
             charset: Option::<String>::decode(r)?,
@@ -422,6 +441,7 @@ impl Encode for WindowInfo {
         self.base_url.encode(w);
         self.origin.encode(w);
         self.origin_key.encode(w);
+        self.file_origin.encode(w);
         self.opener.encode(w);
         self.closed.encode(w);
         self.name.encode(w);
@@ -434,6 +454,7 @@ impl Decode for WindowInfo {
             base_url: Url::decode(r)?,
             origin: String::decode(r)?,
             origin_key: String::decode(r)?,
+            file_origin: bool::decode(r)?,
             opener: Option::<u64>::decode(r)?,
             closed: bool::decode(r)?,
             name: String::decode(r)?,
@@ -461,11 +482,11 @@ impl Decode for CookieContext {
 }
 
 impl Encode for BlankOrigin {
-    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.base_url.encode(w); }
+    fn encode(&self, w: &mut Writer) { self.origin.encode(w); self.key.encode(w); self.file_origin.encode(w); self.base_url.encode(w); }
 }
 impl Decode for BlankOrigin {
     fn decode(r: &mut Reader) -> Result<Self, WireError> {
-        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, base_url: Url::decode(r)? })
+        Ok(BlankOrigin { origin: String::decode(r)?, key: String::decode(r)?, file_origin: bool::decode(r)?, base_url: Url::decode(r)? })
     }
 }
 
@@ -575,6 +596,7 @@ impl Encode for PageState {
         self.fullscreen.encode(w);
         self.media.encode(w);
         self.orientation.code().encode(w);
+        self.keyboard_lock.encode(w);
     }
 }
 impl Decode for PageState {
@@ -597,6 +619,7 @@ impl Decode for PageState {
             fullscreen: bool::decode(r)?,
             media: bool::decode(r)?,
             orientation: crate::gui::content::OrientationLock::from_code(u8::decode(r)?),
+            keyboard_lock: bool::decode(r)?,
         })
     }
 }
@@ -677,7 +700,7 @@ fn decode_icon(r: &mut Reader) -> Result<Option<Arc<Image>>, WireError> {
             if rgba.len() as u64 != width as u64 * height as u64 * 4 { return Err(WireError::Invalid("icon pixels")); }
             Ok(Some(Arc::new(Image {
                 width, height, rgba: Arc::new(rgba), video_frame: false, natural_width, natural_height,
-                frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None,
+                frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None, access: None,
             })))
         }
         _ => Err(WireError::Invalid("option")),
@@ -936,6 +959,7 @@ pub fn encode_frame(frame: &Frame, w: &mut Writer, pixels: bool) {
         encode_mattes(&frame.mattes, w);
     }
     frame.content.encode(w);
+    frame.min_scroll_x.encode(w);
     frame.background.encode(w);
     frame.scroll_containers.as_slice().encode(w);
     frame.blocked_buttons.as_slice().encode(w);
@@ -981,6 +1005,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     let (remote_revision, mattes) = (u64::decode(r)?, decode_mattes(r)?);
     let content = <(f32, f32)>::decode(r)?;
+    let min_scroll_x = Frame::sanitize_min_scroll_x(f32::decode(r)?);
     let background = Color::decode(r)?;
     let scroll_containers = Vec::<(Rect, bool, bool, bool)>::decode(r)?;
     let blocked_buttons = Vec::<(Rect, bool)>::decode(r)?;
@@ -1015,7 +1040,7 @@ fn decode_frame_payload(r: &mut Reader, canvas_for: impl FnOnce(u32, u32) -> Opt
         remote_revision,
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         mattes: Arc::new(mattes),
-        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
+        seq, video: Vec::new(), layers, raster_timing: None, canvas, tiles: None, origin, scale, scroll, content, min_scroll_x, background, scroll_containers: Arc::new(scroll_containers), blocked_buttons: Arc::new(blocked_buttons),
     })
 }
 
@@ -1409,6 +1434,9 @@ impl Encode for ToContent {
             ToContent::LoadHtml { html, url, push_history } => { w.tag(3); html.encode(w); url.encode(w); push_history.encode(w); }
             ToContent::TraverseSameDocument(url) => { w.tag(4); url.encode(w); }
             ToContent::Stop => w.tag(5),
+            ToContent::ForgetStorage => w.tag(49),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FormRefused(form) => { w.tag(50); (form.source, form.by.clone(), form.url.clone()).encode(w); }
             ToContent::ExitFullscreen => w.tag(39),
             ToContent::TrimMemory => w.tag(6),
             ToContent::Settle => w.tag(7),
@@ -1452,13 +1480,13 @@ impl Encode for ToContent {
             ToContent::FindClose => w.tag(22),
             ToContent::SelectOption { node, index } => { w.tag(23); node.encode(w); index.encode(w); }
             ToContent::CopySelection => w.tag(24),
-            ToContent::SelectionText => w.tag(47),
+            ToContent::SelectionText => w.tag(52),
             ToContent::Eval(text) => { w.tag(25); text.encode(w); }
-            ToContent::Helper(text) => { w.tag(48); text.encode(w); }
+            ToContent::Helper(text) => { w.tag(53); text.encode(w); }
             ToContent::JavascriptUrl(url) => { w.tag(26); url.encode(w); }
             ToContent::ShowText => w.tag(27),
             ToContent::ShortcutLinks => w.tag(28),
-            ToContent::ShowReader { source, push_history } => { w.tag(29); source.encode(w); push_history.encode(w); }
+            ToContent::ShowReader { source, push_history, client } => { w.tag(29); source.encode(w); push_history.encode(w); client.encode(w); }
             ToContent::Settings(settings) => { w.tag(30); settings.encode(w); }
             ToContent::PrintPdf(path) => { w.tag(31); path.encode(w); }
             ToContent::InspectTree => w.tag(32),
@@ -1474,6 +1502,10 @@ impl Encode for ToContent {
             }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteMessage { message, origin } => { w.tag(41); message.encode(w); origin.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::FrameGrant(features) => { w.tag(47); features.encode(w); }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            ToContent::RemoteFullscreen { id, navigation, on } => { w.tag(48); id.encode(w); navigation.encode(w); on.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::Throttle(on) => { w.tag(42); on.encode(w); }
             ToContent::Touch { seq, phase, id, x, y, mods, cancelable } => {
@@ -1493,6 +1525,7 @@ impl Encode for ToContent {
             }
             ToContent::TouchPointerCancel { id, mods } => { w.tag(44); id.encode(w); mods.encode(w); }
             ToContent::Compositor(on) => { w.tag(45); on.encode(w); }
+            ToContent::ScrollHeld(on) => { w.tag(51); on.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             ToContent::RemoteSiblings { origin, peers } => { w.tag(46); origin.encode(w); peers.encode(w); }
             // (Test-only message: never sent between processes.)
@@ -1502,6 +1535,8 @@ impl Encode for ToContent {
             ToContent::TestTouchCompat => w.tag(253),
             #[cfg(test)]
             ToContent::TestVideoFrame { .. } => w.tag(254),
+            #[cfg(test)]
+            ToContent::TestIdle { .. } => w.tag(252),
         }
     }
 }
@@ -1522,6 +1557,12 @@ impl Decode for ToContent {
             3 => ToContent::LoadHtml { html: String::decode(r)?, url: Url::decode(r)?, push_history: bool::decode(r)? },
             4 => ToContent::TraverseSameDocument(Url::decode(r)?),
             5 => ToContent::Stop,
+            49 => ToContent::ForgetStorage,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            50 => {
+                let (source, by, url) = Decode::decode(r)?;
+                ToContent::FormRefused(RefusedForm { source, by, url })
+            }
             6 => ToContent::TrimMemory,
             7 => ToContent::Settle,
             8 => ToContent::MemReport(known(&MEM_LABELS, &String::decode(r)?)),
@@ -1561,13 +1602,13 @@ impl Decode for ToContent {
             22 => ToContent::FindClose,
             23 => ToContent::SelectOption { node: usize::decode(r)?, index: usize::decode(r)? },
             24 => ToContent::CopySelection,
-            47 => ToContent::SelectionText,
+            52 => ToContent::SelectionText,
             25 => ToContent::Eval(String::decode(r)?),
-            48 => ToContent::Helper(String::decode(r)?),
+            53 => ToContent::Helper(String::decode(r)?),
             26 => ToContent::JavascriptUrl(Url::decode(r)?),
             27 => ToContent::ShowText,
             28 => ToContent::ShortcutLinks,
-            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)? },
+            29 => ToContent::ShowReader { source: Url::decode(r)?, push_history: bool::decode(r)?, client: Decode::decode(r)? },
             30 => ToContent::Settings(ContentSettings::decode(r)?),
             31 => ToContent::PrintPdf(std::path::PathBuf::decode(r)?),
             32 => ToContent::InspectTree,
@@ -1604,11 +1645,20 @@ impl Decode for ToContent {
             },
             44 => ToContent::TouchPointerCancel { id: u32::decode(r)?, mods: Modifiers::decode(r)? },
             45 => ToContent::Compositor(bool::decode(r)?),
+            51 => ToContent::ScrollHeld(bool::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             46 => ToContent::RemoteSiblings {
                 origin: super::embedding::read_origin(r)?,
                 peers: super::embedding::read_siblings(r)?,
             },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            47 => {
+                let features = u64::decode(r)?;
+                if features & !rabbithole_engine::ALL_FEATURES != 0 { return Err(WireError::Invalid("frame features")); }
+                ToContent::FrameGrant(features)
+            }
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            48 => ToContent::RemoteFullscreen { id: u64::decode(r)?, navigation: u64::decode(r)?, on: bool::decode(r)? },
             t => return Err(WireError::Tag("ToContent", t)),
         })
     }
@@ -1622,7 +1672,7 @@ impl Encode for FromContent {
         match self {
             FromContent::Frame(frame) => { w.tag(0); encode_frame(frame, w, true); }
             FromContent::VideoReady => w.tag(1),
-            FromContent::Committed { url, title, push_history } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); }
+            FromContent::Committed { url, title, push_history, source, opaque } => { w.tag(2); url.encode(w); title.encode(w); push_history.encode(w); source.client.encode(w); source.referrer.encode(w); opaque.encode(w); }
             FromContent::Loading(phase) => { w.tag(3); phase.map(str::to_string).encode(w); }
             FromContent::Title(title) => { w.tag(4); title.encode(w); }
             FromContent::UrlChanged { url, push_history } => { w.tag(5); url.encode(w); push_history.encode(w); }
@@ -1635,7 +1685,13 @@ impl Encode for FromContent {
             FromContent::EvalResult(text) => { w.tag(12); text.encode(w); }
             FromContent::Navigate { request, push_history } => { w.tag(13); request.encode(w); push_history.encode(w); }
             FromContent::ContextHandoff { .. } => unreachable!("browser-only context handoff"),
-            FromContent::OpenTab(url) => { w.tag(14); url.encode(w); }
+            FromContent::Hanging => unreachable!("the browser says this itself"),
+            FromContent::PopupBlocked(_) => unreachable!("browser-only notice"),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            FromContent::Arrived(_) => unreachable!("browser-only answer"),
+            FromContent::OpenTab(request) => { w.tag(14); request.encode(w); }
+            FromContent::Redirected { url, referrer_policy } => { w.tag(41); url.encode(w); referrer_policy.encode(w); }
+            FromContent::NoDocument => w.tag(42),
             FromContent::OpenContext(id) => { w.tag(15); id.encode(w); }
             FromContent::FocusContext(id) => { w.tag(16); id.encode(w); }
             FromContent::CloseContext(id) => { w.tag(17); id.encode(w); }
@@ -1646,7 +1702,7 @@ impl Encode for FromContent {
             FromContent::ContextMenu { link, image, has_selection } => { w.tag(22); link.encode(w); image.encode(w); has_selection.encode(w); }
             FromContent::SelectDropdown { node, options, rect } => { w.tag(23); node.encode(w); options.encode(w); rect.encode(w); }
             FromContent::Clipboard(text) => { w.tag(24); text.encode(w); }
-            FromContent::SelectionText(text) => { w.tag(40); text.encode(w); }
+            FromContent::SelectionText(text) => { w.tag(43); text.encode(w); }
             FromContent::Status(text) => { w.tag(25); text.encode(w); }
             FromContent::FindResult { count, current } => { w.tag(26); count.encode(w); current.encode(w); }
             FromContent::Download(_) => w.tag(27),
@@ -1669,6 +1725,7 @@ impl Encode for FromContent {
                 }
             }
             FromContent::ShortcutLinks(links) => { w.tag(34); links.encode(w); }
+            FromContent::ReloadEntry(url) => { w.tag(40); url.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             FromContent::RemoteFrames(frames) => { w.tag(35); frames.encode(w); }
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1690,7 +1747,7 @@ impl FromContent {
             0 if !allow_inline_frame => return Err(WireError::Invalid("frame requires an image credit")),
             0 => FromContent::Frame(decode_frame(r, None)?),
             1 => FromContent::VideoReady,
-            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)? },
+            2 => FromContent::Committed { url: Url::decode(r)?, title: String::decode(r)?, push_history: bool::decode(r)?, source: crate::profile::EntrySource { client: Initiator::decode(r)?, referrer: Option::<Url>::decode(r)? }, opaque: bool::decode(r)? },
             3 => FromContent::Loading(Option::<String>::decode(r)?.map(|s| known(&PHASES, &s))),
             4 => FromContent::Title(String::decode(r)?),
             5 => FromContent::UrlChanged { url: Url::decode(r)?, push_history: bool::decode(r)? },
@@ -1702,7 +1759,7 @@ impl FromContent {
             11 => FromContent::Console(Vec::decode(r)?),
             12 => FromContent::EvalResult(String::decode(r)?),
             13 => FromContent::Navigate { request: Request::decode(r)?, push_history: bool::decode(r)? },
-            14 => FromContent::OpenTab(Url::decode(r)?),
+            14 => FromContent::OpenTab(Request::decode(r)?),
             15 => FromContent::OpenContext(u64::decode(r)?),
             16 => FromContent::FocusContext(u64::decode(r)?),
             17 => FromContent::CloseContext(u64::decode(r)?),
@@ -1713,7 +1770,7 @@ impl FromContent {
             22 => FromContent::ContextMenu { link: Option::<Url>::decode(r)?, image: Option::<Url>::decode(r)?, has_selection: bool::decode(r)? },
             23 => FromContent::SelectDropdown { node: usize::decode(r)?, options: Vec::decode(r)?, rect: Rect::decode(r)? },
             24 => FromContent::Clipboard(String::decode(r)?),
-            40 => FromContent::SelectionText(String::decode(r)?),
+            43 => FromContent::SelectionText(String::decode(r)?),
             25 => FromContent::Status(String::decode(r)?),
             26 => FromContent::FindResult { count: usize::decode(r)?, current: usize::decode(r)? },
             27 => return Err(WireError::Invalid("download event")),
@@ -1741,6 +1798,9 @@ impl FromContent {
                 FromContent::LayerProps { seq, props }
             }
             34 => FromContent::ShortcutLinks(PageLinks::decode(r)?),
+            40 => FromContent::ReloadEntry(Url::decode(r)?),
+            41 => FromContent::Redirected { url: Url::decode(r)?, referrer_policy: ReferrerPolicy::decode(r)? },
+            42 => FromContent::NoDocument,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             35 => FromContent::RemoteFrames(super::embedding::Snapshot::decode(r)?),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1769,7 +1829,7 @@ mod tests {
             .with_referrer_policy(ReferrerPolicy::UnsafeUrl)
             .with_cache_mode(CacheMode::ForceCache)
             .with_priority(Priority::Lowest);
-        r.initiator = Some(url("https://origin.test/"));
+        r.set_client(Initiator::of(&url("https://origin.test/")));
         r.navigation_redirect = Some(NavigationRedirectContext::from_parts("same-site", true));
         r.follow_redirects = false;
         r
@@ -1800,21 +1860,26 @@ mod tests {
             T::FindClose => 22, T::SelectOption { .. } => 23, T::CopySelection => 24, T::Eval(_) => 25,
             T::JavascriptUrl(_) => 26, T::ShowText => 27, T::ShortcutLinks => 28, T::ShowReader { .. } => 29,
             T::Settings(_) => 30, T::PrintPdf(_) => 31, T::InspectTree => 32, T::CopyElements => 33, T::InspectNode(_) => 34,
-            T::InspectAt { .. } => 35, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
+            T::InspectAt { .. } => 35, T::ForgetStorage => 49, T::SaveUrl(_) => 36, T::Shutdown => 37, T::Crash => 38, T::ExitFullscreen => 39,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteLoaded { .. } => 40,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteMessage { .. } => 41,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::Throttle(_) => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteSiblings { .. } => 46,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FrameGrant(_) => 47,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::RemoteFullscreen { .. } => 48,
             T::Touch { .. } => 43, T::TouchPointerCancel { .. } => 44,
             T::SelectionText => TO_COUNT - 2,
             T::Helper(_) => TO_COUNT - 1,
             T::Compositor(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 45 } else { 42 },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] T::FormRefused(_) => 50,
+            T::ScrollHeld(_) => if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 51 } else { 44 },
             #[cfg(test)] T::RepaintEveryScroll => 255,
             #[cfg(test)] T::TestTouchCompat => 253,
             #[cfg(test)] T::TestVideoFrame { .. } => 254,
+            #[cfg(test)] T::TestIdle { .. } => 252,
         }
     }
-    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 49 } else { 45 };
+    const TO_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 54 } else { 47 };
 
     /// Index of each `FromContent` variant; fails to compile when one is added.
     fn from_index(m: &FromContent) -> usize {
@@ -1828,16 +1893,17 @@ mod tests {
             F::ContextMenu { .. } => 22, F::SelectDropdown { .. } => 23, F::Clipboard(_) => 24, F::Status(_) => 25,
             F::FindResult { .. } => 26, F::Download(_) => 27, F::Network(_) => 28, F::DomTree(_) => 29,
             F::ElementsHtml(_) => 30, F::NodeDetails(_) => 31, F::Consent(_) => 32, F::Crashed(_) => 33,
-            F::ShortcutLinks(_) => 34,
+            F::ShortcutLinks(_) => 34, F::ReloadEntry(_) => 40, F::Redirected { .. } => 41, F::NoDocument => 42,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteFrames(_) => 35,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::RemoteMessage(_) => 36,
             F::PressRejected => 37, F::TouchAck { .. } => 38,
             F::LayerProps { .. } => 39,
             F::SelectionText(_) => FROM_COUNT - 1,
-            F::ContextHandoff { .. } => unreachable!("not a protocol variant"),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))] F::Arrived(_) => unreachable!("not a protocol variant"),
+            F::ContextHandoff { .. } | F::Hanging | F::PopupBlocked(_) => unreachable!("not a protocol variant"),
         }
     }
-    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 41 } else { 39 };
+    const FROM_COUNT: usize = if cfg!(any(target_os = "linux", target_os = "macos", target_os = "android", windows)) { 44 } else { 42 };
 
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     fn remote_message() -> rabbithole_engine::RemoteMessage {
@@ -1850,7 +1916,7 @@ mod tests {
             T::Navigate { request: request(), push_history: true },
             T::ContextNavigate {
                 id: 7, ticket: 9, request: request(), replace: true,
-                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), base_url: url("https://example.test/base") }),
+                blank: Some(BlankOrigin { origin: "https://example.test".into(), key: "k".into(), file_origin: false, base_url: url("https://example.test/base") }),
                 javascript_origin: Some("https://example.test".into()),
             },
             T::ContextMessage { id: 1, ticket: 2, message: WindowMessage { source: 3, data: "{\"a\":1}".into(), origin: "https://example.test".into(), target_origin_key: Some("key".into()) } },
@@ -1877,7 +1943,7 @@ mod tests {
             T::Eval("1+1".into()),
             T::JavascriptUrl(url("javascript:void(0)")),
             T::ShowText, T::ShortcutLinks,
-            T::ShowReader { source: url("https://example.test/article"), push_history: true },
+            T::ShowReader { source: url("https://example.test/article"), push_history: true, client: rabbithole_engine::net::Initiator::Browser },
             T::Settings(settings()),
             T::PrintPdf("/tmp/out.pdf".into()),
             T::InspectTree, T::CopyElements,
@@ -1902,6 +1968,14 @@ mod tests {
                     rabbithole_engine::RemoteSibling { token: 23, name: "other".into() },
                 ],
             },
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::FrameGrant(rabbithole_engine::ALL_FEATURES),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::RemoteFullscreen { id: 8, navigation: 12, on: true },
+            T::ForgetStorage,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            T::FormRefused(RefusedForm { source: 3, by: vec![0, 2], url: url("https://a.test/send") }),
+            T::ScrollHeld(true),
             T::SelectionText,
             T::Helper("1".into()),
         ]
@@ -1910,7 +1984,7 @@ mod tests {
     fn icon() -> Arc<Image> {
         Arc::new(Image {
             width: 2, height: 1, rgba: Arc::new(vec![1, 2, 3, 4, 5, 6, 7, 8]), video_frame: false, natural_width: 16, natural_height: 8,
-            frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None,
+            frame_raster: false, anim: None, broken: false, blocked: false, no_ratio: false, vector: None, unoriented: None, source: None, access: None,
         })
     }
 
@@ -1953,7 +2027,7 @@ mod tests {
             raster_timing: None,
             canvas: Arc::new(Pixels { width: 3, height: 2, data: vec![1, 2, 3, 0xffffff, 5, 0x123456].into() }),
             tiles: None,
-            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0),
+            origin: (0.0, -100.5), scale: 2.0, scroll: (1.0, 2.0), content: (800.0, 5000.0), min_scroll_x: -640.0,
             background: Color::rgba(1, 2, 3, 4),
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -1969,7 +2043,7 @@ mod tests {
         vec![
             F::Frame(frame()),
             F::VideoReady,
-            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true },
+            F::Committed { url: url("https://example.test/"), title: "T".into(), push_history: true, source: Default::default(), opaque: true },
             F::Loading(Some("Loading images")),
             F::Title("título".into()),
             F::UrlChanged { url: url("https://example.test/#a"), push_history: false },
@@ -1984,11 +2058,12 @@ mod tests {
                 wheel_listeners: true, wheel_blocking: false, touch_blocking: true, touch_listeners: true, scroll_lock_x: true, scroll_lock_y: false,
                 has_selection: true, inner_scroll_target: true, blocked: 99, fullscreen: true, media: true,
                 orientation: crate::gui::content::OrientationLock::Landscape,
+                keyboard_lock: true,
             }),
             F::Console(vec![("log".into(), "hi".into()), ("error".into(), "bad".into())]),
             F::EvalResult("42".into()),
             F::Navigate { request: request(), push_history: true },
-            F::OpenTab(url("https://example.test/new")),
+            F::OpenTab(Request::get(url("https://example.test/new")).from_client(Default::default())),
             F::OpenContext(4), F::FocusContext(5), F::CloseContext(6),
             F::Dialog("alert".into()),
             F::ScrollTo { x: 1.0, y: 2.0 },
@@ -2017,12 +2092,15 @@ mod tests {
                 icons: vec![IconCandidate { url: url("https://example.test/i.png"), size: Some(192) }, IconCandidate { url: url("https://example.test/j.png"), size: None }],
             }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, frames: Vec::new() }),
+            F::RemoteFrames(super::super::embedding::Snapshot { revision: 17, sender: Default::default(), frames: Vec::new() }),
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             F::RemoteMessage(remote_message()),
             F::PressRejected,
             F::TouchAck { seq: 7, prevented: true, touch_action: 5 },
             F::LayerProps { seq: 9, props: vec![(1, LayerProps { transform: [1.0, 0.5, -0.5, 1.0, 3.0, 4.0], opacity: 0.25 }), (3, LayerProps::IDENTITY)] },
+            F::ReloadEntry(url("https://a.test/entry")),
+            F::Redirected { url: url("https://other.test/back?code=1#top"), referrer_policy: ReferrerPolicy::Origin },
+            F::NoDocument,
             F::SelectionText("s".into()),
         ]
     }
@@ -2035,7 +2113,7 @@ mod tests {
         assert_eq!(a.remote_revision, b.remote_revision);
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         assert_eq!(*a.mattes, *b.mattes);
-        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.background), (b.origin, b.scale, b.scroll, b.content, b.background));
+        assert_eq!((a.origin, a.scale, a.scroll, a.content, a.min_scroll_x, a.background), (b.origin, b.scale, b.scroll, b.content, b.min_scroll_x, b.background));
         assert_eq!((a.canvas.width, a.canvas.height, &a.canvas.data[..]), (b.canvas.width, b.canvas.height, &b.canvas.data[..]));
         assert_eq!(*a.scroll_containers, *b.scroll_containers);
         assert_eq!(*a.blocked_buttons, *b.blocked_buttons);
@@ -2056,6 +2134,16 @@ mod tests {
         match (a, b) {
             (FromContent::Frame(x), FromContent::Frame(y)) => frames_equal(x, y),
             _ => assert_eq!(format!("{a:?}"), format!("{b:?}")),
+        }
+    }
+
+    #[test]
+    fn frame_min_scroll_x_from_content_is_a_safe_clamp_bound() {
+        for (sent, read) in [(f32::NAN, 0.0), (500.0, 0.0), (f32::NEG_INFINITY, 0.0), (f32::INFINITY, 0.0), (-640.0, -640.0)] {
+            let mut f = frame();
+            f.min_scroll_x = sent;
+            let FromContent::Frame(back) = from_bytes(&to_bytes(&FromContent::Frame(f))).unwrap() else { panic!("not a frame") };
+            assert_eq!(back.min_scroll_x, read, "{sent}");
         }
     }
 
@@ -2201,6 +2289,18 @@ mod tests {
     }
 
     #[test]
+    fn initiators_cross_tagged_and_unknown_tags_are_refused() {
+        let origin = Initiator::of(&url("https://origin.test/"));
+        for value in [Initiator::Browser, origin, Initiator::default(), Initiator::Opaque(Some(url("file:///a.html")))] {
+            assert_eq!(from_bytes::<Initiator>(&to_bytes(&value)).unwrap(), value);
+        }
+        let unset = Request::get(url("https://a.test/"));
+        assert_eq!(from_bytes::<Request>(&to_bytes(&unset)).unwrap().client(), unset.client());
+        assert_eq!(from_bytes::<Initiator>(&[3]).unwrap_err(), WireError::Invalid("initiator tag"));
+        assert_eq!(from_bytes::<Initiator>(&to_bytes(&Initiator::Page(url("data:text/html,x")))).unwrap_err(), WireError::Invalid("initiator origin"));
+    }
+
+    #[test]
     fn request_script_encoding_crosses_only_as_a_canonical_script_hint() {
         let script = Request::get(url("https://example.test/a")).with_dest(Destination::Script);
         for name in rabbithole_engine::net::encoding::NAMES {
@@ -2231,6 +2331,23 @@ mod tests {
         assert!(back.redirect_check.is_none());
         assert_eq!(format!("{:?}", back), format!("{:?}", { let mut r = r.clone(); r.redirect_check = None; r }));
         assert_eq!(back.headers[1].1.as_bytes(), &[0xff, 0x80, 0x00]);
+    }
+
+    #[test]
+    fn a_submitted_form_takes_its_rules_along() {
+        let own = url("https://a.test/form");
+        let policies: Vec<_> = [("form-action 'self' https://b.test/ok", false), ("img-src *", false), ("form-action 'none'", true)].iter()
+            .flat_map(|(text, report_only)| rabbithole_engine::net::csp::parse_header(text, &own, *report_only)).collect();
+        let mut r = request();
+        r.form_action = FormAction::new(&policies, 7, &url("https://a.test/send?q=1"));
+        let back: Request = from_bytes(&to_bytes(&r)).unwrap();
+        assert_eq!(back.form_action, r.form_action);
+        let form = back.form_action.unwrap();
+        assert_eq!(form.refuses(&url("https://b.test/other/path")), None, "a redirect is not matched by path");
+        let refused = form.refuses(&url("https://c.test/secret")).unwrap();
+        assert_eq!(refused, RefusedForm { source: 7, by: vec![0], url: url("https://a.test/send?q=1") });
+        assert_eq!(RefusedForm::parse(&format!("fetch failed: {refused}")), Some(refused));
+        assert_eq!(FormAction::new(&policies[1..2], 7, &own), None);
     }
 
     #[test]

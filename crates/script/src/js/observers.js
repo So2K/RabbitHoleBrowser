@@ -308,6 +308,8 @@
     const rootIsDoc = root !== null && isDocumentNode(root);
     const rootEl = root !== null && !rootIsDoc ? root : null;
     if (rootEl && !rootEl.isConnected) return noIntersection();
+    // (Skipped contents have geometry only for scripts that ask.)
+    if (N.inSkippedContents(target)) return noIntersection();
     const first = target.getClientRects();
     const r0 = target.getBoundingClientRect();
     if (first.length === 0 && r0.width === 0 && r0.height === 0) return noIntersection();
@@ -575,6 +577,9 @@
   // Edges of the intersection that are the target's own keep their unsnapped value.
   const rawEdges = (ir, tr, raw) => ({ l: ir.l === tr.l ? raw.l : ir.l, t: ir.t === tr.t ? raw.t : ir.t, r: ir.r === tr.r ? raw.r : ir.r, b: ir.b === tr.b ? raw.b : ir.b });
 
+  // Nothing may be found now (see the rendering hook).
+  let verifying = false;
+
   function checkIntersections(time) {
     const fire = [];
     const inset = { text: null, sides: null };
@@ -615,6 +620,7 @@
         const isIntersecting = res.intersecting && index > 0;
         const visible = st.trackVisibility && isIntersecting ? visibleNow(target, ir) : false;
         if (index !== prev.index || isIntersecting !== prev.intersecting || visible !== prev.visible) {
+          if (verifying) N.missedObservation('intersection', target);
           prev.index = index;
           prev.intersecting = isIntersecting;
           prev.visible = visible;
@@ -766,8 +772,13 @@
       // axes is no resize. Even a 0x0 target is delivered once.
       const inline = b[VERTICAL] ? h : w, block = b[VERTICAL] ? w : h;
       if (rec.inline === inline && rec.block === block) return;
+      // Nothing is observed in skipped contents, and what was last
+      // reported is kept, until they are rendered again. (Only a change
+      // pays for the walk.)
+      if (N.inSkippedContents(target)) return;
       const depth = depthOf(target);
       if (depth <= shallowest) { skipped = true; return; }
+      if (verifying) N.missedObservation('resize', target);
       rec.inline = inline;
       rec.block = block;
       if (!entries) entries = [];
@@ -809,21 +820,19 @@
 
   // Report an exception thrown by an observer callback in the global object
   // of the callback's own realm (it may come from another frame).
-  function reportError(e, callback) {
-    try {
-      const G = callback && Object.getPrototypeOf(callback).constructor('return this')();
-      if (G && typeof G.reportError === 'function') { G.reportError(e); return; }
-    } catch (_) { /* fall back to this realm */ }
-    try { if (typeof g.reportError === 'function') { g.reportError(e); return; } } catch (_) {}
-    try { console.error('Uncaught ' + (e && e.stack ? e.stack : e)); } catch (_) {}
-  }
+  const reportError = N.reportCallbackError;
 
   // The host calls this during "update the rendering".
-  N.setRenderHook(function (targetsChanged) {
+  // `unmoved`: only in verification builds and runs, instead of leaving this
+  // step out because nothing observers can see has changed.
+  N.setRenderHook(function (targetsChanged, unmoved) {
     if (targetsChanged) recordTargets();
     const t = now();
-    if (ros.size) deliverResizes();
-    if (ios.size) checkIntersections(t);
+    verifying = unmoved === true;
+    try {
+      if (ros.size) deliverResizes();
+      if (ios.size) checkIntersections(t);
+    } finally { verifying = false; }
   });
 
   define('IntersectionObserver', IntersectionObserver);

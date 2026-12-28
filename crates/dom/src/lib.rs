@@ -385,6 +385,10 @@ pub struct Document {
     /// The last remembered content size (physical width, height) of
     /// elements with `contain-intrinsic-size: auto` (CSS Sizing 4 §6.3).
     pub remembered_sizes: HashMap<NodeId, (Option<f32>, Option<f32>)>,
+    /// `content-visibility: hidden` elements whose contents are laid out
+    /// until the next rendering update, to answer a geometry query
+    /// (CSS Contain 2 §4).
+    pub forced_contents: std::collections::HashSet<NodeId>,
     /// Active texts of constructed stylesheets adopted by the document (key
     /// `Document::ROOT`) or by a shadow root (`adoptedStyleSheets`). An empty
     /// entry tracks a shadow root with only disabled adopted sheets.
@@ -534,8 +538,9 @@ pub struct CssFontFace {
     pub stretch: String,
     pub unicode_range: String,
     pub display: String,
-    /// The first `url()` source (resolved), for `load()`.
-    pub url: String,
+    /// Whether it has a `url()` source to load. The URL itself stays in the
+    /// engine: the sheet it came from may not be readable by the page.
+    pub has_url: bool,
     pub status: &'static str,
 }
 
@@ -596,6 +601,7 @@ impl Document {
             shadow_roots: HashMap::new(),
             shadow_hosts: HashMap::new(),
             remembered_sizes: HashMap::new(),
+            forced_contents: Default::default(),
             adopted_styles: Tracked::default(),
             css_font_faces: Vec::new(),
             sheet_overrides: Tracked::default(),
@@ -1983,6 +1989,19 @@ impl Document {
 
     pub fn set_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
         self.set_attr_inner(id, name, value, false, None);
+    }
+
+    /// Set an engine state attribute (`data-rh-*`, such as user validity)
+    /// that is not part of an edit: the editing history neither records it
+    /// nor sees it as an outside change, so typing keeps its undo group.
+    pub fn set_state_attr(&mut self, id: NodeId, name: &str, value: Option<&str>) {
+        let before = self.epoch;
+        let pending = self.history.pending.take();
+        self.set_attr_inner(id, name, value, false, None);
+        self.history.pending = pending;
+        if self.history.pending.is_none() {
+            self.history.carry_epoch(before, self.epoch);
+        }
     }
 
     pub fn has_pending_details_toggles(&self) -> bool {

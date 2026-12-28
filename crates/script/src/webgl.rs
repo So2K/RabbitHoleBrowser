@@ -6,6 +6,7 @@
 
 use crate::canvas2d::{self, Surface};
 use crate::host::{arg, arg_str, object_from};
+use rabbithole_dom::NodeId;
 use rabbithole_js::{JsResult, ObjectId, Realm, Value};
 use rabbithole_webgl::{Ask, Command, Context, Init, Order, Recording, Reply};
 use std::collections::HashMap;
@@ -13,6 +14,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const INVALID_OPERATION: u32 = 0x0502;
+const OUT_OF_MEMORY: u32 = 0x0505;
 const CONTEXT_LOST: u32 = 0x9242;
 // Limit a single upload before copying JS-owned bytes. The backend also
 // enforces its own aggregate resource budget across all buffer objects.
@@ -64,7 +66,7 @@ impl Remote {
             return None;
         }
         self.orders.write(&Order::Ask(self.id, ask));
-        let answer = self.drawer.ask(self.orders.take());
+        let answer = waiting(|| self.drawer.ask(self.orders.take()));
         self.lost = answer.is_none();
         answer
     }
@@ -121,17 +123,97 @@ pub(crate) struct DrawingContext {
     premultiplied: bool,
     /// Drawn into since the surface got its pixels.
     dirty: bool,
+    /// The canvas element, known after its first presentation.
+    owner: Option<NodeId>,
+    /// The presented picture is still in the drawing buffer: nobody could see
+    /// the canvas, so taking it was put off. The buffer is emptied when the
+    /// picture is taken or when the next frame is drawn over it.
+    held: bool,
 }
 
-/// Brings the surface of canvas `id` up to date with its WebGL drawing buffer.
-pub(crate) fn sync_surface(store: &mut canvas2d::CanvasStore, id: u32) {
-    if let (Some(record), Some(surface)) = (store.webgl.contexts.get_mut(&id).filter(|r| r.dirty), store.surfaces.get_mut(&id)) {
-        record.sync(surface);
+impl WebGlStore {
+    /// Brings the surface of canvas `id` up to date with its drawing buffer,
+    /// for whoever is about to read it. (A surface lent out for a canvas call
+    /// stays dirty.)
+    pub(crate) fn materialize(&mut self, id: u32, surfaces: &mut HashMap<u32, Surface>) {
+        if let (Some(record), Some(surface)) = (self.contexts.get_mut(&id).filter(|r| r.dirty), surfaces.get_mut(&id)) {
+            record.sync(surface);
+            // (An emptied buffer of the same size is not refused.)
+            let _ = record.empty();
+        }
     }
 }
 
+/// What a surface is left with when its picture could not be allocated.
+fn blank(surface: &mut Surface) {
+    (surface.width, surface.height) = (0, 0);
+    surface.rgba = Vec::new();
+    surface.recharge();
+}
+
+/// `unpremultiply[a * 256 + c]`: color channel `c` of a pixel with alpha `a`, divided by it
+/// and rounded to nearest, the same value the per-pixel division gives.
+fn unpremultiply_table() -> &'static [u8] {
+    static TABLE: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    TABLE.get_or_init(|| {
+        let mut t = vec![0u8; 256 * 256];
+        for a in 1..256u32 {
+            for c in 0..256u32 {
+                t[(a * 256 + c) as usize] = ((c * 255 + a / 2) / a).min(255) as u8;
+            }
+        }
+        t
+    })
+}
+
+rabbithole_tls::thread_local! {
+    static WAITED: std::cell::Cell<std::time::Duration> = const { std::cell::Cell::new(std::time::Duration::ZERO) };
+    static PICTURES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Test hook: how many pictures were taken out of drawing buffers on this
+/// thread.
+#[doc(hidden)]
+pub fn pictures_taken() -> u64 {
+    PICTURES.with(|n| n.get())
+}
+
+/// How long this thread has slept while others drew for its scripts: the time
+/// limit of a script counts it.
+pub(crate) fn waited() -> std::time::Duration {
+    WAITED.with(|w| w.get())
+}
+
+fn waiting<R>(f: impl FnOnce() -> R) -> R {
+    // (Without a clock of the thread's own work, all of it counts as sleep.)
+    let cpu = || rabbithole_js::realm::thread_cpu_time().unwrap_or_default();
+    let (start, before) = (std::time::Instant::now(), cpu());
+    let r = f();
+    let slept = start.elapsed().saturating_sub(cpu().saturating_sub(before));
+    WAITED.with(|w| w.set(w.get() + slept));
+    r
+}
+
 impl DrawingContext {
-    fn sync(&mut self, surface: &mut Surface) {
+    /// Empties the drawing buffer if the last presentation left that undone.
+    fn empty(&mut self) -> Result<(), u32> {
+        if std::mem::take(&mut self.held) { self.discard() } else { Ok(()) }
+    }
+
+    fn discard(&mut self) -> Result<(), u32> {
+        if let Some(remote) = &mut self.remote {
+            remote.orders.write(&Order::Discard(remote.id));
+            return Ok(());
+        }
+        // (Draws that wait may be into textures too.)
+        waiting(|| self.ctx.flush());
+        let (w, h) = self.ctx.dimensions();
+        self.ctx.resize(w, h).map_err(|e| e.code())
+    }
+
+    /// False when the surface's copy of the buffer could not be allocated.
+    fn sync(&mut self, surface: &mut Surface) -> bool {
+        PICTURES.with(|n| n.set(n.get() + 1));
         self.dirty = false;
         let (w, h) = self.ctx.dimensions();
         if let Some(remote) = &mut self.remote {
@@ -140,35 +222,44 @@ impl DrawingContext {
                 // The last picture stays until the page hears of the loss.
                 _ => {
                     remote.lost = true;
-                    return;
+                    return true;
                 }
             }
         } else {
-            self.ctx.flush();
+            waiting(|| self.ctx.flush());
+            let rgba = self.ctx.framebuffer_rgba();
             surface.rgba.clear();
-            surface.rgba.extend_from_slice(self.ctx.framebuffer_rgba());
+            if !canvas2d::may_allocate() || surface.rgba.try_reserve_exact(rgba.len()).is_err() {
+                blank(surface);
+                return false;
+            }
+            surface.rgba.extend_from_slice(rgba);
         }
         surface.width = w;
         surface.height = h;
-        for pixel in surface.rgba.chunks_exact_mut(4) {
-            if !self.alpha {
+        surface.recharge();
+        if !self.alpha {
+            for pixel in surface.rgba.chunks_exact_mut(4) {
                 pixel[3] = 255;
-            } else if self.premultiplied {
-                // The GL buffer is interpreted as premultiplied by the page
-                // compositor; Canvas2D's source surfaces use straight RGBA.
-                let a = pixel[3] as u32;
-                if a == 255 {
-                    continue;
-                }
-                for channel in &mut pixel[..3] {
-                    *channel = if a == 0 {
-                        0
-                    } else {
-                        ((*channel as u32 * 255 + a / 2) / a).min(255) as u8
-                    };
+            }
+        } else if self.premultiplied {
+            // The GL buffer is interpreted as premultiplied by the page
+            // compositor; Canvas2D's source surfaces use straight RGBA.
+            let table = unpremultiply_table();
+            for pixel in surface.rgba.chunks_exact_mut(4) {
+                match pixel[3] {
+                    255 => {}
+                    0 => pixel[..3].fill(0),
+                    a => {
+                        let row = &table[a as usize * 256..a as usize * 256 + 256];
+                        for channel in &mut pixel[..3] {
+                            *channel = row[*channel as usize];
+                        }
+                    }
                 }
             }
         }
+        true
     }
 }
 
@@ -235,7 +326,7 @@ fn byte_source(realm: &mut Realm, value: &Value) -> JsResult<Vec<u8>> {
     if length > MAX_UPLOAD_BYTES {
         return Err(realm.throw_range_error("WebGL upload exceeds the renderer's memory limit"));
     }
-    Ok(crate::fetch::body_bytes_from_value(realm, value)?.0)
+    canvas2d::pixel_bytes(realm, value)
 }
 
 fn limits(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
@@ -264,7 +355,7 @@ fn limits(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
 }
 
 fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = (number(realm, args, 1)? as u32).max(1);
     let h = (number(realm, args, 2)? as u32).max(1);
     let alpha = realm.to_boolean(&arg(args, 3));
@@ -272,6 +363,8 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let version = number(realm, args, 5)? as u32;
     let depth = realm.to_boolean(&arg(args, 6));
     let stencil = realm.to_boolean(&arg(args, 7));
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
     let result = match version {
         1 => Context::new(w, h),
         2 => Context::new_webgl2(w, h),
@@ -286,6 +379,9 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
             if !store.surfaces.contains_key(&id) || store.webgl.contexts.contains_key(&id) {
                 return Err(INVALID_OPERATION);
             }
+            if !store.has_room(id, w, h) {
+                return Err(OUT_OF_MEMORY);
+            }
             let remote = Remote::open(Init { width: w, height: h, version, alpha, depth, stencil });
             if remote.is_some() {
                 ctx.set_shadow(true);
@@ -298,18 +394,27 @@ fn create(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
                 alpha,
                 premultiplied,
                 dirty: false,
+                owner: None,
+                held: false,
             };
-            context.sync(store.surfaces.get_mut(&id).expect("checked canvas"));
+            if !context.sync(store.surfaces.get_mut(&id).expect("checked canvas")) {
+                return Err(OUT_OF_MEMORY);
+            }
             store.webgl.contexts.insert(id, context);
             Ok(Reply::Void)
         })
     });
+    canvas2d::account(realm, before);
     Ok(response(realm, result))
 }
 
 pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
     canvas2d::store(|store| {
+        if !store.has_room(id, w.max(1), h.max(1)) {
+            return Err(OUT_OF_MEMORY);
+        }
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        record.held = false;
         record.ctx.flush();
         record
             .ctx
@@ -320,6 +425,7 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
             remote.orders.write(&Order::Resize(remote.id, w, h));
         }
         if let Some(surface) = store.surfaces.get_mut(&id) {
+            surface.attr = (w, h);
             record.sync(surface);
         }
         Ok(())
@@ -327,17 +433,18 @@ pub(crate) fn resize_surface(id: u32, w: u32, h: u32) -> Result<(), u32> {
 }
 
 fn resize(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let w = number(realm, args, 1)? as u32;
     let h = number(realm, args, 2)? as u32;
-    Ok(response(
-        realm,
-        resize_surface(id, w, h).map(|_| Reply::Void),
-    ))
+    let _room = canvas2d::make_room(realm, u64::from(w) * u64::from(h) * 4, Some(id), args);
+    let before = canvas2d::charged();
+    let result = resize_surface(id, w, h).map(|_| Reply::Void);
+    canvas2d::account(realm, before);
+    Ok(response(realm, result))
 }
 
 fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     canvas2d::store(|store| {
         store.webgl.contexts.remove(&id);
         if let Some(surface) = store.surfaces.get_mut(&id) {
@@ -350,22 +457,25 @@ fn lose(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
 }
 
 fn discard(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
+    let owner = canvas2d::store(|store| store.webgl.contexts.get(&id).filter(|r| r.dirty).and_then(|r| r.owner));
+    let hidden = crate::document_hidden();
+    let unseen = owner.is_some_and(|node| hidden || !crate::env::with_env(|env| env.canvas_near_viewport(node)));
     let result = canvas2d::store(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        if unseen {
+            record.held = true;
+            return Ok(Reply::Void);
+        }
+        // Discard the GL drawing buffer after presentation. The Surface is
+        // deliberately retained: it is the image already handed to the page.
         if record.dirty {
             if let Some(surface) = store.surfaces.get_mut(&id) {
                 record.sync(surface);
             }
         }
-        if let Some(remote) = &mut record.remote {
-            remote.orders.write(&Order::Discard(remote.id));
-            return Ok(Reply::Void);
-        }
-        let (w, h) = record.ctx.dimensions();
-        // Discard the GL drawing buffer after presentation. The Surface is
-        // deliberately retained: it is the image already handed to the page.
-        record.ctx.resize(w, h).map_err(|e| e.code())?;
+        record.held = false;
+        record.discard()?;
         Ok(Reply::Void)
     });
     Ok(response(realm, result))
@@ -611,16 +721,37 @@ fn parse(realm: &mut Realm, op: &str, args: &[Value]) -> JsResult<Option<Command
 }
 
 fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
-    let id = number(realm, args, 0)? as u32;
+    let id = canvas2d::surface_id(realm, &arg(args, 0))?;
     let op = arg_str(realm, args, 1)?;
     let Some(command) = parse(realm, &op, args)? else {
         return Ok(response(realm, Err(INVALID_OPERATION)));
     };
     let draws = command.draws();
+    let reads = matches!(
+        command,
+        Command::ReadPixels(..) | Command::ReadPixelsWide(..) | Command::BlitFramebuffer(..) | Command::CopyTexImage(..) | Command::CopyTexSubImage(..)
+    );
+    let mut filled = false;
     let result = canvas2d::store(|store| {
         let record = store.webgl.contexts.get_mut(&id).ok_or(INVALID_OPERATION)?;
+        let reads = reads && record.ctx.framebuffer_binding(rabbithole_webgl::gl::READ_FRAMEBUFFER).unwrap_or(0) == 0;
+        let to_canvas = record.ctx.framebuffer_binding(rabbithole_webgl::gl::FRAMEBUFFER).unwrap_or(0) == 0;
+        if record.held && (reads || draws && to_canvas) {
+            // A read may be followed by no drawing: it keeps the picture.
+            if reads {
+                if let Some(surface) = store.surfaces.get_mut(&id) {
+                    record.sync(surface);
+                }
+            }
+            record.empty()?;
+        }
         let result = match &mut record.remote {
             Some(remote) => remote.run(&mut record.ctx, command),
+            // (Draws that waited are filled in by the command that needs them done.)
+            None if draws || !command.leaves_draws_waiting() && record.ctx.draws_waiting() => {
+                filled = true;
+                waiting(|| record.ctx.execute(command)).map_err(|e| e.code())
+            }
             None => record.ctx.execute(command).map_err(|e| e.code()),
         };
         if draws
@@ -635,7 +766,22 @@ fn command(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
         }
         result
     });
+    if draws || filled {
+        rabbithole_js::obey_stop_soon();
+    }
     Ok(response(realm, result))
+}
+
+/// WebGL surface `id` is presented by the canvas `node`. True: its picture
+/// still waits in the drawing buffer; the engine then takes it when the canvas
+/// can be seen.
+pub(crate) fn present_info(id: u32, node: NodeId) -> bool {
+    canvas2d::store(|store| {
+        store.webgl.contexts.get_mut(&id).is_some_and(|record| {
+            record.owner = Some(node);
+            record.dirty
+        })
+    })
 }
 
 pub(crate) fn install(realm: &mut Realm, target: ObjectId) {

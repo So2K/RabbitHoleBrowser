@@ -26,6 +26,17 @@ fn early_script_realm_stays_loading_until_completion_and_fires_load_once() {
 }
 
 #[test]
+fn a_realm_asked_for_before_the_scripts_arrive_still_runs_them_once() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let loaded = engine.loader.load_html("<!doctype html><title>Late</title><script>window.seen=(window.seen||[]).concat('script:'+document.readyState);addEventListener('load',()=>seen.push('load'))</script><script type=module>seen.push('module')</script>", Url::parse("https://example.test/").unwrap(), VIEW);
+    let mut page = engine.build_page_unscripted(loaded, VIEW);
+    assert_eq!(engine.eval_in_page(&mut page, "window.seen=['early'];document.readyState"), "'loading'");
+    engine.start_page_load_scripts(&mut page);
+    while !engine.continue_page_load(&mut page, Some(std::time::Duration::ZERO)) {}
+    assert_eq!(engine.eval_in_page(&mut page, "document.readyState+'|'+seen.join(',')"), "'complete|early,script:loading,module,load'");
+}
+
+#[test]
 fn document_autofocus_waits_for_parser_and_filters_candidates() {
     let mut engine = Engine::new_bundled_fonts_only();
     let mut page = engine.load_html(r#"<!doctype html>
@@ -129,4 +140,21 @@ fn nested_documents_do_not_collect_autofocus_candidates() {
     assert_eq!(inputs, 4, "the frame's script ran");
     assert!(!child.doc.has_autofocus_candidates());
     assert!(page.state.focused.is_none());
+}
+
+/// The `load` of a stylesheet link waits for the page's scripts; a page that
+/// waits for nothing else must not be due at once, over and over.
+#[test]
+fn held_link_events_do_not_keep_the_page_due() {
+    let mut engine = Engine::new_bundled_fonts_only();
+    let html = "<!doctype html><link rel=stylesheet href='data:text/css,p{color:red}' onload=\"window.seen=(window.seen||'')+'link'\"><p>x</p><script>window.seen='script,'</script>";
+    let loaded = engine.loader.load_html(html, Url::parse("https://example.test/").unwrap(), VIEW);
+    let mut page = engine.build_page_unscripted(loaded, VIEW);
+    engine.tick(&mut page);
+    assert!(!page.script.link_events.is_empty(), "the event is queued and held");
+    assert!(page.next_script_due().is_some_and(|due| due > 0.0), "{:?}", page.next_script_due());
+    engine.start_page_load_scripts(&mut page);
+    while !engine.continue_page_load(&mut page, Some(std::time::Duration::ZERO)) {}
+    engine.tick(&mut page);
+    assert_eq!(engine.eval_in_page(&mut page, "seen"), "'script,link'");
 }

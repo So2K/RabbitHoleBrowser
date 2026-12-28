@@ -124,6 +124,14 @@ pub struct TouchState {
     rect: Option<(i32, i32, i32, i32)>,
 }
 
+impl TouchState {
+    /// A finger or a fling is scrolling the page or something in it.
+    pub(crate) fn scrolls_page(&self) -> bool {
+        self.fling.is_some() && self.route != TouchRoute::Popup
+            || self.finger.is_some_and(|f| f.dragging && f.on_page && !f.popup && !f.page_owned)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct WindowGeometry {
     pub full: PhysicalSize<u32>,
@@ -238,7 +246,7 @@ impl App {
                 self.touch.samples.clear();
                 self.scroll_anim = None;
                 let popup = self.popup_open();
-                let on_page = !popup && self.to_css(pos).is_some();
+                let on_page = !popup && self.to_css(pos).is_some() && !self.over_page_bar(pos.x as f32, pos.y as f32);
                 self.touch.press_target = self.press_target(pos);
                 self.touch.stale_press = on_page && (self.pending_scroll_paint() || self.touch.press_target.is_none());
                 crash::event(format_args!("touch down {:.0},{:.0} on_page={on_page}", pos.x, pos.y));
@@ -315,6 +323,12 @@ impl App {
                 self.touch.finger = Some(f);
             }
             TouchPhase::Ended => {
+                let Some(f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
+                let slop = (TOUCH_SLOP * self.ui_scale()) as f64;
+                if !f.crossed && !f.consumed && !f.popup && touch::lifted_outside_slop((f.start.x, f.start.y), (pos.x, pos.y), slop) {
+                    // No move told of this swipe: the release stands in for it.
+                    self.handle_touch(Touch { phase: TouchPhase::Moved, ..touch }, event_loop);
+                }
                 let Some(mut f) = self.touch.finger.filter(|f| f.id == touch.id) else { return };
                 if f.touching && !f.consumed && f.crossed && !f.dragging && !f.page_owned {
                     // Lifted while the page was still being asked: decide now
@@ -524,7 +538,7 @@ impl App {
         let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
         // A viewport locked with `overflow: hidden` does not follow the finger.
         let (lx, ly) = (tab.state.scroll_lock_x, tab.state.scroll_lock_y);
-        let next = (if lx { x } else { (x - dx / s).clamp(0.0, mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
+        let next = (if lx { x } else { (x - dx / s).clamp(tab.min_scroll_x(), mx.max(0.0)) }, if ly { y } else { (y - dy / s).clamp(0.0, my.max(0.0)) });
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
     }
@@ -558,7 +572,7 @@ impl App {
         let (x, y) = (scroll.0 + dx, scroll.1 + dy);
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return false };
-        let next = (x.clamp(0.0, tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
+        let next = (x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width).max(0.0)), y.clamp(0.0, tab.max_scroll(vp.height).max(0.0)));
         self.touch.page_pos = Some(next);
         self.set_scroll(next.0, next.1);
         crash::event(format_args!("touch chained to page"));
@@ -753,6 +767,11 @@ pub fn take_pending_visible() -> Option<bool> {
     PENDING_VISIBLE.lock().ok().and_then(|mut v| v.take())
 }
 
+/// The activity is on its way back into view and the window has not heard yet.
+pub fn coming_back() -> bool {
+    PENDING_VISIBLE.lock().is_ok_and(|v| *v == Some(true))
+}
+
 pub fn take_pending_back() -> bool {
     PENDING_BACK.lock().map(|mut b| std::mem::take(&mut *b)).unwrap_or(false)
 }
@@ -768,6 +787,7 @@ fn external_view_url(input: &str) -> Option<String> {
 /// `MainActivity.nativeVisible(boolean)`: onStart (true) / onStop (false).
 extern "system" fn native_visible<'l>(mut env: EnvUnowned<'l>, _class: JClass<'l>, visible: bool) {
     env.with_env(|_env| -> jni::errors::Result<()> {
+        super::crash::set_hidden(!visible);
         if let Ok(mut v) = PENDING_VISIBLE.lock() {
             *v = Some(visible);
         }
@@ -972,6 +992,12 @@ pub(super) fn save_isolation_change() -> bool {
     with_activity(|env, a| {
         env.call_method(a, jni_str!("saveRendererMode"), jni_sig!("(Z)Z"), &[JValue::Bool(next)])?.z()
     }).unwrap_or(false)
+}
+
+/// A frame is in the window: let it draw (`MainActivity` keeps
+/// the launch screen until then).
+pub fn reveal_content() {
+    with_activity(|env, a| env.call_method(a, jni_str!("revealContent"), jni_sig!("()V"), &[]).map(|_| ()));
 }
 
 /// Hide (or show again) the system bars: a fullscreen page uses the

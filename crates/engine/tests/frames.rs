@@ -2087,15 +2087,20 @@ fn removed_frame_realm_leaves_the_parent_ranges_alone() {
 
 /// A frame repainted after small changes (text, colors, a shadowed card
 /// moving) keeps its canvas and repaints only the changed regions; every
-/// result must equal painting the child from scratch.
+/// result must equal painting the child from scratch. The page shows through
+/// a frame without a background: there it is compared over white.
 #[test]
 fn damage_repainted_frames_match_full_paints() {
+    for background in ["background:#fff", ""] { damage_repaints(background); }
+}
+
+fn damage_repaints(background: &str) {
     let mut e = engine();
     let mut items = String::new();
     for i in 0..12 {
         items.push_str(&format!(r#"<li id="i{i}" style="padding:3px;box-shadow:0 2px 6px rgba(0,0,0,.4);margin:6px">item {i}</li>"#));
     }
-    let inner = format!(r#"<!doctype html><body style="margin:4px;font:14px sans-serif"><ul>{items}</ul><script>
+    let inner = format!(r#"<!doctype html><body style="margin:4px;font:14px sans-serif;{background}"><ul>{items}</ul><script>
         function step(n) {{
             document.getElementById('i' + (n % 12)).textContent = 'changed ' + n;
             document.getElementById('i' + ((n * 5) % 12)).style.background = n % 2 ? '#fe8' : '#8ef';
@@ -2120,7 +2125,16 @@ fn damage_repainted_frames_match_full_paints() {
         let mut full = rabbithole_engine::gfx::Canvas::new(shown.width, shown.height);
         let (sx, sy) = c.page_scroll;
         e.render(c, &mut full, sx, sy);
-        assert!(full.to_rgba8() == shown.pixels(), "step {n}: damage repaint differs from a full paint");
+        if !background.is_empty() {
+            assert!(full.to_rgba8() == shown.pixels(), "step {n}: damage repaint differs from a full paint");
+            continue;
+        }
+        let pixels = shown.pixels();
+        assert!(pixels.chunks_exact(4).any(|p| p[3] == 0), "step {n}: the page shows through");
+        // (Straight alpha of 8 bits: a level of rounding.)
+        let over = |c: u8, a: u8| (c as u32 * a as u32 + 255 * (255 - a as u32) + 127) / 255;
+        let off = full.to_rgba8().chunks_exact(4).zip(pixels.chunks_exact(4)).flat_map(|(f, p)| (0..3).map(move |i| over(p[i], p[3]).abs_diff(f[i] as u32))).max();
+        assert!(off <= Some(1), "step {n}: damage repaint is {off:?} off a full paint");
     }
 }
 
@@ -2780,6 +2794,27 @@ fn host_exit_leaves_fullscreen_in_the_frame_and_its_parent() {
     assert!(!page.exit_fullscreen_all());
 }
 
+/// The frame element is fullscreen for the document in it, not for whatever
+/// the frame shows next.
+#[test]
+fn navigating_a_fullscreen_frame_leaves_fullscreen() {
+    let mut e = engine();
+    let inner = r#"<style>body{margin:0}</style><button id="b" style="width:100px;height:40px">go</button>
+        <script>document.getElementById('b').addEventListener('click', () => document.body.requestFullscreen());</script>"#;
+    let mut page = load(
+        &mut e,
+        &format!(r#"<body style="margin:0"><script>window.changes = 0; document.addEventListener('fullscreenchange', () => {{ changes++; }});</script>
+            <iframe id="f" allowfullscreen style="border:0;width:300px;height:200px" srcdoc="{}"></iframe>"#, escape_attr(inner)),
+    );
+    e.click_at(&mut page, 50.0, 20.0, Modifiers::default());
+    settle(&e, &mut page);
+    assert!(page.fullscreen_active());
+    eval(&e, &mut page, "document.getElementById('f').srcdoc = '<p>next</p>'");
+    settle(&e, &mut page);
+    assert!(!page.fullscreen_active());
+    assert_eq!(eval(&e, &mut page, "String(document.fullscreenElement) + changes"), "null2");
+}
+
 /// `navigator.language(s)` report the `Accept-Language` the requests carry,
 /// so markup a server picked by that header agrees with what scripts see.
 #[test]
@@ -3260,4 +3295,26 @@ fn typed_paint_order_follows_adoption_and_frame_retirement() {
         return [before,after,type(),b.attributeStyleMap===m,b.style.paintOrder].join('/');
     })()"#);
     assert_eq!(out, "CSSKeywordValue/CSSStyleValue/CSSKeywordValue/true/stroke");
+}
+
+#[test]
+fn setting_the_same_frame_src_again_loads_it_again() {
+    let mut engine = engine();
+    let mut page = load(&mut engine, "<!doctype html><iframe></iframe>");
+    eval(&engine, &mut page, "window.loads = 0; const frame = document.querySelector('iframe'); frame.onload = () => window.loads++; frame.src = 'data:text/html,a'");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "1");
+    eval(&engine, &mut page, "frame.src = frame.src");
+    settle(&engine, &mut page);
+    assert_eq!(eval(&engine, &mut page, "window.loads"), "2");
+}
+
+#[test]
+fn overscroll_behavior_on_a_frame_root_keeps_the_scroll_inside() {
+    let mut engine = engine();
+    let page = load(&mut engine, r#"<!doctype html><style>body { margin: 0 } iframe { display: block; border: 0; width: 200px; height: 100px }</style>
+        <iframe srcdoc="<style>:root { overscroll-behavior-y: contain }</style>"></iframe>"#);
+    assert!(engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), 0.0, -10.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 50.0), (50.0, 50.0), -10.0, 0.0));
+    assert!(!engine.overscroll_contained(&page, (50.0, 300.0), (50.0, 300.0), 0.0, -10.0));
 }

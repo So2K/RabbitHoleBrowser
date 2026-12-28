@@ -7,7 +7,7 @@
 (function (bindings, exports) {
   'use strict';
   const { Promise } = bindings; // the built-in one: pages (Zone.js) replace the global
-  const { g, defineProperty, WeakMap, setTimeout } = bindings;
+  const { g, N, defineProperty, WeakMap, setTimeout } = bindings;
   const WS = g.WebSocket, DOMExceptionC = g.DOMException, URLC = g.URL;
   const ReadableStreamC = g.ReadableStream, WritableStreamC = g.WritableStream, AbortSignalC = g.AbortSignal;
   const TextEncoderC = g.TextEncoder, ArrayBufferC = ArrayBuffer, Uint8ArrayC = Uint8Array, SAB = g.SharedArrayBuffer;
@@ -102,7 +102,7 @@
     const writable = new WritableStreamC({
       start(c) { st.writeController = c; },
       write(chunk) {
-        if (chunk instanceof ArrayBufferC) {
+        if (N.isArrayBuffer(chunk)) {
           if (chunk.resizable) throw new TypeError('A resizable ArrayBuffer cannot be sent.');
           st.ws.send(chunk.slice(0));
         } else if (ArrayBufferC.isView(chunk)) {

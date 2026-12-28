@@ -123,7 +123,8 @@ impl Alignment<'_> {
                 && (kw != "baseline" || property == "align-content")
                 && content_distribution(kw, property == "align-content").is_some();
         }
-        item_align(kw, property.ends_with("self")).is_some()
+        // (`anchor-center` aligns one box: not an `*-items` default.)
+        item_align(kw, property.ends_with("self")).is_some() && (kw != "anchor-center" || property.ends_with("self"))
     }
 
     fn specified(self) -> String {
@@ -286,6 +287,7 @@ fn gap_value(c: &[Token], ctx: &ApplyCtx) -> Option<Length> {
     // A calculation is clamped to the range instead.
     super::len_no_auto(c, ctx).map(|l| match l {
         Length::Px(v) if v < 0.0 => Length::ZERO,
+        Length::Percent(v) if v < 0.0 => Length::Percent(0.0),
         l => l,
     })
 }
@@ -445,13 +447,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, parent: 
             }
         }
         "row-gap" => {
-            if let Some(v) = gap_value(c0, ctx) {
+            if let Some(v) = gap_value(c0, ctx).filter(|_| comps.len() == 1) {
                 style.row_gap = v;
                 style.row_gap_normal = values::is_ident(c0,"normal");
             }
         }
         "column-gap" => {
-            if let Some(v) = gap_value(c0, ctx) {
+            if let Some(v) = gap_value(c0, ctx).filter(|_| comps.len() == 1) {
                 style.column_gap = v;
                 style.column_gap_normal = values::is_ident(c0,"normal");
             }

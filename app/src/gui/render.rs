@@ -13,6 +13,9 @@ use super::omnibox::{security_of, Security, SuggestionKind};
 use super::scrollstats::{self, C as Stat};
 use super::{App, UiFocus};
 
+/// What the "not responding" bar says where there is no room for more.
+pub(super) const HANG_SHORT: &str = "Not responding";
+
 impl App {
     /// Paint everything and present the frame. The page is the last frame
     /// from the tab's content thread, shifted to the current scroll.
@@ -84,7 +87,10 @@ impl App {
         let on_gpu = scene.is_some();
         let paint_t = std::time::Instant::now();
         let patches = scene.as_ref().map(|s| s.patches.clone());
+        self.paint_no += 1;
         let mut picture = self.paint_scene(w, h, patches.as_deref());
+        #[cfg(target_os = "android")]
+        self.presenter.set_holds(self.paint_no, None);
         #[cfg(target_os = "android")]
         super::gpu::ui::counters::redraw(paint_t.elapsed().as_micros() as u64);
         drop(compose);
@@ -114,7 +120,7 @@ impl App {
                 let bg = self.window_bg(on_gpu);
                 let size = (w as usize, h as usize);
                 let key = [size.0, size.1, bg as usize].iter().fold(0xcbf2_9ce4_8422_2325u64, |acc, &v| (acc ^ v as u64).wrapping_mul(0x100_0000_01b3));
-                let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref());
+                let dirty = super::gpu::ui::window_damage(&mut self.present_damage, &self.canvas.data, size, key, scene.as_ref(), None);
                 let input = super::gpu::desktop::FrameInput { canvas: &self.canvas.data, size, bg, dirty, scene: scene.as_ref() };
                 let present = perf::timer(Counter::PresentNs);
                 let shown = self.gpu_desktop.present(&window, &input);
@@ -146,6 +152,7 @@ impl App {
                 let posted = super::android_present::present(&window, &self.canvas.data, w as usize, h as usize, (full.width as usize, full.height as usize), origin, bg);
                 drop(t);
                 if posted {
+                    self.presenter.posted_by_ui();
                     if let Some((timing, path)) = picture { timing.composited(path); }
                     self.log_video_summary();
                     return;
@@ -230,6 +237,8 @@ impl App {
                 self.present_damage.reset();
             }
             if presented {
+                #[cfg(target_os = "android")]
+                self.presenter.posted_by_ui();
                 if let Some((timing, path)) = picture { timing.composited(path); }
             }
         }
@@ -337,6 +346,7 @@ impl App {
     /// cross-site children composed by the CPU. Only valid when
     /// [`App::gpu_scene`] proved nothing else is painted over the page area.
     pub(crate) fn paint_scene(&mut self, w: u32, h: u32, gpu: Option<&[super::gpu::scene::IRect]>) -> Option<(rabbithole_engine::script::FrameTiming, &'static str)> {
+        self.downloads_moved = false;
         if self.canvas.width != w || self.canvas.height != h {
             // With the GPU the page area is never painted: do not make it resident.
             #[cfg(any(test, target_os = "android", windows))]
@@ -361,8 +371,13 @@ impl App {
         self.sync_view(idx);
         let chrome = self.chrome();
         let area = chrome.page_area();
+        // A kept picture is shown only as it was: not in a window of another size (a turned phone) or zoom.
+        let zoomed = self.page_scale();
+        if let Some(tab) = self.tabs.get_mut(idx).filter(|t| t.kept) {
+            if tab.frame.as_ref().is_some_and(|f| f.canvas_size() != (area.w as u32, area.h as u32) || (f.scale - zoomed).abs() >= 1e-3) { tab.drop_kept(); }
+        }
         let st = scrollstats::start();
-        let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.scroll, self.page_scale()))).unwrap_or(false);
+        let covered = self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| f.covers_area(w, h, area, t.shown_scroll(), self.page_scale()))).unwrap_or(false);
         let kept = std::mem::take(&mut self.chrome_fresh) && covered && !gpu && !self.on_screen;
         // (The video card needs only the page from the canvas.)
         if !kept && !self.on_screen {
@@ -377,7 +392,7 @@ impl App {
         }
         let blur = if self.settings.motion_blur && !gpu { self.motion.blur_radius(chrome.s) } else { 0 };
         let painting = std::time::Instant::now();
-        let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.scroll))) {
+        let picture = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (f, t.shown_scroll()))) {
             Some((frame, scroll)) if gpu => {
                 let rects: Vec<Rect> = patches.iter().map(|r| Rect::new(r.x as f32, r.y as f32, r.w as f32, r.h as f32)).collect();
                 if rects.is_empty() { None } else { frame.present_patches(&mut self.canvas, area, &rects, scroll, scale) }
@@ -394,7 +409,7 @@ impl App {
         if let Some(tab) = self.tabs.get_mut(idx) {
             if tab.frame.as_ref().is_some_and(|f| f.tiles.is_some()) {
                 let full = (area.w * area.h) as u64;
-                let px = match tab.tile_damage.take_window(tab.scroll, scale, (area.x as i32, area.y as i32)) {
+                let px = match tab.tile_damage.take_window(tab.shown_scroll(), scale, (area.x as i32, area.y as i32)) {
                     None => full,
                     Some(rects) => rects.iter().map(|&(l, t, r, b)| ((r.min((area.x + area.w) as i32) - l.max(area.x as i32)).max(0) as u64) * ((b.min((area.y + area.h) as i32) - t.max(area.y as i32)).max(0) as u64)).sum::<u64>().min(full),
                 };
@@ -405,9 +420,10 @@ impl App {
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if let Some(tab) = self.tabs.get_mut(idx) {
+            let scroll = tab.shown_scroll();
             if let Some(frame) = &tab.frame {
                 let t = scrollstats::start();
-                tab.embeds.present(frame, &mut self.canvas, area, tab.scroll, scale);
+                tab.embeds.present(frame, &mut self.canvas, area, scroll, scale);
                 scrollstats::end(Stat::UiEmbedUs, t);
                 tab.embeds.update_focus(&mut tab.state);
             }
@@ -444,6 +460,8 @@ impl App {
             let title = Rect::new(area.x, top, area.w, line);
             let hint = Rect::new(area.x, top + line, area.w, line);
             self.sheet.push_clip(area);
+            // (Not the color a page waits in, which on Android is always dark.)
+            self.sheet.fill_rect(area, pal().chrome_bg);
             draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font_bold, 17.0 * s, message.title(), title, pal().text);
             draw_centered(&mut self.sheet, &self.engine.fonts, self.ui_font, 14.0 * s, message.hint(), hint, pal().text_muted);
             #[cfg(target_os = "android")]
@@ -474,6 +492,7 @@ impl App {
         self.draw_find_bar();
         self.draw_prompt_bar();
         self.draw_devtools();
+        self.draw_popup_bar(area);
         self.draw_toasts(area);
         self.draw_status_bubble();
         self.draw_stats(area);
@@ -550,19 +569,25 @@ impl App {
 
     /// "This page is not responding" with Wait / Stop buttons.
     fn draw_hang_bar(&mut self) {
-        let Some((bar, wait, stop)) = self.hang_bar() else { return };
+        let shown = self.hang_bar();
+        self.hang_bar_drawn = shown.is_some();
+        let Some((bar, wait, stop)) = shown else { return };
         let p = pal();
         let secs = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).map(|d| d.as_secs()).unwrap_or(0);
         let text = format!("This page is not responding ({secs} s). You can wait for it or stop it.");
-        self.draw_notice_bar(bar, &[&text], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
+        // Shorter texts on narrow (phone) bars.
+        let short = format!("Page not responding ({secs} s)");
+        self.draw_notice_bar(bar, &[&text, &short, "Page not responding", HANG_SHORT], [(wait, "Wait", p.text), (stop, "Stop", p.accent)]);
     }
 
-    /// "RabbitHole closed unexpectedly" with Copy report / Dismiss buttons.
+    /// The report's wording with Copy report / Dismiss buttons.
     fn draw_crash_bar(&mut self) {
         let Some((bar, copy, dismiss)) = self.crash_bar() else { return };
         let p = pal();
-        // The short text on narrow (phone) bars.
-        self.draw_notice_bar(bar, &["RabbitHole closed unexpectedly", "RabbitHole crashed"], [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
+        // Shorter texts on narrow (phone) bars.
+        let words = self.crash_words.clone();
+        let words: Vec<&str> = words.iter().map(String::as_str).collect();
+        self.draw_notice_bar(bar, &words, [(copy, "Copy report", p.accent), (dismiss, "Dismiss", p.text)]);
     }
 
     /// A notice bar over the top of the page: the first of `texts` that
@@ -838,10 +863,14 @@ impl App {
     /// The loading animation along the bottom of the toolbar.
     fn draw_toolbar_progress(&mut self) {
         if self.tab().is_some_and(|t| t.is_loading()) {
-            let t_anim = self.anim_start.elapsed().as_secs_f32() / 1.4;
-            let bar = self.chrome().progress_bar();
-            draw_progress(&mut self.sheet, bar, t_anim);
+            let (bar, phase) = (self.chrome().progress_bar(), self.line_phase());
+            draw_progress(&mut self.sheet, bar, phase);
         }
+    }
+
+    /// Where the loading line is, in passes along the bar.
+    fn line_phase(&self) -> f32 {
+        self.anim_start.elapsed().as_secs_f32() / 1.4
     }
 
     /// Lock (https), warning (http) or info (internal) at the left of the
@@ -1052,7 +1081,24 @@ impl App {
         let s = self.chrome().s;
         let h = chrome::TOAST_H * s;
         let w = (area.w - 32.0 * s).min(640.0 * s);
-        (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, area.y + 8.0 * s + i as f32 * (h + 6.0 * s), w, h)).collect()
+        let top = self.popup_bar(area).map_or(area.y + 8.0 * s, |(bar, _)| bar.bottom() + 6.0 * s);
+        (0..self.toasts.len()).map(|i| Rect::new(area.x + (area.w - w) / 2.0, top + i as f32 * (h + 6.0 * s), w, h)).collect()
+    }
+
+    fn draw_popup_bar(&mut self, area: Rect) {
+        self.popup_notice_painted();
+        let Some(((bar, open), text)) = self.popup_bar(area).zip(self.popup_notice().map(|n| n.text())) else { return };
+        let (s, p, size) = (self.chrome().s, *pal(), 13.0 * self.chrome().s);
+        let fonts = self.engine.fonts.clone();
+        self.sheet.fill_rounded_rect(Rect::new(bar.x + 1.0 * s, bar.y + 2.0 * s, bar.w, bar.h), 6.0 * s, p.shadow);
+        self.sheet.fill_rounded_rect(bar, 6.0 * s, p.toast_bg);
+        let room = open.map_or(bar.right(), |r| r.x) - bar.x - 20.0 * s;
+        let label = ellipsize(&fonts, self.ui_font, size, &text, room);
+        self.sheet.draw_text(&fonts, self.ui_font, size, &label, bar.x + 12.0 * s, baseline_in(&fonts, self.ui_font, size, bar), p.toast_fg);
+        if let Some(r) = open {
+            self.sheet.fill_rect(Rect::new(r.x, r.y + 7.0 * s, 1.0 * s, r.h - 14.0 * s), p.text_muted);
+            draw_centered(&mut self.sheet, &fonts, self.ui_font_bold, size, "Open", r, p.toast_fg);
+        }
     }
 
     fn draw_toasts(&mut self, area: Rect) {

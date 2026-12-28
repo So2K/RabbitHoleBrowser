@@ -115,7 +115,8 @@ fn single_transition(item: &[&[Token]]) -> bool {
     for c in item {
         if is_time(c) {
             times += 1;
-            if times > 2 {
+            // (The first time is the duration, which is not negative.)
+            if times > 2 || (times == 1 && !duration(c)) {
                 return false;
             }
         } else if easing(c) {
@@ -151,7 +152,7 @@ pub fn valid(name: &str, comps: &[&[Token]]) -> Option<bool> {
         "transition-timing-function" | "animation-timing-function" => single(comps, easing),
         "transition" => each(comps, single_transition),
         "animation-name" => single(comps, |c| values::is_ident(c, "none") || name_or_none(c)),
-        "animation-iteration-count" => single(comps, |c| values::is_ident(c, "infinite") || (!matches!(c, [Token::Dimension(..)]) && values::number(c).is_some_and(|n| n >= 0.0))),
+        "animation-iteration-count" => single(comps, |c| values::is_ident(c, "infinite") || (!matches!(c, [Token::Dimension(..)]) && !values::negative_literal(c) && values::number(c).is_some())),
         "animation-direction" => single(comps, |c| keywords(c, &["normal", "reverse", "alternate", "alternate-reverse"])),
         "animation-fill-mode" => single(comps, |c| keywords(c, &["none", "forwards", "backwards", "both"])),
         "animation-play-state" => single(comps, |c| keywords(c, &["running", "paused"])),

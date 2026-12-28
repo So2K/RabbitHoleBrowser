@@ -44,6 +44,7 @@ pub mod interop;
 pub mod jit;
 pub mod lexer;
 pub mod modules;
+mod muted;
 pub mod panics;
 pub mod parser;
 pub mod validate;
@@ -84,6 +85,6 @@ pub use heap::{NativeFn, ObjectKind, Property, ALL, CONFIGURABLE, ENUMERABLE, HI
 pub use interop::JsResult;
 pub use modules::{ImportMetaHook, ModuleId, ModuleLoader, ModuleStatus};
 pub use parser::{parse_program, ParseError};
-pub use realm::{exclude_from_watchdog, request_post_native, trim_thread_caches, Realm, Root};
+pub use realm::{exclude_from_watchdog, obey_stop_soon, request_post_native, set_helped_clock, set_waited_clock, trim_thread_caches, Realm, Root, StopSignal};
 pub use value::{JsStr, ObjectId, PropertyKey, SymbolId, Value, V};
 pub use vm::{ResumeMode, StackMark};

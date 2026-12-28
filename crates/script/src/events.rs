@@ -206,6 +206,16 @@ pub(crate) fn create_event(realm: &mut Realm, class: &str, ty: &str, init: &Even
             let related = wrap_opt(realm, 0, *related);
             realm.define_property(id, "relatedTarget", related, ACC);
         }
+        Some(EventDetail::Snap { block, inline }) => {
+            let _event_root = realm.root_object(id);
+            let block = wrap_opt(realm, 0, *block);
+            realm.define_property(id, "snapTargetBlock", block, ACC);
+            let inline = wrap_opt(realm, 0, *inline);
+            realm.define_property(id, "snapTargetInline", inline, ACC);
+        }
+        Some(EventDetail::ContentVisibility { skipped }) => {
+            realm.define_property(id, "skipped", Value::Bool(*skipped), ACC);
+        }
         Some(EventDetail::Animation { name, elapsed, pseudo, transition }) => {
             // (Read by the prototype getters of AnimationEvent / TransitionEvent.)
             realm.define_property(id, if *transition { "__propertyName" } else { "__animationName" }, Value::str(name), HIDDEN);
@@ -432,10 +442,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("clientY", zero.clone()),
             ("screenX", zero.clone()),
             ("screenY", zero.clone()),
-            ("pageX", zero.clone()),
-            ("pageY", zero.clone()),
-            ("offsetX", zero.clone()),
-            ("offsetY", zero.clone()),
             ("movementX", zero.clone()),
             ("movementY", zero.clone()),
             ("button", zero.clone()),
@@ -456,19 +462,6 @@ fn mouse_event_ctor(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult
             ("deltaMode", zero),
         ],
     )?;
-    // x/y aliases
-    let cx = realm.get_str(Value::Object(id), "clientX")?;
-    let cy = realm.get_str(Value::Object(id), "clientY")?;
-    // An untrusted event has no scroll offset or target box of its own:
-    // pageX/offsetX follow clientX (doubles for every mouse event).
-    for name in ["pageX", "offsetX"] {
-        realm.define_property(id, name, cx.clone(), ACC);
-    }
-    for name in ["pageY", "offsetY"] {
-        realm.define_property(id, name, cy.clone(), ACC);
-    }
-    realm.define_property(id, "x", cx, ACC);
-    realm.define_property(id, "y", cy, ACC);
     define_extra_modifiers(realm, id, &dict)?;
     Ok(Value::Object(id))
 }
@@ -1526,6 +1519,8 @@ fn event_class_for(ty: &str, init: &EventInit) -> &'static str {
             }
         }
         Some(EventDetail::Pointer(_)) => "PointerEvent",
+        Some(EventDetail::ContentVisibility { .. }) => "ContentVisibilityAutoStateChangeEvent",
+        Some(EventDetail::Snap { .. }) => "SnapEvent",
         Some(EventDetail::Touch(_)) => "TouchEvent",
         Some(EventDetail::Wheel { .. }) => "WheelEvent",
         Some(EventDetail::Key { .. }) => "KeyboardEvent",
@@ -2102,6 +2097,9 @@ fn inline_handler(realm: &mut Realm, key: TargetKey, current: &Value, ty: &str) 
     if n.doc != 0 && crate::host::frame_id_of(n.doc).is_none() {
         return None;
     }
+    if n.doc == 0 && crate::env::with_env(|env| env.author_scripts_disabled()) {
+        return None;
+    }
     let attr = format!("on{ty}");
     let body = with_doc(n.doc, |doc| doc.attr(n.node, &attr).map(|s| s.to_string()))?;
     let cached = state().borrow().inline_handlers.get(&(n, ty.to_string())).cloned();
@@ -2551,44 +2549,99 @@ fn base_target(doc: &Document) -> Option<String> {
     doc.descendants(Document::ROOT).find(|&n| doc.is_element(n, "base") && doc.attr(n, "target").is_some()).and_then(|n| doc.attr(n, "target")).map(str::to_owned)
 }
 
-/// Navigate the browsing context a link's `target` selects (HTML "rules for
-/// choosing a navigable"): the current one, a frame ancestor, a named frame
-/// or popup, or a new popup when the embedder keeps them.
-fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool) {
-    let name = target.unwrap_or_default();
+/// The `target` of link `n` (its own, or the `<base>` one) and whether its
+/// `rel` asks for no opener and no referrer.
+pub fn link_target(doc: &Document, n: NodeId) -> (Option<String>, bool, bool) {
+    let rel = |token: &str| doc.attr(n, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
+    let target = doc.attr(n, "target").map(str::to_owned).or_else(|| base_target(doc));
+    let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
+    // A `_blank` link opens without an opener unless `rel=opener` asks for one.
+    let noreferrer = rel("noreferrer");
+    let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
+    (target, noopener, noreferrer)
+}
+
+/// The browsing context a link's `target` selects.
+pub enum Navigable {
+    Current,
+    Frame(u64),
+    /// A new one: `_blank`, a name nothing answers to, or no opener.
+    New,
+}
+
+/// HTML "rules for choosing a navigable" for the document `env` hosts: what a
+/// script's click and the user's both follow.
+pub fn choose_navigable(env: &(impl crate::env::HostEnv + ?Sized), name: &str, noopener: bool) -> Navigable {
     let lower = name.to_ascii_lowercase();
     if name.is_empty() || lower == "_self" {
-        crate::window::navigate_to(realm, url, false);
-        return;
+        return Navigable::Current;
     }
     if lower == "_parent" || lower == "_top" {
-        let own = with_env(|env| env.frame_id());
+        let own = env.frame_id();
         let mut id = own;
         for _ in 0..32 {
-            let Some(parent) = with_env(|env| env.frame_parent(id)) else { break };
+            let Some(parent) = env.frame_parent(id) else { break };
             id = parent;
             if lower == "_parent" { break; }
         }
-        if id == own { crate::window::navigate_to(realm, url, false); } else { with_env(|env| env.navigate_frame(id, &url.to_string())); }
-        return;
+        return if id == own { Navigable::Current } else { Navigable::Frame(id) };
     }
-    if lower != "_blank" && !noopener {
-        if let Some(id) = crate::frames::named_child_target(&name) {
-            with_env(|env| env.navigate_frame(id, &url.to_string()));
-            return;
+    // (A name starting with `_` names no frame.)
+    match (!noopener && !name.starts_with('_')).then(|| env.frame_named_target(name)).flatten() {
+        Some(id) if id == env.frame_id() => Navigable::Current,
+        Some(id) => Navigable::Frame(id),
+        None => Navigable::New,
+    }
+}
+
+/// Whether the sandbox of `env`'s document lets it navigate the browsing
+/// context `target` (HTML "allowed by sandboxing to navigate"): the one check
+/// for links, `window.open`, `Location` and forms.
+pub fn allowed_by_sandboxing(env: &(impl crate::env::HostEnv + ?Sized), target: u64) -> bool {
+    let source = env.frame_id();
+    let ancestors = |from: u64| std::iter::successors(Some(from), |&id| env.frame_parent(id)).take(64);
+    // Itself, or a descendant of it.
+    if ancestors(target).any(|id| id == source) {
+        return true;
+    }
+    if env.frame_parent(target).is_none() {
+        if ancestors(source).any(|id| id == target) {
+            let denied = if env.has_transient_activation() { crate::env::SANDBOX_NO_TOP_NAVIGATION } else { crate::env::SANDBOX_NO_TOP_NAVIGATION_UNACTIVATED };
+            return env.sandbox_flags() & denied == 0;
+        }
+        // A popup it opened (its "one permitted sandboxed navigator").
+        if env.frame_opener(target) == Some(source) {
+            return true;
         }
     }
-    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, geometry: Default::default() };
+    !env.sandboxed()
+}
+
+/// Navigate the browsing context a link's `target` selects (HTML "rules for
+/// choosing a navigable"): the current one, a frame ancestor, a named frame
+/// or popup, or a new popup when the embedder keeps them.
+fn follow_hyperlink(realm: &mut Realm, url: rabbithole_net::Url, target: Option<String>, noopener: bool, noreferrer: bool,
+    policy: Option<rabbithole_net::ReferrerPolicy>) {
+    if with_env(|env| env.refuses_local(&url)) {
+        return;
+    }
+    let name = target.unwrap_or_default();
+    match with_env(|env| choose_navigable(env, &name, noopener)) {
+        Navigable::Current => return crate::window::navigate_link(realm, url, false, policy),
+        Navigable::Frame(id) => return with_env(|env| env.navigate_frame(id, &url.to_string(), policy)),
+        Navigable::New => {}
+    }
+    // A sandbox without allow-popups opens no new browsing context.
+    if with_env(|env| env.sandbox_flags()) & crate::env::SANDBOX_NO_POPUPS != 0 {
+        return;
+    }
+    let request = crate::env::AuxWindowOpen { url: Some(url.clone()), name: name.clone(), noopener, noreferrer, referrer_policy: policy, geometry: Default::default() };
     if with_env(|env| env.open_aux_window(request)).is_some() {
         return;
     }
     // The embedder keeps no popups: stay in this context (an embedder
     // handles user clicks on `_blank` links itself).
-    if let Some(id) = (!noopener).then(|| crate::frames::named_child_target(&name)).flatten() {
-        with_env(|env| env.navigate_frame(id, &url.to_string()));
-    } else {
-        crate::window::navigate_to(realm, url, false);
-    }
+    crate::window::navigate_link(realm, url, false, policy);
 }
 
 /// After the dispatch: the activation behavior, or (canceled) the
@@ -2624,6 +2677,8 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 let input = EventInit { bubbles: true, cancelable: false, detail: None };
                 dispatch_composed(realm, TargetKey::Node(n), "input", input);
                 dispatch(realm, TargetKey::Node(n), "change", EventInit::simple(true, false), true);
+                // The user changed the control: it has user validity now.
+                with_doc(n.doc, |doc| doc.set_state_attr(n.node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some("")));
             }
         }
         Activation::Submit | Activation::Reset => {
@@ -2646,16 +2701,10 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
             if n.doc != 0 {
                 return;
             }
-            let (href, target, noopener, noreferrer, download) = with_doc(0, |doc| {
+            let (href, (target, noopener, noreferrer), download) = with_doc(0, |doc| {
                 let href = link_href(doc, n.node).map(str::to_owned);
-                let rel = |token: &str| doc.attr(n.node, "rel").is_some_and(|rel| rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case(token)));
-                let target = doc.attr(n.node, "target").map(str::to_owned).or_else(|| base_target(doc));
-                let blank = target.as_deref().is_some_and(|t| t.eq_ignore_ascii_case("_blank"));
-                // A `_blank` link opens without an opener unless `rel=opener` asks for one.
-                let noreferrer = rel("noreferrer");
-                let noopener = noreferrer || rel("noopener") || (blank && !rel("opener"));
                 let download = doc.attr(n.node, "download").is_some();
-                (href, target, noopener, noreferrer, download)
+                (href, link_target(doc, n.node), download)
             });
             if let Some(href) = href.as_deref().map(str::trim).filter(|h| h.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("javascript:"))) {
                 // A javascript: URL runs in the page, unless a policy refuses it.
@@ -2668,14 +2717,15 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                 return;
             }
             if let Some(url) = href.and_then(|href| resolve_url(&href)) {
+                // `rel=noreferrer` first, then the `referrerpolicy` attribute.
+                let policy = if noreferrer {
+                    Some(rabbithole_net::ReferrerPolicy::NoReferrer)
+                } else {
+                    with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse))
+                };
                 // A same-origin download has no target browsing context.
                 // Cross-origin HTTP links keep ordinary navigation handling.
                 if download && url.is_http() && with_env(|env| env.security_origin() == url.origin()) {
-                    let policy = if noreferrer {
-                        Some(rabbithole_net::ReferrerPolicy::NoReferrer)
-                    } else {
-                        with_doc(0, |doc| doc.attr(n.node, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse))
-                    };
                     with_env(|env| {
                         if env.has_browsing_context() && env.sandbox_flags() & crate::env::SANDBOX_NO_DOWNLOADS == 0 {
                             let policy = policy.unwrap_or_else(|| env.referrer_policy());
@@ -2684,7 +2734,7 @@ fn post_activation(realm: &mut Realm, pre: PreActivation, canceled: bool, target
                     });
                     return;
                 }
-                follow_hyperlink(realm, url, target, noopener, noreferrer);
+                follow_hyperlink(realm, url, target, noopener, noreferrer, policy);
             }
         }
         Activation::Summary => {
@@ -2828,7 +2878,14 @@ pub(crate) fn complete_form_submission(realm: &mut Realm, form: NodeRef, submitt
             }));
             let _ = crate::element::close_dialog(realm, NodeRef { doc: form.doc, node: dialog }, result, None);
         }
-    } else if let Some(entries) = entries {
+        return;
+    }
+    if crate::csp::has_policies() {
+        if let Some(url) = with_env(|env| env.submission_url(form.node, submitter, entries.as_deref())) {
+            if crate::csp::blocks(realm, "form-action", &url, None, None) { return; }
+        }
+    }
+    if let Some(entries) = entries {
         with_env(|env| env.submit_form_entries(form.node, submitter, &entries));
     } else {
         with_env(|env| env.submit_form(form.node, submitter));

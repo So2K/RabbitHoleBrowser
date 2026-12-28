@@ -157,7 +157,7 @@ mod tests {
             origin: (0.0, 0.0),
             scale: 1.0,
             scroll: (0.0, 0.0),
-            content: (1200.0, 3000.0),
+            content: (1200.0, 3000.0), min_scroll_x: 0.0,
             background: Color::rgb(0x20, 0x20, 0x20),
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -276,7 +276,7 @@ mod tests {
         // A crash replaces the content thread: the new epoch speaks now.
         let e = epoch(&app);
         app.begin_button_press(BUTTON);
-        app.on_content(None, id, e, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true });
+        app.on_content(None, id, e, FromContent::Committed { url: rabbithole_engine::net::Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
         assert!(app.button_press.is_none(), "the page navigated");
     }
 

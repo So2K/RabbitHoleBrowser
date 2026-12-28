@@ -25,9 +25,10 @@ pub struct SceneJob {
 /// Compare exactly the canvas texels sampled by this frame. The GPU reads
 /// the page from tiles, except for window quads such as embeds and overlays.
 /// Android and desktop use the same damage for the same scene.
+/// `rows`: nothing else of the canvas changed since the last frame.
 pub(crate) fn window_damage(
     tracker: &mut crate::gui::present_damage::DamageTracker, canvas: &[u32],
-    size: (usize, usize), key: u64, scene: Option<&SceneJob>,
+    size: (usize, usize), key: u64, scene: Option<&SceneJob>, rows: Option<std::ops::Range<usize>>,
 ) -> crate::gui::present_damage::Damage {
     let (w, h) = size;
     let Some(job) = scene else { return tracker.diff(canvas, w, h, key) };
@@ -36,6 +37,9 @@ pub(crate) fn window_damage(
             x: q.src.0 as usize, y: q.src.1 as usize, w: q.dest.w as usize, h: q.dest.h as usize,
         }
     });
+    if let Some(damage) = rows.and_then(|rows| tracker.diff_rows(canvas, w, h, key, regions.clone(), rows)) {
+        return Some(damage);
+    }
     tracker.diff_regions(canvas, w, h, key, regions)
 }
 
@@ -185,7 +189,7 @@ impl App {
             no_isolation_notice: tab.is_some_and(|t| t.isolation_notice.is_none()),
             no_button_press: overlays_patched || !press,
             no_notice_bars: overlays_patched || (self.hang_bar().is_none() && self.crash_bar().is_none()),
-            no_toasts: overlays_patched || (self.toasts.is_empty() && self.status_bubble().is_none() && self.tooltip().is_none()),
+            no_toasts: overlays_patched || (self.toasts.is_empty() && self.status_bubble().is_none() && self.tooltip().is_none() && self.popup_notice().is_none()),
             no_popups: overlays_patched || (self.menu.is_none() && self.context_menu.is_none() && self.dropdown.is_none() && !(self.ui_focus == crate::gui::UiFocus::Url && !self.suggestions.is_empty())),
             no_debug_overlays: overlays_patched || (!self.show_stats && !self.settings.performance_overlay),
         }
@@ -208,6 +212,10 @@ impl App {
             out.push((r, "press"));
         }
         out.extend([self.hang_bar().map(|b| b.0), self.crash_bar().map(|b| b.0)].into_iter().flatten().map(|r| (r, "notice-bar")));
+        if let Some((r, _)) = self.popup_bar(area) {
+            let s = self.chrome().s;
+            out.push((Rect::new(r.x, r.y, r.w + 1.0 * s, r.h + 2.0 * s), "toast"));
+        }
         // One box for the stack: the gaps between toasts are small.
         let toasts = self.toast_rects(area);
         if let Some(first) = toasts.first() {
@@ -254,7 +262,7 @@ impl App {
         let clear = self.gpu_clearances(set.embeds_ok, set.overlays_ok);
         let tab = self.tabs.get(self.active)?;
         let thumb = PageScrollbar::new(area, chrome.s, tab.content_size().1, vp.height, tab.scroll.1).filter(|_| !self.on_screen).map(|b| ThumbSpec { rect: b.thumb, color: PAGE_THUMB });
-        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.scroll, scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
+        let input = SceneInput { frame: tab.frame.as_ref(), scroll: tab.shown_scroll(), scale, area, target: (w, h), tab: tab.id, clear, thumb, patch: PatchInfo { rects: &set.rects, video_patched: set.video_ok } };
         let mut p = plan(&input, &SceneConfig::default());
         let capacity = cache_config().capacity_slots;
         if p.cpu.is_none() {
@@ -292,10 +300,10 @@ impl App {
         let (embeds, video) = match self.tabs.get(self.active).and_then(|t| t.frame.as_ref().map(|f| (t, f))) {
             Some((tab, frame)) => {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-                let embeds = tab.embeds.patch_rects(frame, area, tab.scroll, scale);
+                let embeds = tab.embeds.patch_rects(frame, area, tab.shown_scroll(), scale);
                 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
                 let embeds: Vec<rabbithole_engine::gfx::Rect> = { let _ = tab; Vec::new() };
-                (embeds, frame.video_rects(area, tab.scroll, scale))
+                (embeds, frame.video_rects(area, tab.shown_scroll(), scale))
             }
             None => return set,
         };
@@ -346,7 +354,7 @@ mod tests {
         let mut scene = SceneJob { plan, epoch: 0, patches: vec![patch] };
         let mut tracker = DamageTracker::default();
         let mut data = vec![0; 80];
-        let mut diff = |pixels: &[u32], job: &SceneJob| window_damage(&mut tracker, pixels, (10, 8), 42, Some(job));
+        let mut diff = |pixels: &[u32], job: &SceneJob| window_damage(&mut tracker, pixels, (10, 8), 42, Some(job), None);
         assert_eq!(diff(&data, &scene), None);
         data[50] = 9; // in a GPU tile, outside the patch
         assert!(diff(&data, &scene).unwrap().is_empty());
@@ -360,7 +368,7 @@ mod tests {
         data[1] = 1;
         data[79] = 1;
         assert_eq!(diff(&data, &scene), Some(DRect { x: 1, y: 0, w: 1, h: 1 }));
-        let full = window_damage(&mut tracker, &data, (10, 8), 42, None);
+        let full = window_damage(&mut tracker, &data, (10, 8), 42, None, None);
         assert_eq!(full, Some(DRect { x: 0, y: 0, w: 10, h: 8 }));
     }
 

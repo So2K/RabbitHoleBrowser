@@ -1,7 +1,7 @@
 //! `Element`, `HTMLElement` and the tag-specific subclasses.
 
 use crate::agent::node_read;
-use crate::env::with_env;
+use crate::env::{with_env, ScrollBehavior};
 use crate::focus::{FocusContext, FocusUpdate};
 use rabbithole_js::V;
 use crate::host::*;
@@ -121,6 +121,7 @@ fn set_attribute_inner(realm: &mut Realm, n: NodeRef, name: &str, value: Option<
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), value);
+    crate::canvas2d::attribute_changed(realm, n, &name);
     if value.is_some() && name == "async" && n.doc == 0 {
         // An added `async` attribute clears "force async".
         if let Some(flag) = state().borrow_mut().force_async_scripts.get_mut(&n.node) {
@@ -401,6 +402,7 @@ fn e_set_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         crate::aria::attribute_changed(n, &name);
     }
     crate::shadow::on_attribute(n, &name, old.clone(), Some(&value));
+    crate::canvas2d::attribute_changed(realm, n, &name);
     node::record_attribute(realm, n, &name, old);
     if n.doc == 0 {
         mark_dirty();
@@ -1095,6 +1097,9 @@ fn e_outer_html_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<
 
 fn e_inner_text_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "innerText")?;
+    if n.doc == 0 {
+        with_env(|env| env.settle_content_relevancy());
+    }
     Ok(Value::str(&crate::inner_text::inner_text(n)))
 }
 
@@ -1457,14 +1462,22 @@ fn element_zoom(n: NodeRef) -> f32 {
     with_env(|env| env.computed_style(n.node)).map_or(1.0, |s| if s.effective_zoom > 0.0 { s.effective_zoom } else { 1.0 })
 }
 
+fn offset_size(n: NodeRef) -> (f32, f32) {
+    let fragments = if n.doc == 0 { with_env(|env| env.node_fragments_size(n.node)) } else { None };
+    fragments.unwrap_or_else(|| {
+        let r = node_rect(n);
+        (r.w, r.h)
+    })
+}
+
 fn e_offset_width(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetWidth")?;
-    Ok(Value::Number((node_rect(n).w / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).0 / element_zoom(n)).round() as f64))
 }
 
 fn e_offset_height(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "offsetHeight")?;
-    Ok(Value::Number((node_rect(n).h / element_zoom(n)).round() as f64))
+    Ok(Value::Number((offset_size(n).1 / element_zoom(n)).round() as f64))
 }
 
 /// Report the offset parent in a tree scope reachable from the original
@@ -1586,6 +1599,11 @@ fn offset_position(n: NodeRef) -> (f32, f32) {
     // A missing box must stay at zero even inside a scrolled or positioned
     // container. A real box with zero width and height still has a position.
     let frame = frame_id_of(n.doc);
+    // A sticky box is where the scroll position puts it: apply a pending
+    // scroll anchoring adjustment first, as reading that position does.
+    if n.doc == 0 && with_env(|env| env.computed_style(n.node)).is_some_and(|s| s.position == rabbithole_style::Position::Sticky) {
+        with_env(|env| env.scroll_settled());
+    }
     let Some(r) = node_layout_rect(n, frame) else { return (0.0, 0.0) };
     let parent = offset_parent_of(n);
     let (ox, oy) = offset_origin(n, parent);
@@ -1624,6 +1642,8 @@ fn client_size(n: NodeRef) -> (f32, f32) {
     let (bw, bh) = if n.doc == 0 {
         with_env(|env| {
             env.computed_style(n.node)
+                // A table's box is its wrapper: it has no border of its own.
+                .filter(|s| !matches!(s.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
                 .map(|s| (s.border_width.left + s.border_width.right, s.border_width.top + s.border_width.bottom))
                 .unwrap_or((0.0, 0.0))
         })
@@ -1643,14 +1663,21 @@ pub(crate) fn scrolling_element(d: u32) -> Option<NodeId> {
         return root;
     }
     let body = body?;
-    if d == 0 {
-        let scrolls = |id: NodeId| with_env(|env| env.computed_style(id)).is_some_and(|s| {
-            let open = |o: rabbithole_style::Overflow| matches!(o, rabbithole_style::Overflow::Visible | rabbithole_style::Overflow::Clip);
-            !open(s.overflow_x) || !open(s.overflow_y)
-        });
-        if root.is_some_and(scrolls) && scrolls(body) {
-            return None;
-        }
+    let style_of = |id: NodeId| with_env(|env| match d {
+        0 => env.computed_style(id),
+        _ => frame_id_of(d).and_then(|f| env.frame_computed_style(f, id)),
+    });
+    use rabbithole_style::Overflow;
+    // The body's overflow is the viewport's unless the root's is not
+    // `visible` (CSS Overflow 3 "overflow propagation"); then the body is
+    // potentially scrollable when it is a scroll container (`clip` is not).
+    let root_not_visible = root.and_then(style_of).is_some_and(|s| s.overflow_x != Overflow::Visible || s.overflow_y != Overflow::Visible);
+    let body_scrolls = style_of(body).is_some_and(|s| {
+        let container = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+        container(s.overflow_x) || container(s.overflow_y)
+    });
+    if root_not_visible && body_scrolls {
+        return None;
     }
     Some(body)
 }
@@ -1733,7 +1760,7 @@ fn client_border(realm: &mut Realm, this: &Value, name: &str, top: bool) -> JsRe
     }
     let width = with_env(|env| {
         env.computed_style(n.node)
-            .filter(|s| !matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::None | rabbithole_style::Display::Contents))
+            .filter(|s| !matches!(s.display, rabbithole_style::Display::Inline | rabbithole_style::Display::None | rabbithole_style::Display::Contents | rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable))
             .map(|s| if top { s.border_width.top } else { s.border_width.left })
             .unwrap_or(0.0)
     });
@@ -1756,6 +1783,13 @@ fn scroll_size(n: NodeRef) -> (f32, f32) {
         let is_html = is_document_scroller(n);
         let size = with_env(|env| if is_html { env.document_scroll_size() } else { env.element_scroll(n.node).map(|(_, s)| s) });
         if let Some(s) = size {
+            // A table's box is its wrapper, whose scrolling area includes
+            // the table's own border.
+            let table = with_env(|env| env.computed_style(n.node)).is_some_and(|st| matches!(st.display, rabbithole_style::Display::Table | rabbithole_style::Display::InlineTable));
+            if table {
+                let r = node_rect(n);
+                return (s.0.max(r.w), s.1.max(r.h));
+            }
             return s;
         }
     }
@@ -1782,7 +1816,7 @@ fn set_element_scroll(realm: &mut Realm, this: &Value, n: NodeRef, x: Option<f64
         None => false,
     };
     if moved {
-        state().borrow_mut().render.dirty = true;
+        state().borrow_mut().render.invalidate();
     } else if cur.is_none() {
         // No box (or no layout support): remember the values.
         if let V::Object(w) = this.v() {
@@ -1832,14 +1866,16 @@ fn e_scroll_top_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Val
 fn e_scroll_top_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTop")?;
     let v = realm.to_number(arg(args, 0))?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (x, _) = env.scroll();
-            env.set_scroll(x, v.max(0.0) as f32);
-        });
-        return Ok(Value::Undefined);
-    }
-    set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
+    with_scroll_behavior(ScrollBehavior::Auto, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (x, _) = env.scroll();
+                env.set_scroll(x, v as f32);
+            });
+        } else {
+            set_element_scroll(realm, &this, n, None, Some(v * f64::from(element_zoom(n))));
+        }
+    });
     Ok(Value::Undefined)
 }
 
@@ -1859,14 +1895,16 @@ fn e_scroll_left_get(realm: &mut Realm, this: Value, _: &[Value]) -> JsResult<Va
 fn e_scroll_left_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollLeft")?;
     let v = realm.to_number(arg(args, 0))?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (_, y) = env.scroll();
-            env.set_scroll(v.max(0.0) as f32, y);
-        });
-        return Ok(Value::Undefined);
-    }
-    set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
+    with_scroll_behavior(ScrollBehavior::Auto, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (_, y) = env.scroll();
+                env.set_scroll(v as f32, y);
+            });
+        } else {
+            set_element_scroll(realm, &this, n, Some(v * f64::from(element_zoom(n))), None);
+        }
+    });
     Ok(Value::Undefined)
 }
 
@@ -1883,10 +1921,12 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
     // `false` is block "end".
     let (mut block, mut inline) = ("start".to_string(), "nearest".to_string());
     let mut ancestors = ScrollAncestors::All;
+    let mut behavior = ScrollBehavior::Auto;
     match args.first().map(Value::v) {
         Some(V::Bool(false)) => block = "end".into(),
         Some(v) if v.is_object() => {
             let o = v.to_value();
+            behavior = scroll_behavior_member(realm, &o)?;
             for key in ["block", "container", "inline"] {
                 let Some(s) = dict_str(realm, &o, key)? else { continue };
                 if key == "container" {
@@ -1905,13 +1945,38 @@ fn e_scroll_into_view(realm: &mut Realm, this: Value, args: &[Value]) -> JsResul
         }
         _ => {}
     }
-    scroll_into_view(n, &block, &inline, ancestors);
+    with_scroll_behavior(behavior, || {
+        with_env(|env| env.scroll_preview(true));
+        scroll_into_view(n, &block, &inline, ancestors);
+        if n.doc == 0 {
+            with_env(|env| env.scrolled_into_view(n.node));
+        }
+        with_env(|env| env.scroll_preview(false));
+    });
     Ok(Value::Undefined)
+}
+
+/// Contents hidden by `content-visibility: hidden` cannot be scrolled to (CSS
+/// Contain 2 §4); those `auto` skips are laid out for it.
+pub(crate) fn hidden_contents(node: NodeId) -> bool {
+    with_env(|env| {
+        let mut cur = env.doc().flat_parent(node);
+        while let Some(a) = cur {
+            if env.computed_style(a).is_some_and(|s| s.skips_contents() && !s.content_visibility_auto) {
+                return true;
+            }
+            cur = env.doc().flat_parent(a);
+        }
+        false
+    })
 }
 
 fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAncestors) {
     let only_if_needed = ancestors == ScrollAncestors::IfNeeded;
     if n.doc != 0 || !with_doc(0, |doc| doc.is_connected(n.node)) {
+        return;
+    }
+    if hidden_contents(n.node) {
         return;
     }
     // The new offset along one axis of a scrollport [lo, hi) for a target
@@ -1925,10 +1990,12 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
             ("end", true) => "start",
             (h, _) => h,
         };
+        // Layout positions carry float noise: an offset a hair away from a whole pixel is that pixel.
+        let unit = |v: f32| if (v - v.round()).abs() < 0.001 { v.round() } else { v };
         match how {
-            "start" => cur + (t0 - lo),
-            "end" => cur + (t1 - hi),
-            "center" => cur + ((t0 + t1) / 2.0 - (lo + hi) / 2.0),
+            "start" => unit(cur + (t0 - lo)),
+            "end" => unit(cur + (t1 - hi)),
+            "center" => unit(cur + ((t0 + t1) / 2.0 - (lo + hi) / 2.0)),
             _ => {
                 // nearest: no change when the target is inside; otherwise
                 // align the edge it overflows on (the start for a target
@@ -1936,9 +2003,9 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
                 if (t0 >= lo && t1 <= hi) || (t0 < lo && t1 > hi) {
                     cur
                 } else if (t0 < lo) == (t1 - t0 <= hi - lo) {
-                    cur + (t0 - lo)
+                    unit(cur + (t0 - lo))
                 } else {
-                    cur + (t1 - hi)
+                    unit(cur + (t1 - hi))
                 }
             }
         }
@@ -2010,7 +2077,8 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
     let t = node_rect(n);
     let mut c = Some(n.node);
     while let Some(x) = c {
-        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed).unwrap_or(false) {
+        // (A fixed box positioned against its default anchor can move with the document.)
+        if with_env(|env| env.computed_style(x)).map(|s| s.position == rabbithole_style::Position::Sticky || s.position == rabbithole_style::Position::Fixed && !(s.needs_anchor_layout() && s.references_default_anchor())).unwrap_or(false) {
             // Stuck / fixed in the viewport already.
             return;
         }
@@ -2023,63 +2091,106 @@ fn scroll_into_view(n: NodeRef, block: &str, inline: &str, ancestors: ScrollAnce
         let (sx, sy) = env.scroll();
         let style = root.and_then(|id| env.computed_style(id));
         let (lo_x, lo_y, hi_x, hi_y) = viewing_region(style.as_deref(), sx, sy, vw, vh);
-        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, inline, false).max(0.0);
-        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, block, false).max(0.0);
+        // A vertical root's block axis is x (mirrored in `vertical-rl`).
+        let mode = style.as_deref().map(|s| s.writing_mode).filter(|m| m.is_vertical());
+        let (bx, by) = if mode.is_some() { (block, inline) } else { (inline, block) };
+        let flip_x = mode == Some(rabbithole_style::WritingMode::VerticalRl);
+        // (The embedder clamps to the scroll range.)
+        let nx = aligned(sx, lo_x, hi_x, t.x - ml, t.x + t.w + mr, bx, flip_x);
+        let ny = aligned(sy, lo_y, hi_y, t.y - mt, t.y + t.h + mb, by, false);
         if !only_if_needed || (nx, ny) != (sx, sy) {
             env.set_scroll(nx, ny);
         }
     });
 }
 
-fn scroll_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>)> {
-    match args.first() {
-        Some(v) if v.is_object() => {
+/// The arguments of `scroll()` / `scrollTo()` / `scrollBy()`: either one
+/// `ScrollToOptions` dictionary or the two numbers x and y (CSSOM View
+/// §Extensions to the Element Interface). A single argument that is not
+/// undefined, null or an object is not a dictionary: TypeError.
+pub(crate) fn scroll_to_args(realm: &mut Realm, args: &[Value]) -> JsResult<(Option<f64>, Option<f64>, ScrollBehavior)> {
+    match args.len() {
+        0 => Ok((None, None, ScrollBehavior::Auto)),
+        1 => {
+            let v = &args[0];
+            if v.is_nullish() {
+                return Ok((None, None, ScrollBehavior::Auto));
+            }
+            if !v.is_object() {
+                return Err(realm.throw_type_error("Failed to execute 'scroll' : parameter 1 ('options') is not of type 'ScrollToOptions'."));
+            }
+            // Dictionary members are read in lexicographic order.
+            let behavior = scroll_behavior_member(realm, v)?;
             let x = realm.get_str(v.clone(), "left")?;
             let y = realm.get_str(v.clone(), "top")?;
             let x = if x.is_undefined() { None } else { Some(realm.to_number(x)?) };
             let y = if y.is_undefined() { None } else { Some(realm.to_number(y)?) };
-            Ok((x, y))
+            Ok((x, y, behavior))
         }
-        Some(_) => {
+        _ => {
             let x = realm.to_number(arg(args, 0))?;
             let y = realm.to_number(arg(args, 1))?;
-            Ok((Some(x), Some(y)))
+            Ok((Some(x), Some(y), ScrollBehavior::Auto))
         }
-        None => Ok((None, None)),
     }
+}
+
+/// The `behavior` member of a `ScrollOptions` dictionary: `auto`, `instant`
+/// or `smooth`; anything else is a TypeError.
+pub(crate) fn scroll_behavior_member(realm: &mut Realm, dict: &Value) -> JsResult<ScrollBehavior> {
+    Ok(match dict_str(realm, dict, "behavior")?.as_deref() {
+        None | Some("auto") => ScrollBehavior::Auto,
+        Some("instant") => ScrollBehavior::Instant,
+        Some("smooth") => ScrollBehavior::Smooth,
+        Some(other) => {
+            return Err(realm.throw_type_error(&format!("The provided value '{other}' is not a valid enum value of type ScrollBehavior.")));
+        }
+    })
+}
+
+/// Run a script scroll with `behavior`, then go back to instant scrolls.
+pub(crate) fn with_scroll_behavior<R>(behavior: ScrollBehavior, f: impl FnOnce() -> R) -> R {
+    with_env(|env| env.set_scroll_behavior(behavior));
+    let r = f();
+    with_env(|env| env.set_scroll_behavior(ScrollBehavior::Instant));
+    r
 }
 
 fn e_scroll_to(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollTo")?;
-    let (x, y) = scroll_args(realm, args)?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (cx, cy) = env.scroll();
-            env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
-        });
-    } else {
-        let z = f64::from(element_zoom(n));
-        set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
-    }
+    let (x, y, behavior) = scroll_to_args(realm, args)?;
+    with_scroll_behavior(behavior, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (cx, cy) = env.scroll();
+                env.set_scroll(x.map(|v| v as f32).unwrap_or(cx), y.map(|v| v as f32).unwrap_or(cy));
+            });
+        } else {
+            let z = f64::from(element_zoom(n));
+            set_element_scroll(realm, &this, n, x.map(|v| v * z), y.map(|v| v * z));
+        }
+    });
     Ok(Value::Undefined)
 }
 
 fn e_scroll_by(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<Value> {
     let n = this_node(realm, &this, "scrollBy")?;
-    let (x, y) = scroll_args(realm, args)?;
-    if is_document_scroller(n) {
-        with_env(|env| {
-            let (cx, cy) = env.scroll();
-            env.set_scroll_relative(true);
-            env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
-            env.set_scroll_relative(false);
-        });
-    } else if let Some((cx, cy)) = element_scroll_offset(n) {
-        let z = f64::from(element_zoom(n));
-        with_env(|env| env.set_scroll_relative(true));
-        set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
-        with_env(|env| env.set_scroll_relative(false));
-    }
+    let (x, y, behavior) = scroll_to_args(realm, args)?;
+    with_scroll_behavior(behavior, || {
+        if is_document_scroller(n) {
+            with_env(|env| {
+                let (cx, cy) = env.scroll();
+                env.set_scroll_relative(true);
+                env.set_scroll(cx + x.unwrap_or(0.0) as f32, cy + y.unwrap_or(0.0) as f32);
+                env.set_scroll_relative(false);
+            });
+        } else if let Some((cx, cy)) = element_scroll_offset(n) {
+            let z = f64::from(element_zoom(n));
+            with_env(|env| env.set_scroll_relative(true));
+            set_element_scroll(realm, &this, n, Some(cx as f64 + x.unwrap_or(0.0) * z), Some(cy as f64 + y.unwrap_or(0.0) * z));
+            with_env(|env| env.set_scroll_relative(false));
+        }
+    });
     Ok(Value::Undefined)
 }
 
@@ -2185,7 +2296,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
             if *last != node || style.display == Display::None || style.visibility != Visibility::Visible {
                 return false;
             }
-            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden) {
+            if ancestors.iter().any(|(_, s)| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -2204,7 +2315,7 @@ fn focus_target_is_rendered(node: NodeId) -> bool {
         let mut ancestor = env.doc().flat_parent(node);
         while let Some(parent) = ancestor {
             if parent == Document::ROOT { return true; }
-            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden) {
+            if env.computed_style(parent).is_some_and(|style| style.display == Display::None || style.content_visibility_hidden && !style.content_visibility_auto) {
                 return false;
             }
             let doc = env.doc();
@@ -2312,6 +2423,15 @@ impl crate::focus::FocusContext for Realm {
 
     fn dispatch_focus_event(&mut self, node: NodeId, related: Option<NodeId>, event_type: &str) {
         let target = TargetKey::Node(NodeRef::main(node));
+        if event_type == "blur" {
+            // Leaving a control the user edited gives it user validity.
+            with_doc(0, |doc| {
+                if doc.attr(node, rabbithole_css::selector::USER_EDITED_ATTR).is_some() {
+                    doc.set_state_attr(node, rabbithole_css::selector::USER_EDITED_ATTR, None);
+                    doc.set_state_attr(node, rabbithole_css::selector::USER_VALIDITY_ATTR, Some(""));
+                }
+            });
+        }
         crate::events::dispatch(self, target, event_type, crate::EventInit::focus(event_type, related), true);
     }
 
@@ -2802,6 +2922,18 @@ fn input_value_set(realm: &mut Realm, this: Value, args: &[Value]) -> JsResult<V
 pub(crate) fn mark_focusable(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
     if let Some(n) = node_of(realm, &arg(args, 0)) {
         state().borrow_mut().implicitly_focusable.insert(n);
+    }
+    Ok(Value::Undefined)
+}
+
+/// `setCustomStates(element, states)`: the custom states of a custom element
+/// (`ElementInternals.states`), joined by U+001F, for `:state()`.
+pub(crate) fn set_custom_states(realm: &mut Realm, _this: Value, args: &[Value]) -> JsResult<Value> {
+    let Some(n) = node_of(realm, &arg(args, 0)) else { return Ok(Value::Undefined) };
+    let states = arg_str(realm, args, 1)?;
+    with_doc(n.doc, |doc| doc.set_attr(n.node, rabbithole_css::selector::STATES_ATTR, (!states.is_empty()).then_some(states.as_str())));
+    if n.doc == 0 {
+        mark_dirty();
     }
     Ok(Value::Undefined)
 }
@@ -3556,6 +3688,14 @@ pub(crate) fn form_reset(realm: &mut Realm, this: Value, _: &[Value]) -> JsResul
         return Ok(Value::Undefined);
     }
     let controls: Vec<NodeId> = with_doc(n.doc, |doc| doc.form_controls(n.node).filter(|&d| matches!(doc.tag(d), Some("input" | "select" | "textarea"))).collect());
+    // Resetting clears the user validity (HTML "reset algorithm").
+    with_doc(n.doc, |doc| {
+        for &c in &controls {
+            if doc.attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR).is_some() {
+                doc.set_state_attr(c, rabbithole_css::selector::USER_VALIDITY_ATTR, None);
+            }
+        }
+    });
     for c in controls {
         let cr = NodeRef { doc: n.doc, node: c };
         let tag = tag_of(cr).unwrap_or_default();
@@ -3968,7 +4108,7 @@ pub(crate) const EVENT_HANDLER_NAMES: &[&str] = &[
     "pointerout", "pointerenter", "pointerleave", "pointercancel", "drag", "dragstart", "dragend", "dragover", "dragenter", "dragleave", "drop",
     "animationstart", "animationend", "animationiteration", "transitionend", "transitionstart", "select", "invalid", "toggle", "play", "pause",
     "ended", "canplay", "loadeddata", "loadedmetadata", "timeupdate", "volumechange", "cut", "copy", "paste", "beforeinput", "compositionstart",
-    "compositionend", "auxclick", "search",
+    "compositionend", "auxclick", "search", "contentvisibilityautostatechange", "scrollsnapchange", "scrollsnapchanging",
 ];
 
 pub(crate) fn install(realm: &mut Realm) {
@@ -4996,6 +5136,7 @@ fn e_remove_attribute_ns(realm: &mut Realm, this: Value, args: &[Value]) -> JsRe
             crate::aria::attribute_changed(n, &k);
         }
         crate::shadow::on_attribute(n, &k, old.clone(), None);
+        crate::canvas2d::attribute_changed(realm, n, &k);
         node::record_attribute(realm, n, &k, old);
         if n.doc == 0 {
             mark_dirty();
@@ -5111,8 +5252,28 @@ rabbithole_tls::thread_local! {
     /// (`screen.orientation.lock`), as the API's keyword; read by the
     /// embedder (Android turns it into the activity's orientation).
     static ORIENTATION_LOCK: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The fullscreen element was asked for with a keyboard lock.
+    static KEYBOARD_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The embedder can rotate the screen (Android).
     static ORIENTATION_SUPPORTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the fullscreen page on this thread asked for the keyboard: Escape
+/// is then its own unless it is held.
+pub fn keyboard_lock() -> bool {
+    KEYBOARD_LOCK.with(|l| l.get())
+}
+
+/// Forget the keyboard lock (fullscreen ended).
+pub fn clear_keyboard_lock() {
+    KEYBOARD_LOCK.with(|l| l.set(false));
+}
+
+/// `N.keyboardLock(on)`: what the last fullscreen request asked for.
+pub(crate) fn keyboard_lock_native(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let on = realm.to_boolean(&arg(args, 0));
+    KEYBOARD_LOCK.with(|l| l.set(on));
+    Ok(Value::Undefined)
 }
 
 /// The orientation a fullscreen page locked on this thread, if any.
@@ -5148,8 +5309,57 @@ pub(crate) fn bars_visible(_realm: &mut Realm, _: Value, _: &[Value]) -> JsResul
 /// lasts `ms` more milliseconds (0 consumes it).
 pub(crate) fn set_user_activation(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
     let ms = realm.to_number(arg(args, 0))?;
-    with_env(|env| env.set_user_activation(if ms.is_finite() { ms.max(0.0) } else { 0.0 }));
+    let ms = if ms.is_finite() { ms.max(0.0) } else { 0.0 };
+    if ms > 0.0 {
+        let until = with_env(|env| env.now_ms()) + ms;
+        let state = state();
+        let mut st = state.borrow_mut();
+        st.activation_until = until;
+        st.has_been_active = true;
+    } else {
+        // Spending it takes it from every document.
+        state().borrow_mut().activation_until = 0.0;
+        for entry in crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten()) {
+            entry.state.borrow_mut().activation_until = 0.0;
+        }
+    }
+    with_env(|env| env.set_user_activation(ms));
     Ok(Value::Undefined)
+}
+
+/// `N.hasTransientActivation()`, from what was recorded here: the objects
+/// the page sees are not consulted.
+pub(crate) fn has_transient_activation(realm: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    let now = with_env(|env| env.now_ms());
+    if state().borrow().activation_until > now {
+        return Ok(Value::Bool(true));
+    }
+    // A gesture also activates the ancestors of its document and its
+    // same-origin descendants (the agent's documents), not its siblings.
+    let activated: Vec<(u64, bool)> = crate::agent::table(realm).iter().flat_map(|table| table.entries.iter().flatten())
+        .filter(|entry| entry.state.borrow().activation_until > now)
+        .map(|entry| (entry.frame, entry.attached))
+        .collect();
+    let active = with_env(|env| {
+        let own = env.frame_id();
+        let below = |mut frame: u64, ancestor: u64| {
+            while let Some(parent) = env.frame_parent(frame) {
+                if parent == ancestor {
+                    return true;
+                }
+                frame = parent;
+            }
+            false
+        };
+        // (A document its frame has left no longer passes it downwards.)
+        activated.iter().any(|&(frame, attached)| below(frame, own) || attached && below(own, frame))
+    });
+    Ok(Value::Bool(active))
+}
+
+/// `N.hasStickyActivation()`: the document has had a user activation.
+pub(crate) fn has_sticky_activation(_: &mut Realm, _: Value, _: &[Value]) -> JsResult<Value> {
+    Ok(Value::Bool(state().borrow().has_been_active))
 }
 
 /// `N.fullscreenAllowed()`: the "fullscreen" permissions-policy feature

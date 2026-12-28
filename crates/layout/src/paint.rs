@@ -618,7 +618,7 @@ fn filter_region(canvas: &mut Canvas, region: Rect, filters: &[rabbithole_style:
 }
 
 /// Premultiplied ARGB8 in device pixels, cropped to the visible video.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct RasterForeground {
     width: usize,
     pixels: Vec<u32>,
@@ -909,6 +909,58 @@ impl PageLayer {
         })
     }
 
+    /// This fixed layer, painted from `old`, brought up to date for `new`
+    /// (same `w`x`h`, scale and fonts) by painting again only the rectangles
+    /// where the two differ, such as a canvas that drew. Gives the pixels and
+    /// bands [`PageLayer::fixed`] gives for `new`, and the device pixels
+    /// painted. `None` when that cannot be promised cheaply: the change is
+    /// large, meets a group that reads or spreads over its neighbours, or
+    /// puts ink into (or takes all of it from) a row, which would change
+    /// the bands. (`RH_NO_FIXED_PATCH=1` always returns `None`.)
+    pub fn fixed_patched(&self, old: &[DisplayItem], new: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster) -> Option<(Self, u64)> {
+        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("RH_NO_FIXED_PATCH").is_some()) { return None; }
+        // Images drawn with the quicker scaling may differ outside the damage.
+        if self.motion != LayerMotion::Fixed || w == 0 || h == 0 || fast_images().is_some() { return None; }
+        let width = w as usize;
+        let whole_rows = |(r, f): &(Rect, RasterForeground)| r.x == 0.0 && f.width == width && r.y >= 0.0 && r.y.fract() == 0.0 && r.bottom() <= h as f32;
+        if !self.bands.iter().all(whole_rows) { return None; }
+        let damage = crate::damage::items_damage(old, new, (0.0, 0.0))?;
+        if group_meets(old, &damage) || group_meets(new, &damage) { return None; }
+        let mut rects = Vec::with_capacity(damage.len());
+        let mut area = 0u64;
+        for r in &damage {
+            let edge = |v: f32, max: u32| v.clamp(0.0, max as f32) as u32;
+            let (x0, y0) = (edge((r.x * scale).floor(), w), edge((r.y * scale).floor(), h));
+            let (x1, y1) = (edge((r.right() * scale).ceil(), w), edge((r.bottom() * scale).ceil(), h));
+            if x0 >= x1 || y0 >= y1 { continue; }
+            area += u64::from(x1 - x0) * u64::from(y1 - y0);
+            rects.push((x0, y0, x1 - x0, y1 - y0));
+        }
+        if area * 2 > u64::from(w) * u64::from(h) { return None; }
+        let mut bands: Vec<(Rect, RasterForeground)> = self.bands.iter()
+            .map(|(r, f)| (*r, RasterForeground { width: f.width, pixels: f.pixels.clone() })).collect();
+        let view = tile::TileView::layer(scale, (0.0, 0.0));
+        for (x, y, rw, rh) in rects {
+            let pixels = tile::raster_layer_pixels(new, None, tile::TileRect::new(x as i32, y as i32, rw, rh), &view, fonts);
+            for (row, src) in (y..y + rh).zip(pixels.chunks_exact(rw as usize)) {
+                // Compact fills have no pixels to patch.
+                if self.solids.iter().any(|s| { let (top, rows, ..) = s.parts(); row >= top && row < top + rows }) { return None; }
+                let inked = |p: &[u32]| p.iter().any(|p| p >> 24 != 0);
+                match bands.iter_mut().find(|(r, _)| row >= r.y as u32 && row < r.bottom() as u32) {
+                    Some((r, f)) => {
+                        let at = (row - r.y as u32) as usize * width;
+                        f.pixels[at + x as usize..at + (x + rw) as usize].copy_from_slice(src);
+                        if !inked(&f.pixels[at..at + width]) { return None; }
+                    }
+                    None if inked(src) => return None,
+                    None => {}
+                }
+            }
+        }
+        Some((Self { bands, solids: self.solids.clone(), motion: self.motion }, area))
+    }
+
     /// Viewport-fixed items start with an opaque rectangle that covers the
     /// whole `w`x`h` canvas (nothing before it, no clip around it).
     #[doc(hidden)]
@@ -964,24 +1016,50 @@ impl PageLayer {
         Some(Self { bands, solids, motion: LayerMotion::Fixed })
     }
 
+    /// Where the effects of a [`PageLayer::fixed_backdrop`] run draw, in
+    /// device pixels: the whole viewport when that is not known.
+    fn fixed_backdrop_regions(items: &[DisplayItem], w: u32, h: u32, scale: f32) -> Vec<Rect> {
+        let full = Rect::new(0.0, 0.0, w as f32, h as f32);
+        match backdrop_regions(items) {
+            Some(regions) => regions.into_iter().map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale).intersect(&full)).filter(|r| !r.is_empty()).collect(),
+            None => vec![full],
+        }
+    }
+
+    /// The pixels of `below` that [`PageLayer::fixed_backdrop`] depends on:
+    /// the same items over the same ones give the same layer. (An effect
+    /// reads only inside its box, whose edges snap to device pixels.)
+    pub fn fixed_backdrop_reads(items: &[DisplayItem], scale: f32, below: &Canvas) -> Vec<u32> {
+        let (w, h) = (below.width as usize, below.height as usize);
+        let mut out = Vec::new();
+        for r in Self::fixed_backdrop_regions(items, below.width, below.height, scale) {
+            let (x0, x1) = ((r.x.floor() as usize).saturating_sub(2), (r.right().ceil() as usize + 2).min(w));
+            for y in (r.y.floor() as usize).saturating_sub(2)..(r.bottom().ceil() as usize + 2).min(h) {
+                out.extend_from_slice(&below.data[y * w + x0..y * w + x1]);
+            }
+        }
+        out
+    }
+
     /// Viewport-fixed items that read the pixels below them, painted over
     /// `below` (the page as shown at the frame's scroll, `w`×`h`). Where
     /// such an effect draws, the layer is opaque: a snapshot of its result
     /// that stays in place until the next repaint.
-    pub fn fixed_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, below: &Canvas) -> Self {
-        let paint = |canvas: &mut Canvas| {
-            canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
-            paint_items(items, canvas, fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
-            canvas.pop_transform();
-        };
+    /// `before`: the layer the same items gave at the same size and scale
+    /// over other pixels. Only what the effects draw is painted again then.
+    pub fn fixed_backdrop(items: &[DisplayItem], w: u32, h: u32, scale: f32, fonts: &dyn TextRaster, below: &Canvas, before: Option<&PageLayer>) -> Self {
         let full = Rect::new(0.0, 0.0, w as f32, h as f32);
-        let regions: Vec<Rect> = match backdrop_regions(items) {
-            Some(regions) => regions.into_iter().map(|r| Rect::new(r.x * scale, r.y * scale, r.w * scale, r.h * scale).intersect(&full)).filter(|r| !r.is_empty()).collect(),
-            None => vec![full],
-        };
+        let regions = Self::fixed_backdrop_regions(items, w, h, scale);
         let mut page = Canvas::new(w, h);
         page.data.copy_from_slice(&below.data[..(w * h) as usize]);
-        paint(&mut page);
+        // Nothing of this paint is used outside the regions. (Two pixels
+        // more: the effects snap their boxes to device pixels.)
+        let drawn = regions.iter().skip(1).fold(regions.first().copied().unwrap_or_default(), |a, r| a.union(r));
+        page.push_clip(Rect::new(drawn.x.floor() - 2.0, drawn.y.floor() - 2.0, drawn.w.ceil() + 5.0, drawn.h.ceil() + 5.0).intersect(&full));
+        page.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+        paint_items(items, &mut page, fonts, 0.0, 0.0, full, (0.0, 0.0));
+        page.pop_transform();
+        page.pop_clip();
         let width = w as usize;
         let covers = |r: &Rect| r.x <= 0.0 && r.y <= 0.0 && r.right() >= full.w && r.bottom() >= full.h;
         if regions.iter().any(covers) {
@@ -990,15 +1068,20 @@ impl PageLayer {
             return Self { bands: vec![(full, RasterForeground { width, pixels: page.data })], solids: Vec::new(), motion: LayerMotion::Fixed };
         }
         // Effects only change their regions, which the snapshot replaces:
-        // the transparent layer is painted without them.
-        let plain: Vec<DisplayItem> = items.iter()
-            .filter(|i| !matches!(i, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. }))
-            .cloned().collect();
-        let mut layer = Self::from_paint(w, h, LayerMotion::Fixed, |canvas| {
+        // the transparent layer is painted without them. (Over other pixels
+        // it is the same there, so `before` serves as well.)
+        let plain = |canvas: &mut Canvas| {
+            let plain: Vec<DisplayItem> = items.iter()
+                .filter(|i| !matches!(i, DisplayItem::BackdropFilter { .. } | DisplayItem::LayerBlend(_) | DisplayItem::Blended { .. }))
+                .cloned().collect();
             canvas.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
             paint_items(&plain, canvas, fonts, 0.0, 0.0, full, (0.0, 0.0));
             canvas.pop_transform();
-        });
+        };
+        let mut layer = match before {
+            Some(b) => Self { bands: b.bands.clone(), solids: b.solids.clone(), motion: LayerMotion::Fixed },
+            None => Self::from_paint(w, h, LayerMotion::Fixed, plain),
+        };
         // Rows as full-width bands, like the rest of the layer.
         let mut pixels = vec![0u32; width * h as usize];
         for (bounds, band) in &layer.bands {
@@ -1316,6 +1399,35 @@ impl PageLayer {
             band.paint(dst, bounds.translate(at.0, at.1), area);
         }
     }
+}
+
+/// Whether a group of `items` (at the top level: a group bounds all it
+/// holds) that composites its content as a whole, or reads what is around it,
+/// reaches into `damage` (CSS px of a fixed run). 3D groups and `url()`
+/// filters count wherever they are. Clips are ignored, which only widens a
+/// group.
+fn group_meets(items: &[DisplayItem], damage: &[Rect]) -> bool {
+    use DisplayItem as D;
+    let mut transforms: Vec<Matrix> = vec![[1.0, 0.0, 0.0, 1.0, 0.0, 0.0]];
+    for item in items {
+        let top = *transforms.last().expect("identity");
+        let (bounds, grow) = match item {
+            D::PushTransform(m) => { transforms.push(rabbithole_style::multiply_matrix(top, *m)); continue; }
+            D::PopTransform => { if transforms.len() > 1 { transforms.pop(); } continue; }
+            D::PushLayer(r) => (*r, 0.0),
+            D::Blended { bounds, .. } | D::Isolated { bounds, .. } => (*bounds, 0.0),
+            D::Filtered { bounds, filters, svg: None, .. } => (*bounds, crate::filter::spread(filters)),
+            D::BackdropFilter { rect, filters, svg: None, .. } => (*rect, crate::filter::spread(filters)),
+            D::Filtered { .. } | D::BackdropFilter { .. } | D::Transform3d(_) => return true,
+            // Blend modes and masks act on the layer around them, which its
+            // `PushLayer` has been checked for.
+            _ => continue,
+        };
+        let grown = Rect::new(bounds.x - grow, bounds.y - grow, bounds.w + 2.0 * grow, bounds.h + 2.0 * grow);
+        let device = rabbithole_gfx::path::transform_rect_bounds(&top, grown);
+        if damage.iter().any(|d| !d.intersect(&device).is_empty()) { return true; }
+    }
+    false
 }
 
 /// Sub-pixel offset that keeps a stuck sticky box at its exact viewport
@@ -3729,6 +3841,76 @@ mod item_profile_tests {
         assert!(text.starts_with("Filtered {"));
     }
 
+    /// Pixels outside [`PageLayer::fixed_backdrop_reads`] may be anything:
+    /// the layer is the same. And it is not when one it reads changes.
+    #[test]
+    fn a_fixed_backdrop_layer_depends_only_on_the_pixels_it_says_it_reads() {
+        use rabbithole_style::FilterOp;
+        let fonts = FontContext::new();
+        let (w, h) = (300u32, 260u32);
+        let r = |x, y, w, h| Rect::new(x, y, w, h);
+        let filter = |rect, radius: f32, filters: Vec<FilterOp>| DisplayItem::BackdropFilter { rect, radii: [(radius, radius); 4], filters, svg: None };
+        let tint = |rect, a| DisplayItem::Rect { rect, color: Color::rgba(15, 44, 80, a), radius: 5.0 };
+        let box1 = r(10.3, 12.7, 41.2, 30.9);
+        let runs: Vec<(&str, Vec<DisplayItem>, bool)> = vec![
+            ("blur", vec![filter(box1, 6.0, vec![FilterOp::Blur(4.0)]), tint(box1, 120)], true),
+            ("wide blur", vec![filter(box1, 0.0, vec![FilterOp::Blur(22.0)]), tint(box1, 90)], true),
+            ("two that overlap", vec![filter(box1, 0.0, vec![FilterOp::Blur(3.0)]), filter(r(30.0, 30.0, 40.0, 40.0), 9.0, vec![FilterOp::Blur(6.0), FilterOp::Invert(1.0)])], true),
+            ("moved", vec![DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, 17.4, 5.6]), filter(box1, 6.0, vec![FilterOp::Blur(5.0)]), tint(box1, 50), DisplayItem::PopTransform], true),
+            ("scaled", vec![DisplayItem::PushTransform([1.5, 0.0, 0.0, 1.5, 3.0, 2.0]), filter(box1, 6.0, vec![FilterOp::Blur(5.0)]), DisplayItem::PopTransform], false),
+            ("under other items", vec![tint(r(0.0, 20.0, 110.0, 12.0), 140), filter(box1, 6.0, vec![FilterOp::Blur(4.0)]), tint(r(5.0, 30.0, 90.0, 9.0), 100)], true),
+            ("in a translucent layer", vec![DisplayItem::PushLayer(r(4.0, 6.0, 60.0, 50.0)), filter(box1, 6.0, vec![FilterOp::Blur(4.0)]), tint(box1, 120), DisplayItem::PopLayer(0.6)], true),
+            ("cut by the viewport", vec![filter(r(-20.0, -8.0, 60.0, 40.0), 0.0, vec![FilterOp::Blur(4.0)])], true),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed >> 20) as u32 | 0xff00_0000 };
+        for (name, items, bounded) in &runs {
+            for scale in [1.0f32, 1.25, 2.625] {
+                let index = Canvas::from_pixels(w, h, (0..w * h).collect());
+                let read = PageLayer::fixed_backdrop_reads(items, scale, &index);
+                assert_eq!(read.len() < (w * h) as usize, *bounded, "{name} at {scale}: reads {} pixels", read.len());
+                let one = Canvas::from_pixels(w, h, (0..w * h).map(|_| random()).collect());
+                let mut two = Canvas::from_pixels(w, h, (0..w * h).map(|_| random()).collect());
+                for &i in &read { two.data[i as usize] = one.data[i as usize]; }
+                assert_eq!(PageLayer::fixed_backdrop_reads(items, scale, &one), PageLayer::fixed_backdrop_reads(items, scale, &two));
+                let show = |below: &Canvas| {
+                    let layer = PageLayer::fixed_backdrop(items, w, h, scale, &fonts, below, None);
+                    let mut c = Canvas::new(w, h);
+                    layer.paint(&mut c, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+                    c.data
+                };
+                assert!(show(&one) == show(&two), "{name} at {scale}: a pixel that was not read changed the layer");
+                // Over other pixels: what an earlier layer gives, a new one gives, and it is what
+                // painting the whole run over them shows.
+                let mut three = Canvas::from_pixels(w, h, (0..w * h).map(|_| random()).collect());
+                let old = PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &one, None);
+                let shown = |layer: PageLayer| {
+                    let mut c = Canvas::from_pixels(w, h, three.data.clone());
+                    layer.paint(&mut c, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+                    c.data
+                };
+                let again = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, Some(&old)));
+                let new = shown(PageLayer::fixed_backdrop(items, w, h, scale, &fonts, &three, None));
+                three.push_transform([scale, 0.0, 0.0, scale, 0.0, 0.0]);
+                paint_items(items, &mut three, &fonts, 0.0, 0.0, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+                three.pop_transform();
+                let differ = |a: &[u32], b: &[u32]| a.iter().zip(b).filter(|(a, b)| (**a ^ **b) & 0xff_ffff != 0).count();
+                assert_eq!(differ(&again, &new), 0, "{name} at {scale}: painted over an earlier layer");
+                // The same where the effects draw; elsewhere translucent boxes merged in the layer
+                // are rounded once more than on the page.
+                let regions = PageLayer::fixed_backdrop_regions(items, w, h, scale);
+                for (i, (a, b)) in new.iter().zip(&three.data).enumerate() {
+                    let (x, y) = ((i as u32 % w) as f32, (i as u32 / w) as f32);
+                    let inside = regions.iter().any(|r| x >= r.x.floor() && x < r.right().ceil() && y >= r.y.floor() && y < r.bottom().ceil());
+                    let level = [0, 8, 16].map(|s| (a >> s & 0xff).abs_diff(b >> s & 0xff)).into_iter().max().unwrap();
+                    assert!(level <= if inside { 0 } else { 2 }, "{name} at {scale}: {level} levels from painting the whole run at {x},{y} (in an effect: {inside})");
+                }
+                for p in &mut two.data { *p = random(); }
+                assert!(show(&one) != show(&two), "{name} at {scale}: the layer shows nothing of what is below");
+            }
+        }
+    }
+
     #[test]
     fn sticky_backdrop_rows_match_a_full_surface_with_fractional_scroll_and_scale() {
         use rabbithole_style::computed::{Edges, Length};
@@ -3933,5 +4115,149 @@ mod opaque_fixed_layer_tests {
         soft[1] = rect(0.0, 0.0, cw, ch, Color::rgba(240, 240, 235, 200));
         assert!(!opaque_cover(&soft, w, h, scale));
         same(&PageLayer::fixed(&soft, w, h, scale, &fonts), &two_rasters(&soft, w, h, scale));
+    }
+}
+
+#[cfg(test)]
+mod fixed_patch_tests {
+    use super::*;
+    use crate::display_list::DisplayItem as D;
+    use rabbithole_gfx::{FontContext, Image, Radii};
+    use std::sync::Arc;
+
+    /// A 300x150 canvas picture of one colour with a dot at `dot`.
+    fn picture(colour: [u8; 4], dot: usize) -> D {
+        let mut rgba: Vec<u8> = colour.iter().copied().cycle().take(300 * 150 * 4).collect();
+        for y in 40..70 {
+            rgba[(y * 300 + dot) * 4..(y * 300 + dot + 30) * 4].fill(255);
+        }
+        let image = Arc::new(Image::new(300, 150, rgba));
+        D::Image { rect: Rect::new(50.25, 200.5, 300.0, 150.0), src: Rect::new(0.0, 0.0, 300.0, 150.0), image, opacity: 1.0, zoom: 1.0, pixelated: false }
+    }
+
+    /// A fixed box from row 60 with a gradient-like background, a rounded
+    /// panel and a scroller around the picture.
+    fn scene(inside: Vec<D>, background: Color) -> Vec<D> {
+        let round = |rect, color: Color| D::RectRadii { rect, radii: [(24.0, 24.0); 4], paint: Paint::Solid(color) };
+        let mut items = vec![D::PushFixed, D::Rect { rect: Rect::new(0.0, 60.0, 400.0, 540.0), color: background, radius: 0.0 },
+            D::PushClip(Rect::new(0.0, 60.0, 400.0, 540.0)), D::PushTransform([1.0, 0.0, 0.0, 1.0, 0.0, -12.5]),
+            round(Rect::new(20.0, 90.0, 360.0, 420.0), Color::rgba(255, 255, 255, 40))];
+        items.extend(inside);
+        items.extend([D::PopTransform, D::PopClip, D::PopFixed]);
+        items
+    }
+
+    fn pixels(layer: &PageLayer) -> Vec<(Rect, usize, Vec<u32>)> {
+        layer.band_list().iter().map(|(r, f)| (*r, f.parts().0, f.parts().1.to_vec())).collect()
+    }
+
+    fn patch(old: &[D], new: &[D], scale: f32) -> Option<(PageLayer, u64)> {
+        let fonts = FontContext::new();
+        let (w, h) = ((400.0 * scale) as u32, (640.0 * scale) as u32);
+        PageLayer::fixed(old, w, h, scale, &fonts).fixed_patched(old, new, w, h, scale, &fonts)
+    }
+
+    const BACK: Color = Color::rgb(20, 40, 70);
+
+    #[test]
+    fn a_new_picture_gives_the_bands_of_a_whole_paint() {
+        for background in [BACK, Color::rgba(20, 40, 70, 200)] {
+            for scale in [1.0, 1.25, 2.0, 2.625] {
+                let fonts = FontContext::new();
+                let (w, h) = ((400.0 * scale) as u32, (640.0 * scale) as u32);
+                let old = scene(vec![picture([200, 30, 30, 180], 10)], background);
+                for new in [picture([30, 200, 30, 255], 90), picture([200, 30, 30, 180], 13)] {
+                    let new = scene(vec![new], background);
+                    let (patched, area) = patch(&old, &new, scale).expect("patched");
+                    assert_eq!(pixels(&patched), pixels(&PageLayer::fixed(&new, w, h, scale, &fonts)), "scale {scale}");
+                    let picture = (300.0 * scale) as u64 * (150.0 * scale) as u64;
+                    assert!(area > 0 && area <= picture * 2, "scale {scale}: {area} of {picture}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_group_over_the_change_is_painted_whole() {
+        let group = |dot| scene(vec![D::PushLayer(Rect::new(40.0, 190.0, 320.0, 170.0)), picture([9, 9, 9, 255], dot), D::PopLayer(0.7)], BACK);
+        assert!(patch(&group(10), &group(90), 1.0).is_none());
+        let filtered = |dot| scene(vec![D::Filtered { bounds: Rect::new(50.0, 200.0, 300.0, 150.0), filters: vec![rabbithole_style::FilterOp::Blur(2.0)], items: vec![picture([9, 9, 9, 255], dot)], svg: None }], BACK);
+        assert!(patch(&filtered(10), &filtered(90), 1.0).is_none());
+        // A group elsewhere does not matter.
+        let beside = |dot| scene(vec![picture([9, 9, 9, 255], dot), D::PushLayer(Rect::new(20.0, 500.0, 40.0, 20.0)), D::PopLayer(0.5)], BACK);
+        assert!(patch(&beside(10), &beside(90), 1.0).is_some());
+    }
+
+    #[test]
+    fn a_blended_and_masked_group_counts_only_where_it_lies() {
+        let fonts = FontContext::new();
+        let grouped = |area: Rect, inside: Vec<D>| {
+            let half = D::Rect { rect: Rect::new(area.x, area.y, area.w / 2.0, area.h), color: Color::rgba(0, 0, 0, 160), radius: 0.0 };
+            let mut group = vec![D::PushLayer(area), D::LayerBlend(1), D::LayerMask(vec![half]),
+                D::Rect { rect: area, color: Color::rgb(200, 120, 40), radius: 0.0 }];
+            group.extend(inside);
+            group.push(D::PopLayer(0.8));
+            group
+        };
+        for scale in [1.0, 2.625] {
+            let (w, h) = ((400.0 * scale) as u32, (640.0 * scale) as u32);
+            let beside = |dot| {
+                let mut inside = grouped(Rect::new(30.0, 470.0, 300.0, 60.0), Vec::new());
+                inside.insert(0, picture([9, 90, 9, 255], dot));
+                scene(inside, BACK)
+            };
+            let (patched, _) = patch(&beside(10), &beside(90), scale).expect("a group away from the change");
+            assert_eq!(pixels(&patched), pixels(&PageLayer::fixed(&beside(90), w, h, scale, &fonts)), "scale {scale}");
+            let over = |dot| scene(grouped(Rect::new(40.0, 180.0, 320.0, 190.0), vec![picture([9, 90, 9, 255], dot)]), BACK);
+            assert!(patch(&over(10), &over(90), scale).is_none());
+        }
+    }
+
+    #[test]
+    fn effects_elsewhere_in_a_scroller_beside_the_picture_leave_the_patch() {
+        let fonts = FontContext::new();
+        let tile = |y| Rect::new(40.0, y, 200.0, 40.0);
+        let effects = |dot| {
+            let ink = |y| D::Rect { rect: tile(y), color: Color::rgba(230, 140, 40, 200), radius: 6.0 };
+            scene(vec![
+                picture([9, 90, 9, 200], dot),
+                D::BackdropFilter { rect: tile(400.0), radii: [(8.0, 8.0); 4], filters: vec![rabbithole_style::FilterOp::Blur(4.0)], svg: None },
+                ink(400.0),
+                D::Blended { bounds: tile(450.0), mode: 1, opacity: 0.9, items: vec![ink(450.0)] },
+                D::PushLayer(tile(500.0)), D::LayerBlend(2), D::LayerMask(vec![ink(500.0)]), ink(500.0), D::PopLayer(0.8),
+            ], BACK)
+        };
+        for scale in [1.0, 2.625] {
+            let (w, h) = ((400.0 * scale) as u32, (640.0 * scale) as u32);
+            let (patched, area) = patch(&effects(10), &effects(90), scale).expect("patched");
+            assert!(area < u64::from(w) * u64::from(h) / 2);
+            assert_eq!(pixels(&patched), pixels(&PageLayer::fixed(&effects(90), w, h, scale, &fonts)), "scale {scale}");
+        }
+    }
+
+    #[test]
+    fn a_large_change_or_one_that_moves_the_bands_is_painted_whole() {
+        let old = scene(vec![picture([9, 9, 9, 255], 10)], BACK);
+        assert!(patch(&old, &scene(vec![picture([9, 9, 9, 255], 10)], Color::BLACK), 1.0).is_none());
+        // Ink in rows that had none, and rows that lose all of theirs.
+        let lone = |y| vec![D::PushFixed, D::Rect { rect: Rect::new(10.0, y, 50.0, 20.0), color: BACK, radius: 0.0 }, D::PopFixed];
+        assert!(patch(&lone(100.0), &lone(300.0), 1.0).is_none());
+    }
+
+    #[test]
+    fn a_layer_painted_in_strips_is_patched_like_a_whole_one() {
+        let fonts = FontContext::new();
+        let (w, h) = (1000u32, 1600u32);
+        let old = scene(vec![picture([200, 30, 30, 255], 10)], BACK);
+        let new = scene(vec![picture([200, 30, 30, 255], 90)], BACK);
+        let bounded = PageLayer::fixed_bounded(&old, w, h, 2.5, &fonts, 64 << 20).expect("bounded");
+        let (patched, _) = bounded.fixed_patched(&old, &new, w, h, 2.5, &fonts).expect("patched");
+        let want = PageLayer::fixed_bounded(&new, w, h, 2.5, &fonts, 64 << 20).expect("bounded");
+        let show = |l: &PageLayer| {
+            let mut canvas = Canvas::new(w, h);
+            l.paint(&mut canvas, Rect::new(0.0, 0.0, w as f32, h as f32), (0.0, 0.0));
+            canvas.data
+        };
+        assert_eq!(show(&patched), show(&want));
     }
 }

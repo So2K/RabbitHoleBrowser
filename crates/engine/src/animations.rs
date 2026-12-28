@@ -22,7 +22,7 @@ use std::rc::Rc;
 
 use rabbithole_dom::NodeId;
 use rabbithole_gfx::{path::SvgPathCommand, Color};
-use rabbithole_script::{EventDetail, EventInit};
+use rabbithole_script::{key_node, key_pseudo, EventDetail, EventInit};
 use rabbithole_style::{BorderImageWidth, AlignFlags, ContentDistribution, ItemAlign, BasicShape, ClipPath, ComputedStyle, ControlPoint, FilterOp, Length, ShapeCommand, ShapeRadius, TransformOp, Visibility};
 
 use crate::scripting::ScriptOutcome;
@@ -73,6 +73,7 @@ enum Prop {
     BackdropFilter,
     ClipPath,
     ShapeOutside,
+    BorderShape,
     OffsetDistance,
     OffsetRotate,
     OffsetPosition,
@@ -124,6 +125,7 @@ enum Prop {
     Order,
     LineHeight,
     VerticalAlign,
+    BaselineShift,
     Perspective,
     BorderTopWidth,
     BorderRightWidth,
@@ -361,6 +363,11 @@ fn set_svg_tokens(s: &mut ComputedStyle, name: &str, t: Vec<rabbithole_css::Toke
     }
 }
 
+/// The number of a computed `<percentage>`.
+fn percentage(css: &str) -> Option<f32> {
+    css.strip_suffix('%')?.parse().ok()
+}
+
 /// Dash arrays interpolate after repeating both to the least common
 /// multiple of their lengths (SVG 2 §13.5.7).
 fn lerp_dashes(a: &[Length], b: &[Length], t: f32) -> Option<Vec<Length>> {
@@ -455,19 +462,20 @@ discrete_props![
     "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
     "text-underline-position", "text-emphasis-position", "text-emphasis-style", "hyphenate-character", "text-decoration-skip-ink", "line-break",
     "text-wrap-style", "row-rule-style", "column-rule-break", "row-rule-break", "column-rule-visibility-items",
-    "row-rule-visibility-items", "rule-overlap", "font-palette",
+    "row-rule-visibility-items", "rule-overlap", "font-palette", "dynamic-range-limit",
     "border-top-style", "border-right-style", "border-bottom-style", "border-left-style", "backface-visibility",
-    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "cursor", "font-family", "text-decoration-line",
+    "background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode", "cursor", "font-family", "text-decoration-line",
     "border-image-repeat", "mask-border-repeat", "mask-border-mode",
     "mask-composite", "mask-mode", "mask-repeat", "position-try-fallbacks", "position-try-order", "transform-box",
-    "transform-style", "display",
+    "transform-style", "display", "overflow-clip-margin",
     // (rabbithole_style::props::keyword_props.)
-    "alignment-baseline", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
+    "alignment-baseline", "baseline-source", "block-step-align", "block-step-insert", "block-step-round", "block-step-size",
     "buffered-rendering", "dominant-baseline", "field-sizing", "interactivity", "font-variant-emoji", "font-optical-sizing", "hanging-punctuation", "ime-mode",
     "initial-letter", "math-shift", "math-style", "mask-type", "print-color-adjust", "ruby-align", "scroll-snap-align",
     "scroll-snap-stop", "scroll-snap-type", "scrollbar-gutter", "scrollbar-width", "shape-rendering", "text-box-edge",
     "text-box-trim", "text-decoration-skip", "text-group-align", "text-rendering", "text-spacing-trim", "touch-action",
-    "view-transition-class", "view-transition-name", "view-transition-group",
+    "view-transition-class", "view-transition-name", "view-transition-group", "content-visibility",
+    "scroll-axis-lock", "scroll-marker-group", "scroll-target-group", "color-scheme", "forced-color-adjust", "text-size-adjust",
 ];
 
 const FONT_DISCRETE: &[&str] = &["font-family", "font-variant-caps", "font-variant-ligatures", "font-variant-position", "font-variant-numeric", "font-variant-east-asian", "font-variant-alternates", "font-kerning", "font-language-override"];
@@ -500,9 +508,10 @@ fn props_declared(name: &str, out: &mut Vec<Prop>) {
         "outline" => &["outline-style"],
         "position-try" => &["position-try-order", "position-try-fallbacks"],
         "list-style" => &["list-style-type", "list-style-position", "list-style-image"],
-        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat"],
+        "background" => &["background-image", "background-clip", "background-origin", "background-attachment", "background-repeat", "background-blend-mode"],
         "mask" => &["mask-mode", "mask-repeat", "mask-composite"],
         "color-adjust" => &["print-color-adjust"],
+        "-webkit-text-size-adjust" | "-moz-text-size-adjust" | "-ms-text-size-adjust" => &["text-size-adjust"],
         _ => &[],
     };
     let single = if discrete.is_empty() && out.len() == before { discrete_name(lower.as_str()) } else { None };
@@ -525,9 +534,10 @@ struct DiscreteValue {
     name: &'static str,
     css: String,
     style: Rc<ComputedStyle>,
-    /// `display`: `none` against another value flips at any progress
-    /// strictly between 0 and 1 (CSS Display 3 animation type).
-    display: bool,
+    /// The value that hides the element (`display: none`,
+    /// `content-visibility: hidden`): against another value it flips at any
+    /// progress strictly between 0 and 1 (CSS Display 4, CSS Contain 2).
+    hiding: Option<&'static str>,
 }
 
 impl PartialEq for DiscreteValue {
@@ -573,6 +583,7 @@ const ALL: &[Prop] = &[
     Prop::BackdropFilter,
     Prop::ClipPath,
     Prop::ShapeOutside,
+    Prop::BorderShape,
     Prop::OffsetDistance,
     Prop::OffsetRotate,
     Prop::OffsetPosition,
@@ -639,6 +650,7 @@ const ALL: &[Prop] = &[
     Prop::Order,
     Prop::LineHeight,
     Prop::VerticalAlign,
+    Prop::BaselineShift,
     Prop::Perspective,
     Prop::BorderTopWidth,
     Prop::BorderRightWidth,
@@ -746,6 +758,7 @@ impl Prop {
             Prop::BackdropFilter => "backdrop-filter",
             Prop::ClipPath => "clip-path",
             Prop::ShapeOutside => "shape-outside",
+            Prop::BorderShape => "border-shape",
             Prop::OffsetDistance => "offset-distance",
             Prop::OffsetRotate => "offset-rotate",
             Prop::OffsetPosition => "offset-position",
@@ -797,6 +810,7 @@ impl Prop {
             Prop::Order => "order",
             Prop::LineHeight => "line-height",
             Prop::VerticalAlign => "vertical-align",
+            Prop::BaselineShift => "baseline-shift",
             Prop::Perspective => "perspective",
             Prop::BorderTopWidth => "border-top-width",
             Prop::BorderRightWidth => "border-right-width",
@@ -1018,6 +1032,8 @@ enum Val {
     V(Visibility, bool),
     Fl(Vec<FilterOp>),
     Cp(Option<std::sync::Arc<ClipPath>>, bool),
+    /// `border-shape` (`None` = `none`).
+    Bsh(Option<std::sync::Arc<rabbithole_style::BorderShape>>),
     /// `column-count` (`None` = `auto`, discrete).
     Count(Option<u32>),
     /// `column-width` (`None` = `auto`, discrete).
@@ -1029,7 +1045,10 @@ enum Val {
     /// `line-height`: `normal` (None), a length (px) or a number (the
     /// multiplier); lengths and numbers do not interpolate together.
     LineHeight(Option<f32>, Option<f32>),
-    VerticalAlign(rabbithole_style::VerticalAlign),
+    /// `vertical-align`: the value, whose length is the pixel part of the
+    /// shift, and the percentage of the line height added to it.
+    VerticalAlign(rabbithole_style::VerticalAlign, f32),
+    BaselineShift(rabbithole_style::props::keyword_props::BaselineShift),
     Corner(rabbithole_style::CornerShape),
     /// A corner radius (horizontal, vertical).
     Radius((Length, Length)),
@@ -1339,6 +1358,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         BackdropFilter => Val::Fl(s.backdrop_filters.clone()),
         ClipPath => Val::Cp(s.clip_path.clone(), false),
         ShapeOutside => Val::Cp(s.shape_outside.clone(), s.shape_outside_position_explicit),
+        BorderShape => Val::Bsh(s.border_shape.clone()),
         ShapeMargin => Val::L(s.shape_margin),
         OffsetDistance => Val::L(s.motion().distance),
         OffsetRotate => Val::MotionRotation(s.motion().rotate),
@@ -1396,7 +1416,11 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
         ZIndex => Val::Int(s.z_index),
         Order => Val::Int(Some(s.order)),
         LineHeight => Val::LineHeight(s.line_height, s.line_height_number),
-        VerticalAlign => Val::VerticalAlign(s.vertical_align),
+        VerticalAlign => match rabbithole_style::props::keyword_props::relative_shift(s) {
+            Some((px, percent)) if matches!(s.vertical_align, rabbithole_style::VerticalAlign::Length(_)) => Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(px), percent),
+            _ => Val::VerticalAlign(s.vertical_align, 0.0),
+        },
+        BaselineShift => Val::BaselineShift(rabbithole_style::props::keyword_props::baseline_shift(s).unwrap_or(rabbithole_style::props::keyword_props::BaselineShift::Length(0.0))),
         Perspective => Val::OptPx(s.perspective()),
         BorderTopWidth => Val::F(s.border_width.top),
         BorderRightWidth => Val::F(s.border_width.right),
@@ -1478,7 +1502,7 @@ fn get_as(s: &ComputedStyle, p: Prop, keywords: bool) -> Val {
             }
             None => vec![s.background_layers.first().map_or((Length::Percent(0.0), Length::Percent(0.0)), |l| l.position)],
         }),
-        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), display: name == "display" }),
+        Discrete(name) => Val::Discrete(DiscreteValue { name, css: rabbithole_script::computed_style_value(s, name), style: Rc::new(s.clone()), hiding: match name { "display" => Some("none"), "content-visibility" => Some("hidden"), _ => None } }),
     }
 }
 
@@ -1535,14 +1559,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.column_width = w.map(|w| w.max(0.0));
             s.multicol = s.column_count.is_some() || s.column_width.is_some() || s.column_height.is_some();
         }
+        // (Rule widths are line widths: snapped like border widths.)
         (ColumnRuleWidth, Val::F(w)) => {
+            let w = snap_line_width(*w);
             if s.column_rule_list & 1 != 0 {
-                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w.max(0.0))]);
+                rabbithole_style::props::gaps::set_width_list(s, true, vec![rabbithole_style::GapEntry::One(w)]);
             }
-            s.column_rule_width = w.max(0.0)
+            s.column_rule_width = w
         }
         (ColumnRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, true, l.clone()),
-        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(w.max(0.0))]),
+        (RowRuleWidth, Val::F(w)) => rabbithole_style::props::gaps::set_width_list(s, false, vec![rabbithole_style::GapEntry::One(snap_line_width(*w))]),
         (RowRuleWidth, Val::GapW(l)) => rabbithole_style::props::gaps::set_width_list(s, false, l.clone()),
         (ColumnRuleColor | RowRuleColor, Val::GapC(l)) => {
             let list = rabbithole_style::props::gaps::map_list(l, |c| Some(*c));
@@ -1682,11 +1708,11 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         }
         (Color, Val::Cw(c)) => {
             s.color = c.to_gfx();
-            s.color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BackgroundColor, Val::Cw(c)) => {
             s.background_color = c.to_gfx();
-            s.background_color_components = Some(std::rc::Rc::new(rabbithole_style::ComputedColor(*c)));
+            s.background_color_components = Some(std::sync::Arc::new(rabbithole_style::ComputedColor(*c)));
         }
         (BorderTopColor | BorderRightColor | BorderBottomColor | BorderLeftColor, Val::Cw(c)) => {
             rabbithole_style::cascade::apply_animated_border_color(s, border_side(p), c.to_gfx());
@@ -1760,7 +1786,8 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
                 None => px.map(|v| v.max(0.0)),
             };
         }
-        (VerticalAlign, Val::VerticalAlign(v)) => s.vertical_align = *v,
+        (VerticalAlign, Val::VerticalAlign(v, percent)) => rabbithole_style::props::keyword_props::set_animated_vertical_align(s, *v, *percent),
+        (BaselineShift, Val::BaselineShift(v)) => rabbithole_style::props::keyword_props::set_baseline_shift(s, *v),
         (Perspective, Val::OptPx(d)) => {
             let d = d.map(|d| d.max(0.0));
             if d.is_some() || s.transform3d.is_some() {
@@ -1798,7 +1825,16 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
         (FontStretch, Val::F(w)) => s.font_stretch = w.max(0.0),
         (FontSizeAdjust, Val::Adjust(a)) => s.font_size_adjust = a.map(|(m, v)| (m, v.map(|v| v.max(0.0)))),
         (FontVariationSettings, Val::Axes(a)) => s.font_variation_settings.clone_from(a),
-        (Discrete(name), Val::Discrete(d)) => rabbithole_style::cascade::copy_computed_property(name, &d.style, s),
+        (Discrete(name), Val::Discrete(d)) => {
+            rabbithole_style::cascade::copy_computed_property(name, &d.style, s);
+            // (A side has its computed width again once it has a style.)
+            if name.starts_with("border-") && name.ends_with("-style") {
+                let widths = s.computed_border_widths();
+                for (side, width) in [widths.top, widths.right, widths.bottom, widths.left].into_iter().enumerate() {
+                    rabbithole_style::cascade::apply_animated_border_width(s, side, width);
+                }
+            }
+        }
         (OutlineOffset, Val::F(o)) => s.outline_offset = *o,
         (WordSpacing, Val::F(w)) => s.word_spacing = *w,
         (TextIndent, Val::Indent(l, flags)) => {
@@ -1893,6 +1929,7 @@ fn set(s: &mut ComputedStyle, p: Prop, v: &Val) {
             s.shape_outside = c.clone();
             s.shape_outside_position_explicit = *explicit;
         }
+        (BorderShape, Val::Bsh(shape)) => s.border_shape = shape.clone(),
         (ShapeMargin, Val::L(l)) => s.shape_margin = match *l {
             Length::Px(px) => Length::Px(px.max(0.0)),
             Length::Percent(pct) => Length::Percent(pct.max(0.0)),
@@ -2188,7 +2225,7 @@ fn non_negative(l: Length) -> Length {
 }
 
 fn lerp_radii(a: &[(Length, Length); 4], b: &[(Length, Length); 4], t: f32) -> Option<[(Length, Length); 4]> {
-    let corner = |i: usize| lerp_pair(&a[i], &b[i], t).map(|(x, y)| (non_negative(x), non_negative(y)));
+    let corner = |i: usize| Some((non_negative(lerp_keeping_percent(&a[i].0, &b[i].0, t)?), non_negative(lerp_keeping_percent(&a[i].1, &b[i].1, t)?)));
     Some([corner(0)?, corner(1)?, corner(2)?, corner(3)?])
 }
 
@@ -2259,11 +2296,16 @@ fn lerp_control(a: &ControlPoint, b: &ControlPoint, t: f32) -> Option<ControlPoi
 /// [`lerp_lp`], with the ends exactly as given (`0%` stays a percentage
 /// where mixed units would make it `0px`).
 fn lerp_end(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    // (Likewise a `0px` end of a percentage is `0%`.)
+    let given = |end: &Length, other: &Length| match (end, other) {
+        (Length::Px(v), Length::Percent(_)) if *v == 0.0 => Length::Percent(0.0),
+        _ => *end,
+    };
     if t == 0.0 && len_parts(b).is_some() {
-        return Some(*a);
+        return Some(given(a, b));
     }
     if t == 1.0 && len_parts(a).is_some() {
-        return Some(*b);
+        return Some(given(b, a));
     }
     lerp_lp(a, b, t)
 }
@@ -2310,6 +2352,36 @@ fn lerp_command(a: &ShapeCommand, b: &ShapeCommand, t: f32) -> Option<ShapeComma
 
 /// Interpolate two shapes of the same kind (CSS Shapes 1 §4); `None`
 /// when they do not interpolate (the animation is then discrete).
+/// `path()`s interpolate only with the same command types (`H` is not
+/// `L`, nor `S` `C`), whether absolute or relative.
+fn same_path_commands(a: Option<&str>, b: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return true };
+    let (Some(BasicShape::Shape { cmds: x, .. }), Some(BasicShape::Shape { cmds: y, .. })) = (path_data_as_shape(false, a), path_data_as_shape(false, b)) else { return true };
+    let kind = |c: &ShapeCommand| (std::mem::discriminant(c), matches!(c, ShapeCommand::Curve { c2: Some(_), .. } | ShapeCommand::Smooth { c: Some(_), .. }));
+    x.len() == y.len() && x.iter().zip(&y).all(|(p, q)| kind(p) == kind(q))
+}
+
+/// `segments` as path data with the command letters of `written`, so an
+/// interpolated `path()` keeps its `H`, `V`, `S` and `T`.
+fn path_data_with_letters(written: &str, segments: &[rabbithole_gfx::PathSeg]) -> Option<String> {
+    let mut out = String::new();
+    let mut i = 0;
+    rabbithole_gfx::path::visit_svg_path(written, |mut command| {
+        if let Some(segment) = segments.get(i) {
+            command.segment = segment.clone();
+            if let rabbithole_gfx::PathSeg::ArcTo { rotation, .. } = segment {
+                command.rotation_degrees = rotation.to_degrees();
+            }
+            if i > 0 {
+                out.push(' ');
+            }
+            command.append_absolute(&mut out);
+        }
+        i += 1;
+    })?;
+    (i == segments.len()).then_some(out)
+}
+
 fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
     use BasicShape::*;
     let l = |x: &Length, y: &Length| lerp_lp(x, y, t);
@@ -2332,23 +2404,16 @@ fn lerp_shape(a: &BasicShape, b: &BasicShape, t: f32) -> Option<BasicShape> {
             let points: Option<Vec<(Length, Length)>> = ap.iter().zip(bp).map(|(p, q)| lerp_pair(p, q, t)).collect();
             Polygon { evenodd: *ae, points: points?, round: lerp(*ar, *br, t).max(0.0) }
         }
-        (Path { evenodd: ae, path: ap, .. }, Path { evenodd: be, path: bp, .. }) if ae == be && ap.len() == bp.len() => {
+        (Path { evenodd: ae, path: ap, source: asrc }, Path { evenodd: be, path: bp, source: bsrc }) if ae == be && ap.len() == bp.len() && same_path_commands(asrc.as_deref(), bsrc.as_deref()) => {
             let path: Option<Vec<rabbithole_gfx::PathSeg>> = ap.iter().zip(bp).map(|(p, q)| lerp_seg(p, q, t)).collect();
-            Path { evenodd: *ae, path: path?, source: None }
+            let path = path?;
+            let source = asrc.as_deref().and_then(|written| path_data_with_letters(written, &path)).map(Into::into);
+            Path { evenodd: *ae, path, source }
         }
+        // (Commands must agree as written: `by` against `to`, or `hline`
+        // against `line`, is discrete, as in Chrome.)
         (Shape { evenodd: ae, from: af, cmds: ac }, Shape { evenodd: be, from: bf, cmds: bc }) if ae == be && ac.len() == bc.len() => {
-            let direct: Option<Vec<ShapeCommand>> = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect();
-            let cmds = match direct {
-                Some(c) => c,
-                None => {
-                    // CSS Shapes 2 §4.2.1: mismatched `by` / `to` (and
-                    // `hline` / `vline` against `line`) interpolate in
-                    // absolute form.
-                    let (x, y) = (absolute_commands(*af, ac)?, absolute_commands(*bf, bc)?);
-                    let (x, y) = unify_lines(x, *af, y, *bf)?;
-                    x.iter().zip(&y).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?
-                }
-            };
+            let cmds = ac.iter().zip(bc).map(|(p, q)| lerp_command(p, q, t)).collect::<Option<Vec<_>>>()?;
             Shape { evenodd: *ae, from: lerp_pair(af, bf, t)?, cmds }
         }
         // `path()` interpolates with `shape()` as its equivalent shape.
@@ -2373,89 +2438,6 @@ fn add_lp(a: Length, b: Length) -> Option<Length> {
 
 fn add_pair(a: &(Length, Length), b: &(Length, Length)) -> Option<(Length, Length)> {
     Some((add_lp(a.0, b.0)?, add_lp(a.1, b.1)?))
-}
-
-/// `shape()` commands with every end point made absolute (`to`).
-fn absolute_commands(from: (Length, Length), cmds: &[ShapeCommand]) -> Option<Vec<ShapeCommand>> {
-    use ShapeCommand::*;
-    let (mut cx, mut cy) = from;
-    let (mut sx, mut sy) = from;
-    let mut out = Vec::with_capacity(cmds.len());
-    for c in cmds {
-        let end = |by: bool, x: Length, y: Length| -> Option<(Length, Length)> { if by { Some((add_lp(cx, x)?, add_lp(cy, y)?)) } else { Some((x, y)) } };
-        let cmd = match c {
-            Move { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                (sx, sy) = (cx, cy);
-                Move { by: false, x: cx, y: cy }
-            }
-            Line { by, x, y } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Line { by: false, x: cx, y: cy }
-            }
-            HLine { by, x } => {
-                cx = if *by { add_lp(cx, *x)? } else { *x };
-                HLine { by: false, x: cx }
-            }
-            VLine { by, y } => {
-                cy = if *by { add_lp(cy, *y)? } else { *y };
-                VLine { by: false, y: cy }
-            }
-            Arc { by, x, y, rx, ry, cw, large, rotation } => {
-                (cx, cy) = end(*by, *x, *y)?;
-                Arc { by: false, x: cx, y: cy, rx: *rx, ry: *ry, cw: *cw, large: *large, rotation: *rotation }
-            }
-            Close => {
-                (cx, cy) = (sx, sy);
-                Close
-            }
-            // Control points relative to the start of a `by` segment do
-            // not survive the conversion: keep curves as they are.
-            Curve { by: false, .. } | Smooth { by: false, .. } => c.clone(),
-            _ => return None,
-        };
-        out.push(cmd);
-    }
-    Some(out)
-}
-
-/// Make `hline` / `vline` paired with `line` (absolute commands) a `line`.
-fn unify_lines(mut a: Vec<ShapeCommand>, af: (Length, Length), mut b: Vec<ShapeCommand>, bf: (Length, Length)) -> Option<(Vec<ShapeCommand>, Vec<ShapeCommand>)> {
-    use ShapeCommand::*;
-    fn as_lines(cmds: &[ShapeCommand], from: (Length, Length)) -> Vec<Option<ShapeCommand>> {
-        // The current point before each command.
-        let mut cur: Option<(Length, Length)> = Some(from);
-        let mut start = cur;
-        let mut out = Vec::with_capacity(cmds.len());
-        for c in cmds {
-            let line = match (c, cur) {
-                (HLine { x, .. }, Some((_, y))) => Some(Line { by: false, x: *x, y }),
-                (VLine { y, .. }, Some((x, _))) => Some(Line { by: false, x, y: *y }),
-                (Line { .. }, _) => Some(c.clone()),
-                _ => None,
-            };
-            cur = match c {
-                Move { x, y, .. } => {
-                    start = Some((*x, *y));
-                    start
-                }
-                Line { x, y, .. } | Arc { x, y, .. } | Curve { x, y, .. } | Smooth { x, y, .. } => Some((*x, *y)),
-                HLine { x, .. } => cur.map(|(_, y)| (*x, y)),
-                VLine { y, .. } => cur.map(|(x, _)| (x, *y)),
-                Close => start,
-            };
-            out.push(line);
-        }
-        out
-    }
-    let (la, lb) = (as_lines(&a, af), as_lines(&b, bf));
-    for i in 0..a.len() {
-        if std::mem::discriminant(&a[i]) != std::mem::discriminant(&b[i]) {
-            a[i] = la[i].clone()?;
-            b[i] = lb[i].clone()?;
-        }
-    }
-    Some((a, b))
 }
 
 /// The `shape()` equivalent of a `path()` (absolute px commands).
@@ -2587,6 +2569,19 @@ fn lerp_clip(a: &ClipPath, b: &ClipPath, t: f32) -> Option<ClipPath> {
     }
 }
 
+/// `border-shape` interpolates shape by shape, in the same boxes. A lone
+/// shape stands for two equal ones.
+fn lerp_border_shape(a: &rabbithole_style::BorderShape, b: &rabbithole_style::BorderShape, t: f32) -> Option<rabbithole_style::BorderShape> {
+    Some(rabbithole_style::BorderShape {
+        outer: lerp_clip(&a.outer, &b.outer, t)?,
+        inner: match (&a.inner, &b.inner) {
+            (None, None) => None,
+            (x, y) => Some(lerp_clip(x.as_ref().unwrap_or(&a.outer), y.as_ref().unwrap_or(&b.outer), t)?),
+        },
+        explicit_at: [0, 1].map(|i| a.explicit_at[i] || b.explicit_at[i]),
+    })
+}
+
 fn animation_url(page: &Page, stylesheet: Option<&str>, raw: &str) -> Option<String> {
     match stylesheet {
         Some(base) => crate::resolve_url(base, raw),
@@ -2650,16 +2645,21 @@ fn lerp_rotation(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp
     };
     let r = rabbithole_gfx::mat4::slerp(q(aa, ang_a), q(ab, ang_b), t as f64);
     let w = r[3].clamp(-1.0, 1.0);
-    let ang = 2.0 * w.acos();
     let s = (1.0 - w * w).sqrt();
-    let axis = if s < 1e-9 { [0.0, 0.0, 1.0] } else { [r[0] / s, r[1] / s, r[2] / s] };
+    // (A whole turn held in an `f32` is off by about 2e-7 rad: snap such
+    // noise, so that an identity or a rotation about z stays 2D.)
+    if s < 1e-6 {
+        return Some(TransformOp::Rotate3d(0.0, 0.0, 1.0, 0.0));
+    }
+    let ang = 2.0 * w.acos();
+    let axis = [r[0] / s, r[1] / s, r[2] / s].map(|v| if v.abs() < 1e-6 { 0.0 } else { v });
     Some(TransformOp::Rotate3d(axis[0] as f32, axis[1] as f32, axis[2] as f32, ang as f32))
 }
 
 fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
     use TransformOp::*;
     Some(match (a, b) {
-        (Translate(ax, ay), Translate(bx, by)) => Translate(lerp_lp(ax, bx, t)?, lerp_lp(ay, by, t)?),
+        (Translate(ax, ay), Translate(bx, by)) => Translate(lerp_keeping_percent(ax, bx, t)?, lerp_keeping_percent(ay, by, t)?),
         (Scale(ax, ay), Scale(bx, by)) => Scale(lerp(*ax, *bx, t), lerp(*ay, *by, t)),
         (Rotate(x), Rotate(y)) => Rotate(lerp(*x, *y, t)),
         (Skew(ax, ay), Skew(bx, by)) => Skew(lerp(*ax, *bx, t), lerp(*ay, *by, t)),
@@ -2671,9 +2671,10 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
             }
             Matrix(lerp_matrix(*m, *n, t))
         }
+        (Matrix3d(_), Matrix3d(_) | Matrix(_)) | (Matrix(_), Matrix3d(_)) => return lerp_as_matrix(std::slice::from_ref(a), std::slice::from_ref(b), t),
         (Translate(ax, ay) | Translate3d(ax, ay, _), Translate(bx, by) | Translate3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Translate3d(_, _, z) = o { *z } else { 0.0 };
-            Translate3d(lerp_lp(ax, bx, t)?, lerp_lp(ay, by, t)?, lerp(z(a), z(b), t))
+            Translate3d(lerp_keeping_percent(ax, bx, t)?, lerp_keeping_percent(ay, by, t)?, lerp(z(a), z(b), t))
         }
         (Scale(ax, ay) | Scale3d(ax, ay, _), Scale(bx, by) | Scale3d(bx, by, _)) => {
             let z = |o: &TransformOp| if let Scale3d(_, _, z) = o { *z } else { 1.0 };
@@ -2687,6 +2688,15 @@ fn lerp_op(a: &TransformOp, b: &TransformOp, t: f32) -> Option<TransformOp> {
             Perspective((v > 0.0).then(|| 1.0 / v))
         }
         _ => return None,
+    })
+}
+
+/// A length-percentage whose pixel part vanishes stays a percentage, so
+/// that the computed `0%` of an endpoint is kept.
+fn lerp_keeping_percent(a: &Length, b: &Length, t: f32) -> Option<Length> {
+    Some(match lerp_lp(a, b, t)? {
+        Length::Calc(px, p) if px == 0.0 && [a, b].iter().any(|l| matches!(l, Length::Percent(v) if *v != 0.0)) => Length::Percent(p),
+        other => other,
     })
 }
 
@@ -2743,7 +2753,7 @@ fn lerp_filter(a: &FilterOp, b: &FilterOp, t: f32) -> Option<FilterOp> {
                 Val::C(c) => c,
                 _ => *bc,
             };
-            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a || *cur_b }
+            DropShadow { x: lerp(*ax, *bx, t), y: lerp(*ay, *by, t), blur: lerp(*ab, *bb, t), color, current: *cur_a && *cur_b }
         }
         _ => return None,
     })
@@ -2782,7 +2792,7 @@ fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
             (HueRotate(a), HueRotate(b)) => HueRotate(a + b),
             (DropShadow { x: ax, y: ay, blur: ab, color: ac, current: ca }, DropShadow { x: bx, y: by, blur: bb, color: bc, current: cb }) => {
                 let ch = |p: u8, q: u8| (p as u16 + q as u16).min(255) as u8;
-                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca || cb }
+                DropShadow { x: ax + bx, y: ay + by, blur: ab + bb, color: Color { r: ch(ac.r, bc.r), g: ch(ac.g, bc.g), b: ch(ac.b, bc.b), a: ch(ac.a, bc.a) }, current: ca && cb }
             }
             _ => return None,
         })
@@ -2791,29 +2801,39 @@ fn accumulate_filters(x: &[FilterOp], y: &[FilterOp]) -> Option<Vec<FilterOp>> {
 
 /// Interpolate two transform lists (CSS Transforms 2 §interpolation):
 /// lists of the same functions pairwise (the shorter padded with
-/// identities), anything else as decomposed 2D matrices.
+/// Transform lists interpolate function by function, the shorter one
+/// padded with identity functions; from the first pair that does not match
+/// on, the rest of both lists is interpolated as one matrix each (CSS
+/// Transforms 1 §10).
 fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<TransformOp>> {
-    let n = x.len().max(y.len());
-    let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
-        let mut v = l.to_vec();
-        v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
-        v
-    };
-    let (px, py) = (pad(x, y), pad(y, x));
-    if px.len() == n && py.len() == n {
-        let ops: Option<Vec<TransformOp>> = px.iter().zip(py.iter()).map(|(p, q)| lerp_op(p, q, t)).collect();
-        if let Some(ops) = ops {
-            return Some(ops);
+    let (px, py) = (pad_transforms(x, y), pad_transforms(y, x));
+    let mut out = Vec::with_capacity(px.len());
+    for (i, (p, q)) in px.iter().zip(py.iter()).enumerate() {
+        match lerp_op(p, q, t) {
+            Some(op) => out.push(op),
+            None => {
+                out.push(lerp_as_matrix(&px[i..], &py[i..], t)?);
+                break;
+            }
         }
     }
+    Some(out)
+}
+
+/// `l` extended with identity functions of the kinds `other` has beyond it.
+fn pad_transforms(l: &[TransformOp], other: &[TransformOp]) -> Vec<TransformOp> {
+    let mut v = l.to_vec();
+    v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
+    v
+}
+
+/// Two function lists interpolated as the decomposition of their product
+/// matrices (2D when both are 2D).
+fn lerp_as_matrix(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<TransformOp> {
     if !x.iter().chain(y.iter()).all(TransformOp::is_2d) {
         let ma = matrix3d_of(x)?;
         let mb = matrix3d_of(y)?;
-        let m = rabbithole_gfx::mat4::interpolate(&ma, &mb, t)?;
-        if rabbithole_gfx::mat4::is_2d(&m) {
-            return Some(vec![TransformOp::Matrix(rabbithole_gfx::mat4::flatten_2d(&m))]);
-        }
-        return Some(vec![TransformOp::Matrix3d(Box::new(rabbithole_gfx::mat4::to_css(&m)))]);
+        return Some(op_of_matrix3d(rabbithole_gfx::mat4::interpolate(&ma, &mb, t)?));
     }
     let ma = matrix_of(x)?;
     let mb = matrix_of(y)?;
@@ -2821,7 +2841,15 @@ fn lerp_transforms(x: &[TransformOp], y: &[TransformOp], t: f32) -> Option<Vec<T
     if matrix_is_singular(&ma) || matrix_is_singular(&mb) {
         return None;
     }
-    Some(vec![TransformOp::Matrix(lerp_matrix(ma, mb, t))])
+    Some(TransformOp::Matrix(lerp_matrix(ma, mb, t)))
+}
+
+fn op_of_matrix3d(m: rabbithole_gfx::mat4::Mat4) -> TransformOp {
+    if rabbithole_gfx::mat4::is_2d(&m) {
+        TransformOp::Matrix(rabbithole_gfx::mat4::flatten_2d(&m))
+    } else {
+        TransformOp::Matrix3d(Box::new(rabbithole_gfx::mat4::to_css(&m)))
+    }
 }
 
 /// The 3D matrix of a transform list (None when it needs the box size).
@@ -2840,42 +2868,34 @@ fn matrix_of(ops: &[TransformOp]) -> Option<[f32; 6]> {
     Some(rabbithole_style::transform_matrix(ops, 0.0, 0.0, 0.0))
 }
 
-/// Decomposed 2D matrix: translate, scale, angle (degrees), 2x2 rest.
+/// Decomposed 2D matrix: translate, rotate(angle) × [1 skew; 0 1] ×
+/// scale (the 2D case of CSS Transforms 2 §decomposing a 3D matrix).
 struct Decomposed2d {
     translate: [f64; 2],
     scale: [f64; 2],
+    /// degrees
     angle: f64,
-    m: [f64; 4],
+    skew: f64,
 }
 
 fn decompose_2d(m: [f32; 6]) -> Decomposed2d {
-    let (mut r0x, mut r0y, mut r1x, mut r1y) = (m[0] as f64, m[1] as f64, m[2] as f64, m[3] as f64);
-    let mut scale = [(r0x * r0x + r0y * r0y).sqrt(), (r1x * r1x + r1y * r1y).sqrt()];
-    if r0x * r1y - r0y * r1x < 0.0 {
-        if r0x < r1y {
-            scale[0] = -scale[0];
-        } else {
-            scale[1] = -scale[1];
-        }
+    let [a, b, c, d] = [m[0], m[1], m[2], m[3]].map(f64::from);
+    // A reflection flips the axis whose diagonal entry is the smaller.
+    let reflected = a * d - b * c < 0.0;
+    let (flip_x, flip_y) = (reflected && a < d, reflected && a >= d);
+    let mut sx = a.hypot(b);
+    if flip_x {
+        sx = -sx;
     }
-    if scale[0] != 0.0 {
-        r0x /= scale[0];
-        r0y /= scale[0];
+    let (ux, uy) = if sx != 0.0 { (a / sx, b / sx) } else { (1.0, 0.0) };
+    let shear = ux * c + uy * d;
+    let (vx, vy) = (c - ux * shear, d - uy * shear);
+    let mut sy = vx.hypot(vy);
+    if flip_y {
+        sy = -sy;
     }
-    if scale[1] != 0.0 {
-        r1x /= scale[1];
-        r1y /= scale[1];
-    }
-    let angle = r0y.atan2(r0x);
-    if angle != 0.0 {
-        let (sn, cs) = (-r0y, r0x);
-        let (m11, m12, m21, m22) = (r0x, r0y, r1x, r1y);
-        r0x = cs * m11 + sn * m21;
-        r0y = cs * m12 + sn * m22;
-        r1x = -sn * m11 + cs * m21;
-        r1y = -sn * m12 + cs * m22;
-    }
-    Decomposed2d { translate: [m[4] as f64, m[5] as f64], scale, angle: angle.to_degrees(), m: [r0x, r0y, r1x, r1y] }
+    let skew = if sy != 0.0 { shear / sy } else { 0.0 };
+    Decomposed2d { translate: [m[4] as f64, m[5] as f64], scale: [sx, sy], angle: uy.atan2(ux).to_degrees(), skew }
 }
 
 fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
@@ -2885,12 +2905,6 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
         da.angle += if da.angle < 0.0 { 180.0 } else { -180.0 };
     }
     // Don't rotate the long way around.
-    if da.angle == 0.0 {
-        da.angle = 360.0;
-    }
-    if db.angle == 0.0 {
-        db.angle = 360.0;
-    }
     if (da.angle - db.angle).abs() > 180.0 {
         if da.angle > db.angle {
             da.angle -= 360.0;
@@ -2903,18 +2917,13 @@ fn lerp_matrix(a: [f32; 6], b: [f32; 6], t: f32) -> [f32; 6] {
     let tr = [l(da.translate[0], db.translate[0]), l(da.translate[1], db.translate[1])];
     let sc = [l(da.scale[0], db.scale[0]), l(da.scale[1], db.scale[1])];
     let angle = l(da.angle, db.angle).to_radians();
-    let mm = [l(da.m[0], db.m[0]), l(da.m[1], db.m[1]), l(da.m[2], db.m[2]), l(da.m[3], db.m[3])];
-    recompose_2d(tr, sc, angle, mm)
+    recompose_2d(tr, sc, angle, l(da.skew, db.skew))
 }
 
-/// Recompose a decomposed 2D matrix: rotate × m, then scale the rows.
-fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, mm: [f64; 4]) -> [f32; 6] {
-    let (c, s) = (angle.cos(), angle.sin());
-    let r0x = c * mm[0] + s * mm[2];
-    let r0y = c * mm[1] + s * mm[3];
-    let r1x = -s * mm[0] + c * mm[2];
-    let r1y = -s * mm[1] + c * mm[3];
-    [(r0x * sc[0]) as f32, (r0y * sc[0]) as f32, (r1x * sc[1]) as f32, (r1y * sc[1]) as f32, tr[0] as f32, tr[1] as f32]
+/// Recompose a decomposed 2D matrix: rotate × skew × scale.
+fn recompose_2d(tr: [f64; 2], sc: [f64; 2], angle: f64, skew: f64) -> [f32; 6] {
+    let (s, c) = angle.sin_cos();
+    [(c * sc[0]) as f32, (s * sc[0]) as f32, ((c * skew - s) * sc[1]) as f32, ((s * skew + c) * sc[1]) as f32, tr[0] as f32, tr[1] as f32]
 }
 
 /// CSS Color 4 §12.1: legacy sRGB colors interpolate in premultiplied
@@ -3054,7 +3063,12 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             _ => discrete(),
         },
         (Val::Inset(rabbithole_style::GapInset::Len(x)), Val::Inset(rabbithole_style::GapInset::Len(y))) => {
-            lerp_lp(x, y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
+            // A zero length against a percentage stays a percentage, also
+            // where the progress leaves it at zero.
+            let zero = Length::Px(0.0);
+            let percent = |l: &Length| if *l == zero { Length::Percent(0.0) } else { *l };
+            let (x, y) = if matches!(x, Length::Percent(_)) || matches!(y, Length::Percent(_)) { (percent(x), percent(y)) } else { (*x, *y) };
+            lerp_lp(&x, &y, t).map(|l| Val::Inset(rabbithole_style::GapInset::Len(l))).unwrap_or_else(discrete)
         }
         (Val::Ray(x, bx), Val::Ray(y, by)) => combine_ray(x, y, Some(t)).filter(|_| bx == by).map(|r| Val::Ray(r, *bx)).unwrap_or_else(discrete),
         (Val::Tracks(x), Val::Tracks(y)) => GridOperation::Interpolate(t).tracks(x, y).map(Val::Tracks).unwrap_or_else(discrete),
@@ -3070,7 +3084,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             }
         }
         (Val::MotionPosition(MotionPosition::Coordinates(x,y)), Val::MotionPosition(MotionPosition::Coordinates(u,v))) =>
-            lerp_pair(&(*x,*y),&(*u,*v),t).map(|(x,y)| Val::MotionPosition(MotionPosition::Coordinates(x,y))).unwrap_or_else(discrete),
+            lerp_keeping_percent(x,u,t).zip(lerp_keeping_percent(y,v,t)).map(|(x,y)| Val::MotionPosition(MotionPosition::Coordinates(x,y))).unwrap_or_else(discrete),
         (Val::MotionRotation(a), Val::MotionRotation(b)) if a.follows_path == b.follows_path =>
             Val::MotionRotation(MotionRotation { follows_path: a.follows_path, degrees: lerp(a.degrees,b.degrees,t) }),
         (Val::Custom(x), Val::Custom(y)) => custom::interpolate(x, y, t).unwrap_or_else(discrete),
@@ -3079,9 +3093,13 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
         (Val::Int(Some(x)), Val::Int(Some(y))) => Val::Int(Some(lerp_integer(*x, *y, t))),
         (Val::LineHeight(Some(x), None), Val::LineHeight(Some(y), None)) => Val::LineHeight(Some(lerp(*x, *y, t).max(0.0)), None),
         (Val::LineHeight(_, Some(x)), Val::LineHeight(_, Some(y))) => Val::LineHeight(None, Some(lerp(*x, *y, t).max(0.0))),
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)))
+        (Val::VerticalAlign(x, p), Val::VerticalAlign(y, q)) if vertical_align_px(x).is_some() && vertical_align_px(y).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(lerp(vertical_align_px(x).unwrap_or(0.0), vertical_align_px(y).unwrap_or(0.0), t)), lerp(*p, *q, t))
         }
+        (Val::BaselineShift(x), Val::BaselineShift(y)) => match baseline_shift_lerp(*x, *y, t) {
+            Some(v) => Val::BaselineShift(v),
+            None => discrete(),
+        },
         (Val::Corner(x), Val::Corner(y)) => Val::Corner(x.interpolate(*y, t)),
         (Val::Radius(x), Val::Radius(y)) => lerp_pair(x, y, t).map(Val::Radius).unwrap_or_else(discrete),
         (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, t).map(Val::Pair).unwrap_or_else(discrete),
@@ -3158,10 +3176,27 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Some(css) => {
                     let mut style = (*x.style).clone();
                     style.rare_mut().set_more(|m| m.font_palette = Some(Rc::from(css.as_str())));
-                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), display: false })
+                    Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
                 }
                 None => discrete(),
             }
+        }
+        // `dynamic-range-limit` interpolates as a mix of its endpoints.
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "dynamic-range-limit" && y.name == "dynamic-range-limit" && x.css != y.css => {
+            let Some(css) = rabbithole_style::props::dynamic_range::interpolate(&x.css, &y.css, t) else { return discrete() };
+            let mut style = (*x.style).clone();
+            let tokens = rabbithole_css::Tokenizer::tokenize(&css);
+            rabbithole_style::props::keyword_props::apply(x.name, &rabbithole_style::values::components(&tokens), &mut style, &|_| None);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
+        }
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "text-size-adjust" && y.name == "text-size-adjust" && x.css != y.css => {
+            let (Some(p), Some(q)) = (percentage(&x.css), percentage(&y.css)) else { return discrete() };
+            let value = lerp(p, q, t).max(0.0);
+            let tokens = [rabbithole_css::Token::Percentage((value * 1e3).round() / 1e3)];
+            let mut style = (*x.style).clone();
+            rabbithole_style::props::keyword_props::apply(x.name, &[&tokens], &mut style, &|_| None);
+            let css = rabbithole_script::computed_style_value(&style, x.name);
+            Val::Discrete(DiscreteValue { name: x.name, css, style: Rc::new(style), hiding: None })
         }
         // (Oblique angles interpolate, `normal` as 0deg; `italic` is discrete.)
         (Val::FontStyle(k, a), Val::FontStyle(l, b)) if *k != 1 && *l != 1 => {
@@ -3188,6 +3223,7 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
             Some(c) => Val::Cp(Some(std::sync::Arc::new(c)), *a_at || *b_at),
             None => discrete(),
         },
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, t).map_or_else(discrete, |s| Val::Bsh(Some(std::sync::Arc::new(s)))),
         (Val::V(x, xc), Val::V(y, yc)) => {
             // Visible in between when either end is visible; `hidden` and
             // `collapse` otherwise swap discretely.
@@ -3203,13 +3239,13 @@ fn interpolate(a: &Val, b: &Val, t: f32) -> Val {
                 Val::V(*y, *yc)
             }
         }
-        (Val::Discrete(x), Val::Discrete(y)) if x.display && y.display && (x.css == "none") != (y.css == "none") => {
-            // The value other than `none` shows for 0 < t < 1.
+        (Val::Discrete(x), Val::Discrete(y)) if x.hiding.is_some() && x.hiding == y.hiding && (Some(x.css.as_str()) == x.hiding) != (Some(y.css.as_str()) == y.hiding) => {
+            // The value other than the hiding one shows for 0 < t < 1.
             if t <= 0.0 {
                 a.clone()
             } else if t >= 1.0 {
                 b.clone()
-            } else if x.css == "none" {
+            } else if Some(x.css.as_str()) == x.hiding {
                 b.clone()
             } else {
                 a.clone()
@@ -3275,6 +3311,11 @@ fn parse_easing(s: &str) -> Easing {
 fn bezier64(p1: f64, p2: f64, t: f64) -> f64 {
     let u = 1.0 - t;
     3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t
+}
+
+/// The output progress of the timing function `timing` (CSS text) at input progress `x`.
+pub(crate) fn timing_progress(timing: &str, x: f32) -> f32 {
+    ease(&parse_easing(timing), x)
 }
 
 fn ease(e: &Easing, x: f32) -> f32 {
@@ -3386,6 +3427,9 @@ struct Transition {
     /// Ran to its end and a script still holds it (`exposed`): it stays so
     /// the script can seek it again.
     finished: bool,
+    /// Past its end in skipped contents: it needs no frames until a style
+    /// change may have shown them.
+    held: bool,
     exposed: std::cell::Cell<bool>,
     /// The longhand a `background-position-x` / `-y` transition was declared
     /// for (the position animates as one value; events name the longhand).
@@ -3432,6 +3476,9 @@ impl Transition {
 
 #[derive(Debug, Clone)]
 struct Keyframe {
+    /// `animation-timing-function` in the keyframe: how the properties go
+    /// from it to the next one (`None`: as the animation says).
+    easing: Option<Easing>,
     composite: Option<Composite>,
     offset: f32,
     values: Vec<(Prop, Val)>,
@@ -3461,6 +3508,8 @@ struct Animation {
     /// Current iteration at the last frame (while active).
     iteration: i64,
     finished: bool,
+    /// As [`Transition::held`].
+    held: bool,
     /// Driven by a scroll or view timeline (None: the document timeline).
     tl: Option<TlBinding>,
     /// A script asked for it (`getAnimations()`): it outlives its end so
@@ -3469,6 +3518,145 @@ struct Animation {
     /// The size `cq*` units of its keyframes resolved against (`None`: the
     /// keyframes have no container units).
     cq: Option<(f32, f32)>,
+    /// The `@keyframes` blocks its frames were resolved from: a changed rule
+    /// resolves them again.
+    raw: Option<Rc<[(Vec<f32>, Vec<rabbithole_css::Declaration>)]>>,
+    /// What else the frames were computed from, for keyframes whose values
+    /// depend on the element's or its parent's style or on a registration.
+    context: Option<Box<FrameContext>>,
+    /// The custom properties its frames refer to.
+    vars: Option<Box<VarDeps>>,
+}
+
+/// The cascade of an element with the animated values of its custom
+/// properties. Those of unregistered ones stay the same for most frames.
+#[derive(Debug)]
+struct Sampled {
+    base: Rc<ComputedStyle>,
+    values: Vec<rabbithole_css::Declaration>,
+    style: Rc<ComputedStyle>,
+    vars: rabbithole_style::ElementVars,
+}
+
+/// The custom properties some keyframes were resolved with.
+#[derive(Debug, Clone)]
+struct VarDeps {
+    vars: rabbithole_style::ElementVars,
+    names: Vec<Rc<str>>,
+    values: Vec<Option<Vec<rabbithole_css::Token>>>,
+    /// The target's place among its siblings, when a value may have been
+    /// computed from it.
+    position: Option<(u32, u32)>,
+}
+
+impl VarDeps {
+    /// `None` when no declaration has a `var()` or counts siblings
+    /// (`position`: the target's place among them now).
+    fn of<'d>(vars: &rabbithole_style::ElementVars, decls: impl Iterator<Item = &'d rabbithole_css::Declaration>, position: impl FnOnce() -> (u32, u32)) -> Option<Box<VarDeps>> {
+        let mut names: Vec<Rc<str>> = Vec::new();
+        let mut counts = false;
+        for d in decls {
+            counts |= may_count_siblings(&d.value);
+            if !has_var(&d.value) {
+                continue;
+            }
+            for t in &d.value {
+                if let rabbithole_css::Token::Ident(name) = t {
+                    if name.starts_with("--") && !names.iter().any(|n| **n == **name) {
+                        names.push(Rc::from(&**name));
+                    }
+                }
+            }
+        }
+        let values = vars.values(&names);
+        // (An unregistered property keeps the function for who refers to it.)
+        counts |= values.iter().flatten().any(|v| may_count_siblings(v));
+        (counts || !names.is_empty()).then(|| Box::new(VarDeps { vars: vars.clone(), values, names, position: counts.then(position) }))
+    }
+
+    /// Do the properties still have the values the keyframes have, and is the
+    /// target `node` where it was among its siblings?
+    fn current(&mut self, now: &rabbithole_style::ElementVars, doc: &rabbithole_dom::Document, node: NodeId) -> bool {
+        if self.position.is_some_and(|p| p != rabbithole_style::cascade::tree_position(doc, node)) {
+            return false;
+        }
+        if self.vars == *now {
+            return true;
+        }
+        let same = now.values(&self.names) == self.values;
+        if same {
+            self.vars = now.clone();
+        }
+        same
+    }
+}
+
+/// `sibling-index()`, `sibling-count()`, or a custom function, whose body may
+/// have them.
+fn may_count_siblings(value: &[rabbithole_css::Token]) -> bool {
+    rabbithole_style::cascade::uses_tree_counting(value) || rabbithole_css::value_uses_custom_function(value)
+}
+
+fn has_var(value: &[rabbithole_css::Token]) -> bool {
+    value.iter().any(|t| matches!(t, rabbithole_css::Token::Function(f) if f.eq_ignore_ascii_case("var") || f.eq_ignore_ascii_case("env")))
+}
+
+/// The custom properties of an animation target now.
+fn vars_of(page: &Page, key: NodeId) -> Option<rabbithole_style::ElementVars> {
+    page.incr.style_engine().map(|s| s.element_vars(key_node(key), key_pseudo(key)))
+}
+
+/// A keyframe's declarations with `var()` and `env()` resolved for the target
+/// `key` (`custom`: in custom properties too).
+fn with_vars<'d>(
+    page: &Page, key: NodeId, vars: Option<&rabbithole_style::ElementVars>, decls: std::borrow::Cow<'d, [rabbithole_css::Declaration]>, custom: bool,
+) -> std::borrow::Cow<'d, [rabbithole_css::Declaration]> {
+    match (page.incr.style_engine(), vars) {
+        (Some(engine), Some(vars)) if decls.iter().any(|d| has_var(&d.value)) =>
+            std::borrow::Cow::Owned(engine.resolve_keyframe_vars(&page.doc, key_node(key), vars, &decls, custom)),
+        _ => decls,
+    }
+}
+
+/// A CSS animation's `@keyframes` resolved for its target.
+struct CssFrames {
+    frames: Vec<Keyframe>,
+    animates_transform: bool,
+    cq: Option<(f32, f32)>,
+    /// Some value depends on the style around it (see `context_dependent`).
+    dependent: bool,
+    vars: Option<Box<VarDeps>>,
+}
+
+/// The inputs of context-dependent keyframe values.
+#[derive(Debug, Clone)]
+struct FrameContext {
+    base: ComputedStyle,
+    parent: Rc<ComputedStyle>,
+    registrations: Option<rabbithole_style::registered::Registry>,
+}
+
+impl FrameContext {
+    fn matches(&self, page: &Page, base: &ComputedStyle, parent: Option<&Rc<ComputedStyle>>) -> bool {
+        let registrations = page.incr.style_engine().map(|s| s.registrations());
+        parent.map_or(true, |p| Rc::ptr_eq(p, &self.parent) || **p == *self.parent)
+            && self.base == *base
+            && match (&self.registrations, registrations) {
+                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
+    }
+}
+
+/// Whether a keyframe declaration computes differently with the style around
+/// it: custom properties, `currentcolor`, CSS-wide keywords and `var()`.
+fn context_dependent(d: &rabbithole_css::Declaration) -> bool {
+    use rabbithole_css::Token;
+    d.name.starts_with("--") || d.value.iter().any(|t| match t {
+        Token::Ident(i) => ["currentcolor", "inherit", "unset", "revert", "revert-layer"].iter().any(|k| i.eq_ignore_ascii_case(k)),
+        Token::Function(f) => f.eq_ignore_ascii_case("var"),
+        _ => false,
+    })
 }
 
 /// Where an animation's current time lies relative to its active interval.
@@ -3606,6 +3794,8 @@ struct QueuedEvent {
 /// Running transitions and animations of one page.
 #[derive(Debug, Default)]
 pub struct AnimationState {
+    /// The view transition of the page, if one captured its old state.
+    pub(crate) vt: Option<Box<crate::view_transition::VtState>>,
     transitions: Vec<Transition>,
     animations: Vec<Animation>,
     /// Base (un-animated) style of elements with effects.
@@ -3613,8 +3803,8 @@ pub struct AnimationState {
     /// Only properties already registered at the previous style change
     /// can transition between typed values. The registry is shared.
     registrations: Option<rabbithole_style::registered::Registry>,
-    /// Targets with registered values installed in the style engine.
-    sampled: std::collections::HashSet<NodeId>,
+    /// Targets with animated custom properties installed in the style engine.
+    sampled: HashMap<NodeId, Sampled>,
     events: Vec<QueuedEvent>,
     /// Engine time (ms) of the next frame needed.
     next_due: Option<f64>,
@@ -3676,10 +3866,14 @@ struct ScriptFrames {
     base: usize,
     /// The parent's style they inherit from (pointer identity).
     parent: usize,
+    /// The property registrations (pointer identity).
+    registry: usize,
+    /// The custom properties they refer to.
+    vars: Option<Box<VarDeps>>,
     frames: Vec<ScriptKeyframe>,
     /// The styles themselves: while held, a change of either is a new
     /// allocation, so the pointer identities above cannot be reused.
-    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>),
+    _held: (Rc<ComputedStyle>, Option<Rc<ComputedStyle>>, Option<rabbithole_style::registered::Registry>),
 }
 
 #[derive(Debug)]
@@ -3698,11 +3892,23 @@ impl AnimationState {
         for style in self.base.values() {
             crate::images::style_image_urls(style, visit);
         }
-        let transitions = self.transitions.iter().flat_map(|t| [&t.from, &t.to]);
-        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(_, v)| v));
-        for value in transitions.chain(css).chain(script) {
+        let transitions = self.transitions.iter().flat_map(|t| [(&t.prop, &t.from), (&t.prop, &t.to)]);
+        let css = self.animations.iter().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        let script = self.script_frames.values().flat_map(|a| &a.frames).flat_map(|f| f.values.iter().map(|(p, v)| (p, v)));
+        for (prop, value) in transitions.chain(css).chain(script) {
+            // (Mask images are asked for, and kept, under names of their own.)
+            if matches!(prop, Prop::MaskImage) {
+                if let Val::Imgs(list) = value {
+                    list.iter().for_each(|i| i.for_each_url(&mut |u| visit(&crate::images::mask_key(u))));
+                }
+                continue;
+            }
             match value {
+                Val::Cp(Some(shape), _) => {
+                    if let ClipPath::Image(i) = &**shape {
+                        i.for_each_url(&mut |u| visit(&crate::images::mask_key(u)));
+                    }
+                }
                 Val::Img(i) => i.for_each_url(visit),
                 Val::Imgs(list) => list.iter().for_each(|i| i.for_each_url(visit)),
                 Val::Discrete(d) if d.name == "list-style-image" => {
@@ -3727,7 +3933,7 @@ impl AnimationState {
 
     /// Anything running (or events to deliver)?
     pub fn active(&self) -> bool {
-        !self.transitions.is_empty() || self.animations.iter().any(|a| !a.finished && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
+        self.transitions.iter().any(|t| !t.held) || self.animations.iter().any(|a| !a.finished && !a.held && a.tl.is_none()) || !self.events.is_empty() || (self.has_tl && self.tl_pending)
     }
 
     /// Is there a scroll-driven animation that was never sampled?
@@ -3752,7 +3958,7 @@ impl AnimationState {
     /// Current (base) styles of the elements with transitions, before a
     /// restyle.
     pub(crate) fn snapshot(&self, styles: &rabbithole_style::StyledTree) -> Vec<(NodeId, Rc<ComputedStyle>)> {
-        self.with_transitions.iter().filter_map(|n| self.base.get(n).cloned().or_else(|| styles.get(*n).cloned()).map(|s| (*n, s))).collect()
+        self.with_transitions.iter().filter_map(|n| self.base.get(n).cloned().or_else(|| tree_style(styles, *n).cloned()).map(|s| (*n, s))).collect()
     }
 
     /// The style of `node` without animation effects, when it has any.
@@ -3777,7 +3983,7 @@ impl AnimationState {
         for n in &self.script_nodes {
             ok.insert(*n, false);
         }
-        let mut nodes: Vec<NodeId> = ok.into_iter().filter(|(_, v)| *v).map(|(n, _)| n).collect();
+        let mut nodes: Vec<NodeId> = ok.into_iter().filter(|(n, v)| *v && !is_pseudo(*n)).map(|(n, _)| n).collect();
         nodes.sort_unstable();
         nodes.truncate(Self::MAX_PROMOTED);
         nodes.into_iter().collect()
@@ -3786,6 +3992,13 @@ impl AnimationState {
     /// Most elements promoted to layers at once (each costs a layer).
     pub const MAX_PROMOTED: usize = 6;
 
+    /// Whether a CSS animation or transition runs on an element that is no
+    /// longer in the document: it is to be cancelled.
+    pub(crate) fn has_removed_targets(&self, doc: &rabbithole_dom::Document) -> bool {
+        self.animations.iter().map(|a| a.node).chain(self.transitions.iter().map(|t| t.node))
+            .any(|n| !doc.is_connected(key_node(n)))
+    }
+
     pub(crate) fn has_effects(&self, node: NodeId) -> bool {
         self.transitions.iter().any(|t| t.node == node) || self.animations.iter().any(|a| a.node == node) || self.script_nodes.contains(&node)
     }
@@ -3793,6 +4006,62 @@ impl AnimationState {
 
 /// One style change seen by a restyle: (element, before, after).
 pub(crate) type Change = (NodeId, Option<Rc<ComputedStyle>>, Option<Rc<ComputedStyle>>);
+
+// A pseudo-element is an animation target of its own: its key packs the
+// originating element and the pseudo-element into one `NodeId` (see
+// `rabbithole_script::pseudo_key`), so effects, bases and events of both
+// kinds share the same maps. These helpers resolve a key.
+
+fn is_pseudo(key: NodeId) -> bool {
+    key_pseudo(key).is_some()
+}
+
+/// A part of the view transition tree: its styles come from the transition,
+/// not from restyles.
+fn is_view_transition(key: NodeId) -> bool {
+    matches!(key_pseudo(key), Some(rabbithole_css::PseudoElement::ViewTransition(_)))
+}
+
+/// The style a target key names.
+pub(crate) fn style_of_key(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    tree_style(tree, key)
+}
+
+fn tree_style(tree: &rabbithole_style::StyledTree, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    match key_pseudo(key) {
+        None => tree.get(key),
+        Some(rabbithole_css::PseudoElement::Backdrop) => tree.marker.get(key_node(key)).and_then(|s| s.as_ref()),
+        Some(p) => tree.pseudo(key_node(key), p),
+    }
+}
+
+fn style_of(page: &Page, key: NodeId) -> Option<&Rc<ComputedStyle>> {
+    tree_style(&page.styles, key)
+}
+
+fn style_slot(page: &mut Page, key: NodeId) -> Option<&mut Option<Rc<ComputedStyle>>> {
+    match key_pseudo(key) {
+        None => page.styles.styles.get_mut(key),
+        Some(p) => page.styles.pseudo_slot_mut(key_node(key), p),
+    }
+}
+
+/// The target whose style `key` inherits: the originating element of a
+/// pseudo-element, the parent of an element.
+fn parent_key(page: &Page, key: NodeId) -> Option<NodeId> {
+    if is_pseudo(key) { Some(key_node(key)) } else { page.doc.parent(key) }
+}
+
+/// Whether a property applies to the pseudo-element `key` names (only some
+/// do for `::marker`, `::first-line` and `::first-letter`, CSS Pseudo 4 section 2).
+fn key_allows(key: NodeId, name: &str) -> bool {
+    match key_pseudo(key) {
+        Some(rabbithole_css::PseudoElement::Marker) => rabbithole_style::cascade::marker_property(name),
+        Some(rabbithole_css::PseudoElement::FirstLine) => rabbithole_style::cascade::first_line_property(name),
+        Some(rabbithole_css::PseudoElement::FirstLetter) => rabbithole_style::cascade::first_letter_property(name),
+        _ => true,
+    }
+}
 
 fn now_ms(engine: &Engine) -> f64 {
     engine.start.elapsed().as_secs_f64() * 1000.0
@@ -3831,6 +4100,9 @@ impl Engine {
     /// elements whose computed style changed (incremental restyle);
     /// `full` means every style was recomputed from scratch.
     pub(crate) fn animations_after_style(&self, page: &mut Page, changes: Vec<Change>, full: bool) {
+        // Styles changed: look again at what was held in skipped contents.
+        page.anim.transitions.iter_mut().for_each(|t| t.held = false);
+        page.anim.animations.iter_mut().for_each(|a| a.held = false);
         if changes.is_empty() && !full && page.anim.base.is_empty() {
             return;
         }
@@ -3841,13 +4113,13 @@ impl Engine {
         if page.anim.animations.iter().any(|a| a.cq.is_some()) {
             let env = crate::media_env(page.viewport, false);
             let mut stale: Vec<NodeId> = page.anim.animations.iter()
-                .filter(|a| a.cq.is_some_and(|b| b != rabbithole_css::container::unit_basis(&page.doc, a.node, &page.state, &env)))
+                .filter(|a| a.cq.is_some_and(|b| b != rabbithole_css::container::unit_basis(&page.doc, key_node(a.node), &page.state, &env)))
                 .map(|a| a.node)
                 .collect();
             stale.sort_unstable();
             stale.dedup();
             for node in stale {
-                if let Some(base) = page.anim.base.get(&node).cloned().or_else(|| page.styles.get(node).cloned()) {
+                if let Some(base) = page.anim.base.get(&node).cloned().or_else(|| style_of(page, node).cloned()) {
                     self.sync_animations(page, node, None, &base, now);
                     touched.push(node);
                 }
@@ -3858,9 +4130,9 @@ impl Engine {
             // up animations on elements styled for the first time. (Changed
             // elements are handled with the changes below.)
             let changed: std::collections::HashSet<NodeId> = changes.iter().map(|c| c.0).collect();
-            let nodes: Vec<NodeId> = page.anim.base.keys().copied().filter(|n| !changed.contains(n)).collect();
+            let nodes: Vec<NodeId> = page.anim.base.keys().copied().filter(|n| !changed.contains(n) && !is_view_transition(*n)).collect();
             for n in nodes {
-                match page.styles.get(n).cloned() {
+                match style_of(page, n).cloned() {
                     Some(s) => {
                         page.anim.base.insert(n, s);
                     }
@@ -3870,8 +4142,28 @@ impl Engine {
             }
             let count = page.styles.styles.len();
             page.anim.with_transitions.clear();
+            // Every target with a style: the elements, then their
+            // pseudo-elements.
+            let mut keys: Vec<(NodeId, Rc<ComputedStyle>)> = Vec::new();
             for i in 0..count {
-                let Some(Some(s)) = page.styles.styles.get(i) else { continue };
+                if let Some(Some(s)) = page.styles.styles.get(i) {
+                    keys.push((i, s.clone()));
+                }
+            }
+            {
+                use rabbithole_css::PseudoElement::*;
+                let tree = &page.styles;
+                for (pseudo, list) in [(Before, &tree.before), (After, &tree.after), (Marker, &tree.marker), (FirstLetter, &tree.first_letter), (FirstLine, &tree.first_line)] {
+                    for (i, s) in list.iter().enumerate() {
+                        let Some(s) = s.as_ref().filter(|s| !s.animations.is_empty() || !s.transitions.is_empty()) else { continue };
+                        let which = if pseudo == Marker && page.doc.top_layer.contains(&i) { Backdrop } else { pseudo };
+                        if let Some(key) = rabbithole_script::pseudo_key(i, Some(which)) {
+                            keys.push((key, s.clone()));
+                        }
+                    }
+                }
+            }
+            for (i, s) in keys {
                 if !s.transitions.is_empty() {
                     page.anim.with_transitions.insert(i);
                 }
@@ -3879,7 +4171,6 @@ impl Engine {
                     continue;
                 }
                 let node: NodeId = i;
-                let s = s.clone();
                 let base = page.anim.base.get(&node).cloned().unwrap_or(s);
                 self.sync_animations(page, node, None, &base, now);
                 // The overlay is applied over the base style.
@@ -3887,6 +4178,16 @@ impl Engine {
                     page.anim.base.entry(node).or_insert(base);
                 }
                 touched.push(node);
+            }
+        }
+        // Removing an element cancels its animations and transitions
+        // (CSS Animations 2 §4.2, CSS Transitions 2 §5).
+        if page.anim.has_removed_targets(&page.doc) {
+            let removed: Vec<NodeId> = page.anim.animations.iter().map(|a| a.node).chain(page.anim.transitions.iter().map(|t| t.node))
+                .filter(|&n| !page.doc.is_connected(key_node(n)))
+                .collect();
+            for node in removed {
+                self.cancel_effects(page, node, true);
             }
         }
         for (node, old, new) in changes {
@@ -3936,7 +4237,26 @@ impl Engine {
                 page.anim.sampled.remove(&node);
             }
         }
+        // Keyframes that inherit, or name a registered property, follow a
+        // parent or a registration that changed without the element's style.
+        let mut dependent: Vec<NodeId> = page.anim.animations.iter().filter(|a| a.context.is_some()).map(|a| a.node).collect();
+        dependent.sort_unstable();
+        dependent.dedup();
+        for node in dependent {
+            let Some(base) = page.anim.base.get(&node).cloned() else { continue };
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+            let outdated = page.anim.animations.iter()
+                .any(|a| a.node == node && a.context.as_deref().is_some_and(|c| !c.matches(page, &base, parent)));
+            if outdated {
+                self.sync_animations(page, node, None, &base, now);
+                touched.push(node);
+            }
+        }
         page.anim.registrations = page.incr.style_engine().map(|style| style.registrations().clone());
+        let vars = self.var_targets(page);
+        touched.extend(vars.into_iter().filter(|n| page.anim.base.contains_key(n)));
+        let mut seen = std::collections::HashSet::new();
+        touched.retain(|&n| seen.insert(n));
         for n in touched {
             self.apply_overlay(page, n, now);
         }
@@ -3962,13 +4282,20 @@ impl Engine {
         }
         // Discrete properties transition only with `allow-discrete`.
         let mut discrete: Vec<Prop> = page.anim.transitions.iter().filter(|t| t.node == node && matches!(t.prop, Prop::Discrete(_) | Prop::Custom(_))).map(|t| t.prop.clone()).collect();
-        // (`font-palette` and `background-image` interpolate, the latter by
-        // switching halfway between two images, so they transition without that.)
+        // (`font-palette`, `dynamic-range-limit`, `text-size-adjust` and `background-image`
+        // interpolate, the last by switching halfway between two images, so
+        // they transition without that.)
         for t in after.transitions.iter().filter(|t| !t.allow_discrete) {
             let all = t.property.trim().eq_ignore_ascii_case("all");
             let names = |wanted: &[&str]| t.property.split(',').any(|n| wanted.iter().any(|w| n.trim().eq_ignore_ascii_case(w)));
             if all || names(&["font-palette"]) {
                 discrete.push(Prop::Discrete("font-palette"));
+            }
+            if all || names(&["dynamic-range-limit"]) {
+                discrete.push(Prop::Discrete("dynamic-range-limit"));
+            }
+            if all || names(&["text-size-adjust", "-webkit-text-size-adjust", "-moz-text-size-adjust", "-ms-text-size-adjust"]) {
+                discrete.push(Prop::Discrete("text-size-adjust"));
             }
             if all || names(&["background-image", "background"]) {
                 discrete.push(Prop::Discrete("background-image"));
@@ -4002,6 +4329,10 @@ impl Engine {
         }).collect() };
         let candidates = ALL.iter().cloned().enumerate().filter(|(i, _)| wanted[*i]).map(|(i, p)| (Some(i), p)).chain(discrete.into_iter().map(|p| (None, p)));
         for (pi, p) in candidates {
+            // Only the properties that apply to the pseudo-element transition.
+            if !key_allows(node, p.name()) {
+                continue;
+            }
             // A script animation overrides both the before- and the
             // after-change value: no transition.
             if scripted.contains(&p) {
@@ -4066,7 +4397,7 @@ impl Engine {
             // transitioning the same property starts no transition of its own.
             // (Or whose font-relative length moves with a `font-size` transition the parent starts in the same change.)
             let generation = page.anim.generation;
-            let follows = page.doc.parent(node).is_some_and(|parent| {
+            let follows = parent_key(page, node).is_some_and(|parent| {
                 page.anim.transitions.iter().any(|t| {
                     t.node == parent
                         && !t.hidden
@@ -4103,11 +4434,110 @@ impl Engine {
                 timing: spec.timing.clone(),
                 phase: Phase::Idle,
                 finished: false,
+                held: false,
                 exposed: std::cell::Cell::new(false),
                 longhand,
                 hidden: follows,
             });
         }
+    }
+
+    /// The frames of the `@keyframes` rule `name` for the target `node` with
+    /// the base style `after`; `None` without such a rule.
+    fn resolve_css_frames(&self, page: &Page, node: NodeId, name_scope: Option<NodeId>, name: &str, after: &ComputedStyle, parent: &ComputedStyle) -> Option<CssFrames> {
+        let (definition_scope, raw) = page.styles.keyframes_for(&page.doc, name_scope, name)?;
+        let viewport = (page.viewport.width, page.viewport.height);
+        let root_fs = page.styles.root_font_size;
+        let vars = raw.iter().any(|(_, decls)| decls.iter().any(|d| has_var(&d.value) || may_count_siblings(&d.value))).then(|| vars_of(page, node)).flatten();
+        let mut frames: Vec<Keyframe> = Vec::new();
+        let mut animates_transform = false;
+        let dependent = raw.iter().any(|(_, decls)| decls.iter().any(context_dependent));
+        let uses_cq = raw.iter().any(|(_, decls)| {
+            decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
+        });
+        let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false)));
+        for (offsets, decls) in raw {
+            if let Some((w, h)) = cq {
+                rabbithole_style::values::set_container_unit_basis(w, h);
+            }
+            let decls = page.incr.style_engine().map_or_else(
+                || std::borrow::Cow::Borrowed(decls.as_slice()),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), definition_scope, decls),
+            );
+            // Only some properties animate on a pseudo-element.
+            let decls: std::borrow::Cow<[rabbithole_css::Declaration]> = if is_pseudo(node) && decls.iter().any(|d| !key_allows(node, &d.name)) {
+                std::borrow::Cow::Owned(decls.iter().filter(|d| key_allows(node, &d.name)).cloned().collect())
+            } else {
+                decls
+            };
+            let decls = with_vars(page, node, vars.as_ref(), decls, true);
+            let styled = rabbithole_style::cascade::apply_over_resolving(after, parent, &decls, root_fs, viewport,
+                &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, name), raw));
+            let mut declared: Vec<Prop> = Vec::new();
+            for d in decls.iter() {
+                props_declared(&d.name, &mut declared);
+            }
+            animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
+            let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
+            custom::append_frames(page, &styled, parent, &decls, root_fs, viewport, &mut values);
+            let easing = decls.iter().rev().find(|d| !d.important && matches!(d.name.as_str(), "animation-timing-function" | "-webkit-animation-timing-function"))
+                .and_then(|d| rabbithole_style::props::misc::timing_name(rabbithole_css::function::trim(&d.value)))
+                .map(|name| parse_easing(&name));
+            for &o in offsets {
+                let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
+                    .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
+                    .flatten();
+                frames.push(Keyframe { easing: easing.clone(), composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
+            }
+        }
+        frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
+        let vars = vars.and_then(|v| VarDeps::of(&v, raw.iter().flat_map(|(_, decls)| decls.iter()), || rabbithole_style::cascade::tree_position(&page.doc, key_node(node))));
+        Some(CssFrames { frames, animates_transform, cq, dependent, vars })
+    }
+
+    /// Resolve the CSS keyframes of `node` again whose custom properties
+    /// changed since; the animations keep their time.
+    fn refresh_css_frames(&self, page: &mut Page, node: NodeId, base: &ComputedStyle) {
+        if !page.anim.animations.iter().any(|a| a.node == node && a.vars.is_some()) {
+            return;
+        }
+        let Some(now) = vars_of(page, node) else { return };
+        for i in 0..page.anim.animations.len() {
+            let a = &mut page.anim.animations[i];
+            if a.node != node || a.vars.as_mut().is_none_or(|v| v.current(&now, &page.doc, key_node(node))) {
+                continue;
+            }
+            let (name, scope) = (a.name.clone(), a.name_scope);
+            let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            if let Some(new) = self.resolve_css_frames(page, node, scope, &name, base, &parent) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.vars) = (new.frames, new.animates_transform, new.vars);
+            }
+        }
+    }
+
+    /// Targets of effects whose keyframes refer to a custom property that
+    /// has another value now.
+    pub(crate) fn var_targets(&self, page: &mut Page) -> Vec<NodeId> {
+        let Page { anim, incr, doc, .. } = page;
+        let Some(engine) = incr.style_engine() else { return Vec::new() };
+        let vars = |key: NodeId| engine.element_vars(key_node(key), key_pseudo(key));
+        let mut out: Vec<NodeId> = anim.animations.iter_mut()
+            .filter_map(|a| (!a.vars.as_mut()?.current(&vars(a.node), doc, key_node(a.node))).then_some(a.node))
+            .collect();
+        if anim.script_frames.values().any(|f| f.vars.is_some()) {
+            if let Some(reg) = &anim.script {
+                for e in reg.borrow().effects.iter() {
+                    if anim.script_frames.get_mut(&e.id).and_then(|f| f.vars.as_mut()).is_some_and(|v| !v.current(&vars(e.node), doc, key_node(e.node))) {
+                        out.push(e.node);
+                    }
+                }
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     fn sync_animations(&self, page: &mut Page, node: NodeId, before: Option<&ComputedStyle>, after: &ComputedStyle, now: f64) {
@@ -4140,9 +4570,22 @@ impl Engine {
             // when it changed the keyframes are resolved again (the
             // animation keeps its time).
             let cq_now = existing.filter(|&i| page.anim.animations[i].cq.is_some()).map(|_| {
-                rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false))
+                rabbithole_css::container::unit_basis(&page.doc, key_node(node), &page.state, &crate::media_env(page.viewport, false))
             });
-            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now)) {
+            let current_raw = page.styles.keyframes_shared(&page.doc, name_scope, &spec.name);
+            let same_rule = |a: &Animation| match (&a.raw, &current_raw) {
+                (Some(x), Some(y)) => Rc::ptr_eq(x, y) || **x == **y,
+                (None, None) => true,
+                _ => false,
+            };
+            // Frames computed from a style that has since changed are
+            // computed again; the animation keeps its time.
+            let outdated = existing.and_then(|i| page.anim.animations[i].context.as_deref()).is_some_and(|c| {
+                let parent = parent_key(page, node).and_then(|p| style_of(page, p));
+                !c.matches(page, after, parent)
+            });
+            let mut refresh = false;
+            if let Some(a) = existing.map(|i| &mut page.anim.animations[i]).filter(|a| a.name_scope == name_scope && (a.cq.is_none() || a.cq == cq_now) && same_rule(a)) {
                 a.set_paused(spec.paused, now);
                 a.index = index;
                 if a.tl.is_none() && !a.clock.api {
@@ -4167,7 +4610,7 @@ impl Engine {
                         a.phase = Phase::Active;
                     }
                 }
-                let fresh = TlBinding::for_spec(spec);
+                let fresh = TlBinding::for_spec(spec).filter(|_| !is_pseudo(node));
                 if a.tl.as_ref().map(|t| (&t.spec, t.start, t.end)) != fresh.as_ref().map(|t| (&t.spec, t.start, t.end)) {
                     // (A change of timeline restarts the sampling.)
                     a.tl = fresh;
@@ -4182,46 +4625,26 @@ impl Engine {
                 } else if let Some(t) = a.tl.as_mut() {
                     t.paused = spec.paused;
                 }
-                continue;
+                if !outdated {
+                    continue;
+                }
+                refresh = true;
             }
             if existing.is_none() && old_names.contains(&(spec.name.as_str(), name_scope)) && page.anim.base.contains_key(&node) {
                 continue;
             }
-            let Some((definition_scope, raw)) = page.styles.keyframes_for(&page.doc, name_scope, &spec.name) else { continue };
-            let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
-            let viewport = (page.viewport.width, page.viewport.height);
-            let root_fs = page.styles.root_font_size;
-            let mut frames: Vec<Keyframe> = Vec::new();
-            let mut animates_transform = false;
-            let uses_cq = raw.iter().any(|(_, decls)| {
-                decls.iter().any(|d| d.value.iter().any(|t| matches!(t, rabbithole_css::Token::Dimension(_, u) if u.len() >= 3 && u.as_bytes()[..2].eq_ignore_ascii_case(b"cq"))))
-            });
-            let cq = uses_cq.then(|| rabbithole_css::container::unit_basis(&page.doc, node, &page.state, &crate::media_env(page.viewport, false)));
-            for (offsets, decls) in raw {
-                if let Some((w, h)) = cq {
-                    rabbithole_style::values::set_container_unit_basis(w, h);
-                }
-                let decls = page.incr.style_engine().map_or_else(
-                    || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, definition_scope, decls),
-                );
-                let styled = rabbithole_style::cascade::apply_over_resolving(after, &parent, &decls, root_fs, viewport,
-                    &|raw| animation_url(page, page.styles.keyframe_base(definition_scope, &spec.name), raw));
-                let mut declared: Vec<Prop> = Vec::new();
-                for d in decls.iter() {
-                    props_declared(&d.name, &mut declared);
-                }
-                animates_transform |= declared.iter().any(|p| matches!(p, Prop::Transform | Prop::Translate | Prop::Rotate | Prop::Scale));
-                let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, after.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
-                for &o in offsets {
-                    let composite = decls.iter().any(|d| !d.important && d.name == "animation-composition")
-                        .then(|| styled.animation_composition.as_deref().and_then(|ops| ops.first().copied()))
-                        .flatten();
-                    frames.push(Keyframe { composite, offset: o.clamp(0.0, 1.0), values: values.clone() });
-                }
+            let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+            let Some(CssFrames { frames, animates_transform, cq, dependent, vars }) = self.resolve_css_frames(page, node, name_scope, &spec.name, after, &parent) else { continue };
+            let context = dependent.then(|| Box::new(FrameContext {
+                base: after.clone(),
+                parent: parent.clone(),
+                registrations: page.incr.style_engine().map(|s| s.registrations().clone()),
+            }));
+            if let Some(i) = existing.filter(|_| refresh) {
+                let a = &mut page.anim.animations[i];
+                (a.frames, a.animates_transform, a.cq, a.context, a.vars) = (frames, animates_transform, cq, context, vars);
+                continue;
             }
-            frames.sort_by(|a, b| a.offset.partial_cmp(&b.offset).unwrap_or(std::cmp::Ordering::Equal));
             // A move into a shadow tree can change the matching keyframes
             // while the same animation name keeps its identity and time.
             let (id, clock, phase, iteration, finished) = if let Some(i) = existing {
@@ -4236,7 +4659,7 @@ impl Engine {
                 }
                 (page.anim.next_id, clock, Phase::Idle, 0, false)
             };
-            let tl = TlBinding::for_spec(spec);
+            let tl = TlBinding::for_spec(spec).filter(|_| !is_pseudo(node));
             let animation = Animation {
                 id,
                 node,
@@ -4257,8 +4680,12 @@ impl Engine {
                 iteration,
                 finished,
                 tl,
+                held: false,
                 exposed: std::cell::Cell::new(existing.is_some_and(|i| page.anim.animations[i].exposed.get())),
                 cq,
+                raw: current_raw,
+                context,
+                vars,
             };
             let mut animation = animation;
             if animation.tl.is_some() {
@@ -4284,6 +4711,26 @@ impl Engine {
         if page.anim.has_tl {
             page.anim.tl_pending = true;
         }
+    }
+
+    /// Whether a CSS animation of the view transition tree has yet to end
+    /// (running or paused).
+    pub(crate) fn view_transition_animating(&self, page: &Page) -> bool {
+        page.anim.animations.iter().any(|a| !a.finished && is_view_transition(a.node))
+    }
+
+    /// Remove the view transition tree: its effects end with it.
+    pub(crate) fn drop_view_transition_styles(&self, page: &mut Page) {
+        if let Some(html) = page.doc.html_element() {
+            let atoms: Vec<u16> = page.styles.vt.keys().copied().collect();
+            for atom in atoms {
+                if let Some(key) = rabbithole_script::pseudo_key(html, Some(rabbithole_css::PseudoElement::ViewTransition(atom))) {
+                    self.cancel_effects(page, key, false);
+                }
+            }
+        }
+        page.styles.vt.clear();
+        page.styles.vt_keyframes.clear();
     }
 
     fn cancel_effects(&self, page: &mut Page, node: NodeId, events: bool) {
@@ -4325,7 +4772,7 @@ impl Engine {
             // A follower keeps the pace of the parent transition it mirrors
             // (scripts seek that one).
             let clock = if t.hidden {
-                page.doc.parent(node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
+                parent_key(page, node).and_then(|p| page.anim.transitions.iter().find(|q| q.node == p && q.prop == t.prop && !q.hidden)).map_or(&t.clock, |q| &q.clock)
             } else {
                 &t.clock
             };
@@ -4365,17 +4812,35 @@ impl Engine {
         changed
     }
 
+    /// The effects of `node` over its cascade with the animated custom
+    /// properties. Those already won it: their temporary important priority
+    /// prevents a second addition of a composite keyframe value.
+    fn sampled_overlay(&self, page: &mut Page, node: NodeId, sampled: &Rc<ComputedStyle>, now: f64) -> ComputedStyle {
+        self.refresh_css_frames(page, node, sampled);
+        let mut style = self.css_animation_style(page, node, sampled, now);
+        if page.anim.script_nodes.contains(&node) {
+            self.apply_script_effects(page, node, sampled, &mut style, None);
+        }
+        style
+    }
+
     fn apply_node_overlay(&self, page: &mut Page, node: NodeId, now: f64, pending: &mut Vec<NodeId>) -> bool {
         let Some(base) = page.anim.base.get(&node).cloned() else { return false };
+        self.refresh_css_frames(page, node, &base);
         let mut style = self.css_animation_style(page, node, &base, now);
         if page.anim.script_nodes.contains(&node) {
             self.apply_script_effects(page, node, &base, &mut style, None);
         }
-        let samples = style.sampled_declarations(&base);
-        let restore = samples.is_empty() && page.anim.sampled.remove(&node);
+        // (Animated custom properties are not sampled on pseudo-elements.)
+        let samples = if is_pseudo(node) { Vec::new() } else { style.sampled_declarations(&base) };
+        let restore = samples.is_empty() && page.anim.sampled.remove(&node).is_some();
         let mut recascaded = false;
-        if !samples.is_empty() || restore {
-            if !restore { page.anim.sampled.insert(node); }
+        let kept = page.anim.sampled.get(&node).filter(|s| Rc::ptr_eq(&s.base, &base) && s.values == samples && vars_of(page, node).as_ref() == Some(&s.vars)).map(|s| s.style.clone());
+        if let Some(sampled) = kept {
+            // Nothing recomputed the element since and the values are the same.
+            style = self.sampled_overlay(page, node, &sampled, now);
+        } else if !samples.is_empty() || restore {
+            let values = samples.clone();
             let _units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
             let base_url = page.base_url.to_string();
             let opts = rabbithole_style::StyleOptions {
@@ -4399,22 +4864,33 @@ impl Engine {
                     }
                 }
                 if !restore {
-                    if let Some(sampled) = page.styles.get(node).cloned() {
-                        // Custom properties already won their cascade.
-                        // Their temporary important priority prevents a
-                        // second addition of a composite keyframe value.
-                        style = self.css_animation_style(page, node, &sampled, now);
-                        if page.anim.script_nodes.contains(&node) {
-                            self.apply_script_effects(page, node, &sampled, &mut style, None);
-                        }
+                    if let Some((sampled, vars)) = page.styles.get(node).cloned().zip(vars_of(page, node)) {
+                        style = self.sampled_overlay(page, node, &sampled, now);
+                        page.anim.sampled.insert(node, Sampled { base, values, style: sampled, vars });
                     }
                 }
             }
         }
-        let changed = page.styles.get(node).map(|s| **s != style).unwrap_or(true);
+        let changed = style_of(page, node).map(|s| **s != style).unwrap_or(true);
+        if changed && is_view_transition(node) {
+            // No box of the layout: only the painted tree follows.
+            if let Some(slot) = style_slot(page, node) {
+                *slot = Some(Rc::new(style));
+                page.incr.dl_dirty = true;
+            }
+            return true;
+        }
         if changed {
             page.styles.any_position_area |= style.needs_anchor_layout();
             page.styles.any_motion_path |= style.has_motion_path();
+            if is_pseudo(node) {
+                // The originating element rebuilds its boxes, generated ones included.
+                if let Some(slot) = style_slot(page, node) {
+                    *slot = Some(Rc::new(style));
+                    page.incr.style_patched(key_node(node));
+                }
+                return true;
+            }
             if let Some(slot) = page.styles.styles.get_mut(node) {
                 let style = Rc::new(style);
                 let old = slot.replace(style.clone());
@@ -4475,8 +4951,9 @@ impl Engine {
         let Some(reg) = page.anim.script.clone() else { return false };
         let reg = reg.borrow();
         let base_key = Rc::as_ptr(base) as usize;
-        let parent_rc = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned());
+        let parent_rc = parent_key(page, node).and_then(|p| style_of(page, p).cloned());
         let parent_key = parent_rc.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize);
+        let registry_key = page.incr.style_engine().map_or(0, |s| Rc::as_ptr(s.registrations()).cast::<u8>() as usize);
         // The per-element index (linear scan when the registry changed
         // since it was built).
         let indexed: Vec<usize> = if page.anim.script_index_gen == reg.generation {
@@ -4492,10 +4969,13 @@ impl Engine {
                 break;
             }
             let Some(progress) = e.progress else { continue };
-            let fresh = page.anim.script_frames.get(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key);
+            let needs_vars = page.anim.script_frames.get(&e.id).is_some_and(|f| f.vars.is_some());
+            let vars = if needs_vars { vars_of(page, node) } else { None };
+            let fresh = page.anim.script_frames.get_mut(&e.id).is_some_and(|f| f.version == e.frames_version && f.base == base_key && f.parent == parent_key && f.registry == registry_key
+                && f.vars.as_mut().is_none_or(|v| vars.as_ref().is_some_and(|now| v.current(now, &page.doc, key_node(node)))));
             if !fresh {
-                let frames = self.resolve_script_frames(page, node, base, &e.frames);
-                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, frames, _held: (base.clone(), parent_rc.clone()) });
+                let (frames, vars) = self.resolve_script_frames(page, node, base, &e.frames);
+                page.anim.script_frames.insert(e.id, ScriptFrames { version: e.frames_version, base: base_key, parent: parent_key, registry: registry_key, vars, frames, _held: (base.clone(), parent_rc.clone(), page.incr.style_engine().map(|s| s.registrations().clone())) });
             }
             let Some(sf) = page.anim.script_frames.get(&e.id) else { continue };
             // (`composite`, then ` accumulate` for an accumulating
@@ -4539,22 +5019,30 @@ impl Engine {
 
     /// Computed values of script keyframes, as `@keyframes` frames are
     /// computed for CSS animations.
-    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> Vec<ScriptKeyframe> {
+    fn resolve_script_frames(&self, page: &Page, node: NodeId, base: &ComputedStyle, frames: &[rabbithole_script::WebAnimKeyframe]) -> (Vec<ScriptKeyframe>, Option<Box<VarDeps>>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
-        let parent = page.doc.parent(node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let parent = parent_key(page, node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
-        frames
+        let vars = vars_of(page, node);
+        let mut var_decls: Vec<rabbithole_css::Declaration> = Vec::new();
+        let mut counting: Vec<rabbithole_css::Declaration> = Vec::new();
+        let resolved = frames
             .iter()
             .map(|f| {
-                let text: String = f.decls.iter().map(|(p, v)| format!("{p}: {v};")).collect();
+                let text: String = f.decls.iter().filter(|(p, _)| key_allows(node, p)).map(|(p, v)| format!("{p}: {v};")).collect();
                 let decls = rabbithole_css::parse_declaration_list(&text);
+                counting.extend(decls.iter().filter(|d| may_count_siblings(&d.value)).cloned());
                 // Script keyframes have no originating stylesheet. Resolve
                 // element-dependent functions in the target's tree scope.
                 let decls = page.incr.style_engine().map_or_else(
                     || std::borrow::Cow::Borrowed(decls.as_slice()),
-                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, node, page.doc.containing_shadow_root(node), &decls),
+                    |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(node), page.doc.containing_shadow_root(key_node(node)), &decls),
                 );
+                // (Those in custom properties wait for what other effects make
+                // of the property: see `apply_script_effects`.)
+                var_decls.extend(decls.iter().filter(|d| has_var(&d.value)).cloned());
+                let decls = with_vars(page, node, vars.as_ref(), decls, false);
                 let styled = rabbithole_style::cascade::apply_over_resolving(base, &parent, &decls, root_fs, viewport,
                     &|raw| animation_url(page, None, raw));
                 let mut declared: Vec<Prop> = Vec::new();
@@ -4562,7 +5050,7 @@ impl Engine {
                     props_declared(&d.name, &mut declared);
                 }
                 let mut values: Vec<(Prop, Val)> = declared.into_iter().map(|p| (p.clone(), get_as(&styled, p, base.interpolate_size_keywords))).collect();
-                custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut values);
+                custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut values);
                 // Keyframes composite before any clamping: an opacity
                 // outside 0..1 keeps its value (the style clamps it).
                 for (name, text) in &f.decls {
@@ -4576,7 +5064,8 @@ impl Engine {
                 }
                 ScriptKeyframe { offset: f.offset as f32, easing: parse_easing(&f.easing), composite: Composite::parse(&f.composite), values }
             })
-            .collect()
+            .collect();
+        (resolved, vars.and_then(|v| VarDeps::of(&v, var_decls.iter().chain(&counting), || rabbithole_style::cascade::tree_position(&page.doc, key_node(node)))))
     }
 
     /// Apply changes of the script animations' effects (Web Animations) to
@@ -4603,12 +5092,12 @@ impl Engine {
             let r = reg.borrow();
             page.anim.script_frames.retain(|id, _| r.effects.iter().any(|e| e.id == *id));
         }
-        let connected: Vec<NodeId> = nodes.into_iter().filter(|n| page.doc.is_connected(*n)).collect();
+        let connected: Vec<NodeId> = nodes.into_iter().filter(|n| page.doc.is_connected(key_node(*n))).collect();
         // Elements not styled yet (inserted since the last restyle) get
         // their effects once styled: apply this generation again then.
-        let unstyled = connected.iter().any(|n| page.styles.get(*n).is_none());
+        let unstyled = connected.iter().any(|n| style_of(page, *n).is_none());
         page.anim.script_gen = if unstyled { generation.wrapping_sub(1) } else { generation };
-        let nodes: std::collections::HashSet<NodeId> = connected.into_iter().filter(|n| page.styles.get(*n).is_some()).collect();
+        let nodes: std::collections::HashSet<NodeId> = connected.into_iter().filter(|n| style_of(page, *n).is_some()).collect();
         let old = std::mem::replace(&mut page.anim.script_nodes, nodes);
         let mut all: Vec<NodeId> = old.union(&page.anim.script_nodes).copied().collect();
         all.sort_unstable();
@@ -4616,20 +5105,20 @@ impl Engine {
         let now = now_ms(self);
         for n in all {
             if !page.anim.has_effects(n) {
-                if page.anim.sampled.contains(&n) {
+                if page.anim.sampled.contains_key(&n) {
                     self.apply_overlay(page, n, now);
                 }
                 if let Some(base) = page.anim.base.remove(&n) {
-                    if let Some(slot) = page.styles.styles.get_mut(n) {
+                    if let Some(slot) = style_slot(page, n) {
                         *slot = Some(base);
-                        page.incr.style_patched(n);
-                        crate::incremental::redraw_inline_svg(page, n);
+                        page.incr.style_patched(key_node(n));
+                        crate::incremental::redraw_inline_svg(page, key_node(n));
                     }
                 }
                 continue;
             }
             if !page.anim.base.contains_key(&n) {
-                let Some(s) = page.styles.get(n).cloned() else { continue };
+                let Some(s) = style_of(page, n).cloned() else { continue };
                 page.anim.base.insert(n, s);
             }
             self.apply_overlay(page, n, now);
@@ -4641,7 +5130,7 @@ impl Engine {
     /// composite order `order` applied (`commitStyles`).
     pub(crate) fn script_animation_style(&self, page: &mut Page, node: NodeId, order: u64) -> Option<Rc<ComputedStyle>> {
         self.sync_script_animations(page);
-        let base = page.anim.base.get(&node).cloned().or_else(|| page.styles.get(node).cloned())?;
+        let base = page.anim.base.get(&node).cloned().or_else(|| style_of(page, node).cloned())?;
         let now = now_ms(self);
         let mut style = self.css_animation_style(page, node, &base, now);
         self.apply_script_effects(page, node, &base, &mut style, Some(order));
@@ -4656,7 +5145,7 @@ impl Engine {
             if !page.anim.base.contains_key(&n) {
                 continue;
             }
-            let Some(s) = page.styles.get(n).cloned() else { continue };
+            let Some(s) = style_of(page, n).cloned() else { continue };
             page.anim.base.insert(n, s);
             self.apply_overlay(page, n, now);
         }
@@ -4671,9 +5160,10 @@ impl Engine {
             for f in e.frames.iter() {
                 for (name, _) in &f.decls {
                     if name.starts_with("--") {
-                        if let Some(reg) = page.incr.style_engine().and_then(|s| s.registrations().get(name)) {
-                            out.push(custom::key(name, reg));
-                        }
+                        out.push(match page.incr.style_engine().and_then(|s| s.registrations().get(name)) {
+                            Some(reg) => custom::key(name, reg),
+                            None => custom::unregistered(name),
+                        });
                     } else {
                         props_declared(name, &mut out);
                     }
@@ -4692,17 +5182,19 @@ impl Engine {
     fn css_keyframe_rows(&self, page: &Page, a: &Animation) -> (Vec<(f64, String, String, Vec<(String, String)>)>, Vec<(String, String)>) {
         let _font_units = rabbithole_style::values::scope_unit_fonts(Some(page.fonts.clone()), rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         let Some((scope, raw)) = page.styles.keyframes_for(&page.doc, a.name_scope, &a.name) else { return (Vec::new(), Vec::new()) };
-        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| page.styles.get(a.node).cloned()) else { return (Vec::new(), Vec::new()) };
-        let parent = page.doc.parent(a.node).and_then(|p| page.styles.get(p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
+        let Some(base) = page.anim.base.get(&a.node).cloned().or_else(|| style_of(page, a.node).cloned()) else { return (Vec::new(), Vec::new()) };
+        let parent = parent_key(page, a.node).and_then(|p| style_of(page, p).cloned()).unwrap_or_else(|| Rc::new(ComputedStyle::initial()));
         let viewport = (page.viewport.width, page.viewport.height);
         let root_fs = page.styles.root_font_size;
+        let vars = vars_of(page, a.node);
         let mut rows = Vec::new();
         let mut animated: Vec<Prop> = Vec::new();
         for (offsets, decls) in raw {
             let decls = page.incr.style_engine().map_or_else(
                 || std::borrow::Cow::Borrowed(decls.as_slice()),
-                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, a.node, scope, decls),
+                |style| style.resolve_keyframe_functions(&page.doc, &page.styles, key_node(a.node), scope, decls),
             );
+            let decls = with_vars(page, a.node, vars.as_ref(), decls, true);
             let mut easing = String::new();
             let mut composite = String::new();
             let mut kept: Vec<rabbithole_css::Declaration> = Vec::new();
@@ -4730,7 +5222,9 @@ impl Engine {
             }
             let mut values: Vec<(String, String)> = block.iter().map(|p| (p.name().to_string(), rabbithole_script::computed_style_value(&styled, p.name()))).collect();
             let mut custom_values = Vec::new();
-            custom::append_frames(page, &styled, &decls, root_fs, viewport, &mut custom_values);
+            custom::append_frames(page, &styled, &parent, &decls, root_fs, viewport, &mut custom_values);
+            // (Like Chrome, only the registered ones are listed.)
+            custom_values.retain(|(prop, _)| custom::is_registered(prop));
             for (prop, v) in custom_values {
                 if let Val::Custom(value) = v {
                     values.push((prop.name().to_owned(), custom::serialize(&value)));
@@ -4748,7 +5242,7 @@ impl Engine {
         }
         let base_values = animated.iter().map(|p| {
             let value = match p {
-                Prop::Custom(key) => custom::underlying_css(&base, key),
+                Prop::Custom(key) => custom::underlying_css(page, key_node(a.node), &base, key),
                 _ => rabbithole_script::computed_style_value(&base, p.name()),
             };
             (p.name().to_owned(), value)
@@ -4806,7 +5300,7 @@ impl Engine {
                 id,
                 node: a.node,
                 transition: false,
-                name: a.name.clone(),
+                name: rabbithole_style::props::misc::plain_keyframes_name(&a.name).to_owned(),
                 start_time: a.clock.start,
                 hold_time: a.clock.hold,
                 pending: a.clock.pending,
@@ -4857,6 +5351,7 @@ impl Engine {
             }
             t.clock = clock;
             t.finished = false;
+            t.held = false;
             node = Some(t.node);
         } else if let Some(a) = page.anim.animations.iter_mut().find(|a| a.id == id) {
             if clock.idle() && !matches!(a.phase, Phase::Idle | Phase::After) {
@@ -4867,17 +5362,18 @@ impl Engine {
             a.clock = clock;
             // Any change of its playback runs the phase check again.
             a.finished = false;
+            a.held = false;
             node = Some(a.node);
         }
         let Some(node) = node else { return false };
         if !page.anim.base.contains_key(&node) {
-            let Some(s) = page.styles.get(node).cloned() else { return false };
+            let Some(s) = style_of(page, node).cloned() else { return false };
             page.anim.base.insert(node, s);
         }
         let before = page.incr.generation();
         self.apply_overlay(page, node, now);
         // Elements that inherit a transitioning value follow its clock.
-        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && page.doc.parent(t.node) == Some(node)).map(|t| t.node).collect();
+        let followers: Vec<NodeId> = page.anim.transitions.iter().filter(|t| t.hidden && parent_key(page, t.node) == Some(node)).map(|t| t.node).collect();
         for f in followers {
             self.apply_overlay(page, f, now);
         }
@@ -4928,7 +5424,7 @@ impl Engine {
             if t.hidden {
                 // A follower ends with the parent transition it mirrors.
                 let (node, prop) = (t.node, t.prop.clone());
-                let alive = page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+                let alive = parent_key(page, node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
                 if !alive {
                     page.anim.transitions.remove(i);
                     nodes.push(node);
@@ -4956,6 +5452,12 @@ impl Engine {
             }
             let new = t.phase_at(now);
             let old = t.phase;
+            if new != old && in_hidden_contents(&page.doc, &page.styles, t.node) {
+                // (Seen again, and reported, once the contents are shown.)
+                page.anim.transitions[i].held = new == Phase::After && page.anim.transitions[i].clock.rate >= 0.0;
+                i += 1;
+                continue;
+            }
             let duration = t.duration.max(0.0);
             let interval_start = (-t.delay).min(duration).max(0.0);
             let (node, name) = (t.node, t.event_name().to_owned());
@@ -4996,7 +5498,7 @@ impl Engine {
         while j < page.anim.transitions.len() {
             let t = &page.anim.transitions[j];
             let (node, prop) = (t.node, t.prop.clone());
-            let orphan = t.hidden && !page.doc.parent(node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
+            let orphan = t.hidden && !parent_key(page, node).is_some_and(|parent| page.anim.transitions.iter().any(|p| p.node == parent && p.prop == prop && !p.finished));
             if orphan {
                 page.anim.transitions.remove(j);
                 nodes.push(node);
@@ -5014,6 +5516,11 @@ impl Engine {
             nodes.push(a.node);
             let new = a.phase_at(now);
             let old = a.phase;
+            let changes = new != old || new == Phase::Active && a.current_iteration(now) != a.iteration;
+            if changes && in_hidden_contents(&page.doc, &page.styles, a.node) {
+                a.held = (new == Phase::After && a.clock.rate >= 0.0) || (new == Phase::Before && a.clock.rate < 0.0);
+                continue;
+            }
             let active = a.active_duration();
             let interval_start = (-a.delay).min(active).max(0.0);
             let name = a.name.clone();
@@ -5069,20 +5576,27 @@ impl Engine {
         let _font_units = rabbithole_style::values::scope_unit_fonts_shared(&page.fonts, rabbithole_style::values::font_unit_skip(&page.styles.font_faces));
         if let Some(engine) = page.incr.style_engine_mut() { engine.begin_sample_frame(); }
         for n in &nodes {
-            let previous = page.styles.get(*n).cloned();
+            let previous = style_of(page, *n).cloned();
             if !page.anim.has_effects(*n) {
                 // Last effect ended: back to the base style.
-                if page.anim.sampled.contains(n) {
+                if page.anim.sampled.contains_key(n) {
                     self.apply_overlay(page, *n, now);
                 }
                 if let Some(base) = page.anim.base.remove(n) {
-                    if let Some(slot) = page.styles.styles.get_mut(*n) {
+                    if let Some(slot) = style_slot(page, *n) {
                         *slot = Some(base);
-                        page.incr.style_patched(*n);
-                        crate::incremental::redraw_inline_svg(page, *n);
+                        page.incr.style_patched(key_node(*n));
+                        crate::incremental::redraw_inline_svg(page, key_node(*n));
                     }
                 }
             } else if !self.apply_overlay(page, *n, now) {
+                continue;
+            }
+            if is_pseudo(*n) {
+                // (Its boxes belong to the originating element: observers see a full change.)
+                if let Some(host) = page.script.host.as_mut() {
+                    host.invalidate_animated_box(&page.doc, key_node(*n), || false);
+                }
                 continue;
             }
             // Changes to a running 2D transform keep its containing block.
@@ -5205,7 +5719,14 @@ impl Engine {
 
     /// Deliver queued transition/animation events.
     pub(crate) fn dispatch_animation_events(&self, page: &mut Page) -> ScriptOutcome {
-        let events = std::mem::take(&mut page.anim.events);
+        let mut events = std::mem::take(&mut page.anim.events);
+        // Events of one frame go out in composite order, which places an
+        // element's pseudo-elements between it and its children
+        // (css-animations-2 §4.1, css-transitions-2 §5.1). Stable: the
+        // events of one target keep their order.
+        if events.iter().any(|e| is_pseudo(e.node)) {
+            events.sort_by_cached_key(|e| (!e.transition, event_order(&page.doc, e.node)));
+        }
         // CSS events run before the script host pumps its animation frame.
         // Listeners must see the time of this sample, even after a long task.
         if !events.is_empty() {
@@ -5216,19 +5737,48 @@ impl Engine {
         let mut out = ScriptOutcome::default();
         for e in events {
             // (A removed element still gets its cancel events.)
-            if !page.doc.is_connected(e.node) && !e.ty.ends_with("cancel") {
+            if !page.doc.is_connected(key_node(e.node)) && !e.ty.ends_with("cancel") {
                 continue;
             }
+            let pseudo = key_pseudo(e.node).map_or("", rabbithole_script::pseudo_name).to_string();
             let init = EventInit {
                 bubbles: true,
                 cancelable: matches!(e.ty, "transitionrun" | "transitionstart" | "transitionend" | "transitioncancel") && false,
-                detail: Some(EventDetail::Animation { name: e.name, elapsed: e.elapsed, pseudo: String::new(), transition: e.transition }),
+                detail: Some(EventDetail::Animation { name: rabbithole_style::props::misc::plain_keyframes_name(&e.name).to_owned(), elapsed: e.elapsed, pseudo, transition: e.transition }),
             };
-            let o = self.dispatch_event(page, e.node, e.ty, init);
+            let o = self.dispatch_event(page, key_node(e.node), e.ty, init);
             out.merge(o);
         }
         out
     }
+}
+
+/// Where a target key sorts among the events of a frame: its element's
+/// place in the tree, then the element itself, `::marker`, `::before`,
+/// other pseudo-elements and `::after`, all before the element's children.
+fn event_order(doc: &rabbithole_dom::Document, key: NodeId) -> Vec<(u8, usize)> {
+    use rabbithole_css::PseudoElement::*;
+    let mut node = key_node(key);
+    let mut path = Vec::new();
+    while let Some(parent) = doc.parent(node) {
+        let mut index = 0;
+        let mut at = node;
+        while let Some(previous) = doc.prev_sibling(at) {
+            index += 1;
+            at = previous;
+        }
+        path.push((1, index));
+        node = parent;
+    }
+    path.reverse();
+    path.push((0, match key_pseudo(key) {
+        None => 0,
+        Some(Marker) => 1,
+        Some(Before) => 2,
+        Some(After) => 4,
+        Some(_) => 3,
+    }));
+    path
 }
 
 fn length_css(l: Length) -> String {
@@ -5240,9 +5790,18 @@ fn length_css(l: Length) -> String {
     }
 }
 
+/// Is the target in skipped contents? Its animations run on, but send no
+/// events there (CSS Contain 2 §4).
+fn in_hidden_contents(doc: &rabbithole_dom::Document, styles: &rabbithole_style::StyledTree, key: NodeId) -> bool {
+    let node = key_node(key);
+    let first = if key_pseudo(key).is_some() { Some(node) } else { doc.flat_parent(node) };
+    std::iter::successors(first, |&a| doc.flat_parent(a))
+        .any(|a| styles.get(a).is_some_and(|s| s.skips_contents()))
+}
+
 /// Is `node` connected and rendered (not `display: none`)?
 fn rendered(page: &Page, node: NodeId) -> bool {
-    page.doc.is_connected(node) && page.styles.get(node).is_some_and(|s| !s.display.is_none())
+    page.doc.is_connected(key_node(node)) && style_of(page, node).is_some_and(|s| !s.display.is_none())
 }
 
 /// `under` accumulated with `v`: as `add`, except that lists combine
@@ -5250,21 +5809,24 @@ fn rendered(page: &Page, node: NodeId) -> bool {
 fn accumulate_values(under: &Val, v: &Val) -> Val {
     match (under, v) {
         (Val::Custom(x), Val::Custom(y)) => custom::add(x, y, true).unwrap_or_else(|| v.clone()),
-        // (Pairwise, the shorter list padded with identity functions; lists
-        // that do not match function by function accumulate as matrices.)
+        // (Pairwise, the shorter list padded with identity functions; from
+        // the first pair that does not match on, the rest of both lists
+        // accumulates as one matrix each.)
         (Val::T(a), Val::T(b)) if !a.is_empty() && !b.is_empty() => {
-            let n = a.len().max(b.len());
-            let pad = |l: &[TransformOp], other: &[TransformOp]| -> Vec<TransformOp> {
-                let mut v = l.to_vec();
-                v.extend(other[l.len().min(other.len())..].iter().map(identity_of));
-                v
-            };
-            let (pa, pb) = (pad(a, b), pad(b, a));
-            let pairwise = if pa.len() == n && pb.len() == n { pa.iter().zip(&pb).map(|(x, y)| accumulate_transform(x, y)).collect::<Option<Vec<_>>>() } else { None };
-            match pairwise {
-                Some(list) => Val::T(list),
-                None => accumulate_matrices(a, b).unwrap_or_else(|| add_values(under, v)),
+            let (pa, pb) = (pad_transforms(a, b), pad_transforms(b, a));
+            let mut out = Vec::with_capacity(pa.len());
+            for (i, (x, y)) in pa.iter().zip(&pb).enumerate() {
+                if let Some(op) = accumulate_transform(x, y) {
+                    out.push(op);
+                    continue;
+                }
+                match accumulate_matrices(&pa[i..], &pb[i..]) {
+                    Some(op) => out.push(op),
+                    None => return add_values(under, v),
+                }
+                break;
             }
+            Val::T(out)
         }
         (Val::Sh(a), Val::Sh(b)) => accumulate_shadows(a, b).map(Val::Sh).unwrap_or_else(|| v.clone()),
         (Val::Fl(a), Val::Fl(b)) => accumulate_filters(a, b).map(Val::Fl).unwrap_or_else(|| v.clone()),
@@ -5273,17 +5835,17 @@ fn accumulate_values(under: &Val, v: &Val) -> Val {
 }
 
 /// Transform lists that do not match function by function accumulated as
-/// 2D matrices (CSS Transforms 1 §accumulation of matrices): the
-/// decomposed translations add, scales add their distance from one, the
-/// angles add. A singular matrix cannot be decomposed: the effect value
-/// replaces the underlying one. `None` when a list needs the box size or
-/// is 3D.
-fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<Val> {
+/// matrices (CSS Transforms 2 §accumulation of matrices): the decomposed
+/// translations and skews add, scales add their distance from one, the
+/// rotations compose. A singular matrix cannot be decomposed: the effect
+/// value replaces the underlying one. `None` when a list needs the box size.
+fn accumulate_matrices(a: &[TransformOp], b: &[TransformOp]) -> Option<TransformOp> {
     if !a.iter().chain(b.iter()).all(TransformOp::is_2d) {
-        return None;
+        let (ma, mb) = (matrix3d_of(a)?, matrix3d_of(b)?);
+        return Some(op_of_matrix3d(rabbithole_gfx::mat4::accumulate(&ma, &mb).unwrap_or(mb)));
     }
     let (ma, mb) = (matrix_of(a)?, matrix_of(b)?);
-    Some(Val::T(vec![TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb))]))
+    Some(TransformOp::Matrix(accumulate_matrix_2d(ma, mb).unwrap_or(mb)))
 }
 
 fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
@@ -5293,8 +5855,7 @@ fn accumulate_matrix_2d(a: [f32; 6], b: [f32; 6]) -> Option<[f32; 6]> {
     let (da, db) = (decompose_2d(a), decompose_2d(b));
     let tr = [da.translate[0] + db.translate[0], da.translate[1] + db.translate[1]];
     let sc = [da.scale[0] + db.scale[0] - 1.0, da.scale[1] + db.scale[1] - 1.0];
-    let mm = [da.m[0] + db.m[0] - 1.0, da.m[1] + db.m[1], da.m[2] + db.m[2], da.m[3] + db.m[3] - 1.0];
-    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), mm))
+    Some(recompose_2d(tr, sc, (da.angle + db.angle).to_radians(), da.skew + db.skew))
 }
 
 fn matrix_is_singular(m: &[f32; 6]) -> bool {
@@ -5344,6 +5905,12 @@ fn accumulate_transform(a: &TransformOp, b: &TransformOp) -> Option<TransformOp>
         (Skew(x, y), Skew(u, v)) => Skew(x + u, y + v),
         (SkewX(x), SkewX(u)) => SkewX(x + u),
         (SkewY(y), SkewY(v)) => SkewY(y + v),
+        // (Perspective accumulates its inverse distances; `none` is 0.)
+        (Perspective(x), Perspective(y)) => {
+            let inv = |d: &Option<f32>| d.map_or(0.0, |d| 1.0 / d.max(1.0));
+            let v = inv(x) + inv(y);
+            Perspective((v > 0.0).then(|| 1.0 / v))
+        }
         _ => return None,
     })
 }
@@ -5490,9 +6057,13 @@ fn add_values(under: &Val, v: &Val) -> Val {
         (Val::Int(Some(a)), Val::Int(Some(b))) => Val::Int(Some(a.saturating_add(*b))),
         (Val::LineHeight(Some(a), None), Val::LineHeight(Some(b), None)) => Val::LineHeight(Some(a + b), None),
         (Val::LineHeight(_, Some(a)), Val::LineHeight(_, Some(b))) => Val::LineHeight(None, Some(a + b)),
-        (Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a)), Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(b))) => {
-            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(a + b))
+        (Val::VerticalAlign(a, p), Val::VerticalAlign(b, q)) if vertical_align_px(a).is_some() && vertical_align_px(b).is_some() => {
+            Val::VerticalAlign(rabbithole_style::VerticalAlign::Length(vertical_align_px(a).unwrap_or(0.0) + vertical_align_px(b).unwrap_or(0.0)), p + q)
         }
+        (Val::BaselineShift(a), Val::BaselineShift(b)) => match baseline_shift_lerp(*a, *b, f32::NAN) {
+            Some(r) => Val::BaselineShift(r),
+            None => v.clone(),
+        },
         (Val::Radius(a), Val::Radius(b)) => match (add_lp(a.0, b.0), add_lp(a.1, b.1)) {
             (Some(h), Some(v)) => Val::Radius((h, v)),
             _ => v.clone(),
@@ -5742,6 +6313,18 @@ fn script_effect_values(frames: &[ScriptKeyframe], progress: f64, composite: Com
 }
 
 /// Can `a` and `b` be interpolated (not just swapped at 50%)?
+/// Two `baseline-shift` lengths of one kind (both px or both percentages)
+/// interpolated at `t`, or added when `t` is NaN.
+fn baseline_shift_lerp(a: rabbithole_style::props::keyword_props::BaselineShift, b: rabbithole_style::props::keyword_props::BaselineShift, t: f32) -> Option<rabbithole_style::props::keyword_props::BaselineShift> {
+    use rabbithole_style::props::keyword_props::BaselineShift as B;
+    let mix = |x: f32, y: f32| if t.is_nan() { x + y } else { lerp(x, y, t) };
+    match (a, b) {
+        (B::Length(x), B::Length(y)) => Some(B::Length(mix(x, y))),
+        (B::Percent(x), B::Percent(y)) => Some(B::Percent(mix(x, y))),
+        _ => None,
+    }
+}
+
 /// The offset of a `vertical-align` that interpolates as a length
 /// (`baseline` is `0px`).
 fn vertical_align_px(v: &rabbithole_style::VerticalAlign) -> Option<f32> {
@@ -5786,7 +6369,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Ray(x, bx), Val::Ray(y, by)) => bx == by && combine_ray(x, y, Some(0.5)).is_some(),
         (Val::Count(Some(_)), Val::Count(Some(_))) | (Val::OptPx(Some(_)), Val::OptPx(Some(_))) | (Val::Int(Some(_)), Val::Int(Some(_))) => true,
         (Val::LineHeight(Some(_), None), Val::LineHeight(Some(_), None)) | (Val::LineHeight(_, Some(_)), Val::LineHeight(_, Some(_))) => true,
-        (Val::VerticalAlign(x), Val::VerticalAlign(y)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::VerticalAlign(x, _), Val::VerticalAlign(y, _)) => vertical_align_px(x).is_some() && vertical_align_px(y).is_some(),
+        (Val::BaselineShift(x), Val::BaselineShift(y)) => baseline_shift_lerp(*x, *y, 0.5).is_some(),
         (Val::Corner(_), Val::Corner(_)) => true,
         (Val::Radius(x), Val::Radius(y)) | (Val::Pair(x), Val::Pair(y)) => lerp_pair(x, y, 0.5).is_some(),
         (Val::Tab(_, f), Val::Tab(_, g)) => f == g,
@@ -5809,6 +6393,7 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Indent(x, f), Val::Indent(y, g)) => f == g && lerp_lp(x, y, 0.5).is_some(),
         (Val::T(x), Val::T(y)) => lerp_transforms(x, y, 0.5).is_some(),
         (Val::Cp(Some(x), _), Val::Cp(Some(y), _)) => lerp_clip(x, y, 0.5).is_some(),
+        (Val::Bsh(Some(x)), Val::Bsh(Some(y))) => lerp_border_shape(x, y, 0.5).is_some(),
         (Val::Ratio(Some(x), f), Val::Ratio(Some(y), g)) => f == g && ratio_log(*x).is_some() && ratio_log(*y).is_some(),
         (Val::Slice(x, f), Val::Slice(y, g)) => f == g && lerp_slices(x, y, 0.5).is_some(),
         (Val::Biw(x), Val::Biw(y)) => lerp_widths(x, y, 0.5).is_some(),
@@ -5817,7 +6402,8 @@ fn interpolable(a: &Val, b: &Val) -> bool {
         (Val::Positions(x), Val::Positions(y)) => lerp_positions(x, y, 0.5).is_some(),
         (Val::Sizes(x), Val::Sizes(y)) => zip_lists(x, y, |p, q| lerp_bg_size(p, q, 0.5)).is_some(),
         (Val::FontStyle(k, _), Val::FontStyle(l, _)) => *k != 1 && *l != 1,
-        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "background-image") && x.name == y.name,
+        (Val::Discrete(x), Val::Discrete(y)) if x.name == "text-size-adjust" => x.name == y.name && percentage(&x.css).is_some() && percentage(&y.css).is_some(),
+        (Val::Discrete(x), Val::Discrete(y)) => matches!(x.name, "font-palette" | "dynamic-range-limit" | "background-image") && x.name == y.name,
         (Val::Chars(x), Val::Chars(y)) => (0..3).all(|i| (x[i] == rabbithole_style::HYPHENATE_AUTO) == (y[i] == rabbithole_style::HYPHENATE_AUTO)),
         (Val::Fl(x), Val::Fl(y)) => lerp_filters(x, y, 0.5).is_some(),
         (Val::Sh(x), Val::Sh(y)) => lerp_shadows(x, y, 0.5).is_some(),
@@ -5876,30 +6462,30 @@ fn animation_values(a: &Animation, base: &ComputedStyle, now: f64) -> Vec<(Prop,
         let ops = base.animation_composition.as_deref().unwrap_or_default();
         let default = if ops.is_empty() { Composite::Replace } else { ops[a.index % ops.len()] };
         let underlying = get(base, pr.clone());
-        let mut ks: Vec<(f32, Val)> = a.frames.iter().filter_map(|f| {
+        let mut ks: Vec<(f32, Val, &Easing)> = a.frames.iter().filter_map(|f| {
             let (_, value) = f.values.iter().find(|(q, _)| *q == pr)?;
             let composed = match f.composite.unwrap_or(default) {
                 Composite::Replace => value.clone(),
                 Composite::Add => compose_values(pr.clone(), &underlying, value, false),
                 Composite::Accumulate => compose_values(pr.clone(), &underlying, value, true),
             };
-            Some((f.offset, composed))
+            Some((f.offset, composed, f.easing.as_ref().unwrap_or(&a.easing)))
         }).collect();
         if ks.first().map(|k| k.0 > 0.0).unwrap_or(true) {
-            ks.insert(0, (0.0, underlying.clone()));
+            ks.insert(0, (0.0, underlying.clone(), &a.easing));
         }
         if ks.last().map(|k| k.0 < 1.0).unwrap_or(true) {
-            ks.push((1.0, underlying));
+            ks.push((1.0, underlying, &a.easing));
         }
         let mut j = 0;
         while j + 1 < ks.len() - 1 && p > ks[j + 1].0 {
             j += 1;
         }
-        let (o0, v0) = &ks[j];
-        let (o1, v1) = &ks[(j + 1).min(ks.len() - 1)];
+        let (o0, v0, easing) = &ks[j];
+        let (o1, v1, _) = &ks[(j + 1).min(ks.len() - 1)];
         let span = (o1 - o0).max(1e-6);
         let local_t = ((p - o0) / span).clamp(0.0, 1.0);
-        out.push((pr, interpolate(v0, v1, ease(&a.easing, local_t))));
+        out.push((pr, interpolate(v0, v1, ease(easing, local_t))));
     }
     out
 }
@@ -5997,6 +6583,24 @@ mod tests {
         assert_eq!(s.float, rabbithole_style::Float::Right);
         set(&mut s, Prop::Discrete("float"), &interpolate(&a, &b, 0.4));
         assert_eq!(s.float, rabbithole_style::Float::None);
+    }
+
+    #[test]
+    fn overflow_clip_margin_animates_discretely_clamp() {
+        // CSS Overflow 4 §3.3: `overflow-clip-margin` has a discrete
+        // animation type; the value switches at the midpoint.
+        let mut declared = Vec::new();
+        props_declared("overflow-clip-margin", &mut declared);
+        assert_eq!(declared, vec![Prop::Discrete("overflow-clip-margin")]);
+        let mut to = ComputedStyle::initial();
+        to.overflow_clip_margin.1 = 123.0;
+        let (a, b) = (get(&ComputedStyle::initial(), Prop::Discrete("overflow-clip-margin")), get(&to, Prop::Discrete("overflow-clip-margin")));
+        assert!(!interpolable(&a, &b));
+        let mut s = ComputedStyle::initial();
+        set(&mut s, Prop::Discrete("overflow-clip-margin"), &interpolate(&a, &b, 0.6));
+        assert_eq!(s.overflow_clip_margin.1, 123.0);
+        set(&mut s, Prop::Discrete("overflow-clip-margin"), &interpolate(&a, &b, 0.4));
+        assert_eq!(s.overflow_clip_margin.1, 0.0);
     }
 
     #[test]
@@ -6209,6 +6813,42 @@ mod tests {
         let Val::T(out) = accumulate_values(&Val::T(invertible.to_vec()), &Val::T(singular.to_vec())) else { panic!() };
         assert_eq!(matrix_of(&out).unwrap(), [1.0, 1.0, 0.0, 0.0, 0.0, 100.0]);
         assert!(lerp_transforms(&invertible, &singular, 0.5).is_none());
+    }
+
+    #[test]
+    fn matrices_decompose_with_a_skew_factor() {
+        // (CSS Transforms 2 §decomposing: the shear of matrix(7, 0, 1, 1) is
+        // a skew of 1 over scales 7 and 1.)
+        let m = lerp_matrix([1.0, 0.0, 0.0, 7.0, 0.0, 0.0], [7.0, 0.0, 1.0, 1.0, 0.0, 0.0], 0.5);
+        for (got, want) in m.iter().zip([4.0, 0.0, 2.0, 4.0, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+        // skewX(45deg) accumulated with skewY(45deg).
+        let m = accumulate_matrix_2d([1.0, 0.0, 1.0, 1.0, 0.0, 0.0], [1.0, 1.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+        for (got, want) in m.iter().zip([1.0, 1.0, 0.5, 1.5, 0.0, 0.0]) {
+            assert!((got - want).abs() < 1e-4, "{m:?}");
+        }
+    }
+
+    #[test]
+    fn transform_lists_keep_their_matching_prefix() {
+        let px = |v| Length::Px(v);
+        let turn = std::f32::consts::TAU;
+        let a = [TransformOp::Rotate(0.0), TransformOp::Scale(1.0, 1.0)];
+        let b = [TransformOp::Rotate(2.0 * turn), TransformOp::Translate(px(0.0), px(0.0)), TransformOp::Scale(2.0, 1.0)];
+        let out = lerp_transforms(&a, &b, 0.25).unwrap();
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(matches!(out[0], TransformOp::Rotate(r) if (r - turn / 2.0).abs() < 1e-5), "{out:?}");
+        assert!(matches!(out[1], TransformOp::Matrix(m) if (m[0] - 1.25).abs() < 1e-5), "{out:?}");
+        // Perspective accumulates inverse distances.
+        let p = |d| TransformOp::Perspective(Some(d));
+        let Some(TransformOp::Perspective(Some(d))) = accumulate_transform(&p(10.0), &p(10.0)) else { panic!() };
+        assert!((d - 5.0).abs() < 1e-5);
+        // rotateY(360deg) → rotateX(720deg) is the identity, and 2D.
+        let t = lerp_rotation(&TransformOp::Rotate3d(0.0, 1.0, 0.0, turn), &TransformOp::Rotate3d(1.0, 0.0, 0.0, 2.0 * turn), 0.5).unwrap();
+        assert!(t.is_2d(), "{t:?}");
+        // `none` → a percentage keeps the percentage at the start.
+        assert_eq!(lerp_keeping_percent(&px(0.0), &Length::Percent(80.0), 0.0), Some(Length::Percent(0.0)));
     }
 
     #[test]

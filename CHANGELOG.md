@@ -6,6 +6,320 @@ grouped under one heading per version. Each measurement keeps the date,
 corpus and conditions given in its linked record; older figures are
 historical and are not refreshed.
 
+## 0.2.83
+
+Navigation: a link to a file, or to an address that answers 204 or 205, no
+longer takes away the page you are on. A page of another site replaces the
+current one only when it arrives; until then the tab keeps its page and input.
+A tab opened for a link closes when only a download comes of it.
+
+Android: on returning to the app the page in front shows its last picture at
+once, even while it is busy. On a Galaxy S8, returning to a busy test page
+showed an empty page for 9.0 to 9.4 s without this change and the page from
+the first frame with it (three runs each). Keeping the picture costs about
+8 MB while the app is hidden. When another page has taken its place meanwhile,
+the picture of the last one no longer stays on show under the new address.
+The loading line costs less: on a Galaxy S8 with
+a page that takes 15 s to come, the UI process needs 13.2 % of a core instead
+of 18.8 %. A swipe that the system reports only when it ends is no longer
+taken for a tap, and a download no longer redraws the screen while its
+progress shows no change.
+
+WebGL: canvases out of sight are drawn only when they are read or come into
+view, only the changed parts are painted, and large draws use several cores.
+On a Galaxy S8, against 0.2.82, a heavy WebGL page showed 89 picture changes
+in 45 s of dragging instead of 56, with 19 % more processor time, and its
+visible load took 14 s instead of 17 to 19 s (three runs each). On local test
+pages the renderer's processor time in 60 s fell from 47.5 to 14.6 s with the
+canvas out of view; with it in view it rose from 152.7 to 160.8 s, with about
+16 % more pictures. A fast gesture over a scrolling box with a slow frame no
+longer freezes the tab.
+
+Performance: a change to the children of an element restyles only the siblings
+that a rule can match, `document.cookie` is answered without asking the browser
+each time, style sheets are split in native code for `cssRules`, and element
+rectangles, `document.forms` and similar lists do less work. On a Galaxy A50,
+a heavy shop page showed the "not responding" bar in one of five loads, against
+five of five with 0.2.82, and its cookie window came after 17.0 s instead of
+21.3 s (medians; live page, a build made before the release was complete).
+Swipes on that page did not answer sooner. A script that rebuilds a long list
+many times while the page loads no longer stalls in our own paint timing.
+
+Styles after a change to the page: a random comparison of partial restyles with
+full ones found and repaired cases that 0.2.82 also got wrong: `:default`,
+`:valid`, `:invalid` and `:indeterminate` when another control comes or goes,
+`:has()` with a subtree emptied before it was moved, `content: attr()` after the
+attribute changes, and letters taken twice by `::first-letter`.
+
+CSS: custom properties that are not registered can be animated; `text-size-adjust`,
+`color-scheme` and `forced-color-adjust` can be read and animated; widths,
+margins and insets of pseudo-elements are reported in pixels; and values and
+selectors that Chrome rejects are rejected here too. Script changes that needed
+a reload to show are drawn at once. An SVG image with zero width or height
+keeps the ratio of its `viewBox` again (0.2.82 had lost it).
+
+Scroll snap: after a scroll with the wheel, a
+finger or the scrollbar, a snap container settles on its nearest snap position
+and the page gets one `scrollend`. A smooth scroll by a script glides to its
+snap position, and a layout change does not snap while the user scrolls.
+
+Layout: the document scrolls to where
+transforms put its boxes. A box moved back onto the page no longer leaves empty
+room to scroll, and one moved below the end can be reached.
+
+Frames: a frame of the same site that has no background shows the page under
+it, instead of a white box. On a Galaxy S8 a chat button or a still frame costs
+the same as before, a small animated one 8 % more processor time per picture,
+and a large one full of moving translucent boxes takes 1.55 to 1.75 times as
+long per picture. Such a frame is painted twice, except on a screen at scale 1
+when its element has a plain background color of its own. Frames of other sites
+are still opaque.
+
+Fixes: closing or stopping a page silences it at once when its process has no
+other tab; going to a fragment respects `scroll-margin-top` and
+`scroll-padding-top`; a page opened far down shows the icons of its sticky bar;
+and `Sec-Fetch-User` is sent only for frame navigations the user asked for.
+
+Speed: Speedometer 3.1 against 0.2.78, the last release measured before this
+one, is 1.2 % faster on macOS, 1.2 % slower on Linux and
+1.7 % slower on Windows (medians of 20 pairs). Against 0.2.82 this release is level on
+Linux and slightly faster on macOS; Windows was not compared with it. The [record](docs/benchmarks/speedometer-2026-12-26-v0.2.83.md) has the
+conditions, the causes known and what one stalling workload adds on macOS.
+
+### Changes to be aware of
+
+- `pagehide` and `unload` run when the next document is there, not when the
+  navigation starts. A navigation that brings no document leaves the page as it
+  was.
+- While a load that the page started is pending, the address field keeps the
+  address of the page on show.
+- The `load` event can come in a turn of its own after a long task.
+- Several queued scroll steps over a scrolling box give one `scroll` event.
+- `document.forms`, `images`, `links`, `anchors`, `scripts` and `embeds` are
+  each one live object.
+- A script that sets a CSS value that Chrome rejects, such as a margin of `10`
+  without a unit, now leaves the old value.
+- A second keyword of the same kind in the `animation` shorthand is taken as
+  the name of the `@keyframes`, and a string names them too, even `"none"`.
+- A page with an endless loop of large WebGL draws is still stopped, but it
+  uses much more processor time until then. On a phone of 2017 with eight
+  cores it was stopped after 27 s with 120 s of processor time, and after 54 s
+  with 142 s when the phone was hot (0.2.82: 35 to 41 s, and 30 to 36 s of
+  processor time).
+
+## 0.2.82
+
+Sign-in: a sign-in that goes through a site with a service worker and then
+returns to another site no longer ends on an error page. 0.2.80 and 0.2.81
+did the same.
+
+Stored files: a page that keeps a copy of a network response
+(`response.clone()`) in Cache Storage stores its whole body again. 0.2.81
+stored such copies empty, which left icons black or files missing on the next
+visit. Empty entries it left behind are dropped once and asked for again.
+
+Windows and tabs: a page can no longer open a tab without a press of the user;
+a small notice offers to open it. Tabs a page opens come to the front, and
+Back closes them. Escape and Back always leave full screen. The "not
+responding" bar comes by itself, and closing or stopping a page ends its
+scripts within seconds.
+
+Android: on a Galaxy S8 scrolling shows far fewer blank areas; heavy pages can
+still show them while they load. Frames of other sites follow the finger, and
+the launch screen stays until the first picture. Pages with many sticky or
+fixed boxes appear. An idle page no longer wakes the processor about ten times
+a second.
+
+Performance: a page with 3D boxes repaints only what changed. A fixed bar with
+a backdrop filter is not blurred again while nothing changes. Pages with many
+listeners, observed elements or frames do less work after each step, and an
+idle frame that waits for a font or style sheet receives it and lets the page
+rest. Responses a page has finished with are released; they stayed in memory
+until the page was closed.
+On a recorded shop page the processor time up to ten seconds after the load
+fell from 7.67 to 5.74 s on an Apple M3 Pro; the load itself takes as long as
+before, and so do small pages
+([record](docs/benchmarks/page-load-2026-12-25-v0.2.82.md)).
+
+CSS: `border-shape`, `background-blend-mode`, `shape-outside` with images, line
+clamping, scroll markers and buttons, `content-visibility: auto` with skipped
+layout, scroll snap events, smooth scrolls that glide in boxes with scroll
+snap, and table rows, grid rows, margins and decorations across columns.
+Keyframes may use `var()` and `env()`, also in `Element.animate()`; they had
+no effect before. A timing function inside a keyframe applies to its interval.
+On the official CSS tests, measured against the published 0.2.81 on the same
+machine, the named assertions passing rose from 95.85 % to 97.22 % and the
+CSS visual reftests from 84.06 % to 85.57 %
+([record](docs/benchmarks/wpt-css-2026-12-25-v0.2.82.md)).
+
+Origins: `Cross-Origin-Resource-Policy` is honoured. `importScripts()` loads
+scripts of other origins without CORS and follows the
+`Content-Security-Policy`. Errors of scripts of another origin stay muted when
+they happen later. The clipboard in frames follows the permissions policy.
+
+Fixes: `load` and `error` events of images that arrive very early, canvases
+drawn before they are inserted, animated pictures that come into view on an
+idle page, links that name a frame anywhere in the page, and answers a service
+worker builds from its own stream.
+
+### Changes to be aware of
+
+- `window.open()` without a press returns `null`.
+- A sandboxed frame with `allow-top-navigation-by-user-activation` may move the
+  top page only after a press.
+- A worker script of another origin needs a JavaScript MIME type.
+- A timing function inside a keyframe is followed, so some existing animations
+  move differently.
+- A `clip-path` whose shape has a position of three values, such as
+  `circle(at right 10px top)`, is ignored, and `background: red text` colors
+  only the text, as the specifications ask.
+- Borders are rounded down to whole device pixels, but never below one.
+- `DOMContentLoaded` can come later on a page with a costly SVG picture.
+- Known problem: an `<img>` of an SVG with `width="0"`, a height and a
+  `viewBox` that gets its width only from CSS is shown too low.
+- A page receives an answer that a service worker builds from its own stream
+  only once the stream has ended, up to 32 MiB.
+
+## 0.2.81
+
+This is mainly a security release; updating is recommended.
+
+Origins: the browser process keeps its own record of the document in each
+tab and frame, and requests take their client, cookies, `Origin`, `Referer`
+and `Sec-Fetch-Site` from it instead of from what a page or its renderer
+reports. The pixels of images and videos of another origin stay unreadable
+in 2D canvas, WebGL and `ImageBitmap` unless their server allows it, and so
+do the rules of style sheets and the timing details of resources. Opaque and
+`file:` documents share no storage. Messages between documents, stored
+responses and `CryptoKey` objects use native records. Module scripts are
+fetched with CORS, errors of scripts of another origin are muted, and
+`integrity` is checked for scripts in markup too. The `sandbox` directive of
+a `Content-Security-Policy` response header applies to its document. A
+navigation follows the referrer policy of the link that started it and sends
+the current address of the document.
+
+Agents: the MCP server and the agent mode refuse loopback and private
+addresses and local files unless `--allow-local` or `--allow-file` is given.
+
+Web platform: `WebAssembly.Module` objects can be posted between documents
+and workers of one agent cluster. Links and `window.open()` in a frame of
+another site open a tab for a press on the frame. `sessionStorage` lasts for
+the life of its tab, across navigations and process changes, with limits per
+tab and overall; filling a storage area no longer takes quadratic time.
+A scroll that `overscroll-behavior` contains no longer moves the page, and an
+iframe loads again when its `src` is set to the same address.
+
+CSS: multi-column fragmentation, vertical writing modes, `initial-letter`
+beside floats, anchor positioning with pseudo-elements, nested view
+transition groups, and `getAnimations()` with pseudo-elements.
+On the official CSS tests, measured against the published 0.2.80 on the same
+machine, the named assertions passing rose from 95.56 % to 95.85 % and the
+CSS visual reftests from 83.44 % to 84.06 %
+([record](docs/benchmarks/wpt-css-2026-12-24-v0.2.81.md)).
+
+Performance: the built-in scripts of a page are compiled from their first
+parse, style sheets without imports are read once, and threads that load side
+by side no longer wait for one memory counter. On an Apple M5 the median time
+to the load event fell on all four local test pages against 0.2.80, for
+example from 54.9 to 45.0 ms for a nearly empty page, from 63.2 to 54.3 ms
+with 150 subresources and from 146.3 to 139.7 ms with 20 frames
+([record](docs/benchmarks/page-load-2026-12-24-v0.2.81.md)). Canvas memory has
+a budget, and `createImageBitmap()` of a large source is much faster.
+
+Fixes: pages that lost all their scripts, pages left blank while a style
+sheet loaded, half-pixel differences in repainted tiles, the alternative text
+of image buttons, and the wording of the bar after an unexpected exit. On pages
+with many layers, a fixed bar that changes while the page is scrolled is shown
+with its new content.
+Android no longer lists private windows, which it cannot open.
+
+### Changes to be aware of
+
+- Images, video posters, masks and scripts requested with CORS and refused by
+  their server are not shown or run. Two `Access-Control-Allow-Origin`
+  headers count as a refusal.
+- With site isolation, a frame whose response sandboxes it into an opaque
+  origin shows "Opaque frame blocked".
+- `localStorage` of `file:` pages starts empty, and such pages cannot read
+  back the pixels of local images.
+- Errors of scripts of another origin read "Script error.", and detailed
+  Resource Timing values need a valid `Timing-Allow-Origin`. `link.sheet` is
+  null until the sheet has loaded.
+- `pushState()` to an address the document may not take, and storage in opaque
+  documents, throw `SecurityError`.
+- `sessionStorage` belongs to one tab; new and restored tabs start empty.
+- A worker script may not redirect to another origin.
+- `structuredClone()` and `postMessage()` throw `DataCloneError` for promises,
+  weak maps, host objects and `SharedArrayBuffer`. `Cache.put()` rejects
+  bodies over 16 MiB.
+
+### Known limits
+
+- On a Galaxy S8 a nearly empty page uses 2.6 MB more memory than in 0.2.80
+  (200.8 MB against 198.1 MB for all processes, mean of five runs).
+- With site isolation, a frame of another site that is larger than the window
+  and covers more than 3 million device pixels stays empty.
+- `BroadcastChannel` does not reach other documents.
+- A click on a link whose target names a frame navigates the whole page.
+- A frame whose sandbox would have to pass to a new tab opens none when it is
+  in another process.
+- The `load` or `error` event of an image can be delivered before an
+  earlier external script has run, so a handler set there misses it.
+- `importScripts()` in a worker loads a script of another origin only when its
+  server allows it with CORS. For a `data:` worker every server is another
+  origin, now also in headless and agent mode.
+- A canvas drawn outside the document and inserted in a later task stays
+  blank until it is drawn again.
+- The limits listed for 0.2.80 that concern service workers, CSS 2 counters
+  and the Galaxy S8 repaint still apply.
+
+## 0.2.80
+
+CSS: view transitions now build and paint their pseudo-element tree
+(`::view-transition`, groups, image pairs, old and new images) with the
+user-agent and author rules, animate the groups, order them by paint order
+and honour `object-fit`, `object-position` and `object-view-box` on the
+images. New properties: `baseline-shift`, `initial-letter` (drop, raised and
+sunken caps, reported in `@supports`), `text-box`, `text-box-trim` and
+`text-box-edge`, and `baseline-source`. `calc-size()` is resolved in
+intrinsic widths, minimum and maximum sizes, flex minimums and ratio heights.
+Grid track sizing follows the specification more closely (growth limits,
+flexible tracks, spanning items, safe alignment, orthogonal items). Anchor
+positioning gains `container-type: anchored`, `@container anchored()`,
+`@position-try` names across shadow trees, and position areas in orthogonal
+writing modes and inside positioned containers. Selectors serialize and
+validate as the specification requires, and `:link-to()` and `:state()` are
+supported. `@keyframes` are ordered by cascade layer across all author
+sheets, pseudo-elements can be animated and transitioned,
+`overflow-clip-margin` applies on scroll containers and animates, and line
+breaking is tailored for inseparable characters and iteration marks. On the
+official CSS tests, measured against the 0.2.79 code on the same machine,
+the named assertions passing rose from 94.83 % to 95.56 % and the CSS visual
+reftests from 82.27 % to 83.44 %
+([record](docs/benchmarks/wpt-css-2026-12-22-v0.2.80.md)).
+
+Android: the allocator purge works on Android 9 and also runs when a tab is
+hidden, which lowers memory use. A link opened in a new tab shows a toast,
+and the system clipboard can be pasted into the URL bar.
+
+Fixes: undo keeps typed text in one step, because the user validity markers
+no longer split the editing history. A fixed-layout table with `calc-size()`
+widths stays fixed while it is measured. A smooth scroll test no longer
+depends on frame timing.
+
+### Known limits
+
+- `css-grid/stretch-grid-item-button-overflow.html` (reftest) fails: 0.2.79
+  passed it by accident, because the empty button and the reference were
+  both wrongly tall. A correct grid minimum contribution now shows that an
+  empty button keeps one line of height.
+- The JS-originated `currentColor` subtest of
+  `css-properties-values-api/at-property-animation.html` fails only because
+  the preceding, already failing, CSS-animation `currentColor` subtest leaks
+  an inline colour; it passes when run alone.
+- The limits listed for 0.2.79 that concern service workers, CSS 2 counters
+  and the Galaxy S8 repaint still apply.
+
 ## 0.2.79
 
 Frames: cross-origin iframes under translucent page layers (dimmers,

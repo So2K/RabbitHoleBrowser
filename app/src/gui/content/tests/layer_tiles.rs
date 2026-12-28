@@ -3,7 +3,7 @@
 //! `PageLayer` bands, as tiles composited into a canvas and as tiles on the
 //! wire; a change inside a whole-page fixed wrapper rasters only the tiles it
 //! touches; a stuck sticky box is not rastered again as the page scrolls.
-use super::tiled_base::{diff, present, settle, stats, Dev, Step, DEV1, DEV2, SWITCH};
+use super::tiled_base::{diff, present, stats, Dev, Step, DEV1, DEV2, SWITCH};
 use super::*;
 use crate::gui::content::tiles::TileLayerKind;
 use rabbithole_engine::gfx::{Canvas, Rect};
@@ -25,6 +25,9 @@ pub(super) struct Shot {
     pub layer_tiles: u64,
     pub layer_paints: u64,
     pub layer_rasters: u64,
+    /// Fixed layers patched, and device pixels fixed layers rastered, since the step before.
+    pub layer_patches: u64,
+    pub layer_raster_area: u64,
 }
 
 fn run(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step]) -> Vec<Shot> {
@@ -42,7 +45,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
     h.send(ToContent::SetActive(true));
     load(&h, html);
     let first = wait_for(&rx, tab, Duration::from_secs(60), is_frame).and_then(|(_, f)| if let FromContent::Frame(f) = f { Some(f) } else { None }).expect("first frame");
-    let mut frame = settle(&rx, tab, Duration::from_millis(600), Duration::from_millis(400)).unwrap_or(first);
+    let mut frame = settle(&h, &rx, tab).unwrap_or(first);
     let mut at = (0.0f32, 0.0f32);
     let mut before = super::super::worker::PaintStats::default();
     let mut shot = |frame: &Frame, at: (f32, f32)| {
@@ -50,7 +53,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
         // (The viewport of the frame, not the scroll the steps last set: a step that scrolls the page by script
         // leaves `at` behind, and the part of the canvas it then shows depends on the margins.)
         let _ = at;
-        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters };
+        let s = Shot { px: present(frame, frame.scroll, dev), frame: frame.clone(), layer_tiles: now.layer_tiles_rastered - before.layer_tiles_rastered, layer_paints: now.tiled_layer_paints - before.tiled_layer_paints, layer_rasters: now.layer_rasters - before.layer_rasters, layer_patches: now.layer_patches - before.layer_patches, layer_raster_area: now.layer_raster_area - before.layer_raster_area };
         before = now;
         s
     };
@@ -69,7 +72,7 @@ pub(super) fn run_with(tab: u64, html: &str, dev: Dev, mode: Mode, steps: &[Step
             Step::Eval(src) => h.send(ToContent::Eval(src.into())),
             Step::Burst(_) => unreachable!("not used here"),
         }
-        if let Some(f) = settle(&rx, tab, Duration::from_millis(500), Duration::from_millis(350)) {
+        if let Some(f) = settle(&h, &rx, tab) {
             frame = f;
         }
         shots.push(shot(&frame, at));

@@ -7,7 +7,7 @@
 
 use rabbithole_dom::{BoundaryPoint, Document, NodeId};
 use rabbithole_net::Url;
-use rabbithole_script::{buttons_mask, EventDetail, EventInit, HostEnv, NO_BUTTON};
+use rabbithole_script::{buttons_mask, AuxWindowOpen, EventDetail, EventInit, HostEnv, Navigable, NO_BUTTON};
 use rabbithole_style::{Display, Position, ReadingFlow, Visibility};
 
 use crate::forms::{control_kind, set_attr, ControlKind};
@@ -48,7 +48,7 @@ pub struct PointerState {
     enter_chain: Vec<NodeId>,
     /// Last viewport position of the pointer, for hover refreshes after
     /// the layout or tree changes under a still pointer.
-    last_pos: Option<(f32, f32)>,
+    pub(crate) last_pos: Option<(f32, f32)>,
     /// What the last frame-driven refresh looked at: layout generation,
     /// scroll offset and the over target's state. The next one only hit-tests
     /// when it differs.
@@ -65,7 +65,7 @@ pub struct PointerState {
     /// Target and button of the press in progress.
     pub down: Option<(NodeId, u8)>,
     /// Bitmask of the buttons held down.
-    buttons: u8,
+    pub(crate) buttons: u8,
     /// Keyboard modifiers at the last pointer or key input.
     pub(crate) modifiers: Modifiers,
     /// Presses on an anonymous summary, whose events target its details host.
@@ -97,6 +97,8 @@ pub struct PointerState {
     /// releases fire the compatibility mouse events of a tap, never
     /// pointer events (those come from [`Engine::touch`]).
     pub touch_compat: bool,
+    /// The browser is clicking by itself: links open no tabs.
+    pub(crate) automatic: bool,
     /// The element the last compatibility `mouseover` went to.
     compat_over: Option<NodeId>,
     pub(crate) touch: crate::touch::TouchState,
@@ -155,7 +157,8 @@ enum ClickTarget {
 pub enum ClickAction {
     None,
     /// Follow a link. `new_tab` for modifier clicks and `target=_blank`.
-    Navigate { url: Url, new_tab: bool },
+    /// `referrer_policy` is the link's own, over the document's.
+    Navigate { url: Url, new_tab: bool, referrer_policy: Option<rabbithole_net::ReferrerPolicy> },
     /// Submit a form (the embedder dispatches `submit` and navigates).
     Submit { form: NodeId, submitter: Option<NodeId> },
     /// Focus / start editing a text control or open a `<select>` (e.g. a
@@ -164,6 +167,14 @@ pub enum ClickAction {
     /// The page changed in place (checkbox toggled, details opened, form
     /// reset): repaint.
     Changed,
+}
+
+/// A link's `rel=noreferrer`, else its `referrerpolicy`.
+pub(crate) fn link_referrer_policy(doc: &rabbithole_dom::Document, a: NodeId) -> Option<rabbithole_net::ReferrerPolicy> {
+    if doc.attr(a, "rel").is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("noreferrer"))) {
+        return Some(rabbithole_net::ReferrerPolicy::NoReferrer);
+    }
+    doc.attr(a, "referrerpolicy").and_then(rabbithole_net::ReferrerPolicy::parse)
 }
 
 /// Result of a button press.
@@ -571,7 +582,7 @@ impl Page {
         let doc = &self.doc;
         let Some(style) = self.styles.get(n) else { return false };
         let focusable = is_focusable(doc, n)
-            || doc.has_default_details_summary(n) && !style.content_visibility_hidden && !doc.is_inert(n);
+            || doc.has_default_details_summary(n) && !(style.content_visibility_hidden && !style.content_visibility_auto) && !doc.is_inert(n);
         focusable && style.display != Display::Contents && self.focus_target_is_rendered(n)
     }
 
@@ -598,7 +609,7 @@ impl Page {
             if parent == Document::ROOT {
                 return true;
             }
-            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden) {
+            if self.styles.get(parent).is_some_and(|s| s.display == Display::None || s.content_visibility_hidden && !s.content_visibility_auto) {
                 return false;
             }
             if doc.is_element(parent, "details") && doc.attr(parent, "open").is_none() {
@@ -1242,12 +1253,17 @@ impl Engine {
         page.pointer.pressed = true;
         page.pointer.buttons |= buttons_mask(button);
         set_pressed_buttons(page.pointer.buttons);
+        // The element is :active (with its ancestors) from the press on,
+        // also inside the pointerdown and mousedown listeners (HTML "the
+        // :active pseudo-class"; every button activates it).
+        page.state.active = Some(target);
         if !page.pointer.touch_compat && self.dispatch_into(page, &mut out, target, "pointerdown", mouse(x, y, button, m, true, true)) {
             page.pointer.suppress_mouse = true;
             prevented = true;
         }
         if !document.is_for(&page.doc) {
             page.pointer.down = None;
+            page.state.active = None;
             return PointerDown { prevented: true, outcome: out, ..PointerDown::default() };
         }
         // A pointerdown listener removed the target: the press continues on
@@ -1270,6 +1286,10 @@ impl Engine {
         }
         page.pointer.down = Some((target, button));
         page.pointer.details_summary_press = summary;
+        if button != BUTTON_PRIMARY && page.has_dynamic_rules {
+            self.restyle(page);
+            out.relayout = true;
+        }
         if button == BUTTON_SECONDARY {
             // Cancelled pointerdown suppresses compatibility mouse events,
             // but contextmenu is a PointerEvent with a separate default.
@@ -1471,8 +1491,9 @@ impl Engine {
             } else if button == BUTTON_AUXILIARY {
                 let prevented = self.dispatch_into(page, &mut out, c, "auxclick", counted_mouse(x, y, button, m, count));
                 if !prevented && out.navigation.is_none() {
-                    if let Some(url) = page.link_of(c) {
-                        action = ClickAction::Navigate { url, new_tab: true };
+                    if let Some(url) = page.link_of(c).filter(|url| !page.refuses_local(url)) {
+                        let link = page.doc.ancestor_or_self(c, |n| page.doc.element(n).is_some_and(|e| matches!(e.tag.as_str(), "a" | "area") && e.attr("href").is_some()));
+                        action = ClickAction::Navigate { url, new_tab: true, referrer_policy: link.and_then(|a| link_referrer_policy(&page.doc, a)) };
                     }
                 }
             }
@@ -1637,6 +1658,39 @@ impl Engine {
         Some(self.click_element_depth(page, target, None, modifiers, 0, 0, &mut false).1)
     }
 
+    /// The user follows link `a`: its `target` selects the browsing context
+    /// as it does for a script's click. The current one and a new tab are
+    /// left to the embedder.
+    fn follow_user_link(&self, page: &mut Page, a: NodeId, url: Url, m: Modifiers) -> ClickAction {
+        let referrer_policy = link_referrer_policy(&page.doc, a);
+        // The user's own "open in a new tab" takes no notice of the target,
+        // and `allow-popups` covers only what the document asks for.
+        if m.ctrl || m.meta {
+            return ClickAction::Navigate { url, new_tab: true, referrer_policy };
+        }
+        let (target, noopener, noreferrer) = rabbithole_script::link_target(&page.doc, a);
+        let name = target.unwrap_or_default();
+        let pressed = std::mem::replace(&mut page.script.user_press, true);
+        let mut env = EngineEnv { engine: self, page };
+        let action = match rabbithole_script::choose_navigable(&env, &name, noopener) {
+            Navigable::Current => ClickAction::Navigate { url, new_tab: false, referrer_policy },
+            Navigable::Frame(id) => {
+                env.navigate_frame(id, &url.to_string(), referrer_policy);
+                ClickAction::Changed
+            }
+            Navigable::New if env.sandbox_flags() & rabbithole_script::SANDBOX_NO_POPUPS != 0 => ClickAction::None,
+            Navigable::New => {
+                let request = AuxWindowOpen { url: Some(url.clone()), name, noopener, noreferrer, referrer_policy, geometry: Default::default() };
+                match env.open_aux_window(request) {
+                    Some(_) => ClickAction::Changed,
+                    None => ClickAction::Navigate { url, new_tab: true, referrer_policy },
+                }
+            }
+        };
+        page.script.user_press = pressed;
+        action
+    }
+
     fn click_element_depth(&self, page: &mut Page, click: ClickTarget, at: Option<(f32, f32)>, m: Modifiers, depth: u32, count: u8, dispatched: &mut bool) -> (ClickAction, ScriptOutcome) {
         let (target, default_summary) = match click {
             ClickTarget::Element(target) => (target, false),
@@ -1700,6 +1754,10 @@ impl Engine {
         if out.navigation.is_some() {
             return (ClickAction::None, out);
         }
+        if at.is_some() && self.activate_carousel(page, target, x, y) {
+            out.relayout = true;
+            return (ClickAction::None, out);
+        }
         let Some(a) = act else { return (ClickAction::None, out) };
         if !page.doc.is_connected(a) {
             return (ClickAction::None, out);
@@ -1731,18 +1789,15 @@ impl Engine {
             "a" | "area" if is_javascript_url(page.doc.attr(a, "href").unwrap_or("")) => {
                 // `javascript:` links run their code in the page.
                 let href = page.doc.attr(a, "href").unwrap_or("").trim().to_string();
-                if self.scripting && !self.csp_blocks_javascript_url(page, a, &href) {
+                if self.scripting && !page.frame_scripts_disabled && !self.csp_blocks_javascript_url(page, a, &href) {
                     let code = rabbithole_net::url::percent_decode(&href["javascript:".len()..]);
                     let (_, o) = self.eval_with_outcome(page, &code);
                     out.merge(o);
                 }
                 ClickAction::Changed
             }
-            "a" | "area" => match page.link_of(a) {
-                Some(url) => {
-                    let blank = page.doc.attr(a, "target").map(|t| t.eq_ignore_ascii_case("_blank")).unwrap_or(false);
-                    ClickAction::Navigate { url, new_tab: m.ctrl || m.meta || blank }
-                }
+            "a" | "area" => match page.link_of(a).filter(|url| !page.refuses_local(url)) {
+                Some(url) => self.follow_user_link(page, a, url, m),
                 None => ClickAction::None,
             },
             "label" => {

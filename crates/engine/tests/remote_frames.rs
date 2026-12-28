@@ -28,11 +28,15 @@ impl NetworkBroker for Broker {
             return Err(FetchError::Other(format!("{REMOTE_FRAME_REDIRECT}{CHILD}/after")));
         }
         let url = if req.url.path == "/foreign-head" { url(CHILD) } else { req.url.clone() };
+        let mut headers = vec![("content-type".to_string(), "text/html".to_string())];
+        if req.url.path == "/header" {
+            headers.push(("content-security-policy".into(), req.url.query.clone().unwrap_or_default().replace('+', " ")));
+        }
         Ok(BrokeredResponse {
             url: url.clone(), status: 200, reason: None,
-            headers: vec![("content-type".into(), "text/html".into())],
+            headers,
             content_length: None, kind: ResponseType::Basic, url_list: vec![url],
-            raw_head: None, abort: None,
+            opaque: false, raw_head: None, abort: None,
             body: Box::new(std::io::Cursor::new(if req.url.path == "/script-frame" {
                 b"<script>top.postMessage('U4','*')</script>".to_vec()
             } else { b"<body>local".to_vec() })),
@@ -40,7 +44,7 @@ impl NetworkBroker for Broker {
     }
 
     fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-    fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+    fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
         panic!("unexpected socket")
     }
 }
@@ -477,6 +481,17 @@ fn remote_frames_reject_untrusted_clone_handles_and_wrong_parent_origin() {
     ] {
         child.deliver_remote_message(&mut page, message(packet), OWNER.into());
     }
+    // A view over anything but a buffer would be read as a length.
+    check(&child, &mut page, "var errors=0;addEventListener('messageerror',()=>errors++);true");
+    for packet in [
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":1000000000,\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"Uint8Array\",\"id\":0,\"b\":{\"t\":\"a\",\"id\":1,\"v\":[],\"l\":0},\"o\":0}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ta\",\"k\":\"constructor\",\"id\":0,\"v\":[]}","ports":[]}"#,
+        r#"{"t":"msg","d":"{\"t\":\"ck\",\"id\":0,\"v\":{}}","ports":[]}"#,
+    ] {
+        child.deliver_remote_message(&mut page, message(packet), OWNER.into());
+    }
+    check(&child, &mut page, "count===0 && errors===4");
     let valid = message(r#"{"t":"msg","d":"42","ports":[]}"#);
     child.deliver_remote_message(&mut page, valid.clone(), "https://other.test".into());
     check(&child, &mut page, "count===0");
@@ -512,6 +527,54 @@ fn remote_frames_forbid_sandbox_forms_popups_and_ancestor_navigation() {
         assert!(outcome.navigation.is_none() && outcome.new_windows.is_empty());
         let tick = child.tick(&mut page);
         assert!(tick.navigation.is_none() && tick.new_windows.is_empty());
+    }
+}
+
+/// The sandbox of the frame's own response adds to that of its iframe: a
+/// popup has to be allowed by both, and to leave both.
+#[test]
+fn a_remote_frames_response_can_only_take_popups_away() {
+    const KEEPS: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups";
+    const LEAVES: &str = "sandbox+allow-scripts+allow-same-origin+allow-popups+allow-popups-to-escape-sandbox";
+    for (allowed, header, asks) in [
+        (true, "default-src+*", true),
+        (true, LEAVES, true),
+        (true, KEEPS, false),
+        (true, "sandbox+allow-scripts+allow-same-origin", false),
+        (false, LEAVES, false),
+        (false, "default-src+*", false),
+    ] {
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(vec![OWNER.into()], false, false);
+        if allowed { child.allow_remote_popups(); }
+        let mut page = child.load(&format!("{CHILD}/header?{header}"), VIEW).unwrap();
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true", "{allowed} {header}");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{allowed} {header}");
+    }
+}
+
+#[test]
+fn a_remote_frame_asks_for_popups_only_if_they_leave_its_sandbox() {
+    for (sandbox, asks) in [
+        ("", true),
+        ("sandbox='allow-scripts allow-same-origin'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups'", false),
+        ("sandbox='allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox'", true),
+    ] {
+        let (mut owner, _) = isolated(OWNER);
+        let mut page = owner.load_html(&format!("<iframe {sandbox} src='https://child.test'></iframe>"), url(OWNER), VIEW);
+        let frame = first(&owner, &mut page);
+        assert_eq!(frame.popups_disabled, !asks, "{sandbox}");
+        let (mut child, _) = isolated(CHILD);
+        child.set_remote_parent(frame.ancestors, false, false);
+        if !frame.popups_disabled { child.allow_remote_popups(); }
+        let mut page = child.load_html("<iframe src='https://other.test'></iframe>", url(CHILD), VIEW);
+        // What the frame's own frame may do follows from it.
+        assert_eq!(first(&child, &mut page).popups_disabled, !asks, "{sandbox}");
+        let (value, outcome) = child.eval_with_outcome(&mut page, "window.open('/popup','_blank')===null");
+        assert_eq!(value, "true");
+        assert_eq!(outcome.new_windows.len(), usize::from(asks), "{sandbox}");
     }
 }
 
@@ -1676,7 +1739,7 @@ fn nested_mattes_line_up_with_the_paint_at_device_scales() {
 }
 
 #[test]
-fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hiding_its_frames() {
+fn a_frame_inside_a_transformed_ancestor_is_warped() {
     let (owner, mut page, frame) = matte_page(VIEW, r#"<div style="position:absolute;left:60px;top:40px;width:300px;height:200px;transform:rotate(-10deg) scale(.8)">
         <iframe style="position:absolute;left:20px;top:30px" src="https://child.test/a"></iframe></div>"#);
     owner.flush_display_list(&mut page);
@@ -1695,13 +1758,6 @@ fn a_frame_inside_a_transformed_ancestor_is_warped_and_a_local_child_keeps_hidin
     let (u, v) = (vx - ox as f32, vy - oy as f32);
     let (mx, my) = (a[0] * u + a[2] * v + a[4], a[1] * u + a[3] * v + a[5]);
     assert!((mx - 100.).abs() < 0.05 && (my - 50.).abs() < 0.05, "centre maps to ({mx},{my})");
-
-    // A transformed local child cannot place its own remote frames: still hidden.
-    let (owner, mut page, _) = matte_page(VIEW, r#"<iframe style="width:300px;height:200px;transform:rotate(10deg)"
-        srcdoc="<style>*{margin:0}</style><iframe src='https://child.test/a' style='width:100px;height:50px'></iframe>"></iframe>"#);
-    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
-    assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()));
-    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
 }
 
 #[test]
@@ -1835,4 +1891,380 @@ fn the_nested_stand_in_raster_cache_is_bounded_and_the_mattes_stay_equal() {
     assert_eq!(fast.len(), 1);
     assert_eq!(fast, slow);
     assert_eq!(page.nested_stand_in_stats(), (0, 0));
+}
+
+/// A document under a parent in another process has the features the browser
+/// gave it and no others; the owner only reports what its elements say.
+#[test]
+fn remote_documents_use_only_the_features_the_browser_granted() {
+    use rabbithole_engine::{delegated_features, ALL_FEATURES};
+    let (mut owner, _) = isolated(OWNER);
+    let mut parent_page = owner.load_html(
+        "<iframe allow='camera; autoplay' allowfullscreen src='https://child.test'></iframe>", url(OWNER), VIEW);
+    parent_page.permissions_policy = Some("geolocation=()".into());
+    let frame = first(&owner, &mut parent_page);
+    let container = &frame.containers[..];
+    assert_eq!(container.len(), 1);
+    assert_eq!(container[0].allow.as_deref(), Some("camera; autoplay"));
+    assert!(container[0].allowfullscreen);
+    assert_eq!(container[0].declared_origin, CHILD);
+    assert_eq!(container[0].header.as_deref(), Some("geolocation=()"));
+
+    let (mut child, _) = isolated(CHILD);
+    child.set_remote_parent(frame.ancestors.clone(), false, false);
+    let mut page = child.load_html("<iframe></iframe>", url(CHILD), VIEW);
+    let may = "['camera','autoplay','fullscreen','microphone','clipboard-read','sync-xhr']\
+        .filter(f => document.permissionsPolicy.allowsFeature(f)).join()";
+    check(&child, &mut page, &format!("{may}===''"));
+    child.set_remote_grant(delegated_features(ALL_FEATURES, None, container, &frame.ancestors, CHILD));
+    check(&child, &mut page, &format!("{may}==='camera,autoplay,fullscreen,sync-xhr'"));
+    // A local frame of that document is bounded by the same grant.
+    check(&child, &mut page, "!frames[0].document.permissionsPolicy.allowsFeature('microphone')");
+    page.permissions_policy = Some("camera=()".into());
+    check(&child, &mut page, &format!("{may}==='autoplay,fullscreen,sync-xhr'"));
+}
+
+// ---- Deeper: a remote frame several local same-origin documents down ----
+
+/// An iframe element showing `doc` with the given CSS.
+fn local_frame(css: &str, doc: &str) -> String {
+    format!(r#"<iframe style="{css}" srcdoc="{}"></iframe>"#, doc.replace('&', "&amp;").replace('"', "&quot;"))
+}
+
+const BARE: &str = "<style>*{margin:0;border:0}iframe{display:block;width:200px;height:100px}</style>";
+const REMOTE: &str = "<iframe src='https://child.test/a'></iframe>";
+
+/// The owner embeds `levels` nested same-origin documents. `around` gives, per
+/// level from the outermost, what precedes and follows the next frame inside
+/// it; the innermost level holds the remote frame.
+fn deep_body(around: &[(&str, &str)], owner_extra: &str) -> String {
+    let mut inner = REMOTE.to_owned();
+    for (level, (before, after)) in around.iter().enumerate().rev() {
+        let size = (300 - 20 * level as i32, 160 - 10 * level as i32);
+        inner = local_frame(&format!("width:{}px;height:{}px", size.0, size.1), &format!("{BARE}{before}{inner}{after}"));
+    }
+    format!("{inner}{owner_extra}")
+}
+
+fn deep_page(dpr: f32, around: &[(&str, &str)], owner_extra: &str) -> (Engine, Page) {
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(dpr);
+    let mut page = owner.load_html(&format!("<style>{MATTE_CSS}</style>{}", deep_body(around, owner_extra)), url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    (owner, page)
+}
+
+fn inner_dim() -> String { "<div style='position:absolute;left:0;top:0;width:300px;height:160px;background:rgba(0,0,0,.2);pointer-events:none'></div>".into() }
+
+#[test]
+fn an_owner_dimmer_composes_a_remote_frame_at_every_depth_of_local_children() {
+    for levels in [2, 3] {
+        let around = vec![("", ""); levels];
+        let (_owner, mut page) = deep_page(1.0, &around, DIM);
+        let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+        assert_eq!(found.len(), 1, "{levels} levels: {:?}", page.remote_frame_layers());
+        let (k, t) = matte_at(&found[0], 100, 50);
+        assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{levels}: {k:?} {t:?}");
+        assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+    }
+}
+
+#[test]
+fn dimmers_at_every_depth_multiply_and_line_up_at_device_scales() {
+    let dim = inner_dim();
+    let around = [("", dim.as_str()), ("<div style='height:11px'></div>", dim.as_str()), ("<p style='margin:0 0 0 13px;height:7px'></p>", "")];
+    for dpr in [1.0f32, 1.5, 2.0, 2.625] {
+        let (_owner, mut page) = deep_page(dpr, &around, DIM);
+        let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+        let found = mattes(&mut page, dpr, (0., 0.), w, h);
+        assert_eq!(found.len(), 1, "dpr {dpr}");
+        let (k, t) = matte_at(&found[0], (50. * dpr) as i32, (40. * dpr) as i32);
+        // .8 three times.
+        assert!(k.iter().all(|&v| v <= 3) && t.iter().all(|&v| near(v, 131, 4)), "dpr {dpr}: {k:?} {t:?}");
+        assert_matte_matches_paint(&page, &found[0], dpr, (0., 0.), w, h);
+        assert_eq!(found, page.remote_frame_mattes_raster(dpr, (0., 0.), (w, h)), "dpr {dpr}");
+    }
+}
+
+#[test]
+fn a_dimmer_in_the_middle_level_alone_composes_the_frame_below_it() {
+    let dim = inner_dim();
+    let (_owner, mut page) = deep_page(1.0, &[("", ""), ("", dim.as_str()), ("", "")], "");
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let (k, t) = matte_at(&found[0], 100, 50);
+    assert!(k.iter().all(|&v| v <= 1) && t.iter().all(|&v| near(v, 204, 2)), "{k:?} {t:?}");
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+}
+
+#[test]
+fn clickable_layers_at_every_depth_occlude_the_frame() {
+    let at = |x: i32| format!("<div style='position:absolute;left:{x}px;top:10px;width:20px;height:30px'></div>");
+    let (one, two, three) = (at(10), at(50), at(90));
+    let owner_extra = at(130);
+    let (_owner, mut page) = deep_page(1.0, &[("", one.as_str()), ("", two.as_str()), ("", three.as_str())], &owner_extra);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1, "{:?}", page.remote_frame_layers());
+    let mut occluders = found[0].occluders.clone();
+    occluders.sort_unstable();
+    assert_eq!(occluders, [10, 50, 90, 130].map(|x| (x, 10, 20, 30)));
+}
+
+#[test]
+fn a_scroll_two_documents_down_moves_the_matte_with_the_frame() {
+    let around = [("", ""), ("<div style='height:40px'></div>", "<div style='height:900px'></div>")];
+    let (owner, mut page) = deep_page(1.0, &around, DIM);
+    let before = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(before.len(), 1);
+    assert_eq!(page.remote_frame_layers()[0].rect.y, 40.0);
+    check(&owner, &mut page, "frames[0].frames[0].scrollTo(0,15); true");
+    settle(&owner, &mut page);
+    assert_eq!(page.remote_frame_layers()[0].rect.y, 25.0);
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found.len(), 1);
+    assert_matte_matches_paint(&page, &found[0], 1., (0., 0.), 420, 260);
+    assert_eq!(found, page.remote_frame_mattes_raster(1., (0., 0.), (420, 260)));
+}
+
+#[test]
+fn a_deep_frame_nothing_alters_needs_no_matte_and_a_page_without_one_rasters_nothing() {
+    let (_owner, mut page) = deep_page(1.0, &[("", ""), ("", "")], "");
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+    // Local children several deep without any remote frame.
+    let (mut owner, _) = isolated(OWNER);
+    let body = format!("{}{DIM}", local_frame("width:300px;height:160px", &local_frame("width:200px;height:100px", "text")));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    settle(&owner, &mut page);
+    assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty());
+    assert_eq!((page.matte_rasters(), page.nested_stand_in_stats()), (0, (0, 0)));
+}
+
+// ---- Transforms above a remote frame inside local same-origin documents ----
+
+type Map = [f32; 6];
+
+fn about(centre: (f32, f32), linear: [f32; 4]) -> Map {
+    let [a, b, c, d] = linear;
+    let (x, y) = centre;
+    [a, b, c, d, x - a * x - c * y, y - b * x - d * y]
+}
+
+fn turn(degrees: f32, by: f32) -> [f32; 4] {
+    let (s, c) = degrees.to_radians().sin_cos();
+    [c * by, s * by, -s * by, c * by]
+}
+
+fn then(outer: Map, inner: Map) -> Map { rabbithole_engine::style::multiply_matrix(outer, inner) }
+
+fn shift(x: f32, y: f32) -> Map { [1.0, 0.0, 0.0, 1.0, x, y] }
+
+fn at(m: Map, x: f32, y: f32) -> (f32, f32) { (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]) }
+
+/// The one matte of `page` places the frame's box by `forward` (frame CSS px
+/// to viewport CSS px) and matches what the page paints.
+#[track_caller]
+fn assert_placed(page: &mut Page, forward: Map, dpr: f32, what: &str) {
+    let (w, h) = ((420. * dpr) as u32, (260. * dpr) as u32);
+    let layer = page.remote_frame_layers().remove(0);
+    assert!(!layer.clip.is_empty() && layer.warped, "{what}: {layer:?}");
+    let corner = at(forward, 0., 0.);
+    assert!((layer.rect.x - corner.0).abs() < 0.05 && (layer.rect.y - corner.1).abs() < 0.05, "{what}: corner at {:?}, not {corner:?}", layer.rect);
+    let found = mattes(page, dpr, (0., 0.), w, h);
+    assert_eq!(found.len(), 1, "{what}");
+    let m = &found[0];
+    let a = m.xform.unwrap_or_else(|| panic!("{what}: no map"));
+    let (ox, oy) = placement(page, m.id, dpr, (0., 0.));
+    for (cx, cy) in [(10., 10.), (100., 50.), (190., 90.), (20., 80.), (180., 15.)] {
+        let (vx, vy) = at(forward, cx, cy);
+        let got = at(a, vx * dpr - ox as f32, vy * dpr - oy as f32);
+        assert!((got.0 - cx * dpr).abs() < 0.6 && (got.1 - cy * dpr).abs() < 0.6, "{what} dpr {dpr}: ({cx},{cy}) -> {got:?}");
+    }
+    // Interior and empty pixels are exact; only the resampled edges may differ.
+    let cv = composed(page, dpr, (0., 0.), w, h);
+    let marker = remote_frame_color(m.id);
+    let (mut solid, mut interior_bad, mut edge, mut edge_bad) = (0, 0, 0, 0);
+    for j in 0..m.height as i32 {
+        for i in 0..m.width as i32 {
+            let (x, y) = (ox + m.offset.0 + i, oy + m.offset.1 + j);
+            let d = cv.data[y as usize * w as usize + x as usize];
+            let (k, t) = matte_at(m, x - ox, y - oy);
+            let partial = t[0] > 0 && !(k == [0; 3] && t[0] >= 250) && {
+                // Within a pixel of the frame's box edge.
+                let p = at(a, (x - ox) as f32 + 0.5, (y - oy) as f32 + 0.5);
+                p.0 < 2.0 * dpr || p.1 < 2.0 * dpr || p.0 > 198.0 * dpr || p.1 > 98.0 * dpr
+            };
+            let off = (0..3).any(|c| { let s = [16u32, 8, 0][c]; !near((d >> s) & 255, (k[c] + (t[c] * ((marker >> s) & 255) + 127) / 255).min(255), if partial { 12 } else { 3 }) });
+            if t[0] == 0 { continue; }
+            if partial { edge += 1; edge_bad += off as u32; } else { solid += 1; interior_bad += off as u32; }
+        }
+    }
+    assert!(solid > 1000, "{what}: {solid} solid pixels");
+    assert_eq!(interior_bad, 0, "{what} dpr {dpr}: of {solid}");
+    assert!(edge_bad * 20 <= edge.max(20), "{what} dpr {dpr}: {edge_bad} of {edge} edge pixels differ");
+}
+
+/// A local child 260x160 at (60, 40) with `css`, its document `inner` holding
+/// the remote frame (200x100) at (30, 20).
+fn turned_page(dpr: f32, css: &str, inner: &str, owner_extra: &str) -> (Engine, Page) {
+    let (mut owner, _) = isolated(OWNER);
+    owner.set_device_pixel_ratio(dpr);
+    let doc = format!("{BARE}<div style='position:absolute;left:30px;top:20px'>{inner}</div>");
+    let body = format!("<style>{MATTE_CSS}</style><div style='position:absolute;left:60px;top:40px'>{}</div>{owner_extra}", local_frame(&format!("width:260px;height:160px;{css}"), &doc));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    (owner, page)
+}
+
+/// Where `linear` about the local child's centre draws its viewport.
+fn child_at(linear: [f32; 4]) -> Map { then(about((190., 120.), linear), shift(60., 40.)) }
+
+#[test]
+fn a_transformed_local_child_composes_its_remote_frame() {
+    let cases: [(&str, [f32; 4]); 4] = [
+        ("transform:rotate(10deg)", turn(10., 1.)),
+        ("transform:rotate(90deg)", turn(90., 1.)),
+        ("transform:scale(.6)", turn(0., 0.6)),
+        ("transform:skewX(20deg)", [1., 0., 20f32.to_radians().tan(), 1.]),
+    ];
+    for (css, linear) in cases {
+        for dpr in [1.0, 1.5, 2.0] {
+            for owner_extra in ["", DIM] {
+                let (_owner, mut page) = turned_page(dpr, css, REMOTE, owner_extra);
+                assert_placed(&mut page, then(child_at(linear), shift(30., 20.)), dpr, css);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_transformed_frame_inside_a_local_child_composes_with_or_without_one_around_it() {
+    let inner = "<iframe src='https://child.test/a' style='transform:rotate(-15deg) scale(.7)'></iframe>";
+    let own = then(shift(30., 20.), about((100., 50.), turn(-15., 0.7)));
+    for dpr in [1.0, 2.0] {
+        let (_owner, mut page) = turned_page(dpr, "", inner, "");
+        assert_placed(&mut page, then(shift(60., 40.), own), dpr, "inner only");
+        let (_owner, mut page) = turned_page(dpr, "transform:rotate(25deg) scale(.9)", inner, DIM);
+        assert_placed(&mut page, then(child_at(turn(25., 0.9)), own), dpr, "both");
+    }
+}
+
+#[test]
+fn transforms_two_local_documents_up_compose_and_keep_occluders() {
+    let (mut owner, _) = isolated(OWNER);
+    let click = "<div style='position:absolute;left:100px;top:40px;width:20px;height:20px'></div>";
+    let middle = format!("{BARE}{}{click}", local_frame("display:block;margin:20px 0 0 30px;width:200px;height:100px;transform:scale(.8)", &format!("{BARE}{REMOTE}")));
+    let body = format!("<style>{MATTE_CSS}</style><div style='position:absolute;left:60px;top:40px'>{}</div>", local_frame("width:260px;height:160px;transform:rotate(12deg)", &middle));
+    let mut page = owner.load_html(&body, url(OWNER), VIEW);
+    wait(&owner, &mut page, |p| !p.remote_frames().is_empty());
+    settle(&owner, &mut page);
+    let forward = then(child_at(turn(12., 1.)), then(shift(30., 20.), about((100., 50.), turn(0., 0.8))));
+    assert_placed(&mut page, forward, 1., "two up");
+    let found = mattes(&mut page, 1., (0., 0.), 420, 260);
+    assert_eq!(found[0].occluders.len(), 1, "{:?}", found[0].occluders);
+    // The clickable box, turned with the outer child: around (170, 90) of its viewport.
+    let (ox, oy) = placement(&page, found[0].id, 1., (0., 0.));
+    let (x, y) = at(child_at(turn(12., 1.)), 110., 50.);
+    let (x, y) = (x as i32 - ox - found[0].offset.0, y as i32 - oy - found[0].offset.1);
+    let (a, b, w, h) = found[0].occluders[0];
+    assert!(x >= a && y >= b && x < a + w as i32 && y < b + h as i32, "({x}, {y}) in {:?}", found[0].occluders);
+}
+
+#[test]
+fn a_three_dimensional_or_flat_local_child_keeps_its_frames_hidden() {
+    for css in ["transform:scale(0)", "transform:perspective(400px) rotateY(40deg)"] {
+        let (_owner, mut page) = turned_page(1.0, css, REMOTE, "");
+        assert!(page.remote_frame_layers().iter().all(|l| l.clip.is_empty()), "{css}");
+        assert!(mattes(&mut page, 1., (0., 0.), 420, 260).is_empty(), "{css}");
+    }
+}
+
+#[test]
+fn a_clicked_link_naming_a_frame_of_another_process_navigates_that_frame() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}a,iframe{display:block;width:100px;height:40px}</style>
+        <a href="https://child.test/next" target=f>x</a>
+        <iframe name=f src="https://child.test/first"></iframe>"#, url(OWNER), VIEW);
+    let before = first(&engine, &mut page);
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    let up = engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    assert!(!matches!(up.action, rabbithole_engine::ClickAction::Navigate { .. }) && up.outcome.navigation.is_none(), "{up:?}");
+    wait(&engine, &mut page, |p| p.remote_frames().iter().any(|f| f.navigation != before.navigation));
+    let after = page.remote_frames().remove(0);
+    assert_eq!((after.id, after.request.url.to_string()), (before.id, format!("{CHILD}/next")));
+    assert_eq!(after.request.referer.as_ref().map(ToString::to_string), Some(format!("{OWNER}/")));
+}
+
+#[test]
+fn a_local_frames_link_reaches_a_sibling_of_another_process() {
+    let (mut engine, _) = isolated(OWNER);
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}iframe{display:block;width:100px;height:40px}</style>
+        <iframe srcdoc='<body style="margin:0"><a href="https://child.test/next" target=f style="display:block;height:40px">x</a>'></iframe>
+        <iframe name=f src="https://child.test/first"></iframe>"#, url(OWNER), VIEW);
+    let before = first(&engine, &mut page);
+    wait(&engine, &mut page, |p| !p.frames_loading() || !p.frame_pages().is_empty());
+    for _ in 0..20 { engine.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    wait(&engine, &mut page, |p| p.remote_frames().iter().any(|f| f.navigation != before.navigation));
+    let after = page.remote_frames().remove(0);
+    assert_eq!((after.id, after.request.url.to_string()), (before.id, format!("{CHILD}/next")));
+}
+
+/// The frames above this process's document may be sandboxed without it
+/// knowing, so nothing below it is looked up through them.
+#[test]
+fn a_frame_under_a_parent_in_another_process_does_not_reach_its_sibling() {
+    let (mut engine, broker) = isolated(CHILD);
+    engine.set_remote_parent(vec![OWNER.into()], false, false);
+    engine.allow_remote_popups();
+    let mut page = engine.load_html(r#"
+        <style>*{margin:0;border:0}iframe{display:block;width:100px;height:40px}</style>
+        <iframe srcdoc='<body style="margin:0"><a href="/next" target=f style="display:block;height:40px">x</a>'></iframe>
+        <iframe name=f srcdoc="y"></iframe>"#, url(CHILD), VIEW);
+    for _ in 0..40 { engine.tick(&mut page); engine.flush_display_list(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    engine.pointer_down(&mut page, 10., 10., 0, Default::default());
+    let up = engine.pointer_up(&mut page, 10., 10., 0, Default::default());
+    assert_eq!(up.outcome.new_windows.iter().map(|r| r.url.to_string()).collect::<Vec<_>>(), [format!("{CHILD}/next")]);
+    for _ in 0..20 { engine.tick(&mut page); std::thread::sleep(Duration::from_millis(5)); }
+    assert!(broker.requests.lock().unwrap().is_empty(), "{:?}", broker.requests.lock().unwrap());
+}
+
+/// A frame in a process of its own has nothing there to navigate the frames
+/// above it with, however it asks.
+#[test]
+fn a_frame_under_a_parent_in_another_process_does_not_navigate_above_itself() {
+    for target in ["_top", "_parent"] {
+        let (mut engine, broker) = isolated(CHILD);
+        engine.set_remote_parent(vec![OWNER.into()], false, false);
+        engine.allow_remote_popups();
+        let html = format!(r#"<a href=/a target={target}>x</a><form action=/b target={target}></form><form action=/c><button formtarget={target}></button></form>
+            <script>setTimeout(() => {{ document.links[0].click(); window.open('/d', '{target}'); document.forms[0].submit();
+                document.forms[1].requestSubmit(document.querySelector('button')); try {{ {p}.location.href = '/e' }} catch (e) {{}} }}, 0)</script>"#,
+            p = &target[1..]);
+        let mut page = engine.load_html(&html, url(CHILD), VIEW);
+        for _ in 0..40 {
+            let out = engine.tick(&mut page);
+            assert!(out.navigation.is_none() && out.new_windows.is_empty(), "{target}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(broker.requests.lock().unwrap().is_empty(), "{target}: {:?}", broker.requests.lock().unwrap());
+    }
+}
+
+/// The sandbox on the frame's element, in the other process, also holds for
+/// the frames inside it.
+#[test]
+fn a_frame_below_a_sandboxed_root_does_not_navigate_the_root() {
+    let (mut engine, _) = isolated(CHILD);
+    engine.set_remote_parent(vec![OWNER.into()], false, false);
+    let mut page = engine.load_html(r#"<iframe srcdoc="<a href='https://child.test/next' target=_parent>x</a><script>setTimeout(() => { document.links[0].click(); parent.location.href = 'https://child.test/other' }, 0)</script>"></iframe>"#, url(CHILD), VIEW);
+    for _ in 0..40 {
+        let out = engine.tick(&mut page);
+        assert!(out.navigation.is_none(), "{:?}", out.navigation.map(|n| n.request.url.to_string()));
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }

@@ -4,7 +4,7 @@
 //! in the rare style group, only for elements that declare them, so that
 //! getComputedStyle and animations see them.
 
-use super::super::computed::ComputedStyle;
+use super::super::computed::{ComputedStyle, VerticalAlign};
 use super::super::values;
 use rabbithole_css::Token;
 use std::rc::Rc;
@@ -70,6 +70,20 @@ props! {
     36 "interactivity", true, "auto";
     37 "view-transition-group", false, "normal";
     38 "page", false, "auto";
+    39 "baseline-source", false, "auto";
+    40 "baseline-shift", false, "0px";
+    // The percentage (or calc) a `vertical-align` shift was given as.
+    41 "-rh-vertical-align-shift", false, "";
+    42 "ruby-merge", true, "separate";
+    43 "ruby-overhang", true, "auto";
+    44 "scroll-initial-target", false, "none";
+    45 "scroll-axis-lock", false, "auto";
+    46 "scroll-marker-group", false, "none";
+    47 "scroll-target-group", false, "none";
+    48 "dynamic-range-limit", true, "no-limit";
+    49 "color-scheme", true, "normal";
+    50 "forced-color-adjust", true, "auto";
+    51 "text-size-adjust", true, "auto";
 }
 
 /// The property a name stands for (aliases included).
@@ -77,6 +91,7 @@ fn canonical(name: &str) -> &str {
     match name {
         "color-adjust" | "-webkit-print-color-adjust" => "print-color-adjust",
         "-ms-touch-action" => "touch-action",
+        "-webkit-text-size-adjust" | "-moz-text-size-adjust" | "-ms-text-size-adjust" => "text-size-adjust",
         _ => name,
     }
 }
@@ -163,10 +178,203 @@ fn autospace(comps: &[&[Token]]) -> Option<String> {
     (!out.is_empty()).then(|| out.join(" "))
 }
 
+/// `baseline-shift` (CSS Inline 3 section 4.2): `<length-percentage> | sub |
+/// super | top | center | bottom`. A unitless number is invalid (CSS Inline
+/// 3 does not take the SVG 1.1 form).
+fn baseline_shift_text(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<String> {
+    let [c] = comps else { return None };
+    if let Some(k) = one_of(c, &["sub", "super", "top", "center", "bottom"]) {
+        return Some(k);
+    }
+    if let [Token::Percentage(p)] = c {
+        return Some(format!("{}%", num_css(*p)));
+    }
+    Some(format!("{}px", num_css(px(c)?)))
+}
+
+/// The value of `baseline-shift`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BaselineShift {
+    /// Raise in px.
+    Length(f32),
+    /// Raise in percent of the line-height of the element.
+    Percent(f32),
+    Sub,
+    Super,
+    Top,
+    Center,
+    Bottom,
+}
+
+impl BaselineShift {
+    fn parse(text: &str) -> Option<BaselineShift> {
+        Some(match text {
+            "sub" => BaselineShift::Sub,
+            "super" => BaselineShift::Super,
+            "top" => BaselineShift::Top,
+            "center" => BaselineShift::Center,
+            "bottom" => BaselineShift::Bottom,
+            _ => match text.strip_suffix('%') {
+                Some(p) => BaselineShift::Percent(p.parse().ok()?),
+                None => BaselineShift::Length(text.strip_suffix("px")?.parse().ok()?),
+            },
+        })
+    }
+
+    fn text(self) -> String {
+        match self {
+            BaselineShift::Sub => "sub".into(),
+            BaselineShift::Super => "super".into(),
+            BaselineShift::Top => "top".into(),
+            BaselineShift::Center => "center".into(),
+            BaselineShift::Bottom => "bottom".into(),
+            BaselineShift::Percent(p) => format!("{}%", num_css(p)),
+            BaselineShift::Length(v) => format!("{}px", num_css(v)),
+        }
+    }
+}
+
+/// The `baseline-shift` of a style that declares one other than `0px`.
+pub fn baseline_shift(style: &ComputedStyle) -> Option<BaselineShift> {
+    style.rare.as_ref()?;
+    BaselineShift::parse(declared(style, "baseline-shift")?)
+}
+
+/// The size (in lines) and sink (a line number) of the `initial-letter` of a
+/// style that declares one other than `normal` (CSS Inline 3 section 7.2: the
+/// sink is the number given, one for `raise`, else the size rounded down).
+pub fn initial_letter(style: &ComputedStyle) -> Option<(f32, u32)> {
+    style.rare.as_ref()?;
+    let mut parts = declared(style, "initial-letter")?.split(' ');
+    let size: f32 = parts.next()?.parse().ok()?;
+    let sink = match parts.next() {
+        None | Some("drop") => size.floor().max(1.0) as u32,
+        Some("raise") => 1,
+        Some(n) => n.parse().ok()?,
+    };
+    Some((size, sink))
+}
+
+/// The parts of a `vertical-align` value (CSS Inline 3 §4.3): `[ first |
+/// last ] || <'alignment-baseline'> || <'baseline-shift'>`. Initial parts
+/// (`baseline`, a zero shift) are `None`.
+pub struct VerticalAlignParts<'a> {
+    pub source: Option<&'static str>,
+    pub alignment: Option<String>,
+    pub shift: Option<&'a [Token]>,
+}
+
+pub fn vertical_align_parts<'a>(comps: &[&'a [Token]]) -> Option<VerticalAlignParts<'a>> {
+    let mut v = VerticalAlignParts { source: None, alignment: None, shift: None };
+    let (mut has_alignment, mut has_shift) = (false, false);
+    if comps.is_empty() || comps.len() > 3 {
+        return None;
+    }
+    for &c in comps {
+        let ident = values::ident(c);
+        match ident.as_deref() {
+            Some(k @ ("first" | "last")) if v.source.is_none() => v.source = Some(if k == "first" { "first" } else { "last" }),
+            Some("baseline" | "text-bottom" | "alphabetic" | "ideographic" | "middle" | "central" | "mathematical" | "hanging" | "text-top") if !has_alignment => {
+                has_alignment = true;
+                v.alignment = ident.filter(|k| k != "baseline");
+            }
+            Some("sub" | "super" | "top" | "center" | "bottom") if !has_shift => {
+                has_shift = true;
+                v.shift = Some(c);
+            }
+            None if !has_shift && (matches!(c, [Token::Function(_), ..]) || values::parse_length(c).is_some_and(|l| !l.is_auto())) => {
+                // A length or percentage (a math function included).
+                let zero = match c {
+                    [Token::Number(n, _)] if *n == 0.0 => true,
+                    [Token::Dimension(v, _)] => *v == 0.0 && values::parse_length(c).is_some(),
+                    _ => false,
+                };
+                has_shift = true;
+                v.shift = (!zero).then_some(c);
+            }
+            _ => return None,
+        }
+    }
+    Some(v)
+}
+
+/// The declared values `vertical-align` sets besides the alignment layout
+/// reads: the `baseline-source`, `alignment-baseline` and `baseline-shift`
+/// longhands (those not given are reset), and the text of a relative shift.
+pub fn set_vertical_align_longhands(style: &mut ComputedStyle, source: Option<&str>, alignment: Option<&str>, shift: Option<String>, relative: Option<String>) {
+    if style.rare.is_none() && source.is_none() && alignment.is_none() && shift.is_none() && relative.is_none() {
+        return;
+    }
+    store(style, 39, source.map(Rc::from));
+    store(style, 0, alignment.map(Rc::from));
+    store(style, 40, shift.map(Rc::from));
+    store(style, 41, relative.map(Rc::from));
+}
+
+/// The text of a `vertical-align` shift relative to the line height (the
+/// computed value keeps the percentage), `None` when there is no percentage.
+pub fn relative_shift_text(px: f32, percent: f32) -> Option<String> {
+    let (p, v) = (num_css(percent), num_css(px.abs()));
+    (p != "0").then(|| match v.as_str() {
+        "0" => format!("{p}%"),
+        _ if px < 0.0 => format!("calc({p}% - {v}px)"),
+        _ => format!("calc({p}% + {v}px)"),
+    })
+}
+
+/// The `(px, percent)` of a `vertical-align` shift that has a percentage.
+pub fn relative_shift(style: &ComputedStyle) -> Option<(f32, f32)> {
+    style.rare.as_ref()?;
+    let text = declared(style, "-rh-vertical-align-shift")?;
+    let Some(sum) = text.strip_prefix("calc(").and_then(|t| t.strip_suffix("px)")) else {
+        return Some((0.0, text.strip_suffix('%')?.parse().ok()?));
+    };
+    let (percent, rest) = sum.split_once("% ")?;
+    let (sign, px) = rest.split_once(' ')?;
+    let px: f32 = px.parse().ok()?;
+    Some((if sign == "-" { -px } else { px }, percent.parse().ok()?))
+}
+
+/// Set an animated `vertical-align`: `value` (whose length is the pixel part
+/// of the shift) plus `percent` of the line height. The shorthand sets the
+/// shift, so an earlier `baseline-shift` goes with a length.
+pub fn set_animated_vertical_align(style: &mut ComputedStyle, value: VerticalAlign, percent: f32) {
+    let px = match value {
+        VerticalAlign::Length(v) => v,
+        _ => 0.0,
+    };
+    style.vertical_align = match value {
+        VerticalAlign::Length(_) if percent != 0.0 => VerticalAlign::Length(px + style.line_height_px() * percent / 100.0),
+        other => other,
+    };
+    if style.rare.is_none() && percent == 0.0 {
+        return;
+    }
+    if matches!(value, VerticalAlign::Length(_) | VerticalAlign::Baseline) {
+        store(style, 40, None);
+    }
+    store(style, 41, relative_shift_text(px, percent).map(Rc::from));
+}
+
+/// `inherit` and `initial` of `vertical-align`.
+pub fn copy_vertical_align_longhands(from: &ComputedStyle, to: &mut ComputedStyle) {
+    for name in ["baseline-source", "alignment-baseline", "baseline-shift", "-rh-vertical-align-shift"] {
+        copy(name, from, to);
+    }
+}
+
+/// Set the `baseline-shift` of a style (animations).
+pub fn set_baseline_shift(style: &mut ComputedStyle, v: BaselineShift) {
+    store(style, 40, Some(Rc::from(v.text())));
+}
+
 /// The canonical text of a specified value of one of these properties:
 /// `None` when `name` is not one of them, `Some(None)` when the value is
 /// invalid.
 pub fn specified_checked(name: &str, comps: &[&[Token]]) -> Option<Option<String>> {
+    if name == "text-box" {
+        return Some(text_box(comps, &|_| None).map(|(trim, edge)| text_box_text(&trim, &edge)));
+    }
     let name = canonical(name);
     index(name)?;
     Some(parse(name, comps, &|_| None))
@@ -212,7 +420,7 @@ fn num_css(v: f32) -> String {
 /// when they are invalid.
 fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<String> {
     Some(match name {
-        "alignment-baseline" => single(comps, &["baseline", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "text-top"])?,
+        "alignment-baseline" => single(comps, &["baseline", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "block-step-align" => single(comps, &["auto", "center", "start", "end"])?,
         "block-step-insert" => single(comps, &["margin-box", "padding-box", "content-box"])?,
         "block-step-round" => single(comps, &["up", "down", "nearest"])?,
@@ -226,6 +434,9 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             _ => return None,
         },
         "buffered-rendering" => single(comps, &["auto", "dynamic", "static"])?,
+        "baseline-source" => single(comps, &["auto", "first", "last"])?,
+        "baseline-shift" => baseline_shift_text(comps, px)?,
+        "dynamic-range-limit" => super::dynamic_range::computed(comps)?,
         "dominant-baseline" => single(comps, &["auto", "text-bottom", "alphabetic", "ideographic", "middle", "central", "mathematical", "hanging", "text-top"])?,
         "field-sizing" => single(comps, &["fixed", "content"])?,
         "text-decoration-skip-spaces" => match comps {
@@ -252,6 +463,8 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
                 num_css(v)
             }
             [n, m] => {
+                // (`<number> && [ drop | raise ]` takes its parts in either order.)
+                let (n, m) = if values::ident(n).is_some() { (m, n) } else { (n, m) };
                 let v = number(n)?;
                 if v < 1.0 { return None; }
                 match values::ident(m).as_deref() {
@@ -269,6 +482,17 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         "mask-type" => single(comps, &["luminance", "alpha"])?,
         "print-color-adjust" => single(comps, &["economy", "exact"])?,
         "ruby-align" => single(comps, &["start", "center", "space-between", "space-around"])?,
+        "ruby-merge" => single(comps, &["separate", "merge", "auto"])?,
+        // (`none` is the older name of `spaces`.)
+        "ruby-overhang" => single(comps, &["auto", "spaces", "none"]).map(|k| if k == "none" { "spaces".into() } else { k })?,
+        "scroll-axis-lock" => single(comps, &["auto", "none"])?,
+        // `none | [ before | after ] [ links | tabs ]?` (CSS Overflow 5 §3.1).
+        "scroll-marker-group" => match comps {
+            [a] => one_of(a, &["none", "before", "after"])?,
+            [a, b] => format!("{} {}", one_of(a, &["before", "after"])?, one_of(b, &["links", "tabs"])?),
+            _ => return None,
+        },
+        "scroll-target-group" => single(comps, &["none", "auto"])?,
         "scroll-snap-align" => match comps {
             [a] => one_of(a, &["none", "start", "end", "center"])?,
             [a, b] => {
@@ -277,6 +501,7 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
             }
             _ => return None,
         },
+        "scroll-initial-target" => single(comps, &["none", "nearest"])?,
         "scroll-snap-stop" => single(comps, &["normal", "always", "before"])?,
         "scroll-snap-type" => match comps {
             [a] if values::is_ident(a, "none") => "none".into(),
@@ -303,13 +528,27 @@ fn parse(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -
         },
         "scrollbar-width" => single(comps, &["auto", "thin", "none"])?,
         "shape-rendering" => single(comps, &["auto", "optimizespeed", "crispedges", "geometricprecision"])?,
+        "color-scheme" => {
+            let tokens: Vec<Token> = comps.iter().flat_map(|c| c.iter().cloned().chain([Token::Whitespace])).collect();
+            if super::grammar::valid(name, &tokens) != Some(true) { return None; }
+            super::grammar::serialization(name, &tokens, &|c| match c { [Token::Ident(k)] => rabbithole_css::media::escape_ident(k), _ => String::new() })?
+        }
+        "forced-color-adjust" => single(comps, &["auto", "none", "preserve-parent-color"])?,
+        // (Text is never inflated here: the value only computes. `none` is 100%.)
+        "text-size-adjust" => match comps {
+            [c] if values::is_ident(c, "auto") => "auto".into(),
+            [c] if values::is_ident(c, "none") => "100%".into(),
+            [[Token::Percentage(p)]] if *p >= 0.0 => format!("{}%", num_css(*p)),
+            [c @ [Token::Function(_), ..]] => format!("{}%", num_css(values::calc_percentage(c)?.max(0.0) as f32)),
+            _ => return None,
+        },
         "text-box-edge" => match comps {
             [a] if values::is_ident(a, "auto") => "auto".into(),
-            [a] => one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink"])?,
+            [a] => one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink", "alphabetic"])?,
             [a, b] => {
                 let over = one_of(a, &["text", "cap", "ex", "ideographic", "ideographic-ink"])?;
                 let under = one_of(b, &["text", "alphabetic", "ideographic", "ideographic-ink"])?;
-                if over == under || (over == "ideographic" && under == "ideographic") { over } else { format!("{over} {under}") }
+                text_edge_text(&over, &under)
             }
             _ => return None,
         },
@@ -393,6 +632,16 @@ pub fn specified(name: &str, comps: &[&[Token]]) -> Option<String> {
     parse(name, comps, &|_| None)
 }
 
+rabbithole_tls::thread_local! {
+    static INITIAL_TARGET_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some element was styled `scroll-initial-target: nearest` since
+/// the last call.
+pub fn take_initial_target_seen() -> bool {
+    INITIAL_TARGET_SEEN.with(|c| c.replace(false))
+}
+
 /// Apply a declaration of one of these properties. Returns false for
 /// other properties.
 pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn Fn(&[Token]) -> Option<f32>) -> bool {
@@ -408,7 +657,14 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
     }
     let name = canonical(name);
     let Some(i) = index(name) else { return false };
-    if let Some(v) = parse(name, comps, px) {
+    if let Some(mut v) = parse(name, comps, px) {
+        if name == "scroll-initial-target" && v == "nearest" {
+            INITIAL_TARGET_SEEN.with(|c| c.set(true));
+        }
+        // (The computed value names the marker mode.)
+        if name == "scroll-marker-group" && (v == "before" || v == "after") {
+            v.push_str(" links");
+        }
         store(style, i, Some(Rc::from(v)));
     }
     true
@@ -417,9 +673,39 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, px: &dyn
 /// Are the declared components a valid value of `name`? `None` for other
 /// properties.
 pub fn valid(name: &str, comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<bool> {
+    if name == "text-box" {
+        return Some(text_box(comps, px).is_some());
+    }
     let name = canonical(name);
     index(name)?;
     Some(parse(name, comps, px).is_some())
+}
+
+/// The shortest text of a two-value `<text-edge>` (CSS Inline 3 §6.2): a
+/// `text` under edge after `cap` or `ex`, and equal edges, are left out;
+/// `text alphabetic` is `alphabetic`. (A lone `ideographic` stands for two
+/// ideographic edges, so `ideographic text` keeps its `text`.)
+fn text_edge_text(over: &str, under: &str) -> String {
+    if (under == "text" && !over.starts_with("ideographic")) || over == under {
+        over.to_string()
+    } else if over == "text" && under == "alphabetic" {
+        "alphabetic".to_string()
+    } else {
+        format!("{over} {under}")
+    }
+}
+
+/// The `text-box` shorthand text of its longhands (CSS Inline 3 §6.3):
+/// `normal` for both initial, a lone `<text-box-trim>` for the initial
+/// edge, a lone `<text-edge>` for `trim-both`.
+pub fn text_box_text(trim: &str, edge: &str) -> String {
+    if edge == "auto" {
+        if trim == "none" { "normal".to_string() } else { trim.to_string() }
+    } else if trim == "trim-both" {
+        edge.to_string()
+    } else {
+        format!("{trim} {edge}")
+    }
 }
 
 /// The longhands of the `text-box` shorthand: (trim, edge).
@@ -430,19 +716,33 @@ fn text_box(comps: &[&[Token]], px: &dyn Fn(&[Token]) -> Option<f32>) -> Option<
         }
     }
     let mut trim = None;
+    let mut trim_at = 0;
     let mut edge: Vec<&[Token]> = Vec::new();
-    for c in comps {
+    for (at, c) in comps.iter().enumerate() {
         if let Some(k) = values::ident(c).filter(|k| ["none", "trim-start", "trim-end", "trim-both"].contains(&k.as_str())) {
             if trim.is_some() {
                 return None;
             }
             trim = Some(k);
+            trim_at = at;
         } else {
             edge.push(c);
         }
     }
+    // The two parts are `||` components: the edge's keywords stay together.
+    if trim.is_some() && trim_at != 0 && trim_at + 1 != comps.len() {
+        return None;
+    }
+    if edge.is_empty() && trim.is_none() {
+        return None;
+    }
     let edge = if edge.is_empty() { "auto".to_string() } else { parse("text-box-edge", &edge, px)? };
     Some((trim.unwrap_or_else(|| "trim-both".into()), edge))
+}
+
+/// The (trim, edge) longhand values of a `text-box` value, canonical.
+pub fn text_box_values(comps: &[&[Token]]) -> Option<(String, String)> {
+    text_box(comps, &|_| None)
 }
 
 /// Reset `name` to its initial value (the `font` shorthand resets some).
@@ -474,8 +774,16 @@ pub fn view_transition_value(name: &str, comps: &[&[Token]]) -> Option<Option<St
     matches!(name, "view-transition-name" | "view-transition-class" | "view-transition-group").then(|| parse(name, comps, &|_| None))
 }
 
+/// Whether `view-transition-name` is not `none`, without building the text.
+pub fn has_view_transition_name(style: &ComputedStyle) -> bool {
+    index("view-transition-name").is_some_and(|i| list(style, PROPS[i as usize].inherited).is_some_and(|l| l.iter().any(|(j, _)| *j == i)))
+}
+
 /// The computed value of `name`, or `None` for other properties.
 pub fn computed(style: &ComputedStyle, name: &str) -> Option<String> {
+    if name == "text-box" {
+        return Some(text_box_text(&computed(style, "text-box-trim")?, &computed(style, "text-box-edge")?));
+    }
     let i = index(canonical(name))?;
     let p = &PROPS[i as usize];
     Some(list(style, p.inherited).and_then(|l| l.iter().find(|(j, _)| *j == i)).map_or_else(|| p.initial.to_string(), |(_, v)| v.to_string()))

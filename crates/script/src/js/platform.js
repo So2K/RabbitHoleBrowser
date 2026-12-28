@@ -14,8 +14,13 @@
   const N = g.__rhNative;
   const defineWindowProperty = Object.defineProperty;
   // Window [Replaceable] setters create an own data property (Web IDL).
+  // (`this` of a window member: another frame's window counts.)
+  const isWindow = (o) => o === null || o === undefined || o === g || o.window === o;
   const replaceableWindowValue = (name, value) => defineWindowProperty(g, name, {
-    get() { return value; },
+    get: Object.defineProperty(function () {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
+      return value;
+    }, 'name', { value: 'get ' + name, configurable: true }),
     set(value) {
       const receiver = this === null || this === undefined ? g : this;
       if (receiver !== g) throw new TypeError('Illegal invocation');
@@ -447,18 +452,11 @@
       return Promise.reject(new TypeError("Failed to execute 'requestFullscreen' on 'Element': The provided value is not a valid FullscreenNavigationUI."));
     const lock = options == null || options.keyboardLock === undefined ? 'none' : String(options.keyboardLock);
     let error = !fsReady(el);
-    // A request consumes the user activation it needs (activation reaches
-    // a frame's same-origin ancestors and descendants).
-    const active = [];
-    try {
-      for (let w = g; w; w = w.parent === w ? null : w.parent) {
-        const ua = w.navigator && w.navigator.userActivation;
-        if (ua && ua.isActive) active.push(w);
-        if (w.parent === w) break;
-      }
-    } catch (_) {}
-    if (!active.length) error = true;
-    if (N.consumeUserActivation) N.consumeUserActivation();
+    // A request consumes the user activation it needs.
+    // (A document without activation has none to spend: a refused request
+    // leaves that of other documents alone.)
+    if (!N.hasTransientActivation()) error = true;
+    else N.consumeUserActivation();
     return new Promise((resolve, reject) => {
       queueMicrotask(() => {
         if (error || !fsActive(doc) || !fsReady(el)) {
@@ -484,6 +482,7 @@
           fsKnown.set(d, fsList(d));
         }
         fsLock = lock;
+        N.keyboardLock(lock === 'browser' || lock === 'system');
         fsSchedule();
         resolve(undefined);
       });
@@ -537,6 +536,21 @@
     const on = fsTop(g.document) !== null;
     if (on !== fsEscapeOn) { fsEscapeOn = on; (on ? g.addEventListener : g.removeEventListener).call(g, 'keydown', fsEscape, true); }
   }
+  // The engine's side of a frame's fullscreen: its element follows the
+  // document in it (which lives in another process, or has gone away).
+  N.setFactory('frameFullscreen', (el, on) => {
+    let doc = el.ownerDocument;
+    if (on) {
+      if (el.isConnected && fsTop(doc) !== el) { N.fullscreenState(el, true); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc); }
+      return;
+    }
+    while (el && fsList(doc).includes(el)) {
+      N.fullscreenState(el, false); fsPending.push(['fullscreenchange', el, doc]); fsTrack(doc);
+      if (fsList(doc).length) break;
+      let w = doc.defaultView;
+      try { el = w && w.frameElement; doc = el && el.ownerDocument; } catch (_) { el = null; }
+    }
+  });
   method(g.Document, 'webkitExitFullscreen', function () { return this.exitFullscreen(); }, true);
   method(g.Element, 'webkitRequestFullscreen', function () { return this.requestFullscreen(); }, true);
   // Video elements: the older WebKit video fullscreen API.
@@ -568,8 +582,10 @@
   replaceableWindowValue('visualViewport', vv);
   g.addEventListener('resize', () => vv.dispatchEvent(new Event('resize')));
   g.addEventListener('scroll', () => vv.dispatchEvent(new Event('scroll')));
-  hidden(g, 'moveBy', function moveBy() {});
-  hidden(g, 'resizeBy', function resizeBy() {});
+  // Scripts cannot move or resize the window; the receiver is still checked.
+  for (const name of ['moveTo', 'moveBy', 'resizeTo', 'resizeBy']) {
+    hidden(g, name, { [name](x, y) { if (!isWindow(this)) throw new TypeError('Illegal invocation'); } }[name]);
+  }
 
   // --------------------------------------------------- MediaQueryList events
   const MQL = g.MediaQueryList;
@@ -592,6 +608,7 @@
     method(MQL, 'addListener', function addListener(f) { brand(this); if (f !== null && f !== undefined) this.addEventListener('change', f); }, true);
     method(MQL, 'removeListener', function removeListener(f) { brand(this); if (f !== null && f !== undefined) this.removeEventListener('change', f); }, true);
     hidden(g, 'matchMedia', function matchMedia(q) {
+      if (!isWindow(this)) throw new TypeError('Illegal invocation');
       if (arguments.length < 1) throw new TypeError("Failed to execute 'matchMedia' on 'Window': 1 argument required, but only 0 present.");
       const m = nativeMatchMedia.call(g, q);
       const media = m.media;
@@ -640,12 +657,16 @@
     return { filename: g.location ? g.location.href : '', lineno: 0, colno: 0 };
   }
   function reportError(e) {
+    if (N.reportMuted(e)) return;
     const where = errorLocation(e);
     const ev = new RuntimeErrorEvent('error', { message: e && e.message ? String(e.message) : String(e), error: e, cancelable: true, filename: where.filename, lineno: where.lineno, colno: where.colno });
     if (dispatchRuntimeError(ev)) console.error('Uncaught ' + (e && e.stack ? e.stack : e));
   }
   hidden(g, 'reportError', reportError);
   N.setFactory('reportException', reportError);
+  // A muted script's error: nothing of the exception reaches the page.
+  // True unless canceled.
+  N.setFactory('reportMutedError', () => dispatchRuntimeError(new RuntimeErrorEvent('error', { message: 'Script error.', error: null, cancelable: true })));
 
   // Plugins / MIME types (the PDF viewer entries every desktop browser has).
   class MimeType { constructor() { ILLEGAL(); } get type() { return this[S].type; } get description() { return 'Portable Document Format'; } get suffixes() { return 'pdf'; } get enabledPlugin() { return this[S].plugin; } }
@@ -673,22 +694,21 @@
   method(g.Navigator, 'getGamepads', function () { return []; });
   method(g.Navigator, 'requestMediaKeySystemAccess', function () { return Promise.reject(domError('Unsupported keySystem or supportedConfigurations.', 'NotSupportedError')); });
 
-  // Capture the monotonic clock before page scripts can replace it. Expiry is
-  // state, not a queued task: it must not keep an otherwise idle page pending,
-  // and a later gesture must extend activation beyond an earlier one's expiry.
-  const activationNow = g.performance.now.bind(g.performance);
-  class UserActivation { constructor() { ILLEGAL(); } get hasBeenActive() { return this[S].been; } get isActive() { return this[S].expiresAt > activationNow(); } }
+  // The host records activation and answers for it, here and to the APIs it
+  // gates. Expiry is state, not a queued task: it must not keep an otherwise
+  // idle page pending, and a later gesture extends it.
+  class UserActivation { constructor() { ILLEGAL(); } get hasBeenActive() { return this[S].branded && N.hasStickyActivation(); } get isActive() { return this[S].branded && N.hasTransientActivation(); } }
   tag(UserActivation, 'UserActivation');
   define('UserActivation', UserActivation);
-  const ua = make(UserActivation, { been: false, expiresAt: 0 });
+  const ua = make(UserActivation, { branded: true });
   setNav('userActivation', ua);
-  // For APIs gated on transient activation (showPicker(), ...).
-  N.hasTransientActivation = () => ua[S].expiresAt > activationNow();
-  N.consumeUserActivation = () => { ua[S].expiresAt = 0; N.setUserActivation(0); };
+  N.consumeUserActivation = () => N.setUserActivation(0);
   // Activation-triggering input events: keydown (not Escape), mousedown,
   // pointerdown of a mouse, pointerup of a pen or touch, touchend.
-  const triggersActivation = (e) => e.isTrusted && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
-  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) { ua[S].been = true; ua[S].expiresAt = activationNow() + 5000; N.setUserActivation(5000); } }, true);
+  // (The page can redefine Event.prototype.isTrusted: keep the real getter.)
+  const isTrusted = g.Function.prototype.call.bind(Object.getOwnPropertyDescriptor(g.Event.prototype, 'isTrusted').get);
+  const triggersActivation = (e) => isTrusted(e) && (e.type === 'keydown' ? e.key !== 'Escape' : e.type === 'pointerdown' ? e.pointerType === 'mouse' : e.type === 'pointerup' ? e.pointerType !== 'mouse' : true);
+  for (const t of ['keydown', 'mousedown', 'pointerdown', 'pointerup', 'touchend']) g.addEventListener(t, (e) => { if (triggersActivation(e)) N.setUserActivation(5000); }, true);
 
   // ------------------------------------------------------------------ Origin
   class Origin {
@@ -952,7 +972,11 @@
   const swWorkers = new Map(), swRegistrations = new Map(), swPending = new Map(), swEventTasks = [];
   const swSnapshot = () => N.swSnapshot();
   const swRegData = (id) => swSnapshot().registrations.find(r => r.id === id);
-  const swWorkerData = (id) => swSnapshot().workers.find(w => w.id === id);
+  const swWorkerData = (id) => {
+    const workers = swSnapshot().workers;
+    for (let i = 0; i < workers.length; i++) if (workers[i].id === id) return workers[i];
+    return undefined;
+  };
   const swBase = () => g.document ? g.document.baseURI : g.location.href;
   const swError = (name, message) => name === 'TypeError' ? new TypeError(message) : domError(message, name);
   // Messages between clients and service worker realms are structured
@@ -961,20 +985,45 @@
   // peer realm, ('worker', id) or ('client', id), which relays the other end.
   const swClone = g.__rhClone, swBridges = new Map();
   let swBridgeNext = 0, swBridgePrefix = null;
-  const swPost = (kind, id, msg) => N.swPostMessage(kind, id, JSON.stringify(msg));
+  // Packets and envelopes hold the encoded form of messages: they are only
+  // handled with functions bound before any page script.
+  const swUncurry = Function.prototype.bind.bind(Function.prototype.call);
+  const swMapGet = swUncurry(Map.prototype.get), swMapSet = swUncurry(Map.prototype.set), swShift = swUncurry(Array.prototype.shift);
+  const swDefine = Object.defineProperty;
+  // Messages are delivered with the interfaces and methods bound at startup:
+  // a page's replacements never see a queued record.
+  const swMapHas = swUncurry(Map.prototype.has), swMapDelete = swUncurry(Map.prototype.delete);
+  const swDispatch = swUncurry(g.EventTarget.prototype.dispatchEvent);
+  const SwEvent = g.Event, SwMessageEvent = g.MessageEvent, SwURL = g.URL;
+  const swOrigin = swUncurry(Object.getOwnPropertyDescriptor(SwURL.prototype, 'origin').get);
+  const swFreeze = Object.freeze;
+  const swAppend = (a, value) => swDefine(a, a.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
+  const swPost = (kind, id, msg) => N.swPostMessage(kind, id, swClone.encodeRecord(msg));
   // The end that created a bridge is its originator ('o'), the end made from
   // the incoming id the receiver ('i'): both ends may share one realm when a
   // worker posts to itself, so lookups use the sender's end to pick the other.
   function swBridge(port, b, kind, id, origin) {
-    swBridges.set(`${origin ? 'o' : 'i'}:${b}`, port);
+    swMapSet(swBridges, `${origin ? 'o' : 'i'}:${b}`, port);
     swClone.forwardPort(port, packet => swPost(kind, id, { t: 'port', b, o: origin, d: packet.d, ports: swOutgoing(kind, id, packet.ports) }));
   }
   function swOutgoing(kind, id, ports) {
     if (swBridgePrefix === null) { const s = swSnapshot(); swBridgePrefix = s.worker !== null ? `w${s.worker}` : `c${s.client}`; }
-    return Array.from(ports || []).map(p => { const b = `${swBridgePrefix}.${swBridgeNext++}`; swBridge(p, b, kind, id, true); return b; });
+    const out = [];
+    for (let i = 0; ports && i < ports.length; i++) {
+      const b = `${swBridgePrefix}.${swBridgeNext++}`;
+      swBridge(ports[i], b, kind, id, true);
+      swAppend(out, b);
+    }
+    return out;
   }
   function swIncoming(kind, id, bridges) {
-    return (bridges || []).map(b => { const ch = new g.MessageChannel(); swBridge(ch.port2, b, kind, id, false); return ch.port1; });
+    const out = [];
+    for (let i = 0; bridges && i < bridges.length; i++) {
+      const ch = swClone.newChannel();
+      swBridge(ch.port2, bridges[i], kind, id, false);
+      swAppend(out, ch.port1);
+    }
+    return out;
   }
   // Serialize before any side effect: DataCloneError leaves ports untouched.
   function swSend(kind, id, message, transfer) {
@@ -982,7 +1031,7 @@
     return swPost(kind, id, { t: 'msg', d: packet.d, ports: swOutgoing(kind, id, packet.ports) });
   }
   function swPortMessage(m, kind, id) {
-    const p = swBridges.get(`${m.o ? 'i' : 'o'}:${m.b}`);
+    const p = swMapGet(swBridges, `${m.o ? 'i' : 'o'}:${m.b}`);
     if (!p) return;
     const ports = swIncoming(kind, id, m.ports);
     swClone.enqueuePeer(p, { d: m.d, ports });
@@ -1001,8 +1050,8 @@
   N.installHandlers(ServiceWorker.prototype, ['statechange', 'error']);
   const swWorker = id => {
     if (id === null || id === undefined) return null;
-    if (!swWorkers.has(id)) swWorkers.set(id, make(ServiceWorker, { id }));
-    return swWorkers.get(id);
+    if (!swMapHas(swWorkers, id)) swMapSet(swWorkers, id, make(ServiceWorker, { id }));
+    return swMapGet(swWorkers, id);
   };
   // WebIDL: a promise-returning operation called on the wrong object, or
   // with too few arguments, rejects with a TypeError.
@@ -1033,7 +1082,7 @@
         const cache = options.updateViaCache === undefined ? 'imports' : `${options.updateViaCache}`;
         if (!['imports', 'all', 'none'].includes(cache)) throw new TypeError('Invalid updateViaCache value.');
         const id = N.swRegister(script.href, scope.href, cache, !!update, type === 'module');
-        swPending.set(id, { resolve, reject });
+        swMapSet(swPending, id, { __proto__: null, resolve, reject });
       } catch (e) { reject(e); }
     });
   }
@@ -1058,8 +1107,8 @@
   N.installHandlers(ServiceWorkerRegistration.prototype, ['updatefound']);
   const swRegistration = id => {
     if (id === null || id === undefined) return null;
-    if (!swRegistrations.has(id)) swRegistrations.set(id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager, { registration: id }) }));
-    return swRegistrations.get(id);
+    if (!swMapHas(swRegistrations, id)) swMapSet(swRegistrations, id, make(ServiceWorkerRegistration, { id, preload: make(NavigationPreloadManager, { registration: id }) }));
+    return swMapGet(swRegistrations, id);
   };
   class ServiceWorkerContainer extends g.EventTarget {
     constructor() { super(); ILLEGAL(); }
@@ -1086,24 +1135,27 @@
   Object.defineProperty(ServiceWorkerContainer.prototype, 'onmessage', { get: swOnMessage.get, set: Object.getOwnPropertyDescriptor({ set onmessage(v) { swOnMessage.set.call(this, v); this.startMessages(); } }, 'onmessage').set, configurable: true, enumerable: true });
   for (const [n, C] of [['ServiceWorker', ServiceWorker], ['ServiceWorkerRegistration', ServiceWorkerRegistration], ['ServiceWorkerContainer', ServiceWorkerContainer], ['NavigationPreloadManager', NavigationPreloadManager]]) define(n, C);
   let readyResolve;
-  const swContainer = make(ServiceWorkerContainer, { ready: new Promise(resolve => { readyResolve = resolve; }), settled: false, enabled: false, queue: [], scheduled: false });
+  const swContainer = make(ServiceWorkerContainer, { ready: new Promise(resolve => { readyResolve = resolve; }), settled: false, enabled: false });
+  // The client message queue holds encoded messages.
+  const swQueue = [];
+  let swScheduled = false;
   // The client message queue is enabled by startMessages(), by setting
   // onmessage, or once the document has finished parsing (worker clients
   // have no document and start enabled).
   const swMessagesEnabled = () => swContainer[S].enabled || !g.document || g.document.readyState !== 'loading';
   function swFlushMessages() {
-    const st = swContainer[S];
-    if (st.scheduled || !st.queue.length || !swMessagesEnabled()) return;
-    st.scheduled = true;
+    if (swScheduled || !swQueue.length || !swMessagesEnabled()) return;
+    swScheduled = true;
     setTimeout(() => {
-      st.scheduled = false;
-      if (!st.queue.length || !swMessagesEnabled()) return;
-      const { m, source } = st.queue.shift();
-      const worker = swWorker(source), origin = new URL(worker.scriptURL || swBase()).origin;
+      swScheduled = false;
+      if (!swQueue.length || !swMessagesEnabled()) return;
+      const entry = swShift(swQueue), m = entry.m, source = entry.source;
+      const worker = swWorker(source), found = swWorkerData(source);
+      const origin = swOrigin(new SwURL((found && found.script) || swBase()));
       let data, ports, ok = true;
       try { ports = swIncoming('worker', source, m.ports); data = swClone.deserialize(m.d, ports); } catch (e) { ok = false; }
-      if (ok) swContainer.dispatchEvent(new g.MessageEvent('message', { data, origin, lastEventId: '', source: worker, ports: Object.freeze(ports) }));
-      else swContainer.dispatchEvent(new g.MessageEvent('messageerror', { origin, source: worker }));
+      if (ok) swDispatch(swContainer, new SwMessageEvent('message', { __proto__: null, data, origin, lastEventId: '', source: worker, ports: swFreeze(ports) }));
+      else swDispatch(swContainer, new SwMessageEvent('messageerror', { __proto__: null, origin, source: worker }));
       swFlushMessages();
     }, 0);
   }
@@ -1114,31 +1166,32 @@
     if (id !== null) { swContainer[S].settled = true; readyResolve(swRegistration(id)); }
   }
   N.registerProto('__sw_notify', function () {
-    for (const e of N.swTakeEvents()) {
+    const events = N.swTakeEvents();
+    for (let i = 0; i < events.length; i++) {
+      const e = events[i];
       if (e.kind === 'resolve' || e.kind === 'reject') {
-        const p = swPending.get(e.id);
-        if (p) { swPending.delete(e.id); e.kind === 'resolve' ? p.resolve(swRegistration(e.value)) : p.reject(swError(e.name, e.message)); }
+        const p = swMapGet(swPending, e.id);
+        if (p) { swMapDelete(swPending, e.id); e.kind === 'resolve' ? p.resolve(swRegistration(e.value)) : p.reject(swError(e.name, e.message)); }
       } else if (e.kind === 'updatefound') {
-        const r = swRegistrations.get(e.id);
+        const r = swMapGet(swRegistrations, e.id);
         // The host drains the complete register() microtask checkpoint before
         // these tasks, and dispatches them before starting install.
-        if (r) swEventTasks.push(() => r.dispatchEvent(new Event('updatefound')));
+        if (r) swAppend(swEventTasks, () => swDispatch(r, new SwEvent('updatefound')));
       } else if (e.kind === 'state') {
-        const w = swWorkers.get(e.id); if (w) w.dispatchEvent(new Event('statechange'));
-      } else if (e.kind === 'controller') swContainer.dispatchEvent(new Event('controllerchange'));
+        const w = swMapGet(swWorkers, e.id); if (w) swDispatch(w, new SwEvent('statechange'));
+      } else if (e.kind === 'controller') swDispatch(swContainer, new SwEvent('controllerchange'));
       else if (e.kind === 'message') {
         let m;
-        try { m = JSON.parse(e.message); } catch (_) { continue; }
+        try { m = swClone.decodeRecord(e.message); } catch (_) { continue; }
         // Port traffic is not gated by the client message queue.
         if (m.t === 'port') swPortMessage(m, 'worker', e.id);
-        else { swContainer[S].queue.push({ m, source: e.id }); swFlushMessages(); }
+        else { swAppend(swQueue, { __proto__: null, m, source: e.id }); swFlushMessages(); }
       }
     }
     swReady();
   });
   N.registerProto('__sw_notify_events', function () {
-    const tasks = swEventTasks.splice(0);
-    for (const task of tasks) task();
+    for (let count = swEventTasks.length; count > 0; count--) swShift(swEventTasks)();
   });
   setNav('serviceWorker', swContainer);
   hidden(g, '__rhSW', { registration: swRegistration, worker: swWorker, send: swSend, incoming: swIncoming, portMessage: swPortMessage, clone: swClone });
@@ -1152,7 +1205,7 @@
   const cacheEntries = (id, request, opts = {}, bodies = false) => {
     const url = request ? cacheURL(request) : '';
     const snapshot = N.cacheQuery(id, url, !!opts.ignoreSearch, bodies);
-    return { revision: snapshot.revision, entries: snapshot.entries.map(e => ({ key: e.key, record: JSON.parse(e.meta), body: e.body })) };
+    return { revision: snapshot.revision, entries: snapshot.entries.map(e => ({ key: e.key, record: JSON.parse(e.meta), response: e.response })) };
   };
   const cacheMatches = (record, request, opts) => {
     if (!request) return true;
@@ -1169,32 +1222,32 @@
     }
     return true;
   };
-  const cacheDecode = (entry) => {
-    const data = entry.record.response;
-    // Constructing from bytes gives each reader its own unconsumed body.
-    const response = new g.Response(entry.body, { headers: data.headers });
-    for (const name of ['status', 'statusText', 'url', 'type', 'redirected']) Object.defineProperty(response, name, { value: data[name], configurable: true, enumerable: true });
-    Object.defineProperty(response, 'ok', { value: data.status >= 200 && data.status < 300, configurable: true, enumerable: true });
-    return response;
-  };
+  // Each query builds its own Response, with an unconsumed body.
+  const cacheDecode = (entry) => entry.response;
   const cacheEncode = (input, response) => {
     const request = cacheRequest(input);
     const url = new URL(request.url);
     if (!['http:', 'https:'].includes(url.protocol) || request.method !== 'GET') throw new TypeError('Cache requests must use HTTP(S) and GET.');
-    if (!(response instanceof g.Response) && N.fetchClass(response) !== 'Response') throw new TypeError('Cache.put requires a Response.');
-    if (response.status === 206) throw new TypeError('Partial responses cannot be cached.');
-    if ((response.headers.get('vary') || '').split(',').some(n => n.trim() === '*')) throw new TypeError('Responses with Vary: * cannot be cached.');
+    if (N.fetchClass(response) !== 'Response') throw new TypeError('Cache.put requires a Response.');
+    if (N.fetchBodyUnusable(response)) throw new TypeError('Response body is already used or locked');
+    // The native capture takes the response's metadata and body from the
+    // object itself; the headers here only serve Vary matching in this batch.
     const record = {
       request: { url: cacheURL(request), headers: Array.from(request.headers.entries()) },
-      response: { status: response.status, statusText: response.statusText, headers: Array.from(response.headers.entries()), url: response.url, type: response.type, redirected: response.redirected },
+      response: { headers: Array.from(response.headers.entries()) },
     };
-    return response.arrayBuffer().then(body => ({ request, record, body }));
+    // Only a body over the script's own stream has to be read here.
+    const own = N.handOverFetchBody(response, N.bodyLimit('cache'), () => domError('Cache entry exceeds the storage quota', 'QuotaExceededError'));
+    // An abort ends the read; it is reported with the signal's reason.
+    const aborted = () => { const state = N.fetchBodyAbort(response); if (state) throw state.reason; };
+    return Promise.resolve(own).then(fallback => N.cacheCapture(response, fallback?.bytes))
+      .then(capture => { aborted(); return { request, record, capture }; }, error => { aborted(); throw error; });
   };
   const cacheStoreBatch = (id, entries) => {
     const keys = entries.map(entry => JSON.stringify(entry.record.request));
     const urls = entries.map(entry => entry.record.request.url);
     const metas = entries.map(entry => JSON.stringify(entry.record));
-    const bodies = entries.map(entry => entry.body);
+    const captures = entries.map(entry => entry.capture);
     // A renderer may update the cache between the match and commit. Retry
     // using one revision for every match in this batch.
     retry: for (;;) {
@@ -1207,7 +1260,7 @@
         for (const previous of snapshot.entries) if (cacheMatches(previous.record, entry.request, {})) removals.add(previous.key);
       }
       if (revision === null) revision = cacheEntries(id, null).revision;
-      if (N.cacheBatchOperation(id, Array.from(removals), keys, urls, metas, bodies, revision)) return;
+      if (N.cacheBatchOperation(id, Array.from(removals), keys, urls, metas, captures, revision)) return;
     }
   };
   class Cache {
@@ -1291,13 +1344,29 @@
   Object.defineProperty(g, 'caches', { get: Object.getOwnPropertyDescriptor({ get caches() { if (this !== g && this !== undefined && this !== null) throw new TypeError('Illegal invocation'); return caches; } }, 'caches').get, configurable: true, enumerable: true });
 
   // Scroll methods return a promise settled when the scroll completes
-  // (CSSOM View): scrolling here is instant, so it is already settled.
+  // (CSSOM View): at once for an instant scroll, else when the smooth
+  // scrolls of the call end; `interrupted` if another scroll cut one short.
+  // (A bad argument still throws from the call itself.)
+  const scrollPromise = N.scrollPromise;
   const promiseScroll = (o, name) => {
     const d = o && Object.getOwnPropertyDescriptor(o, name);
     if (!d || typeof d.value !== 'function') return;
     const f = d.value;
-    const w = { [name](...args) { f.apply(this, args); return Promise.resolve(); } }[name];
-    Object.defineProperty(w, 'length', { value: f.length, configurable: true });
+    const w = { [name](...args) {
+      const mark = scrollPromise();
+      f.apply(this, args);
+      const ids = scrollPromise(mark);
+      if (ids === null) return Promise.resolve({ interrupted: false });
+      return new Promise((resolve) => {
+        const poll = () => {
+          const interrupted = scrollPromise(undefined, ids);
+          if (interrupted === null) setTimeout(poll, 16);
+          else resolve({ interrupted });
+        };
+        setTimeout(poll, 0);
+      });
+    } }[name];
+    Object.defineProperty(w, 'length', { value: 0, configurable: true });
     Object.defineProperty(o, name, Object.assign({}, d, { value: w }));
   };
   if (g.Element) for (const n of ['scroll', 'scrollTo', 'scrollBy', 'scrollIntoView']) promiseScroll(g.Element.prototype, n);
@@ -1347,7 +1416,8 @@
       configurable: true, enumerable: true,
     });
     Object.defineProperty(g.Element.prototype, 'checkVisibility', {
-      value: function checkVisibility(options) {
+      value: function checkVisibility(options = undefined) {
+        if (!(this instanceof g.Element)) throw new TypeError('Illegal invocation');
         const o = options || {};
         if (!this.isConnected) return false;
         const checkOpacity = !!(o.checkOpacity || o.opacityProperty);

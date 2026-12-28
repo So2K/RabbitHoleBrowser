@@ -1,17 +1,58 @@
 //! Per-tab state on the UI thread. The page itself lives on the tab's
 //! content thread; the UI keeps what it needs to draw and route input.
 
+use crate::profile::EntrySource;
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use crate::gui::content::{ContentHandle, DomRow, Frame, NodeDetails, PageState, ToContent, ViewSize};
 use crate::gui::input::TextBuffer;
+use crate::gui::popup::Presses;
 use crate::scripting::ConsoleLog;
 use rabbithole_engine::gfx::Image;
 use rabbithole_engine::net::Url;
 
+/// How long input counts as a user activation.
+pub(super) const ACTIVATION: Duration = Duration::from_secs(5);
+
+/// How long after a press a page may cover the window. The renderer holds the
+/// page to `ACTIVATION`; its word of it may take longer on a busy page.
+const COVER_ACTIVATION: Duration = Duration::from_secs(10);
+
+/// A page that has a fullscreen element, as the browser sees it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Cover {
+    #[default]
+    None,
+    Granted,
+    /// Without a press, or the user left: until the page has no fullscreen
+    /// element any more.
+    Refused,
+}
+
+/// Keys that are no user activation: Escape and the bare modifier and lock
+/// keys, by the names the window system's keys are given.
+pub(super) fn is_passive_key(key: &str) -> bool {
+    matches!(key, "Escape" | "Control" | "Shift" | "Alt" | "AltGraph" | "Meta" | "Super" | "Hyper"
+        | "CapsLock" | "NumLock" | "ScrollLock" | "Fn" | "FnLock" | "Symbol" | "SymbolLock")
+}
+
 /// Requests kept per tab for the devtools Network view.
 pub const MAX_NETWORK: usize = 1000;
+
+/// The picture of a page that was left: what the user sees until the next
+/// page has one. It is not what the address stands for, so not for long.
+pub struct Leaving {
+    pub until: Instant,
+    scroll: (f32, f32),
+}
+
+/// How long it stays while the next document has not come.
+const LEAVING_LOADS: Duration = Duration::from_secs(3);
+/// And once that document is here, with its address on show.
+const LEAVING_COMMITTED: Duration = Duration::from_millis(500);
 
 /// Devtools state of a tab (Elements and Network views).
 #[derive(Debug, Default)]
@@ -51,6 +92,22 @@ pub struct Tab {
     /// Pinned tabs sit first in the strip, icon-only, and survive "close
     /// other tabs".
     pub pinned: bool,
+    /// The last press that has not opened a tab yet.
+    pub presses: Arc<Presses>,
+    /// Windows of the document that were blocked.
+    pub popup_notice: Option<super::popup::Notice>,
+    /// When the last press was that has not let the page cover the window.
+    pressed: Cell<Option<Instant>>,
+    /// What the browser makes of the page's wish to cover the window.
+    cover: Cover,
+    /// The tab whose page opened this one in front of it: shown again when
+    /// this one is closed.
+    pub return_to: Option<u64>,
+    /// Opened for a link or by a page: it closes when only a download comes.
+    pub for_link: bool,
+    /// The only history entry is the empty document a window opened by a
+    /// script starts with: the first page takes its place.
+    pub initial_blank: bool,
     /// The tab's content thread (None only in unit tests).
     pub content: Option<ContentHandle>,
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -65,6 +122,11 @@ pub struct Tab {
     /// commits carry the URL they stand for and say nothing about the process
     /// (site process model).
     pub generated_docs: u8,
+    /// The user asked for a home screen shortcut and the page's links are due.
+    pub shortcut_asked: bool,
+    /// The coming commit is the browser's page about the current entry, which
+    /// stays as it was asked for.
+    pub keep_source: bool,
     /// The renderer was already replaced for the navigation in progress after
     /// it committed on another site (redirect): the loop guard.
     pub redirect_swapped: bool,
@@ -82,6 +144,19 @@ pub struct Tab {
     pub(super) last_used: u64,
     /// Latest painted frame.
     pub frame: Option<Frame>,
+    /// `frame` is the last picture of a page that has left for another
+    /// renderer's, which has not sent one yet.
+    pub leaving: Option<Leaving>,
+    /// `frame` has only the picture of the visible part, kept while the app
+    /// is out of view and shown until the page has painted again.
+    pub kept: bool,
+    /// `frame` is of a document that has gone: the one in its place has not
+    /// painted yet. Such a picture is never kept.
+    pub outlived: bool,
+    /// `frame` is from before the tab was last out of view, or was painted
+    /// then (the app hidden, or another tab in front). Out of view the next
+    /// document does not paint: this picture goes as soon as its own does.
+    pub stale: bool,
     /// Which tiles of the tab's frames the window has: what changed with each frame.
     pub tile_store: super::content::TileStore,
     /// Window damage the tiles give since the page was last drawn.
@@ -91,7 +166,11 @@ pub struct Tab {
     pub title: String,
     /// URL being shown (for the address bar).
     pub current_url: Option<Url>,
+    /// The origin of the document shown is opaque, whatever its address.
+    pub opaque: bool,
     pub history: Vec<Url>,
+    /// Who asked for each entry of `history`.
+    pub sources: Vec<EntrySource>,
     pub index: usize,
     /// The document each history entry belongs to (`document` values;
     /// 0 or missing: unknown, e.g. restored entries). Entries of the
@@ -105,6 +184,18 @@ pub struct Tab {
     pub zoom: f32,
     /// Navigation requested, document not committed yet.
     pub loading: Option<Url>,
+    /// The browser's own request for the page `loading` names, while the page
+    /// on show stays (see `ipc::host::early`).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    pub(super) early: Option<super::ipc::host::early::Early>,
+    /// The page on show started that load: the address stays the page's own
+    /// until another document takes its place.
+    pub by_page: bool,
+    /// The request about to be made is one of the page on show.
+    pub page_asks: bool,
+    /// The history entry on show, while the load of another one (`index`) has
+    /// brought no document yet.
+    pub traversed_from: Option<usize>,
     /// Loading after the commit (scripts, images).
     pub load_phase: Option<&'static str>,
     pub find: FindState,
@@ -143,12 +234,27 @@ impl Tab {
         Tab {
             id,
             pinned: false,
+            presses: super::popup::own(),
+            popup_notice: None,
+            pressed: Cell::new(None),
+            cover: Cover::default(),
+            return_to: None,
+            for_link: false,
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            early: None,
+            leaving: None,
+            by_page: false,
+            page_asks: false,
+            traversed_from: None,
+            initial_blank: false,
             content: None,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             embeds: Default::default(),
             discarded: false,
             restore_scroll: None,
             generated_docs: 0,
+            shortcut_asked: false,
+            keep_source: false,
             redirect_swapped: false,
             nav_not_replayable: false,
             handoffs: 0,
@@ -157,15 +263,20 @@ impl Tab {
             isolation_notice: None,
             last_used: next_use_stamp(),
             frame: None,
+            kept: false,
+            outlived: false,
+            stale: false,
             tile_store: Default::default(),
             tile_damage: Default::default(),
             compositor_sent: false,
             title: String::from("New tab"),
             unseen: false,
             current_url: None,
+            opaque: false,
             history: Vec::new(),
             index: 0,
             history_docs: Vec::new(),
+            sources: Vec::new(),
             document: 0,
             scroll: (0.0, 0.0),
             zoom: 1.0,
@@ -192,6 +303,9 @@ impl Tab {
 
     /// Send a message to the content thread.
     pub fn send(&self, msg: ToContent) {
+        if let Some(press) = self.presses.note(&msg) {
+            self.pressed.set(Some(press.at));
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embeds.route(&msg, self.scroll, self.content.as_ref()) { return; }
         if let Some(c) = &self.content {
@@ -199,8 +313,47 @@ impl Tab {
         }
     }
 
+    /// Another document is shown: the press was not for it.
+    pub fn forget_press(&self) {
+        self.presses.forget();
+        self.pressed.set(None);
+    }
+
+    /// Does the page cover the window? The renderer says whether it has a
+    /// fullscreen element; to cover the window with it takes a press the
+    /// browser saw, and the user takes that back at any time (`uncover`).
+    pub fn covers_window(&mut self) -> bool {
+        if !self.state.fullscreen {
+            self.cover = Cover::None;
+        } else if self.cover == Cover::None {
+            let pressed = self.pressed.take().is_some_and(|at| at.elapsed() < COVER_ACTIVATION);
+            self.cover = if pressed { Cover::Granted } else { Cover::Refused };
+            if !pressed {
+                self.send(ToContent::ExitFullscreen);
+            }
+        }
+        self.cover == Cover::Granted
+    }
+
+    /// Did the page that covers the window ask for the keyboard?
+    pub fn keyboard_locked(&self) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if self.embeds.fullscreen_keyboard_lock() { return true; }
+        self.state.keyboard_lock
+    }
+
+    /// Give the window back now, whether or not the page follows: its
+    /// element leaves fullscreen when the renderer gets to it.
+    pub fn uncover(&mut self) {
+        self.cover = Cover::Refused;
+        self.pressed.set(None);
+        self.send(ToContent::ExitFullscreen);
+    }
+
     pub fn display_url(&self) -> String {
         match (&self.loading, &self.current_url) {
+            // (Or a page could show itself under another's address.)
+            (Some(_), Some(u)) if self.by_page => u.to_string(),
             (Some(u), _) => u.to_string(),
             (None, Some(u)) => u.to_string(),
             _ => String::new(),
@@ -233,6 +386,38 @@ impl Tab {
         self.loading.is_some() || self.load_phase.is_some()
     }
 
+    /// From now on the frame shows this picture of the page area at the
+    /// current scroll, and nothing else.
+    pub(crate) fn keep_picture(&mut self, picture: super::content::Pixels) {
+        let Some(f) = &mut self.frame else { return };
+        // (What does not scroll with the page is part of the picture.)
+        #[cfg(target_os = "android")]
+        { f.hold_scroll |= f.has_moving_layers(); }
+        f.canvas = Arc::new(picture);
+        (f.origin, f.scroll) = (self.scroll, self.scroll);
+        self.kept = true;
+    }
+
+    /// The kept picture is of another page, or of another size.
+    pub(crate) fn drop_kept(&mut self) {
+        if std::mem::take(&mut self.kept) {
+            if let Some(f) = &mut self.frame { f.canvas = Arc::new(super::content::Pixels::none()); }
+        }
+    }
+
+    /// Show nothing until the page paints: no pixels, layers or color of the
+    /// last frame are left.
+    pub(crate) fn drop_picture(&mut self) {
+        (self.frame, self.leaving, self.kept) = (None, None, false);
+    }
+
+    /// The tab goes out of view, or is back in it: from here on its picture
+    /// is `stale`, and one that has outlived its document is gone.
+    pub(crate) fn turn_away(&mut self) {
+        self.stale = true;
+        if self.outlived { self.drop_picture(); }
+    }
+
     /// Document size (CSS px) of the last frame.
     pub fn content_size(&self) -> (f32, f32) {
         self.frame.as_ref().map(|f| f.content).unwrap_or((0.0, 0.0))
@@ -241,6 +426,11 @@ impl Tab {
     /// Maximum vertical scroll for a CSS viewport height.
     pub fn max_scroll(&self, viewport_h: f32) -> f32 {
         (self.content_size().1 - viewport_h).max(0.0)
+    }
+
+    /// Lowest horizontal scroll: negative for `vertical-rl` documents.
+    pub fn min_scroll_x(&self) -> f32 {
+        self.frame.as_ref().map_or(0.0, |f| f.min_scroll_x())
     }
 
     pub fn max_scroll_x(&self, viewport_w: f32) -> f32 {
@@ -254,9 +444,13 @@ impl Tab {
             self.set_entry_document(self.index);
             return;
         }
+        // A new entry of the same document keeps its source; a commit sets it.
+        let source = self.source_at(self.index);
         if !self.history.is_empty() {
             self.history.truncate(self.index + 1);
         }
+        self.sources.resize(self.history.len(), EntrySource::default());
+        self.sources.push(source);
         self.history.push(url);
         self.index = self.history.len() - 1;
         self.set_entry_document(self.index);
@@ -271,6 +465,18 @@ impl Tab {
         let i = self.index.min(self.history.len() - 1);
         self.history[i] = url;
         self.set_entry_document(i);
+    }
+
+    pub fn source_at(&self, i: usize) -> EntrySource {
+        self.sources.get(i).cloned().unwrap_or_default()
+    }
+
+    /// The current entry was asked for by `source`.
+    pub fn set_source(&mut self, source: EntrySource) {
+        self.sources.resize(self.history.len(), EntrySource::default());
+        if let Some(entry) = self.sources.get_mut(self.index) {
+            *entry = source;
+        }
     }
 
     fn set_entry_document(&mut self, i: usize) {
@@ -299,6 +505,7 @@ impl Tab {
         self.document += 1;
         self.unseen = true;
         self.video = None;
+        self.popup_notice = None;
     }
 
     /// Whether history entry `target` belongs to the document shown, so
@@ -311,10 +518,59 @@ impl Tab {
             && self.history_docs.get(self.index) == Some(&self.document)
     }
 
+    /// No picture follows: the one of the page that left goes too.
+    pub fn drop_leaving(&mut self) {
+        if self.leaving.take().is_some() { self.frame = None; }
+    }
+
+    /// Go on showing `picture`, scrolled to `scroll`: its page has been left
+    /// for another renderer's.
+    pub fn keep_leaving(&mut self, picture: Frame, scroll: (f32, f32)) {
+        self.frame = Some(picture);
+        self.leaving = Some(Leaving { until: Instant::now() + LEAVING_LOADS, scroll });
+    }
+
+    /// The next document is here, and its address is on show.
+    pub fn commit_leaving(&mut self) {
+        if let Some(l) = &mut self.leaving { l.until = l.until.min(Instant::now() + LEAVING_COMMITTED); }
+    }
+
+    /// Where `frame` is shown: the next page's scroll is not that of the
+    /// picture of the last one.
+    pub fn shown_scroll(&self) -> (f32, f32) {
+        self.leaving.as_ref().map_or(self.scroll, |l| l.scroll)
+    }
+
+    /// The load of another history entry ended without a document, or another
+    /// load takes its place: the entry on show is the current one again.
+    pub fn forget_traversal(&mut self) {
+        if let Some(from) = self.traversed_from.take() {
+            self.index = from.min(self.history.len().saturating_sub(1));
+        }
+    }
+
+    /// The page on show changes its own history (`change`) while another entry
+    /// may be loading. True when that one is gone from the list.
+    pub fn own_history(&mut self, change: impl FnOnce(&mut Tab)) -> bool {
+        let Some(from) = self.traversed_from else { change(self); return false };
+        let target = self.index;
+        self.index = from.min(self.history.len().saturating_sub(1));
+        change(self);
+        if target >= self.history.len() || target == self.index {
+            self.traversed_from = None;
+            return true;
+        }
+        self.traversed_from = Some(std::mem::replace(&mut self.index, target));
+        false
+    }
+
     /// Clear per-page UI state when a new document replaces the old one.
     pub fn reset_page_state(&mut self) {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         { self.embeds = Default::default(); }
+        // The picture on show is of the page that goes.
+        if self.stale { self.drop_picture(); }
+        self.outlived = true;
         self.find.count = 0;
         self.find.current = 0;
         self.scroll = (0.0, 0.0);

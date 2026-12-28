@@ -148,6 +148,24 @@ fn lazy_images_load_when_scrolled_near() {
     assert!(page.images.contains_key(&l), "lazy image loads near the viewport");
 }
 
+/// A bar that sticks far below its place in the page: opened there (an
+/// anchor), its pictures were never near before.
+#[test]
+fn images_of_a_stuck_bar_load_where_it_sticks() {
+    let mut engine = engine_without_prefetch();
+    let html = r#"<body style="margin:0"><div style="height:8000px"></div><div style="height:12000px"><div style="position:sticky;top:0">
+        <img id=eager src="red_20x10.png" width=20 height=10><img id=lazy loading=lazy src="blue_40x20.png" width=20 height=10></div></div><div style="height:9000px"></div></body>"#;
+    let mut page = engine.load_html(html, base(), VP);
+    settle(&engine, &mut page);
+    let (eager, lazy) = (by_id(&page, "eager"), by_id(&page, "lazy"));
+    // Past the end of what it sticks to it is far again.
+    for (y, near) in [(0.0, false), (27_000.0, false), (14_000.0, true)] {
+        engine.set_page_scroll(&mut page, 0.0, y);
+        settle(&engine, &mut page);
+        assert_eq!((page.images.contains_key(&eager), page.images.contains_key(&lazy)), (near, near), "scrolled to {y}");
+    }
+}
+
 #[test]
 fn srcset_density_follows_device_pixel_ratio() {
     let mut engine = Engine::new_bundled_fonts_only();
@@ -216,7 +234,8 @@ fn canvas_uses_svg_coordinates_for_the_whole_image_and_source_rectangles() {
 fn canvas_defaults_to_the_density_corrected_size_but_crops_raster_pixels() {
     let mut engine = Engine::new_bundled_fonts_only();
     engine.set_device_pixel_ratio(2.0);
-    let html = r#"<img id=i style="width:7px" srcset="blue_40x20.png 2x">"#;
+    // (blue_40x20.png as a data: URL: a canvas may not read a file: image.)
+    let html = r#"<img id=i style="width:7px" srcset="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAIAAABwJOjsAAAAI0lEQVR4nGNgYPg/QGjU4lGLRy0etXjU4lGLRy0etXjEWAwAQ+AdDhn7GVoAAAAASUVORK5CYII= 2x">"#;
     let mut page = engine.load_html(html, base(), VP);
     settle(&engine, &mut page);
     let got = engine.eval_in_page(&mut page, r#"(() => {
@@ -407,7 +426,7 @@ mod image_preload {
 
     #[derive(Default)]
     struct Broker {
-        requests: Mutex<Vec<(String, Destination, Option<Url>)>>,
+        requests: Mutex<Vec<(String, Destination, Option<Url>, rabbithole_engine::net::Initiator)>>,
         blocked: Mutex<Vec<String>>,
         gate: Mutex<Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>>,
         burst: Option<(mpsc::Sender<()>, Mutex<bool>, Condvar)>,
@@ -418,8 +437,8 @@ mod image_preload {
             if req.url.path == "/favicon.ico" {
                 return Err(FetchError::Http(404));
             }
-            let initiator = req.initiator.as_ref().or(req.referer.as_ref());
-            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned()));
+            let initiator = req.referer.as_ref();
+            self.requests.lock().unwrap().push((req.url.to_string(), req.dest, initiator.cloned(), req.client().clone()));
             if let Some((started, open, signal)) = &self.burst {
                 started.send(()).unwrap();
                 let (_guard, wait) = signal.wait_timeout_while(open.lock().unwrap(), Duration::from_secs(10), |open| !*open).unwrap();
@@ -437,7 +456,7 @@ mod image_preload {
             let mime = if req.url.path == "/refused" { "application/json" } else { "image/png" };
             let headers = vec![("content-type".into(), mime.into()), ("x-content-type-options".into(), "nosniff".into())];
             let url_list = vec![req.url.clone()];
-            let meta = orb::Meta { mode: req.mode, dest: req.dest, initiator, url_list: &url_list, status: 200, headers: &headers };
+            let meta = orb::Meta { mode: req.mode, dest: req.dest, client: req.client(), url_list: &url_list, status: 200, headers: &headers };
             let bytes = if req.url.path == "/bad" { &b"bad image"[..] } else { PNG };
             let body = match orb::gate(&meta, Box::new(std::io::Cursor::new(bytes)), false) {
                 Ok(passed) => passed.body,
@@ -450,12 +469,12 @@ mod image_preload {
             Ok(BrokeredResponse {
                 url: req.url.clone(), status: 200, reason: None, headers,
                 content_length: None, kind: ResponseType::Basic, url_list,
-                raw_head: None, abort: None, body,
+                opaque: false, raw_head: None, abort: None, body,
             })
         }
 
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> { panic!("unexpected local file") }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
             panic!("unexpected socket")
         }
     }
@@ -503,7 +522,7 @@ mod image_preload {
         assert_eq!(engine.eval_in_page(&mut page, "loaded"), "19");
         let records = broker.requests.lock().unwrap();
         assert_eq!(records.len(), 18);
-        assert!(records.iter().all(|(_, _, from)| from.as_ref() == Some(&owner)));
+        assert!(records.iter().all(|(_, _, from, client)| from.as_ref() == Some(&owner) && client.origin() == Some(owner.origin())));
     }
 
     #[test]
@@ -549,7 +568,7 @@ mod image_preload {
         "#);
         settle(&engine, &mut page);
         assert_eq!(engine.eval_in_page(&mut page, "events.join(',')"), "'img,other,warm,late'");
-        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner))]);
+        assert_eq!(*broker.requests.lock().unwrap(), [("https://images.test/hold.png".to_string(), Destination::Image, Some(owner.clone()), rabbithole_engine::net::Initiator::of(&owner))]);
     }
 
     // Let the worker publish the decode, but don't let the page consume

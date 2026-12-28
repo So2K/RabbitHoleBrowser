@@ -26,7 +26,12 @@ pub enum AttrOp {
 pub struct AttrSelector {
     pub any_namespace: bool,
     pub namespace: Option<Arc<str>>,
+    /// The attribute name, ASCII-lowercased (what an HTML element in an HTML
+    /// document is matched with).
     pub name: String,
+    /// The name as written when it has uppercase letters: any other element
+    /// (SVG, XML documents) is matched case-sensitively with it.
+    pub exact_name: Option<Box<str>>,
     pub op: AttrOp,
     pub value: String,
     pub case_insensitive: bool,
@@ -95,6 +100,8 @@ pub enum Pseudo {
     /// to submit their form).
     UserValid,
     UserInvalid,
+    /// `:state(<ident>)`: a custom state of a custom element.
+    State(String),
     InRange,
     OutOfRange,
     Default,
@@ -112,6 +119,10 @@ pub enum Pseudo {
     /// `:fullscreen`, `:autofill`, ... states
     /// we are never in, but which are valid selectors.
     NeverState,
+    /// `:target-current`, `:target-before` or `:target-after` (a
+    /// `carousel_state` bit): the states of a scroll marker (CSS Overflow 5
+    /// §3.4), matched against `MatchState::scroll_markers`.
+    ScrollMarker(u16),
     /// `:scope` outside scoped contexts is `:root`.
     Scope,
     /// Dynamic states; matched against `MatchState` (never when unset).
@@ -253,6 +264,10 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
+/// [`SelectorParser::control`] values.
+const CONTROL_ICON: u8 = 1;
+const CONTROL_PICKER: u8 = 2;
+
 /// Pseudo-elements a selector can target. `matches()` only checks the
 /// element part; the cascade applies rules with a pseudo-element to that
 /// pseudo-element's style.
@@ -275,11 +290,207 @@ pub enum PseudoElement {
     /// `::highlight(name)` (CSS Custom Highlight API), by name atom (see
     /// [`highlight_atom`]).
     Highlight(u16),
+    /// A view transition pseudo-element (`::view-transition` and its
+    /// functional parts, CSS View Transitions 1 §3), by the atom of its
+    /// [`VtPseudo`] description (see [`vt_atom`]).
+    ViewTransition(u16),
     SpellingError,
     GrammarError,
     TargetText,
+    /// Find-in-page matches (`::search-text`), a highlight pseudo-element.
+    SearchText,
     /// Anonymous details summary box, with no author-facing selector.
     DetailsSummary,
+    /// A CSS carousel pseudo-element (CSS Overflow 5 §3): `::scroll-marker`,
+    /// `::scroll-marker-group`, `::scroll-button()`, `::column`.
+    Carousel(CarouselPseudo),
+}
+
+/// Which carousel pseudo-element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CarouselPart {
+    /// `::scroll-marker-group`
+    Group,
+    /// `::scroll-marker`
+    Marker,
+    /// `::column`
+    Column,
+    /// `::column::scroll-marker`
+    ColumnMarker,
+    /// `::scroll-button(<direction> | *)`
+    Button(ButtonDirection),
+}
+
+/// The argument of `::scroll-button()`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ButtonDirection {
+    Up,
+    Down,
+    Left,
+    Right,
+    BlockStart,
+    BlockEnd,
+    InlineStart,
+    InlineEnd,
+    Any,
+}
+
+impl ButtonDirection {
+    pub fn parse(name: &str) -> Option<ButtonDirection> {
+        use ButtonDirection::*;
+        [("up", Up), ("down", Down), ("left", Left), ("right", Right), ("block-start", BlockStart), ("block-end", BlockEnd), ("inline-start", InlineStart), ("inline-end", InlineEnd), ("*", Any)]
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, d)| d)
+    }
+}
+
+/// The pseudo-classes a carousel pseudo-element selector asks for, as bits
+/// of [`CarouselPseudo::states`].
+pub mod carousel_state {
+    pub const HOVER: u16 = 1;
+    pub const ACTIVE: u16 = 2;
+    pub const FOCUS: u16 = 4;
+    pub const FOCUS_VISIBLE: u16 = 8;
+    pub const FOCUS_WITHIN: u16 = 16;
+    pub const DISABLED: u16 = 32;
+    pub const ENABLED: u16 = 64;
+    pub const TARGET_CURRENT: u16 = 128;
+    pub const TARGET_BEFORE: u16 = 256;
+    pub const TARGET_AFTER: u16 = 512;
+}
+
+/// A carousel pseudo-element selector: the part and the states it requires
+/// of the pseudo-element (not of its originating element).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CarouselPseudo {
+    pub part: CarouselPart,
+    pub states: u16,
+}
+
+impl PseudoElement {
+    const fn carousel(part: CarouselPart) -> PseudoElement {
+        PseudoElement::Carousel(CarouselPseudo { part, states: 0 })
+    }
+
+    /// The carousel pseudo-element a `getComputedStyle` argument names.
+    pub fn parse_carousel(text: &str) -> Option<PseudoElement> {
+        let text = text.trim();
+        if !text.starts_with("::") {
+            return None;
+        }
+        let tokens = crate::Tokenizer::tokenize(text);
+        let mut list = SelectorParser::new(&tokens).parse_list_strict()?;
+        let sel = (list.len() == 1).then(|| list.remove(0))?;
+        let plain = sel.compounds.len() == 1 && sel.compounds[0].tag.is_none() && sel.compounds[0].pseudos.is_empty();
+        match sel.pseudo_element {
+            // (`::scroll-button(*)` names no single box.)
+            Some(e @ PseudoElement::Carousel(c)) if plain && c.states == 0 && c.part != CarouselPart::Button(ButtonDirection::Any) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The kind of a view transition pseudo-element.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VtKind {
+    /// `::view-transition`
+    Root,
+    /// `::view-transition-group(...)`
+    Group,
+    /// `::view-transition-image-pair(...)`
+    ImagePair,
+    /// `::view-transition-group-children(...)`
+    Children,
+    /// `::view-transition-old(...)`
+    Old,
+    /// `::view-transition-new(...)`
+    New,
+}
+
+/// What a view transition pseudo-element selector names: the part, the
+/// `view-transition-name` it selects (`None`: any, `*`), the
+/// `view-transition-class`es the element must all have, and whether it has
+/// to be an only child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VtPseudo {
+    pub kind: VtKind,
+    pub name: Option<String>,
+    pub classes: Vec<String>,
+    pub only_child: bool,
+}
+
+static VT_PSEUDOS: std::sync::Mutex<Vec<VtPseudo>> = std::sync::Mutex::new(Vec::new());
+
+/// The atom of a view transition pseudo-element description: equal
+/// descriptions get equal atoms.
+pub fn vt_atom(p: VtPseudo) -> u16 {
+    let mut all = VT_PSEUDOS.lock().unwrap_or_else(|e| e.into_inner());
+    match all.iter().position(|x| *x == p) {
+        Some(i) => i as u16,
+        None if all.len() >= u16::MAX as usize => u16::MAX,
+        None => {
+            all.push(p);
+            (all.len() - 1) as u16
+        }
+    }
+}
+
+/// The description behind a [`PseudoElement::ViewTransition`] atom.
+pub fn vt_pseudo_text(atom: u16) -> &'static str {
+    static TEXTS: std::sync::Mutex<Vec<(u16, &'static str)>> = std::sync::Mutex::new(Vec::new());
+    let mut texts = TEXTS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = texts.iter().find(|t| t.0 == atom) {
+        return t.1;
+    }
+    let d = vt_pseudo(atom);
+    let part = match d.kind {
+        VtKind::Root => "",
+        VtKind::Group => "-group",
+        VtKind::Children => "-group-children",
+        VtKind::ImagePair => "-image-pair",
+        VtKind::Old => "-old",
+        VtKind::New => "-new",
+    };
+    let mut text = format!("::view-transition{part}");
+    if d.kind != VtKind::Root {
+        let name = d.name.as_deref().map_or_else(|| "*".into(), crate::media::escape_ident);
+        text.push_str(&format!("({name})"));
+    }
+    // (Atoms are never freed, so neither are their texts.)
+    let text: &'static str = Box::leak(text.into_boxed_str());
+    texts.push((atom, text));
+    text
+}
+
+/// The description behind a [`PseudoElement::ViewTransition`] atom.
+pub fn vt_pseudo(atom: u16) -> VtPseudo {
+    let all = VT_PSEUDOS.lock().unwrap_or_else(|e| e.into_inner());
+    all.get(atom as usize).cloned().unwrap_or(VtPseudo { kind: VtKind::Root, name: None, classes: Vec::new(), only_child: false })
+}
+
+/// The view transition pseudo-element a `getComputedStyle` argument names
+/// (`::view-transition-group(name)`, ...), as its [`PseudoElement`].
+pub fn parse_view_transition_pseudo(text: &str) -> Option<PseudoElement> {
+    let text = text.trim();
+    if !text.starts_with("::view-transition") {
+        return None;
+    }
+    let tokens = crate::Tokenizer::tokenize(text);
+    // getComputedStyle() takes a named part: the `*` wildcard of selectors does
+    // not parse there (CSSOM, "getComputedStyle" pseudo-element argument).
+    let wildcard = tokens.windows(2).any(|w| matches!(&w[0], Token::Function(_)) && matches!(&w[1], Token::Delim('*')))
+        || tokens.windows(3).any(|w| matches!(&w[0], Token::Function(_)) && matches!(&w[1], Token::Whitespace) && matches!(&w[2], Token::Delim('*')));
+    if wildcard {
+        return None;
+    }
+    let mut list = SelectorParser::new(&tokens).parse_list_strict()?;
+    let sel = (list.len() == 1).then(|| list.remove(0))?;
+    let plain = sel.compounds.len() == 1 && sel.compounds[0].tag.is_none() && sel.compounds[0].pseudos.is_empty();
+    match sel.pseudo_element {
+        Some(e @ PseudoElement::ViewTransition(_)) if plain => Some(e),
+        _ => None,
+    }
 }
 
 static HIGHLIGHT_NAMES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -381,8 +592,21 @@ impl Selector {
         for c in &self.compounds {
             add_compound_specificity(c, &mut s);
         }
-        if self.pseudo_element.is_some() {
+        if let Some(e) = self.pseudo_element {
             s.2 += 1;
+            if let PseudoElement::Carousel(c) = e {
+                s.1 += c.states.count_ones();
+                // (`::column::scroll-marker` names two pseudo-elements.)
+                s.2 += (c.part == CarouselPart::ColumnMarker) as u32;
+            }
+            if let PseudoElement::ViewTransition(a) = e {
+                // A name, or a list of classes however long, counts as
+                // one type selector and `*` alone as none (CSS View
+                // Transitions 2 §selecting view transition pseudo-elements).
+                let v = vt_pseudo(a);
+                if v.name.is_some() || !v.classes.is_empty() { s.2 += 1; }
+                s.1 += v.only_child as u32;
+            }
         }
         s
     }
@@ -452,6 +676,9 @@ pub struct SelectorParser<'a> {
     in_has: bool,
     /// Feature queries must detect invalid branches even inside :is() and :where().
     pub(crate) support_query: bool,
+    /// Inside `:host()` or `::slotted()`: only a compound selector (no
+    /// combinators), also within nested `:is()`, `:where()` and `:not()`.
+    compound_only: bool,
     toks: &'a [Token],
     pos: usize,
     /// An unknown pseudo-class was read (it never matches; the rule does
@@ -464,6 +691,10 @@ pub struct SelectorParser<'a> {
     vt_seen: bool,
     /// The last compound parsed has a view transition pseudo-element.
     vt_last: bool,
+    /// The last pseudo parsed was a part of a form control (`::checkmark`,
+    /// `::picker-icon`: [`CONTROL_ICON`]; `::picker(select)`:
+    /// [`CONTROL_PICKER`]).
+    control: u8,
     /// The end of the input closes open attribute selectors (a whole
     /// selector string, as `querySelector` parses it; not a rule prelude,
     /// which ends at its block).
@@ -472,11 +703,11 @@ pub struct SelectorParser<'a> {
 
 impl<'a> SelectorParser<'a> {
     pub fn new(toks: &'a [Token]) -> Self {
-        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        SelectorParser { namespaces: None, toks, pos: 0, parent: None, implicit_parent: false, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     pub(crate) fn nested(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
-        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: None, toks, pos: 0, parent: Some(parent), implicit_parent: true, in_has: false, support_query: false, compound_only: false, unknown_pseudo: false, eof_closes: false, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     pub(crate) fn scoped(toks: &'a [Token], parent: Arc<Vec<Selector>>) -> Self {
@@ -484,7 +715,7 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn subparser(&self, toks: &'a [Token]) -> Self {
-        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false }
+        Self { namespaces: self.namespaces.clone(), toks, pos: 0, parent: self.parent.clone(), implicit_parent: false, in_has: self.in_has, support_query: self.support_query, compound_only: self.compound_only, unknown_pseudo: false, eof_closes: self.eof_closes, vt_pseudo: 0, vt_seen: false, vt_last: false, control: 0 }
     }
 
     fn nesting(&self) -> Pseudo {
@@ -586,6 +817,9 @@ impl<'a> SelectorParser<'a> {
             if self.vt_last {
                 return None;
             }
+            if self.compound_only {
+                return None;
+            }
             let c = self.parse_compound()?;
             compounds.push(c);
             combinators.push(comb);
@@ -596,6 +830,13 @@ impl<'a> SelectorParser<'a> {
         for (i, c) in compounds.iter().enumerate() {
             if c.pseudo_element.is_some() && i != n - 1 {
                 return None;
+            }
+            // `::slotted()` ends the selector, except for pseudo-elements
+            // (`::slotted(a)::before`).
+            if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Slotted(_))) {
+                if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !matches!(p, Pseudo::Never | Pseudo::Is(_) | Pseudo::Where(_))) {
+                    return None;
+                }
             }
             if let Some(at) = c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
                 if i != n - 1 || c.pseudos[at + 1..].iter().any(|p| !allowed_after_part(p, false)) {
@@ -614,6 +855,8 @@ impl<'a> SelectorParser<'a> {
     }
 
     fn parse_compound(&mut self) -> Option<Compound> {
+        // The form-control pseudo-element this compound ends with, if any.
+        let mut control = 0u8;
         let mut c = Compound::default();
         let (mut classes, mut attrs, mut pseudos) = (Vec::new(), Vec::new(), Vec::new());
         let mut any = false;
@@ -653,8 +896,10 @@ impl<'a> SelectorParser<'a> {
         // (of a functional one) may follow.
         let mut vt = 0u8;
         loop {
-            // Only pseudo-classes may follow a pseudo-element.
-            if c.pseudo_element.is_some() && matches!(self.peek(), Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket)) {
+            // Only pseudo-classes may follow a pseudo-element (`::slotted()`
+            // included).
+            if (c.pseudo_element.is_some() || control != 0 || pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_))))
+                && matches!(self.peek(), Some(Token::Delim('&' | '.') | Token::Hash(_) | Token::OpenBracket)) {
                 return None;
             }
             if vt != 0 {
@@ -679,7 +924,7 @@ impl<'a> SelectorParser<'a> {
                     if cls.ends_with('-') && self.peek() == Some(&Token::Delim('*')) {
                         self.pos += 1;
                         attrs.push(AttrSelector {
-                            any_namespace: false, namespace: None, name: "class".into(),
+                            any_namespace: false, namespace: None, name: "class".into(), exact_name: None,
                             op: AttrOp::ClassPrefix, value: cls, case_insensitive: false, html_case_insensitive: false,
                         });
                     } else {
@@ -705,21 +950,96 @@ impl<'a> SelectorParser<'a> {
                         vt = std::mem::take(&mut self.vt_pseudo);
                         self.vt_seen = true;
                     }
+                    let part = std::mem::take(&mut self.control);
+                    if pseudo_element {
+                        // A control's icons take no pseudo-element, and follow
+                        // none; its picker may be followed by others.
+                        if control == CONTROL_ICON || (part != 0 && control == 0 && c.pseudo_element.is_some()) {
+                            return None;
+                        }
+                        if part != 0 {
+                            control = part;
+                        }
+                    }
                     match parsed {
+                        // A carousel pseudo-element's pseudo-classes are
+                        // its own, not the originating element's.
+                        PseudoParse::Class(p) if matches!(c.pseudo_element, Some(PseudoElement::Carousel(_))) => {
+                            let Some(PseudoElement::Carousel(mut x)) = c.pseudo_element else { return None };
+                            use carousel_state as s;
+                            let state = match p {
+                                Pseudo::Hover => s::HOVER,
+                                Pseudo::Active => s::ACTIVE,
+                                Pseudo::Focus => s::FOCUS,
+                                Pseudo::FocusVisible => s::FOCUS_VISIBLE,
+                                Pseudo::FocusWithin => s::FOCUS_WITHIN,
+                                Pseudo::Disabled => s::DISABLED,
+                                Pseudo::Enabled => s::ENABLED,
+                                Pseudo::ScrollMarker(state) => state,
+                                _ => return None,
+                            };
+                            if x.part == CarouselPart::Column {
+                                return None;
+                            }
+                            x.states |= state;
+                            c.pseudo_element = Some(PseudoElement::Carousel(x));
+                        }
                         PseudoParse::Class(p) => {
+                            // `:host` is the shadow host itself, not a state
+                            // of one of its pseudo-elements.
+                            if c.pseudo_element.is_some() && matches!(p, Pseudo::Host(_) | Pseudo::HostContext(_)) {
+                                return None;
+                            }
+                            // `:state()` follows `::part()`, not another pseudo-element.
+                            if c.pseudo_element.is_some() && matches!(p, Pseudo::State(_)) {
+                                return None;
+                            }
                             // Highlight pseudo-elements take no user-action
                             // pseudo-classes (CSS Pseudo-Elements 4 §3.2).
-                            if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))
+                            if matches!(c.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)))
                                 && matches!(p, Pseudo::Hover | Pseudo::Active | Pseudo::Focus | Pseudo::FocusVisible | Pseudo::FocusWithin) {
                                 return None;
                             }
-                            pseudos.push(p);
+                            // `::search-text` takes only `:current`, plain or
+                            // negated (CSS Pseudo-Elements 4 §3.3).
+                            if c.pseudo_element == Some(PseudoElement::SearchText) {
+                                let current = |at: usize| matches!(self.toks.get(at), Some(Token::Ident(n)) if n.eq_ignore_ascii_case("current"));
+                                let plain = matches!(p, Pseudo::NeverState) && current(self.pos - 1);
+                                let negated = matches!(p, Pseudo::Not(_)) && self.pos >= 3 && current(self.pos - 2) && self.toks.get(self.pos - 3) == Some(&Token::Colon);
+                                if !plain && !negated {
+                                    return None;
+                                }
+                            }
+                            // `:only-child` of a functional view transition
+                            // pseudo-element is part of what it selects.
+                            if let (2, Some(PseudoElement::ViewTransition(a)), Pseudo::OnlyChild) = (vt, c.pseudo_element, &p) {
+                                let mut d = vt_pseudo(a);
+                                d.only_child = true;
+                                c.pseudo_element = Some(PseudoElement::ViewTransition(vt_atom(d)));
+                            } else {
+                                pseudos.push(p);
+                            }
                         }
                         PseudoParse::Element(e) => {
-                            if c.pseudo_element.is_some() {
+                            // The text-styling pseudo-elements do not apply to
+                            // slotted elements.
+                            if pseudos.iter().any(|p| matches!(p, Pseudo::Slotted(_)))
+                                && matches!(e, PseudoElement::FirstLine | PseudoElement::FirstLetter | PseudoElement::Selection | PseudoElement::TargetText
+                                    | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::SearchText | PseudoElement::Highlight(_)) {
                                 return None;
                             }
-                            c.pseudo_element = Some(e);
+                            let column = PseudoElement::carousel(CarouselPart::Column);
+                            // (`::before::marker` is valid; no box for it is
+                            // made yet, so it selects nothing.)
+                            if e == PseudoElement::Marker && matches!(c.pseudo_element, Some(PseudoElement::Before | PseudoElement::After)) {
+                                pseudos.push(Pseudo::Never);
+                            } else if c.pseudo_element == Some(column) && e == PseudoElement::carousel(CarouselPart::Marker) {
+                                c.pseudo_element = Some(PseudoElement::carousel(CarouselPart::ColumnMarker));
+                            } else if c.pseudo_element.is_some() {
+                                return None;
+                            } else {
+                                c.pseudo_element = Some(e);
+                            }
                         }
                     }
                 }
@@ -730,7 +1050,8 @@ impl<'a> SelectorParser<'a> {
         if !any {
             return None;
         }
-        self.vt_last = vt != 0;
+        // (Nothing is inside these: no combinator may follow.)
+        self.vt_last = vt != 0 || control != 0;
         c.classes = classes.into_boxed_slice();
         c.attrs = attrs.into_boxed_slice();
         c.pseudos = pseudos.into_boxed_slice();
@@ -750,20 +1071,21 @@ impl<'a> SelectorParser<'a> {
             Some([Token::Delim('|'), ..]) => self.pos += 1,
             _ => {}
         }
-        let name = match self.bump() {
-            Some(Token::Ident(n)) => n.to_ascii_lowercase(),
+        let (name, exact_name) = match self.bump() {
+            Some(Token::Ident(n)) => (n.to_ascii_lowercase(), n.bytes().any(|b| b.is_ascii_uppercase()).then(|| n.as_str().into())),
             _ => return None,
         };
         self.skip_ws();
         let op = match self.peek() {
             None if self.eof_closes => {
-                return Some(AttrSelector { any_namespace, namespace, name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
+                return Some(AttrSelector { any_namespace, namespace, name, exact_name, op: AttrOp::Exists, value: String::new(), case_insensitive: false, html_case_insensitive: false });
             }
             Some(Token::CloseBracket) => {
                 self.pos += 1;
                 return Some(AttrSelector {
                     any_namespace, namespace,
                     name,
+                    exact_name,
                     op: AttrOp::Exists,
                     value: String::new(),
                     case_insensitive: false,
@@ -816,6 +1138,7 @@ impl<'a> SelectorParser<'a> {
         Some(AttrSelector {
             any_namespace, namespace,
             name,
+            exact_name,
             op,
             html_case_insensitive,
             value,
@@ -842,6 +1165,10 @@ impl<'a> SelectorParser<'a> {
                     "spelling-error" if pseudo_element => Some(PseudoElement::SpellingError),
                     "grammar-error" if pseudo_element => Some(PseudoElement::GrammarError),
                     "target-text" if pseudo_element => Some(PseudoElement::TargetText),
+                    "search-text" if pseudo_element => Some(PseudoElement::SearchText),
+                    "scroll-marker" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Marker)),
+                    "scroll-marker-group" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Group)),
+                    "column" if pseudo_element => Some(PseudoElement::carousel(CarouselPart::Column)),
                     _ => None,
                 };
                 if self.in_has && (pseudo_element || element.is_some()) { return None; }
@@ -851,14 +1178,15 @@ impl<'a> SelectorParser<'a> {
                 }
                 if pseudo_element && lname == "view-transition" {
                     self.vt_pseudo = 1;
-                    return Some(PseudoParse::Class(Pseudo::NeverState));
+                    return Some(PseudoParse::Element(PseudoElement::ViewTransition(vt_atom(VtPseudo { kind: VtKind::Root, name: None, classes: Vec::new(), only_child: false }))));
                 }
                 if pseudo_element {
                     // Pseudo-elements without styling here (::-webkit-scrollbar,
                     // ::cue, ...) never match; other names are invalid.
-                    let valid = lname.starts_with('-')
+                    // Only the `-webkit-` prefix is accepted for compatibility.
+                    let valid = lname.starts_with("-webkit-")
                         || matches!(lname.as_str(), "cue" | "cue-region" | "view-transition" | "details-content" | "checkmark" | "picker-icon"
-                            | "column" | "scroll-marker" | "scroll-marker-group" | "search-text" | "first-letter" | "first-line" | "spelling-error"
+                            | "slider-thumb" | "slider-track" | "slider-fill" | "first-letter" | "first-line" | "spelling-error"
                             | "grammar-error" | "target-text");
                     if !valid {
                         self.unknown_pseudo = true;
@@ -866,6 +1194,9 @@ impl<'a> SelectorParser<'a> {
                         if lname.starts_with("view-transition") {
                             self.vt_seen = true;
                         }
+                    }
+                    if matches!(lname.as_str(), "checkmark" | "picker-icon") {
+                        self.control = CONTROL_ICON;
                     }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
@@ -905,7 +1236,7 @@ impl<'a> SelectorParser<'a> {
                     "picture-in-picture" | "autofill" | "-webkit-autofill"
                     | "-moz-ui-invalid" | "-moz-ui-valid" | "blank" | "closed" | "playing" | "paused" | "seeking" | "buffering" | "stalled" | "muted"
                     | "volume-locked" | "target-within" | "local-link" | "current" | "past" | "future" | "-moz-focusring" | "has-slotted"
-                    | "target-current" | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
+                    | "filtered" | "interest-source" | "interest-target" | "xr-overlay" => Pseudo::NeverState,
                     "-webkit-any-link" | "-moz-any-link" => Pseudo::AnyLink,
                     "hover" => Pseudo::Hover,
                     "active" => Pseudo::Active,
@@ -914,6 +1245,9 @@ impl<'a> SelectorParser<'a> {
                     "focus-within" => Pseudo::FocusWithin,
                     "visited" => Pseudo::Visited,
                     "target" => Pseudo::Target,
+                    "target-current" => Pseudo::ScrollMarker(carousel_state::TARGET_CURRENT),
+                    "target-before" => Pseudo::ScrollMarker(carousel_state::TARGET_BEFORE),
+                    "target-after" => Pseudo::ScrollMarker(carousel_state::TARGET_AFTER),
                     "host" => Pseudo::Host(Vec::new()),
                     "defined" => Pseudo::Defined,
                     "heading" => Pseudo::Heading(Vec::new()),
@@ -955,13 +1289,31 @@ impl<'a> SelectorParser<'a> {
                         };
                     }
                     if lname == "slotted" {
+                        // `::slotted( <compound-selector> )` (CSS Scoping 1 §3.2.2).
                         let mut sub = self.subparser(inner);
-                        return Some(PseudoParse::Class(Pseudo::Slotted(sub.parse_list_forgiving())));
+                        sub.compound_only = true;
+                        let list = sub.parse_list()?;
+                        if list.len() != 1 || list[0].pseudo_element.is_some() || sub.unknown_pseudo {
+                            return None;
+                        }
+                        return Some(PseudoParse::Class(Pseudo::Slotted(list)));
                     }
                     if lname == "view-transition" {
                         return None;
                     }
-                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
+                    if lname == "scroll-button" {
+                        let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        let direction = match toks.as_slice() {
+                            [Token::Ident(n)] => ButtonDirection::parse(n),
+                            [Token::Delim('*')] => Some(ButtonDirection::Any),
+                            _ => None,
+                        };
+                        // (An unterminated argument list is not accepted.)
+                        return direction
+                            .filter(|_| self.toks.get(self.pos.wrapping_sub(1)) == Some(&Token::CloseParen))
+                            .map(|d| PseudoParse::Element(PseudoElement::carousel(CarouselPart::Button(d))));
+                    }
+                    if matches!(lname.as_str(), "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new") {
                         // `<pt-name-selector> <pt-class-selector>? | <pt-class-selector>`:
                         // `*` or a <custom-ident>, then `.class`es (no spaces).
                         let toks: &[Token] = {
@@ -992,7 +1344,25 @@ impl<'a> SelectorParser<'a> {
                             return None;
                         }
                         self.vt_pseudo = 2;
-                        return Some(PseudoParse::Class(Pseudo::NeverState));
+                        let kind = match lname.as_str() {
+                            "view-transition-group" => VtKind::Group,
+                            "view-transition-group-children" => VtKind::Children,
+                            "view-transition-image-pair" => VtKind::ImagePair,
+                            "view-transition-old" => VtKind::Old,
+                            _ => VtKind::New,
+                        };
+                        let (mut j, mut name) = (0, None);
+                        match toks.first() {
+                            Some(Token::Delim('*')) => j = 1,
+                            Some(Token::Ident(n)) => { name = Some(n.to_string()); j = 1; }
+                            _ => {}
+                        }
+                        let mut classes = Vec::new();
+                        while let (Some(Token::Delim('.')), Some(Token::Ident(c))) = (toks.get(j), toks.get(j + 1)) {
+                            classes.push(c.to_string());
+                            j += 2;
+                        }
+                        return Some(PseudoParse::Element(PseudoElement::ViewTransition(vt_atom(VtPseudo { kind, name, classes, only_child: false }))));
                     }
                     if lname == "part" {
                         let mut names = Vec::new();
@@ -1005,12 +1375,27 @@ impl<'a> SelectorParser<'a> {
                         }
                         return (!names.is_empty()).then_some(PseudoParse::Class(Pseudo::Part(names)));
                     }
+                    if lname == "picker" {
+                        let mut words = inner.iter().filter(|t| !matches!(t, Token::Whitespace));
+                        if !matches!((words.next(), words.next()), (Some(Token::Ident(n)), None) if n.eq_ignore_ascii_case("select")) {
+                            return None;
+                        }
+                        self.control = CONTROL_PICKER;
+                    } else if !(matches!(lname.as_str(), "cue" | "cue-region") || lname.starts_with("-webkit-")) {
+                        self.unknown_pseudo = true;
+                    }
                     return Some(PseudoParse::Class(Pseudo::Never));
                 }
                 Some(PseudoParse::Class(match lname.as_str() {
                     "host" | "host-context" => {
+                        // `:host( <compound-selector> )` (CSS Scoping 1 §3.1).
                         let mut sub = self.subparser(inner);
-                        let list = sub.parse_list_forgiving();
+                        sub.compound_only = true;
+                        let list = sub.parse_list()?;
+                        // (One compound selector, not a list.)
+                        if list.len() != 1 {
+                            return None;
+                        }
                         if lname == "host" {
                             Pseudo::Host(list)
                         } else {
@@ -1039,8 +1424,8 @@ impl<'a> SelectorParser<'a> {
                                 if subject.tag.is_none() { subject.namespace = None; }
                             }
                         }
-                        // (Highlight pseudo-elements cannot be negated.)
-                        if lname == "not" && list.iter().any(|s| matches!(s.pseudo_element, Some(PseudoElement::Selection | PseudoElement::TargetText | PseudoElement::SpellingError | PseudoElement::GrammarError | PseudoElement::Highlight(_)))) {
+                        // (Pseudo-elements cannot be negated.)
+                        if lname == "not" && list.iter().any(|s| s.pseudo_element.is_some()) {
                             return None;
                         }
                         if lname != "not" { list.retain(|s| s.pseudo_element.is_none()); }
@@ -1065,6 +1450,7 @@ impl<'a> SelectorParser<'a> {
                             if lname != "nth-child" && lname != "nth-last-child" { return None; }
                             let (a, b) = parse_nth(&inner[..i])?;
                             let mut sub = self.subparser(&inner[i + 1..]);
+                            sub.compound_only = false;
                             let list = sub.parse_list()?;
                             if list.iter().any(|s| s.pseudo_element.is_some() || s.compounds.iter().any(|c| c.pseudos.iter().any(|p| matches!(p, Pseudo::Never | Pseudo::Slotted(_))))) { return None; }
                             return Some(PseudoParse::Class(if lname == "nth-child" { Pseudo::NthChildOf(a, b, list) } else { Pseudo::NthLastChildOf(a, b, list) }));
@@ -1080,6 +1466,7 @@ impl<'a> SelectorParser<'a> {
                     "has" => {
                         let mut sub = self.subparser(inner);
                         sub.in_has = true;
+                        sub.compound_only = false;
                         Pseudo::Has(sub.parse_relative_list()?)
                     }
                     "lang" => {
@@ -1126,6 +1513,17 @@ impl<'a> SelectorParser<'a> {
                         }
                         Pseudo::Heading(levels)
                     }
+                    "state" => {
+                        // `:state( <ident> )` (HTML "custom state pseudo-class").
+                        let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+                        match toks.as_slice() {
+                            [Token::Ident(name)] => {
+                                if pseudo_element { return None; }
+                                Pseudo::State(name.clone())
+                            }
+                            _ => return None,
+                        }
+                    }
                     "dir" => {
                         let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
                         match toks.as_slice() {
@@ -1136,8 +1534,19 @@ impl<'a> SelectorParser<'a> {
                             _ => return None,
                         }
                     }
+                    // `:link-to()` (CSS Navigation 1 §4.3) is valid but matches
+                    // nothing until link targets are modelled.
+                    "link-to" => {
+                        link_to_argument(inner)?;
+                        Pseudo::Never
+                    }
                     _ if self.in_has => return None,
-                    _ => Pseudo::Never,
+                    // An unknown functional pseudo-class is invalid, like an
+                    // unknown identifier one.
+                    _ => {
+                        self.unknown_pseudo = true;
+                        Pseudo::Never
+                    }
                 }))
             }
             _ => None,
@@ -1187,13 +1596,20 @@ impl<'a> SelectorParser<'a> {
             if self.peek().is_none() {
                 break;
             }
+            let entry_start = self.pos;
             match self.parse_complex() {
                 Some(s) => list.push(s),
                 None => {
-                    // skip to next comma
+                    // Skip to the next comma outside of any block (a comma
+                    // inside `[...]` or `(...)` does not separate entries).
+                    self.pos = entry_start;
+                    let mut depth = 0usize;
                     while let Some(t) = self.peek() {
-                        if *t == Token::Comma {
-                            break;
+                        match t {
+                            Token::Comma if depth == 0 => break,
+                            Token::Function(_) | Token::OpenParen | Token::OpenBracket | Token::OpenBrace => depth += 1,
+                            Token::CloseParen | Token::CloseBracket | Token::CloseBrace => depth = depth.saturating_sub(1),
+                            _ => {}
                         }
                         self.pos += 1;
                     }
@@ -1328,6 +1744,264 @@ pub fn serialize_type_selectors(source: &str, declarations: &[Token]) -> String 
     result.trim().to_owned()
 }
 
+/// Canonical text of the `:link-to()` argument: a dashed ident, a `url()` or
+/// `url-pattern(<string>)`. Anything else is invalid.
+fn link_to_argument(inner: &[Token]) -> Option<String> {
+    let quote = |v: &str| {
+        let mut q = String::from("\"");
+        for c in v.chars() {
+            match c {
+                '"' | '\\' => {
+                    q.push('\\');
+                    q.push(c);
+                }
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:x} ", c as u32)),
+                c => q.push(c),
+            }
+        }
+        q.push('"');
+        q
+    };
+    let toks: Vec<&Token> = inner.iter().filter(|t| !matches!(t, Token::Whitespace)).collect();
+    match toks.as_slice() {
+        [Token::Ident(s)] if s.starts_with("--") && s.len() > 2 => Some(s.clone()),
+        [Token::Url(u)] => Some(format!("url({})", quote(u))),
+        [Token::Function(f), Token::String(u), Token::CloseParen] if f.eq_ignore_ascii_case("url") => Some(format!("url({})", quote(u))),
+        [Token::Function(f), Token::String(u), Token::CloseParen] if f.eq_ignore_ascii_case("url-pattern") => {
+            Some(format!("url-pattern({})", quote(u)))
+        }
+        _ => None,
+    }
+}
+
+/// CSSOM "serialize a selector" spacing (Selectors 4 §19): a single space
+/// for a descendant combinator, a space on both sides of `>`, `+` and `~`,
+/// `, ` between list entries, no space inside the parentheses of the
+/// selector-taking pseudo-classes, and attribute selectors with a quoted
+/// value (`[att="val" i]`). Arguments of other functions (`:nth-child()`,
+/// `:lang()`, ...) keep their source text.
+pub fn canonical_selector_spacing(source: &str) -> String {
+    // A selector with an invalid alternative inside a forgiving `:is()` or
+    // `:where()` is serialized as written (the invalid part is kept as-is).
+    let tokens = crate::Tokenizer::tokenize(source);
+    // The text comes from a rule that parsed with its sheet's `@namespace`
+    // rules, which are not known here: declare every prefix it uses.
+    let prefixes: HashMap<String, Arc<str>> = tokens.windows(2).filter_map(|w| match (&w[0], &w[1]) {
+        (Token::Ident(p), Token::Delim('|')) => Some((p.clone(), Arc::from(""))),
+        _ => None,
+    }).collect();
+    let namespaces: Namespaces = (!prefixes.is_empty()).then(|| Arc::new(prefixes));
+    let strict_ok = |mut parser: SelectorParser| {
+        parser.support_query = true;
+        if parser.namespaces.is_none() {
+            parser.namespaces = namespaces.clone();
+        }
+        let Some(list) = parser.parse_list() else { return false };
+        // After `::part()` the nested logical lists take compounds of
+        // pseudo-classes only.
+        let part_ok = list.iter().all(|sel| {
+            sel.compounds.iter().all(|c| match c.pseudos.iter().position(|p| matches!(p, Pseudo::Part(_))) {
+                Some(at) => c.pseudos[at + 1..].iter().all(|p| allowed_after_part(p, true)),
+                None => true,
+            })
+        });
+        part_ok && !parser.unknown_pseudo
+    };
+    // Only the spacing of the list entries is normalized then.
+    let minimal = !(strict_ok(SelectorParser::new(&tokens)) || strict_ok(SelectorParser::nested(&tokens, Arc::new(Vec::new()))));
+    #[derive(PartialEq, Clone, Copy)]
+    enum Ctx {
+        Sel,
+        Raw,
+    }
+    let mut lexer = crate::Tokenizer::new(source);
+    let mut tokens: Vec<(Token, &str)> = Vec::new();
+    let mut start = 0;
+    while let Some(token) = lexer.next_token() {
+        let end = lexer.position();
+        tokens.push((token, &source[start..end]));
+        start = end;
+    }
+    let quote = |v: &str| {
+        let mut q = String::from("\"");
+        for c in v.chars() {
+            match c {
+                '"' | '\\' => {
+                    q.push('\\');
+                    q.push(c);
+                }
+                c if (c as u32) < 0x20 || c as u32 == 0x7f => q.push_str(&format!("\\{:x} ", c as u32)),
+                c => q.push(c),
+            }
+        }
+        q.push('"');
+        q
+    };
+    let mut out = String::with_capacity(source.len() + 8);
+    let mut stack = vec![Ctx::Sel];
+    let mut pending_ws = false;
+    let mut i = 0;
+    while i < tokens.len() {
+        let (t, raw) = &tokens[i];
+        let ctx = *stack.last().unwrap_or(&Ctx::Sel);
+        if ctx == Ctx::Raw {
+            match t {
+                Token::Function(_) | Token::OpenParen | Token::OpenBracket => stack.push(Ctx::Raw),
+                Token::CloseParen | Token::CloseBracket => {
+                    stack.pop();
+                }
+                _ => {}
+            }
+            match t {
+                Token::Whitespace => out.push(' '),
+                _ => out.push_str(raw),
+            }
+            i += 1;
+            continue;
+        }
+        match t {
+            Token::Whitespace => {
+                pending_ws = true;
+                i += 1;
+                continue;
+            }
+            Token::Comma => {
+                out.push_str(", ");
+                pending_ws = false;
+                i += 1;
+                continue;
+            }
+            Token::Delim(c @ ('>' | '+' | '~')) if !minimal => {
+                if !(out.is_empty() || out.ends_with(' ') || out.ends_with('(')) {
+                    out.push(' ');
+                }
+                out.push(*c);
+                out.push(' ');
+                pending_ws = false;
+                i += 1;
+                continue;
+            }
+            Token::CloseParen => {
+                pending_ws = false;
+                stack.pop();
+                out.push(')');
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if pending_ws && !out.is_empty() && !out.ends_with(' ') && !out.ends_with('(') {
+            out.push(' ');
+        }
+        pending_ws = false;
+        match t {
+            Token::Function(name) if name.eq_ignore_ascii_case("link-to") && !minimal => {
+                // Find the matching close paren and rebuild the argument.
+                let mut depth = 1;
+                let close = tokens[i + 1..].iter().position(|(t, _)| {
+                    match t {
+                        Token::Function(_) | Token::OpenParen => depth += 1,
+                        Token::CloseParen => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                });
+                let rebuilt = close.and_then(|k| {
+                    let inner: Vec<Token> = tokens[i + 1..i + 1 + k].iter().map(|(t, _)| t.clone()).collect();
+                    link_to_argument(&inner)
+                });
+                match (rebuilt, close) {
+                    (Some(text), Some(k)) => {
+                        out.push_str("link-to(");
+                        out.push_str(&text);
+                        out.push(')');
+                        i += k + 2;
+                        continue;
+                    }
+                    _ => {
+                        stack.push(Ctx::Raw);
+                        out.push_str(raw);
+                    }
+                }
+            }
+            Token::Function(name) if name.eq_ignore_ascii_case("scroll-button") && !minimal => {
+                // The argument is one keyword or `*`: drop the space.
+                out.push_str(raw);
+                i += 1;
+                while let Some((t, raw)) = tokens.get(i) {
+                    if *t == Token::CloseParen {
+                        break;
+                    }
+                    if *t != Token::Whitespace {
+                        out.push_str(raw);
+                    }
+                    i += 1;
+                }
+                out.push(')');
+                i += 1;
+                continue;
+            }
+            Token::Function(name) => {
+                let selector_args = ["is", "not", "has", "where", "host", "host-context", "slotted", "matches", "-webkit-any", "-moz-any"]
+                    .iter()
+                    .any(|n| name.eq_ignore_ascii_case(n));
+                stack.push(if selector_args { Ctx::Sel } else { Ctx::Raw });
+                out.push_str(raw);
+            }
+            Token::OpenParen => {
+                stack.push(Ctx::Raw);
+                out.push_str(raw);
+            }
+            Token::OpenBracket => {
+                // An attribute selector: find its end and rebuild it.
+                let close = tokens[i..].iter().position(|(t, _)| matches!(t, Token::CloseBracket)).map(|k| k + i);
+                let rebuilt = close.filter(|_| !minimal).and_then(|close| {
+                    let inner: Vec<&(Token, &str)> = tokens[i + 1..close].iter().filter(|(t, _)| *t != Token::Whitespace).collect();
+                    if inner.iter().any(|(_, r)| r.starts_with("/*")) {
+                        return None;
+                    }
+                    let eq = inner.iter().position(|(t, _)| *t == Token::Delim('='));
+                    let Some(eq) = eq else {
+                        return Some(inner.iter().map(|(_, r)| *r).collect::<String>());
+                    };
+                    let mut name_end = eq;
+                    if eq > 0 && matches!(inner[eq - 1].0, Token::Delim('~' | '|' | '^' | '$' | '*')) && eq > 1 {
+                        name_end = eq - 1;
+                    }
+                    let name: String = inner[..name_end].iter().map(|(_, r)| *r).collect();
+                    let op: String = inner[name_end..=eq].iter().map(|(_, r)| *r).collect();
+                    let value = match inner.get(eq + 1).map(|(t, _)| t) {
+                        Some(Token::Ident(v) | Token::String(v)) => quote(v),
+                        _ => return None,
+                    };
+                    let flag = match inner.get(eq + 2).map(|(t, _)| t) {
+                        None => String::new(),
+                        Some(Token::Ident(f)) if inner.len() == eq + 3 => format!(" {f}"),
+                        _ => return None,
+                    };
+                    Some(format!("{name}{op}{value}{flag}"))
+                });
+                match (rebuilt, close) {
+                    (Some(text), Some(close)) => {
+                        out.push('[');
+                        out.push_str(&text);
+                        out.push(']');
+                        i = close + 1;
+                        continue;
+                    }
+                    _ => {
+                        stack.push(Ctx::Raw);
+                        out.push_str(raw);
+                    }
+                }
+            }
+            _ => out.push_str(raw),
+        }
+        i += 1;
+    }
+    out
+}
+
 /// CSSOM exposes the implicit nesting selector in each alternative.
 pub fn serialize_nested_selectors(source: &str) -> String {
     let mut lexer = crate::Tokenizer::new(source);
@@ -1374,8 +2048,10 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
     let mut t: &[Token] = toks;
     while let [Token::Whitespace, rest @ ..] = t { t = rest; }
     while let [rest @ .., Token::Whitespace] = t { t = rest; }
-    let int = |n: f64| (n.is_finite() && n.fract() == 0.0 && n.abs() <= i32::MAX as f64).then_some(n as i32);
-    let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().ok()).flatten();
+    // Integers beyond the 32-bit range are clamped (CSS Syntax 3 §4.3.12 and
+    // the engines' behavior), not rejected.
+    let int = |n: f64| (n.is_finite() && n.fract() == 0.0).then(|| n.clamp(-f64::from(i32::MAX), f64::from(i32::MAX)) as i32);
+    let digits = |s: &str| (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<i32>().unwrap_or(i32::MAX));
     // The `A` part and what follows the `n` in the same token.
     let (a, rest, after): (i32, String, &[Token]) = match t {
         [Token::Ident(k)] if k.eq_ignore_ascii_case("odd") => return Some((2, 1)),
@@ -1390,6 +2066,7 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
         _ => return None,
     };
     let mut after = after;
+    let signless_gap = matches!(after, [Token::Whitespace, ..]);
     while let [Token::Whitespace, r @ ..] = after { after = r; }
     match rest.as_str() {
         "" => match after {
@@ -1409,8 +2086,10 @@ fn parse_nth(toks: &[Token]) -> Option<(i32, i32)> {
             [Token::Number(n, crate::NumberType::Integer)] => Some((a, int(*n)?)),
             _ => None,
         },
+        // `n-` then an unsigned integer after whitespace (`n-+1` is invalid:
+        // without the whitespace the number can only carry a sign).
         "-" => match after {
-            [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 => Some((a, -int(*n)?)),
+            [Token::Number(n, crate::NumberType::Integer)] if *n >= 0.0 && signless_gap => Some((a, -int(*n)?)),
             _ => None,
         },
         r if r.starts_with('-') => {
@@ -1513,12 +2192,18 @@ pub struct MatchState {
     pub active: Option<NodeId>,
     /// The id named by the URL fragment, for `:target`.
     pub target_id: Option<String>,
+    /// The links of `scroll-target-group` containers that are current,
+    /// before or after the current one (`carousel_state` bits).
+    pub scroll_markers: std::sync::Arc<std::collections::HashMap<NodeId, u16>>,
     /// Links (`<a>` / `<area>` with `href`) whose destination was visited:
     /// they match `:visited` instead of `:link`.
     pub visited: std::sync::Arc<std::collections::HashSet<NodeId>>,
     /// Query containers measured by the last layout (`@container`, `cq*`
     /// units).
     pub containers: std::sync::Arc<std::collections::HashMap<NodeId, crate::container::ContainerInfo>>,
+    /// The `content-visibility: auto` elements that are relevant to the
+    /// user (CSS Contain 2 §4.1); the others skip their contents.
+    pub content_relevant: std::sync::Arc<std::collections::HashSet<NodeId>>,
     /// The scoping root `:scope` matches: the element `querySelector(All)`,
     /// `matches` or `closest` was called on. None: the root element.
     pub scope: Option<NodeId>,
@@ -2095,8 +2780,17 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
         }
     }
     for a in &c.attrs {
-        let ci = a.case_insensitive || (a.html_case_insensitive && doc.is_html && el.ns == rabbithole_dom::Namespace::Html);
-        let matches_value = |v: &str| a.op == AttrOp::Exists || if ci {
+        // The name of an attribute selector is lowercased only for an HTML
+        // element in an HTML document (Selectors 4 §6.3).
+        let html_el = doc.is_html && el.ns == rabbithole_dom::Namespace::Html;
+        let sel_name: &str = match &a.exact_name {
+            Some(exact) if !html_el => exact,
+            _ => &a.name,
+        };
+        // The HTML list of case-insensitive values applies to attributes
+        // without a namespace only.
+        let value_ci = |no_ns: bool| a.case_insensitive || (a.html_case_insensitive && html_el && no_ns);
+        let matches_value = |v: &str, ci: bool| a.op == AttrOp::Exists || if ci {
             attr_op_matches_ci(&a.op, v, &a.value)
         } else {
             attr_op_matches(&a.op, v, &a.value)
@@ -2106,14 +2800,10 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 let ns = doc.attr_namespace(node, name);
                 if !a.any_namespace && ns.unwrap_or("") != a.namespace.as_deref().unwrap_or("") { return false; }
                 let local = if ns.is_some() { name.rsplit(':').next().unwrap_or(name) } else { name };
-                local.eq_ignore_ascii_case(&a.name) && matches_value(value)
+                local == sel_name && matches_value(value, value_ci(ns.is_none()))
             })
         } else {
-            // Selectors keep names lower-cased, foreign elements the case of
-            // the source (`svg[viewBox="0 0 24 24"]`): like their tags.
-            let foreign = el.ns != rabbithole_dom::Namespace::Html || !doc.is_html;
-            el.attrs.iter().any(|(name, v)| (*name == a.name || (foreign && name.eq_ignore_ascii_case(&a.name)))
-                && matches_value(v) && doc.attr_namespace(node, name).is_none())
+            el.attr(sel_name).is_some_and(|v| matches_value(v, value_ci(true)) && doc.attr_namespace(node, sel_name).is_none())
         };
         if !ok {
             return false;
@@ -2175,8 +2865,13 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::Enabled | Pseudo::Disabled => {
                 let disabled = match el.tag.as_str() {
                     "input" | "button" | "select" | "textarea" | "fieldset" => Some(is_disabled_control(doc, node)),
-                    "optgroup" => Some(el.attr("disabled").is_some()),
-                    "option" => Some(el.attr("disabled").is_some() || doc.parent(node).is_some_and(|p| doc.is_element(p, "optgroup") && doc.attr(p, "disabled").is_some())),
+                    // An option or optgroup is also disabled by a disabled
+                    // select ancestor or a disabled fieldset (HTML
+                    // "selector-disabled").
+                    "optgroup" => Some(el.attr("disabled").is_some() || in_disabled_select(doc, node)),
+                    "option" => Some(el.attr("disabled").is_some()
+                        || doc.parent(node).is_some_and(|p| doc.is_element(p, "optgroup") && doc.attr(p, "disabled").is_some())
+                        || in_disabled_select(doc, node)),
                     _ => None,
                 };
                 disabled == Some(matches!(p, Pseudo::Disabled))
@@ -2213,6 +2908,7 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
                 };
                 candidate && (invalid == matches!(p, Pseudo::Invalid))
             }
+            Pseudo::State(name) => el.attr(STATES_ATTR).is_some_and(|v| v.split('\u{1f}').any(|s| s == name)),
             Pseudo::UserValid | Pseudo::UserInvalid => {
                 el.attr(USER_VALIDITY_ATTR).is_some()
                     && matches!(el.tag.as_str(), "input" | "textarea" | "select")
@@ -2237,10 +2933,15 @@ fn match_compound_cached<'s>(c: &'s Compound, doc: &Document, node: NodeId, stat
             Pseudo::PopoverOpen => doc.popover_open(node),
             Pseudo::Fullscreen => doc.is_fullscreen(node),
             Pseudo::NeverState => false,
+            Pseudo::ScrollMarker(bit) => state.scroll_markers.get(&node).is_some_and(|s| s & bit != 0),
             Pseudo::ActiveViewTransition => doc.view_transition_types().is_some() && doc.html_element() == Some(node),
             Pseudo::ActiveViewTransitionType(types) => {
                 doc.html_element() == Some(node)
-                    && doc.view_transition_types().is_some_and(|active| types.iter().any(|t| active.contains(t)))
+                    // (`none` and `-ua-` types are reserved: they never
+                    // match, CSS View Transitions 2 §types.)
+                    && doc.view_transition_types().is_some_and(|active| types.iter()
+                        .filter(|t| !t.eq_ignore_ascii_case("none") && !t.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("-ua-")))
+                        .any(|t| active.contains(t)))
             }
             Pseudo::Scope => match state.scope {
                 Some(scope) => node == scope,
@@ -2318,6 +3019,19 @@ fn is_disabled_control(doc: &Document, node: NodeId) -> bool {
             }
         }
         child = p;
+        cur = doc.parent(p);
+    }
+    false
+}
+
+/// Is the nearest `select` ancestor of an option or optgroup disabled
+/// (itself or by a disabled fieldset)?
+fn in_disabled_select(doc: &Document, node: NodeId) -> bool {
+    let mut cur = doc.parent(node);
+    while let Some(p) = cur {
+        if doc.is_element(p, "select") {
+            return is_disabled_control(doc, p);
+        }
         cur = doc.parent(p);
     }
     false
@@ -2401,6 +3115,12 @@ fn range_state(doc: &Document, node: NodeId) -> Option<bool> {
 
 /// The internal attribute marking a control's user validity as set.
 pub const USER_VALIDITY_ATTR: &str = "data-rh-user-validity";
+/// A text control the user edited and has not left yet: its user validity
+/// is set on blur.
+pub const USER_EDITED_ATTR: &str = "data-rh-user-edited";
+/// The custom states of a custom element (`ElementInternals.states`),
+/// separated by U+001F; read by `:state()`.
+pub const STATES_ATTR: &str = "data-rh-states";
 
 /// Does the control suffer from a constraint violation (a validation
 /// candidate that is not valid)?
@@ -2655,6 +3375,32 @@ mod tests {
             ":has(::view-transition-new(*))", "::view-transition-group(*):hover"] {
             assert!(!ok(s), "{s}");
         }
+    }
+
+    #[test]
+    fn view_transition_pseudo_elements_carry_their_name_classes_and_only_child() {
+        let one = |s: &str| {
+            let list = SelectorParser::new(&Tokenizer::tokenize(s)).parse_list_strict().unwrap();
+            let sel = list.into_iter().next().unwrap();
+            let Some(PseudoElement::ViewTransition(a)) = sel.pseudo_element else { panic!("{s}: not a view transition pseudo-element") };
+            (vt_pseudo(a), sel.specificity())
+        };
+        let (v, spec) = one(":root::view-transition");
+        assert_eq!((v.kind, v.name, v.classes.len(), v.only_child), (VtKind::Root, None, 0, false));
+        assert_eq!(spec, Specificity(0, 1, 1));
+        let (v, spec) = one("html::view-transition-group(foo.a.b)");
+        assert_eq!((v.kind, v.name.as_deref(), v.classes, v.only_child), (VtKind::Group, Some("foo"), vec!["a".to_string(), "b".to_string()], false));
+        assert_eq!(spec, Specificity(0, 0, 3));
+        // Any number of classes weighs as much as a name.
+        let (_, classes) = one("::view-transition-old(*.a.b)");
+        assert_eq!(classes, one("::view-transition-old(foo)").1);
+        let (v, spec) = one("::view-transition-old(*):only-child");
+        assert_eq!((v.kind, v.name, v.only_child), (VtKind::Old, None, true));
+        assert_eq!(spec, Specificity(0, 1, 1));
+        let (v, _) = one("::view-transition-new(\\*)");
+        assert_eq!(v.name.as_deref(), Some("*"));
+        let (v, _) = one("::view-transition-image-pair(.c)");
+        assert_eq!((v.kind, v.name, v.classes), (VtKind::ImagePair, None, vec!["c".to_string()]));
     }
 
     #[test]
@@ -3037,6 +3783,9 @@ pub fn is_rtl(doc: &Document, node: NodeId) -> bool {
             Some("ltr") => return false,
             Some("auto") => return auto_rtl(doc, cur),
             _ if el.tag == "bdi" => return auto_rtl(doc, cur),
+            // An `input type=tel` without a valid `dir` is left-to-right
+            // whatever its parent's direction (HTML "the directionality").
+            _ if el.tag == "input" && el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("tel")) => return false,
             _ => {}
         }
         match shadow_including_parent(doc, cur) {
@@ -3048,8 +3797,18 @@ pub fn is_rtl(doc: &Document, node: NodeId) -> bool {
 
 fn auto_rtl(doc: &Document, node: NodeId) -> bool {
     let Some(el) = doc.element(node) else { return false };
-    if el.tag == "textarea" || (el.tag == "input" && el.attr("type").is_none_or(|t| matches!(t.to_ascii_lowercase().as_str(), "text" | "search" | "tel" | "url" | "email"))) {
-        return el.attr("value").and_then(first_strong_rtl).unwrap_or(false);
+    // Auto-directionality form-associated elements use their (current) value.
+    let value_based = el.tag == "textarea"
+        || (el.tag == "input"
+            && match el.attr("type").map(str::to_ascii_lowercase) {
+                None => true,
+                Some(t) => {
+                    matches!(t.as_str(), "hidden" | "text" | "search" | "tel" | "url" | "email" | "password" | "submit" | "reset" | "button")
+                        || !KNOWN_INPUT_TYPES.contains(&t.as_str())
+                }
+            });
+    if value_based {
+        return first_strong_rtl(&control_value_of(doc, node)).unwrap_or(false);
     }
     auto_direction(doc, node).unwrap_or(false)
 }
@@ -3072,5 +3831,209 @@ mod highlight_selector_tests {
         assert!(!valid("::highlight(x):active"));
         assert!(!valid(":not(::selection)"));
         assert!(valid("::before:hover"));
+    }
+}
+
+#[cfg(test)]
+mod view_transition_argument_tests {
+    #[test]
+    fn get_computed_style_rejects_the_wildcard_part() {
+        assert!(super::parse_view_transition_pseudo("::view-transition-group(*)").is_none());
+        assert!(super::parse_view_transition_pseudo("::view-transition-new( *)").is_none());
+        assert!(super::parse_view_transition_pseudo("::view-transition-group(root)").is_some());
+        assert!(super::parse_view_transition_pseudo("::view-transition").is_some());
+    }
+}
+
+#[cfg(test)]
+mod serialization_spacing_tests {
+    use super::canonical_selector_spacing as c;
+
+    #[test]
+    fn combinators_and_lists_get_canonical_spacing() {
+        assert_eq!(c("div ol>li p"), "div ol > li p");
+        assert_eq!(c("a+b~c"), "a + b ~ c");
+        assert_eq!(c("a,b ,  c"), "a, b, c");
+        assert_eq!(c(":is(ul,ol,.list) > [hidden]"), ":is(ul, ol, .list) > [hidden]");
+        assert_eq!(c(":has(>a)"), ":has(> a)");
+    }
+
+    #[test]
+    fn logical_pseudo_classes_drop_inner_edge_whitespace() {
+        assert_eq!(c(":is(div )"), ":is(div)");
+        assert_eq!(c(":where( div )"), ":where(div)");
+        assert_eq!(c(":host(:is(div ))"), ":host(:is(div))");
+        assert_eq!(c(":is(,,,)"), ":is(, , , )");
+        assert_eq!(c(":is(::before:HOVER  )"), ":is(::before:HOVER)");
+        // An invalid selector keeps its combinators and quotes as written.
+        assert_eq!(c("::part(foo):is([attr='value'])"), "::part(foo):is([attr='value'])");
+        assert_eq!(c(":has(:is(:has(.a+.b)))"), ":has(:is(:has(.a+.b)))");
+        // Namespace prefixes declared by the sheet do not make it invalid.
+        assert_eq!(c("a|*.x>b|*[*|key='a  b']"), "a|*.x > b|*[*|key=\"a  b\"]");
+    }
+
+    #[test]
+    fn attribute_values_are_quoted() {
+        assert_eq!(c("[att=val]"), "[att=\"val\"]");
+        assert_eq!(c("[att~=val]"), "[att~=\"val\"]");
+        assert_eq!(c("[att|=val]"), "[att|=\"val\"]");
+        assert_eq!(c("a[hreflang|='en']"), "a[hreflang|=\"en\"]");
+        assert_eq!(c("[ att = 'v' i ]"), "[att=\"v\" i]");
+        assert_eq!(c("[*|att^=v]"), "[*|att^=\"v\"]");
+        assert_eq!(c("[att]"), "[att]");
+    }
+
+    #[test]
+    fn other_function_arguments_are_untouched() {
+        assert_eq!(c(":nth-child(2n+1)"), ":nth-child(2n+1)");
+        assert_eq!(c(":lang(en,fr)"), ":lang(en,fr)");
+    }
+}
+
+#[cfg(test)]
+mod parse_validity_tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn strict(s: &str) -> Option<Vec<Selector>> {
+        let toks = Tokenizer::tokenize(s);
+        SelectorParser::new(&toks).parse_list_strict()
+    }
+
+    #[test]
+    fn slotted_takes_one_compound_and_ends_the_selector() {
+        for ok in ["::slotted(*):is()", "::slotted(*):where(:hover)", "::slotted(bar)", "::slotted(*)", "::slotted(:not(foo))", "::slotted(:hover)", "::slotted(a)::before", "::slotted([attr=\"x\"])"] {
+            assert!(strict(ok).is_some(), "{ok}");
+        }
+        for bad in ["::slotted()", "::slotted(0)", ":slotted(foo)", "::slotted(foo):first-child", "::slotted(foo):hover", "::slotted(foo) + ::slotted(bar)", "::slotted(a b)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_takes_a_compound_selector() {
+        assert!(strict(":host(.a:not(.b))").is_some());
+        assert!(strict(":host(:has(a b))").is_some());
+        for bad in [":host()", ":host(.a .b)", ":host(:not(.a .b))", ":host-context(a > b)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn unknown_functional_pseudo_classes_and_internal_pseudo_elements_are_invalid() {
+        for bad in [":part()", ":part(foo)", ":foo(bar)", "::-apple-attachment-controls-container", "::-internal-loading-auto-fill-button"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+        assert!(strict("::-webkit-scrollbar").is_some());
+    }
+
+    #[test]
+    fn anplusb_rejects_a_signed_number_after_a_minus_and_clamps_large_values() {
+        for bad in [":nth-child(n-+1)", ":nth-child(-n-+1)", ":nth-of-type(n-+1)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+        assert!(strict(":nth-child(n- 1)").is_some());
+        assert_eq!(parse_nth(&Tokenizer::tokenize("99999999999999999999")), Some((0, i32::MAX)));
+        assert_eq!(parse_nth(&Tokenizer::tokenize("99999999999999999999n")), Some((i32::MAX, 0)));
+        assert_eq!(parse_nth(&Tokenizer::tokenize("2n+99999999999999999999")), Some((2, i32::MAX)));
+    }
+
+    #[test]
+    fn state_takes_one_identifier_and_follows_part_not_other_pseudo_elements() {
+        for ok in [":state(--foo)", ":state(bar)", ":state(--)", ":state(--0)", ":host(:state(--foo))", "my-input[type=\"foo\"]:state(--0)::before",
+            "::part(inner):state(bar)", "::part(inner):state(bar)::after"] {
+            assert!(strict(ok).is_some(), "{ok}");
+        }
+        for bad in [":state", ":state(", ":state()", ":state(0)", ":state(0rem)", ":state(url())", ":state(foo(1))", ":state(:host)", "my-input::after:state(foo)",
+            "::part(inner):state(bar)::before:state(foo)", "my-input::first-letter:state(foo)", "::slotted(foo):state(foo)"] {
+            assert!(strict(bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_forgiving_list_entry_skips_commas_inside_blocks() {
+        let list = strict(":is(.x[a, .b, .c])").expect("valid");
+        let Some(Pseudo::Is(inner)) = list[0].compounds[0].pseudos.first() else { panic!("not :is()") };
+        assert!(inner.is_empty(), "{inner:?}");
+    }
+}
+
+#[cfg(test)]
+mod attribute_name_case_tests {
+    use super::*;
+    use crate::tokenizer::Tokenizer;
+
+    fn parse(s: &str) -> Selector {
+        SelectorParser::new(&Tokenizer::tokenize(s)).parse_list().expect("valid").remove(0)
+    }
+
+    #[test]
+    fn attribute_names_are_matched_case_sensitively_outside_html_documents() {
+        let xml = rabbithole_html::xml::parse_xml(r#"<html xmlns="http://www.w3.org/1999/xhtml"><body><div id="d" fooBar="1"/></body></html>"#);
+        let d = xml.element_by_id("d").unwrap();
+        assert!(matches(&parse("[fooBar]"), &xml, d));
+        assert!(!matches(&parse("[foobar]"), &xml, d));
+        // An HTML element in an HTML document lowercases the selector's name.
+        let html = rabbithole_html::parse("<div id=d fooBar=1></div>");
+        let d = html.element_by_id("d").unwrap();
+        assert!(matches(&parse("[fooBar]"), &html, d));
+        assert!(matches(&parse("[foobar]"), &html, d));
+    }
+
+    #[test]
+    fn html_case_insensitive_values_do_not_apply_to_namespaced_attributes() {
+        let mut doc = rabbithole_html::parse("<div id=d></div>");
+        let d = doc.element_by_id("d").unwrap();
+        doc.set_attr(d, "xml:lang", Some("A"));
+        doc.set_attr_namespace(d, "xml:lang", Some("http://www.w3.org/XML/1998/namespace"));
+        assert!(!matches(&parse("[*|lang='a']"), &doc, d));
+        assert!(matches(&parse("[*|lang='A']"), &doc, d));
+        assert!(matches(&parse("[*|lang='a' i]"), &doc, d));
+    }
+}
+
+#[cfg(test)]
+mod input_directionality_tests {
+    use super::*;
+
+    #[test]
+    fn dir_auto_on_inputs_uses_the_current_value_and_tel_is_left_to_right() {
+        let mut doc = rabbithole_html::parse("<div dir=rtl><input id=t type=tel><input id=x type=text dir=auto><input id=r type=radio dir=auto></div>");
+        let (t, x, r) = (doc.element_by_id("t").unwrap(), doc.element_by_id("x").unwrap(), doc.element_by_id("r").unwrap());
+        assert!(!is_rtl(&doc, t), "tel ignores an inherited dir");
+        assert!(!is_rtl(&doc, x), "no strong character yet");
+        doc.set_control_value(x, Some("\u{05EA}"));
+        doc.set_control_value(r, Some("\u{05EA}"));
+        assert!(is_rtl(&doc, x), "the dirty value decides");
+        assert!(!is_rtl(&doc, r), "a radio button's value is not used");
+    }
+}
+
+#[cfg(test)]
+mod strict_pseudo_tests {
+    use super::SelectorParser;
+    use crate::Tokenizer;
+
+    fn parses(text: &str) -> bool {
+        SelectorParser::new(&Tokenizer::tokenize(text)).parse_list_strict().is_some()
+    }
+
+    #[test]
+    fn pseudo_elements_take_only_what_may_follow_them() {
+        for text in [
+            "::checkmark", "a.b[c]::picker-icon", "::picker(select)", "::picker(SELECT)", "::picker(select)::before",
+            "::picker(select)::picker(select)", "::part(a)::checkmark", "::slotted(*)::picker(select)", "::before::marker",
+            "::after::marker", "::slotted(a)::before", "::-webkit-scrollbar", "::cue(b)",
+        ] {
+            assert!(parses(text), "{text}");
+        }
+        for text in [
+            "::after::checkmark", "::marker::picker-icon", "::placeholder::picker(select)", "::checkmark::after",
+            "::checkmark *", "::picker(select) *", "::picker(foo)", "::picker()", "::has-slotted(foo)",
+            "::slotted(*).c", "::slotted(*)[a]", "::slotted(*)::first-line", "::slotted(*)::selection",
+            "::file-selector-button:host", ":host(.a, .b)", ":host-context(.a, .b)", ":not(::before)",
+        ] {
+            assert!(!parses(text), "{text}");
+        }
     }
 }

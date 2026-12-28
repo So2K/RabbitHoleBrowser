@@ -3,6 +3,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{blocker, CookieJar, Request, Url};
 use rabbithole_engine::{Engine, EngineError, Loaded, Page, Viewport};
 
@@ -93,6 +94,8 @@ impl Session {
         let cookies = profile.load_cookies();
         let mut engine = if system_fonts { Engine::new() } else { Engine::new_bundled_fonts_only() };
         engine.loader.fetcher.cookies = Some(cookies.clone());
+        // Text and capture commands read the whole page.
+        engine.render_skipped_contents = true;
         let block_trackers = Settings::load(&profile.settings_path()).block_trackers;
         let adblock_sites = AdblockSites::load(&profile.adblock_sites_path());
         engine.loader.fetcher.block_trackers = block_trackers;
@@ -140,6 +143,7 @@ impl Session {
         let mut page = match loaded {
             Loaded::Page(p) => self.engine.build_page(p, viewport),
             Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
+            Loaded::NoContent => return Err(format!("{} has no content", req.url)),
         };
         // Follow redirects requested by the page itself (script during load
         // or timers, `<meta http-equiv=refresh>`), up to a few hops.
@@ -156,6 +160,7 @@ impl Session {
             match self.load_top_level(&nav.request, viewport).map_err(|e| e.to_string())? {
                 Loaded::Page(p) => page = self.engine.build_page(p, viewport),
                 Loaded::Download(s) => return Err(format!("{} is a download ({}), not a page", s.url, s.content_type)),
+                Loaded::NoContent => break,
             }
         }
         self.flush_console(&mut page);
@@ -181,7 +186,7 @@ pub fn capture(session: &mut Session, url: &str, opts: &CaptureOptions) -> Resul
     let viewport_h = opts.height.max(1);
     let viewport = Viewport { width: width as f32, height: viewport_h as f32 };
     let parsed = Url::parse(url).ok_or_else(|| format!("invalid URL: {url}"))?;
-    let mut page = session.load_request(&Request::get(parsed), viewport)?;
+    let mut page = session.load_request(&Request::get(parsed).from_client(Initiator::Browser), viewport)?;
     if opts.full_page && opts.images {
         // Images far down the page wait for scrolling otherwise.
         session.engine.load_images_for_capture(&mut page, None);
@@ -224,7 +229,7 @@ pub fn load_text_page(session: &mut Session, url: &str) -> Result<Page, String> 
     }
     session.engine.loader.load_fonts = false;
     let parsed = Url::parse(url).ok_or_else(|| format!("invalid URL: {url}"))?;
-    session.load_request(&Request::get(parsed), TEXT_VIEWPORT)
+    session.load_request(&Request::get(parsed).from_client(Initiator::Browser), TEXT_VIEWPORT)
 }
 
 /// Minimal option parser: returns the positional arguments and a list of
@@ -480,7 +485,7 @@ pub fn click(args: &[String]) -> Result<(), String> {
         session.engine.load_html(url, base, viewport)
     } else {
         let parsed = Url::parse(url).ok_or_else(|| format!("invalid URL: {url}"))?;
-        session.load_request(&Request::get(parsed), viewport)?
+        session.load_request(&Request::get(parsed).from_client(Initiator::Browser), viewport)?
     };
     let scroll = parse_num(&flags, "scroll", 0.0f32)?.clamp(0.0, (page.content_height() - viewport.height).max(0.0));
     session.engine.set_page_scroll(&mut page, 0.0, scroll);
@@ -543,7 +548,7 @@ pub fn consent(args: &[String]) -> Result<(), String> {
     let mut session = Session::new(shot.is_some()).with_js(js);
     let parsed = Url::parse(url).ok_or_else(|| format!("invalid URL: {url}"))?;
     let t0 = Instant::now();
-    let mut page = session.load_request(&Request::get(parsed), viewport)?;
+    let mut page = session.load_request(&Request::get(parsed).from_client(Initiator::Browser), viewport)?;
     let save = |session: &Session, page: &mut Page, name: &str| {
         if let Some(prefix) = &shot {
             session.engine.present(page);

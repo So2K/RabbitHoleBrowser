@@ -939,6 +939,41 @@ fn selectedcontent_option_removals_coalesce_within_one_microtask() {
     assert_eq!(out, ["two zero", "two 1", "two true"]);
 }
 
+/// Queued records and the subtrees an observer still follows keep naming the
+/// same nodes when those move between documents before delivery, in both
+/// directions and in the middle of many nodes that no record names.
+#[test]
+fn queued_mutation_records_follow_nodes_that_change_document() {
+    let (mut env, mut host) = setup("<ul></ul>");
+    let out = run(&mut env, &mut host, r#"
+        const ul = document.querySelector('ul');
+        const records = [];
+        const observer = new MutationObserver(list => records.push(...list));
+        observer.observe(document, {childList: true, attributes: true, subtree: true});
+        const parse = html => new DOMParser().parseFromString(html, 'text/html').body;
+        const fill = () => { const from = parse('<li><b>1</b></li><li>2</li><li>3</li>'); ul.replaceChildren(...from.childNodes); };
+        fill();
+        const first = ul.firstChild, bold = first.firstChild;
+        fill();                                  // `first` is removed, and still followed
+        const other = document.implementation.createHTMLDocument('');
+        other.body.append(first);                // out of the observed document
+        bold.setAttribute('a', '1');
+        fill();
+        ul.append(first);                        // and back in
+        bold.setAttribute('b', '2');
+        for (let i = 0; i < 20; i++) fill();
+        const third = parse('<i></i>');
+        third.append(first);                     // into a parsed document
+        queueMicrotask(() => {
+            const named = records.filter(r => [...r.addedNodes, ...r.removedNodes].includes(first));
+            console.log(named.map(r => [...r.addedNodes].includes(first) ? 'added' : 'removed').join());
+            console.log(records.filter(r => r.type === 'attributes').map(r => `${r.attributeName}:${r.target === bold}`).join());
+            console.log(records.every(r => r.target === ul || r.target === bold), first.ownerDocument === third.ownerDocument);
+        });
+    "#);
+    assert_eq!(out, ["added,removed,added,removed", "a:true,b:true", "true true"]);
+}
+
 #[test]
 fn custom_element_reactions_keep_the_registered_lifecycle_functions() {
     let (mut env, mut host) = setup("<div></div>");
@@ -2343,7 +2378,7 @@ fn cssom_selector_text_serializes_attribute_case_flags_after_comments() {
         out,
         vec![
             r#"[data-value="a/**/b" i]"#,
-            ":is([*|data-value=AbC s]) .child :is([*|data-value=AbC s]) .child { }",
+            r#":is([*|data-value="AbC" s]) .child :is([*|data-value="AbC" s]) .child { }"#,
         ],
     );
 }
@@ -2750,6 +2785,7 @@ fn platform_apis() {
 /// order, no Firefox-only members, speechSynthesis, native-looking functions.
 #[test]
 fn chromium_family_surface() {
+    let _turn = crate::tests::permission_turn();
     let out = logs_of(
         "<html><body></body></html>",
         r#"
@@ -5555,13 +5591,14 @@ fn fetch_attributes_are_prototype_getters() {
 fn resource_timing_records_from_the_embedder() {
     use crate::ResourceTiming;
     let (mut env, mut host) = setup("<!doctype html>");
-    let record = |name: &str, tao: Option<&str>| ResourceTiming {
-        name: name.into(), url: name.into(), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 404,
-        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: "application/x-javascript".into(),
-        content_encoding: String::new(), content_length: Some(10), timing_allow_origin: tao.map(Into::into),
+    // (The embedder has already blanked what the document may not see.)
+    let record = |name: &str, readable: bool, detailed: bool| ResourceTiming {
+        name: name.into(), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0,
+        status: if readable { 404 } else { 0 }, content_type: if readable { "application/x-javascript".into() } else { String::new() },
+        detail: detailed.then(|| crate::TimingDetail { redirected: false, body_size: 10, content_encoding: String::new() }),
     };
     let origin = env.url.origin();
-    let records = [record(&format!("{origin}/a.png"), None), record("https://other.test/b.png", None), record("https://other.test/c.png", Some("*"))];
+    let records = [record(&format!("{origin}/a.png"), true, true), record("https://other.test/b.png", false, false), record("https://other.test/c.png", false, true)];
     host.deliver_resource_timings(&mut env, &records);
     let out = run(&mut env, &mut host, r#"
         console.log(performance.getEntriesByType('resource').map(e => [e.initiatorType, e.responseStatus, e.contentType, e.transferSize, e.nextHopProtocol, e.responseEnd >= e.startTime].join(',')).join(' '));
@@ -5579,9 +5616,8 @@ fn resource_timing_buffer_is_bounded() {
     run(&mut env, &mut host, "performance.setResourceTimingBufferSize(2); performance.mark('m');");
     let origin = env.url.origin();
     let records: Vec<_> = (0..5).map(|i| ResourceTiming {
-        name: format!("{origin}/{i}.png"), url: format!("{origin}/{i}.png"), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 200,
-        response_type: "basic", redirected: false, cross_origin_redirect: false, content_type: String::new(),
-        content_encoding: String::new(), content_length: None, timing_allow_origin: None,
+        name: format!("{origin}/{i}.png"), initiator_type: "img", render_blocking: false, start_ms: 1.0, response_ms: 2.0, status: 200,
+        content_type: String::new(), detail: None,
     }).collect();
     host.deliver_resource_timings(&mut env, &records);
     let out = run(&mut env, &mut host, r#"
@@ -6889,4 +6925,149 @@ fn precommit_handlers_run_before_the_address_changes() {
         "before /?b", "error Error", "rejected no /?b",
         "before /?b", "error AbortError", "before /?b", "rejected AbortError", "handler /?e", "/?e null",
     ]);
+}
+
+#[test]
+fn user_activation_is_answered_by_the_host() {
+    let (mut env, mut host) = setup("<div id=a>A</div><input id=i type=file><video id=v></video><button>Go</button>");
+    // The page's own objects claim an activation that never happened.
+    run(&mut env, &mut host, r#"
+        const ua = navigator.userActivation, proto = Object.getPrototypeOf(ua);
+        for (const s of Object.getOwnPropertySymbols(ua)) ua[s] = { been: true, expiresAt: 1e15 };
+        Object.defineProperty(proto, 'isActive', { get: () => true, configurable: true });
+        Object.defineProperty(proto, 'hasBeenActive', { get: () => true, configurable: true });
+        globalThis.log = [];
+        a.requestFullscreen().then(() => log.push('fullscreen'), e => log.push('fullscreen ' + e.name));
+    "#);
+    run(&mut env, &mut host, "try { i.showPicker(); log.push('picker') } catch (e) { log.push('picker ' + e.name) }");
+    run(&mut env, &mut host, "log.push('copy ' + document.execCommand('copy'), 'audio ' + new AudioContext().state)");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.sort().join())"), vec!["audio suspended,copy false,fullscreen TypeError,picker NotAllowedError"]);
+}
+
+#[test]
+fn a_gesture_activates_whatever_the_page_did_to_its_own_objects() {
+    let (mut env, mut host) = setup("<div id=a>A</div><button>Go</button>");
+    let button = env.doc.find_element("button").unwrap();
+    run(&mut env, &mut host, "const ua = navigator.userActivation; for (const s of Object.getOwnPropertySymbols(ua)) Object.defineProperty(ua, s, { value: Object.freeze({ been: false, expiresAt: 0 }) })");
+    host.dispatch_event(&mut env, button, "mousedown", crate::EventInit::simple(true, true));
+    run(&mut env, &mut host, "globalThis.log=[]; a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["resolved"]);
+    // The request consumed it, and a synthetic event does not give it back.
+    run(&mut env, &mut host, "log=[]; Object.defineProperty(Event.prototype, 'isTrusted', { get: () => true, configurable: true }); document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); document.exitFullscreen(); a.requestFullscreen().then(()=>log.push('resolved'),e=>log.push('rejected '+e.name))");
+    assert_eq!(run(&mut env, &mut host, "console.log(log.join())"), vec!["rejected TypeError"]);
+}
+
+#[test]
+fn cssom_interfaces_check_receivers_arguments_and_shapes() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>@page { @top-left {} } @media all and (color) {} div { flex: initial; flex-basis: initial } p { overflow-x: scroll; overflow-y: hidden }</style></head><body><svg><style></style></svg></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const sheet = document.styleSheets[0];
+        const throws = (f) => { try { f(); return 'no'; } catch (e) { return e.name; } };
+        const r = sheet.cssRules;
+        console.log(r[0].cssRules.length, r[0].cssRules[0].name, r[1].cssText.replace(/\n/g, ''), r[2].style.cssText, r[3].style.cssText);
+        const get = (C, n) => Object.getOwnPropertyDescriptor(C.prototype, n).get;
+        console.log(throws(() => get(StyleSheet, 'type').call({})), throws(() => get(Document, 'styleSheets').call(Document.prototype)),
+            throws(() => get(MouseEvent, 'pageX').call({})), throws(() => Object.getOwnPropertyDescriptor(window, 'innerWidth').get.call({})));
+        console.log(throws(() => sheet.insertRule()), throws(() => sheet.media.item()), throws(() => moveTo(1)), getComputedStyle.length,
+            Element.prototype.scrollTo.length, Object.prototype.toString.call(CSS));
+        const e = new MouseEvent('x', { clientX: 3, clientY: 4 });
+        console.log(e.x, e.pageY, e.offsetX, Object.keys(e).includes('x'), new MediaQueryListEvent('change', { matches: true }).matches);
+        sheet.media.appendMedium('screen, print');
+        console.log(sheet.media.length, sheet.media[0]);
+        console.log(document.adoptedStyleSheets === document.adoptedStyleSheets);
+        console.log(throws(() => sheet.insertRule('@namespace a "u";')));
+        console.log('rejected', throws(() => document.body.scrollTo(1)));
+        document.body.scrollTo(0, 0).then((v) => console.log('done', v.interrupted));
+    "#);
+    assert_eq!(out, [
+        "1 top-left @media (color) {} flex: initial; overflow: scroll hidden;",
+        "TypeError TypeError TypeError TypeError",
+        "TypeError TypeError TypeError 1 0 [object CSS]",
+        "3 4 3 false true",
+        "0 undefined",
+        "true",
+        "InvalidStateError",
+        "rejected TypeError",
+        "done false",
+    ]);
+}
+
+#[test]
+fn cssom_all_shorthand_computed_listing_and_pseudo_arguments() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>p { width: 50px; all: revert }</style></head><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const s = document.getElementById('a').style;
+        s.cssText = 'width: 100px; --a: a; all: inherit; --b: b; height: inherit; direction: ltr';
+        console.log(s.cssText, s.getPropertyValue('width'), s.margin, s.getPropertyValue('all'));
+        s.setProperty('margin-top', '1px');
+        console.log(JSON.stringify([s.margin, s.getPropertyValue('all')]));
+        s.removeProperty('all');
+        console.log(s.cssText);
+        const r = document.styleSheets[0].cssRules[0].style;
+        console.log(r.cssText, r.getPropertyValue('width'), r.getPropertyValue('margin'));
+        const cs = getComputedStyle(document.body);
+        console.log(Object.getOwnPropertyDescriptor(cs, 'cssFloat') === undefined && !!Object.getOwnPropertyDescriptor(cs, 'marginBlockStart'), Object.keys(cs).includes('inlineSize'), Object.getOwnPropertyDescriptor(cs, 'nope'));
+        console.log(getComputedStyle(document.body, 'before-ignored').length > 0, getComputedStyle(document.body, '::before0').length, getComputedStyle(document.body, ':bef\\oRE').length > 0);
+    "#);
+    assert_eq!(out, [
+        "--a: a; all: inherit; --b: b; direction: ltr; inherit inherit inherit",
+        "[\"\",\"\"]",
+        "--a: a; --b: b; direction: ltr;",
+        "all: revert; revert revert",
+        "true true undefined",
+        "true 0 true",
+    ]);
+}
+
+#[test]
+fn typed_om_interfaces_check_receivers_and_order_computed_keys() {
+    let (mut env, mut host) = setup("<!doctype html><html><body><div id=a style=\"--b: 1; --a: 2\"></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const tried = (f) => { try { f(); return 'ok'; } catch (e) { return e.name; } };
+        const a = document.getElementById('a');
+        console.log(tried(() => HTMLElement.prototype.attributeStyleMap), tried(() => Element.prototype.computedStyleMap.call({})), tried(() => CSSStyleRule.prototype.styleMap));
+        const proto = CSSTransformComponent.prototype;
+        console.log(Object.hasOwn(proto, 'toString'), tried(() => proto.toString.call({})), tried(() => proto.toMatrix.call({})), String(new CSSSkewX(CSS.deg(1))));
+        const map = StylePropertyMapReadOnly.prototype;
+        console.log(map[Symbol.iterator] === map.entries, Object.getOwnPropertyDescriptor(map, 'keys').enumerable);
+        const keys = [...a.computedStyleMap().keys()];
+        const prefixed = keys.findIndex((k) => k.startsWith('-') && !k.startsWith('--'));
+        console.log(prefixed === -1 || keys.slice(prefixed).every((k) => k.startsWith('-')));
+    "#);
+    assert_eq!(out, ["TypeError TypeError TypeError", "true TypeError TypeError skewX(1deg)", "true true", "true"]);
+}
+
+#[test]
+fn cssom_has_no_op_removals_and_null_media_text() {
+    let (mut env, mut host) = setup("<!doctype html><html><head><style>p { color: red }</style></head><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const a = document.getElementById('a');
+        const rule = document.styleSheets[0].cssRules[0].style;
+        console.log('getPropertyCSSValue' in rule, 'color' in rule, 'marginTop' in rule);
+        const m = new MutationObserver(() => {});
+        a.style.color = 'red';
+        m.observe(a, { attributes: true });
+        a.style.removeProperty('margin'); a.style.width = '';
+        const unchanged = m.takeRecords().length;
+        a.style.removeProperty('color');
+        console.log(unchanged, m.takeRecords().length);
+        const list = document.styleSheets[0].media;
+        list.mediaText = null;
+        console.log(JSON.stringify(list.mediaText));
+    "#);
+    assert_eq!(out, ["false true true", "0 1", "\"\""]);
+}
+
+#[test]
+fn typed_om_untyped_values_and_color_interfaces() {
+    let (mut env, mut host) = setup("<!doctype html><html><body><div id=a></div></body></html>");
+    let out = run(&mut env, &mut host, r#"
+        const map = document.getElementById('a').attributeStyleMap;
+        const kind = (p, text) => { map.set(p, text); return map.get(p).constructor.name; };
+        console.log(kind('color', 'red'), kind('color', 'currentcolor'), kind('border-top-left-radius', '2px'), kind('vertical-align', 'middle'),
+            kind('transition-property', 'width'), kind('width', '2px'), kind('width', 'auto'));
+        console.log(CSSColorValue.length, CSSRGB.length, CSSColor.length, Object.getOwnPropertyDescriptor(CSSHSL.prototype, 'h').get.name,
+            typeof Object.getOwnPropertyDescriptor(CSSColor.prototype, 'channels').set);
+    "#);
+    assert_eq!(out, ["CSSStyleValue CSSKeywordValue CSSStyleValue CSSStyleValue CSSStyleValue CSSUnitValue CSSKeywordValue", "0 3 2 get h function"]);
 }

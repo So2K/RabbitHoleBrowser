@@ -97,7 +97,10 @@ thead, thead[hidden] { display: table-header-group; }
 tbody, tbody[hidden] { display: table-row-group; }
 tfoot, tfoot[hidden] { display: table-footer-group; }
 tr, tr[hidden] { display: table-row; }
-td, th { display: table-cell; padding: 1px; vertical-align: middle; }
+/* The rendering section of HTML: rows and cells take their group's alignment. */
+thead, tbody, tfoot, table > tr { vertical-align: middle; }
+tr, td, th { vertical-align: inherit; }
+td, th { display: table-cell; padding: 1px; }
 th { font-weight: bold; text-align: -internal-center; }
 table[border]:not([border="0"]) td, table[border]:not([border="0"]) th { border: 1px solid #a0a0a0; }
 table[border]:not([border="0"]) { border: 1px solid #808080; }
@@ -203,7 +206,7 @@ dialog:modal::backdrop { background: rgba(0, 0, 0, 0.1); }
 :fullscreen:not(:root) { object-fit: contain; position: fixed !important; inset: 0 !important; margin: 0 !important; box-sizing: border-box !important; min-width: 0 !important; max-width: none !important; min-height: 0 !important; max-height: none !important; width: 100% !important; height: 100% !important; transform: none !important; }
 iframe:fullscreen { border: none !important; padding: 0 !important; }
 :fullscreen:not(:root)::backdrop { background: black; }
-::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; }
+::marker { unicode-bidi: isolate; font-variant-numeric: tabular-nums; white-space: pre; text-transform: none; text-indent: 0 !important; }
 hr[color], hr[noshade] { border-style: solid; }
 textarea[cols] { width: auto; }
 textarea[rows] { height: auto; }
@@ -249,4 +252,25 @@ mi { text-transform: math-auto; }
 mi[mathvariant="normal" i] { text-transform: none; }
 noscript { display: inline; }
 @media (scripting: enabled) { noscript { display: none !important; } }
+
+/* ---- view transitions (CSS View Transitions 1 §6) ---- */
+:root { view-transition-name: root; }
+:root::view-transition { position: absolute; inset: 0; display: block; }
+:root::view-transition-group(*) {
+  position: absolute; top: 0; left: 0; display: block;
+  animation-duration: 0.25s; animation-fill-mode: both;
+}
+:root::view-transition-group-children(*) { position: absolute; inset: 0; display: block; }
+:root::view-transition-image-pair(*) {
+  position: absolute; inset: 0; display: block; isolation: isolate;
+  animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
+  animation-timing-function: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+}
+:root::view-transition-old(*), :root::view-transition-new(*) {
+  position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto; display: block;
+  mix-blend-mode: plus-lighter;
+  animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
+  animation-timing-function: inherit; animation-iteration-count: inherit; animation-direction: inherit;
+}
+:root::view-transition-old(*):only-child, :root::view-transition-new(*):only-child { mix-blend-mode: normal; }
 "#;

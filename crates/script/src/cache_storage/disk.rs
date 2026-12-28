@@ -2,7 +2,7 @@
 //! all Service Worker state are session-only.
 
 use super::{CacheEntry, CacheStorageLimits, Data};
-use rabbithole_net::storage_io::write_behind;
+use rabbithole_net::storage_io::{atomic_write, write_behind};
 use ring::digest::{Context, SHA256};
 use std::fs::File;
 use std::io::{self, BufReader, BufWriter, Read, Write};
@@ -42,8 +42,17 @@ impl<W: Write> Output<W> {
 
 /// (The records are shared, so the copy costs no body bytes.)
 pub(super) fn write(path: &Path, data: &Data) {
+    write_behind(path.to_path_buf(), snapshot(data));
+}
+
+/// [`write`], done when this returns.
+pub(super) fn write_now(path: &Path, data: &Data) -> io::Result<()> {
+    atomic_write(path, snapshot(data))
+}
+
+fn snapshot(data: &Data) -> impl FnOnce(&mut File) -> io::Result<()> + Send + 'static {
     let data = data.clone();
-    write_behind(path.to_path_buf(), move |file| {
+    move |file: &mut File| {
         let mut output = Output { stream: BufWriter::new(file), room: MAX_FILE_BYTES - CHECKSUM_BYTES, digest: Context::new(&SHA256) };
         output.bytes(MAGIC)?;
         for limit in [data.limits.max_total_bytes, data.limits.max_origin_bytes, data.limits.max_entries, data.limits.max_caches] {
@@ -66,7 +75,7 @@ pub(super) fn write(path: &Path, data: &Data) {
         }
         output.stream.write_all(output.digest.finish().as_ref())?;
         output.stream.flush()
-    });
+    }
 }
 
 struct Input<R> {
@@ -116,10 +125,27 @@ impl<R: Read> Input<R> {
     }
 }
 
-pub(super) fn read(path: &Path) -> io::Result<Data> {
+/// Whether this entry was saved by a version that lost the body of a cloned
+/// response: a network response without a byte, though it may carry a body
+/// and does not itself say that it is empty.
+fn lost_its_body(entry: &CacheEntry) -> bool {
+    if !entry.body.is_empty() { return false; }
+    let Ok(meta) = serde_json::from_str::<serde_json::Value>(&entry.meta) else { return false };
+    let response = &meta["response"];
+    let headers = response["headers"].as_array().map(Vec::as_slice).unwrap_or_default();
+    matches!(response["type"].as_str(), Some("basic" | "cors"))
+        && response["url"].as_str().is_some_and(|url| !url.is_empty())
+        && response["status"].as_u64().is_some_and(|status| (200..600).contains(&status) && !matches!(status, 204 | 205 | 304))
+        && !headers.iter().any(|h| h[0].as_str().is_some_and(|n| n.eq_ignore_ascii_case("content-length")) && h[1].as_str().is_some_and(|v| v.trim() == "0"))
+}
+
+/// The snapshot at `path` and how many entries were left out. With `forget`,
+/// an entry that lost its body counts as never stored, so that the page asks
+/// the network again.
+pub(super) fn read(path: &Path, forget: bool) -> io::Result<(Data, usize)> {
     let file = match File::open(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Data::default()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Data::default(), 0)),
         Err(error) => return Err(error),
     };
     let size = usize::try_from(file.metadata()?.len()).map_err(|_| invalid("Cache Storage snapshot size exceeds the host range"))?;
@@ -142,6 +168,7 @@ pub(super) fn read(path: &Path) -> io::Result<Data> {
     }
     let mut data = Data { limits, ..Data::default() };
     let mut remaining_entries = limits.max_entries;
+    let mut forgotten = 0;
     for _ in 0..named_caches {
         let origin = input.string()?;
         let name = input.string()?;
@@ -162,12 +189,16 @@ pub(super) fn read(path: &Path) -> io::Result<Data> {
             if record.by_key.contains_key(&entry.key) || rabbithole_net::Url::parse_absolute(&entry.url).is_none_or(|url| !url.is_http() || url.fragment.is_some()) {
                 return Err(invalid("Invalid Cache Storage URL or duplicate key"));
             }
-            record.insert(entry);
+            if forget && lost_its_body(&entry) {
+                forgotten += 1;
+            } else {
+                record.insert(entry);
+            }
         }
     }
     input.finish()?;
     if !data.usage(None).is_some_and(|usage| usage.fits(limits)) {
         return Err(invalid("Cache Storage snapshot exceeds saved budgets"));
     }
-    Ok(data)
+    Ok((data, forgotten))
 }

@@ -1,6 +1,6 @@
 //! CSSOM computed values of keyword properties and plain colors.
 use super::{color_css, escape_css_identifier};
-use rabbithole_style::{ComputedStyle, TextAlign};
+use rabbithole_style::{ComputedStyle, Continuation, TextAlign};
 
 /// A unit variant name in kebab case (`ScaleDown` → `scale-down`).
 fn kebab<T: std::fmt::Debug>(v: T) -> String {
@@ -19,7 +19,7 @@ fn kebab<T: std::fmt::Debug>(v: T) -> String {
     out
 }
 
-const BLEND_MODES: [&str; 18] = [
+pub(super) const BLEND_MODES: [&str; 18] = [
     "normal", "multiply", "screen", "overlay", "darken", "lighten", "color-dodge", "color-burn", "hard-light",
     "soft-light", "difference", "exclusion", "hue", "saturation", "color", "luminosity", "plus-lighter", "plus-darker",
 ];
@@ -83,7 +83,18 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
                 _ => format!("{} {}", one(width), one(height)),
             }
         }
+        "margin-trim" => {
+            use rabbithole_style::{MARGIN_TRIM_BLOCK_END as END, MARGIN_TRIM_BLOCK_START as START};
+            match (s.margin_trim & START != 0, s.margin_trim & END != 0) {
+                (true, true) => "block".into(),
+                (true, false) => "block-start".into(),
+                (false, true) => "block-end".into(),
+                (false, false) => "none".into(),
+            }
+        }
+        "clear" if s.clear_logical && s.clear != rabbithole_style::Clear::Both => (if s.clear == rabbithole_style::Clear::Left { "inline-start" } else { "inline-end" }).into(),
         "clear" => kebab(s.clear),
+        "object-fit" if s.object_fit == rabbithole_style::ObjectFit::CoverScaleDown => "cover scale-down".into(),
         "object-fit" => kebab(s.object_fit),
         "resize" => kebab(s.resize),
         "unicode-bidi" => kebab(s.unicode_bidi),
@@ -99,6 +110,28 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             TextOverflow::Ellipsis => "ellipsis".into(),
             TextOverflow::String(t) => format!("\"{}\"", t.replace('\\', "\\\\").replace('"', "\\\"")),
         },
+        "max-lines" => super::textprops::max_lines_text(s.max_lines, s.max_lines_auto),
+        "continue" => match s.continuation {
+            Continuation::Normal => "normal",
+            Continuation::Discard => "discard",
+            Continuation::Collapse => "collapse",
+            Continuation::Legacy => "-webkit-legacy",
+        }
+        .into(),
+        "block-ellipsis" => match &s.block_ellipsis {
+            None => "no-ellipsis".into(),
+            Some(e) if **e == *"\u{2026}" => "ellipsis".into(),
+            Some(e) => format!("\"{}\"", e.replace('\\', "\\\\").replace('"', "\\\"")),
+        },
+        // The shorthand has a value only for what it can set.
+        "-webkit-line-clamp" => {
+            let default = s.block_ellipsis.as_deref() == Some("\u{2026}");
+            match (s.max_lines, s.max_lines_auto, s.continuation) {
+                (None, false, Continuation::Normal) if default => "none".into(),
+                (Some(n), false, Continuation::Legacy) if default => n.to_string(),
+                _ => String::new(),
+            }
+        }
         "word-break" => kebab(s.word_break),
         "overflow-wrap" | "word-wrap" => kebab(s.overflow_wrap),
         "text-decoration-style" => kebab(s.text_decoration_style),
@@ -110,6 +143,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             WritingMode::VerticalLr => "vertical-lr",
             WritingMode::SidewaysLr => "sideways-lr",
         }.into(),
+        "scroll-behavior" => if s.scroll_smooth { "smooth" } else { "auto" }.into(),
         "overflow-anchor" => if s.overflow_anchor_none { "none" } else { "auto" }.into(),
         "overscroll-behavior-inline" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_y } else { s.overscroll_x }),
         "overscroll-behavior-block" => overscroll(if s.writing_mode.is_vertical() { s.overscroll_x } else { s.overscroll_y }),
@@ -121,8 +155,9 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         }
         "box-decoration-break" | "-webkit-box-decoration-break" => if s.box_decoration_clone { "clone" } else { "slice" }.into(),
         "isolation" => if s.isolate { "isolate" } else { "auto" }.into(),
+        "interpolate-size" => if s.interpolate_size_keywords { "allow-keywords" } else { "numeric-only" }.into(),
         "mix-blend-mode" => BLEND_MODES.get(usize::from(s.mix_blend_mode)).copied().unwrap_or("normal").into(),
-        "image-rendering" => if s.image_rendering_pixelated { "pixelated" } else { "auto" }.into(),
+        "image-rendering" => rabbithole_style::IMAGE_RENDERING[usize::from(s.image_rendering) % 5].into(),
         "text-decoration-color" => color_css(s.text_decoration_color.unwrap_or(s.color)),
         "outline" => format!(
             "{} {} {}",
@@ -161,6 +196,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         "text-emphasis-position" if s.text_emphasis_auto => "auto".into(),
         "text-emphasis-position" => format!("{}{}", if s.text_emphasis_over { "over" } else { "under" }, if s.text_emphasis_right { "" } else { " left" }),
         "text-emphasis-style" => emphasis_style(s),
+        "text-emphasis-color" => color_css(s.text_emphasis_color.unwrap_or(s.color)),
         "text-emphasis" => format!("{} {}", emphasis_style(s), color_css(s.text_emphasis_color.unwrap_or(s.color))),
         "text-decoration-line" => decoration_lines(s),
         "text-decoration" => {
@@ -204,7 +240,7 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
         }
         "hyphenate-character" => s.hyphenate_character.as_deref().map_or_else(|| "auto".into(), |c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))),
         "text-decoration-skip-ink" => ["auto", "none", "all"].get(usize::from(s.text_decoration_skip_ink)).copied().unwrap_or("auto").into(),
-        "line-break" => ["auto", "loose", "strict", "anywhere"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
+        "line-break" => ["auto", "loose", "strict", "anywhere", "normal"].get(usize::from(s.line_break)).copied().unwrap_or("auto").into(),
         "text-wrap-style" => ["auto", "balance", "stable", "pretty"].get(usize::from(s.text_wrap_style)).copied().unwrap_or("auto").into(),
         "text-wrap-mode" => if s.ws_nowrap { "nowrap" } else { "wrap" }.into(),
         "text-wrap" => {
@@ -243,7 +279,9 @@ pub(super) fn computed(s: &ComputedStyle, prop: &str) -> Option<String> {
             if wrap == "nowrap" { dir.into() } else if dir == "row" { wrap } else { format!("{dir} {wrap}") }
         }
         "contain" => {
-            let (size, layout, style, paint) = (s.contain_size, s.contain_layout, s.contain_style, s.contain_paint);
+            // (Not the containment `content-visibility` applies.)
+            let own = |flag: bool, bit: u8| flag && s.cv_contain & bit == 0;
+            let (size, layout, style, paint) = (own(s.contain_size, 4), own(s.contain_layout, 2), own(s.contain_style, 8), own(s.contain_paint, 1));
             if size && layout && style && paint { "strict".into() }
             else if !size && !s.contain_inline_size && layout && style && paint { "content".into() }
             else {

@@ -15,6 +15,7 @@ use rabbithole_engine::net::{Request, Url};
 mod animated_idle;
 mod backdrop_scroll;
 mod consent;
+mod vertical_scroll;
 mod editing;
 mod feeds;
 mod fixed_reuse;
@@ -30,18 +31,22 @@ mod service_workers;
 mod sso;
 mod scroll_events;
 mod scroll_ahead;
+mod scroll_batch;
 mod scroll_reuse;
 mod spa;
+mod staying;
 mod throttle;
 mod touch;
 mod tiled_base;
 mod tiled_transport;
 mod layer_tiles;
+mod fixed_patch;
 mod hidden_release;
 mod gpu_anim;
 mod scroller_tiles;
 mod video_press;
 mod video_ring;
+mod overlay_bench;
 
 /// Messages received by the fake UI: (when, tab id, message).
 type Received = Receiver<(Instant, u64, FromContent)>;
@@ -89,6 +94,7 @@ fn config(view: ViewSize) -> ContentConfig {
         loader: rabbithole_engine::Loader::new(),
         settings: ContentSettings { download_dir: dir, ..ContentSettings::new(true, true, false) },
         local_storage: Arc::new(Mutex::new(rabbithole_engine::LocalStorage::default())),
+        session_storage: Default::default(),
         indexed_db: Default::default(),
         cache_storage: Default::default(),
         next_download_id: Arc::new(AtomicU64::new(1)),
@@ -135,6 +141,50 @@ fn is_frame(m: &FromContent) -> bool {
     matches!(m, FromContent::Frame(_))
 }
 
+/// How long a test waits for a content thread to become idle.
+const IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// The frames `tab` sends until its content thread is idle: everything sent to
+/// it before has been handled, no paint is pending and no tiles are left to
+/// raster or to send (see `ToContent::TestIdle`). A page whose timers or
+/// animations never end is never idle: pass `timers` false to wait for the
+/// rest only, between two of their steps.
+fn frames_until(h: &ContentHandle, rx: &Received, tab: u64, timers: bool) -> Vec<Frame> {
+    let (reply, idle) = std::sync::mpsc::channel();
+    h.send(ToContent::TestIdle { reply, timers });
+    let deadline = Instant::now() + IDLE_LIMIT;
+    let mut left = "no answer yet";
+    let mut frames = Vec::new();
+    loop {
+        let done = match idle.recv_timeout(Duration::from_millis(10)) {
+            Ok(Ok(())) => true,
+            Ok(Err(what)) => {
+                left = what;
+                false
+            }
+            Err(RecvTimeoutError::Timeout) => false,
+            Err(RecvTimeoutError::Disconnected) => panic!("tab {tab}: the content thread ended while a test waited for it ({left})"),
+        };
+        // (A frame is sent before the answer that follows it.)
+        while let Ok((_, id, msg)) = rx.try_recv() {
+            if let FromContent::Frame(f) = msg {
+                if id == tab {
+                    frames.push(f);
+                }
+            }
+        }
+        if done {
+            return frames;
+        }
+        assert!(Instant::now() < deadline, "tab {tab}: not idle after {IDLE_LIMIT:?}, still waiting for {left}");
+    }
+}
+
+/// The last frame `tab` sends until it is idle, if it sends any (see [`frames_until`]).
+fn settle(h: &ContentHandle, rx: &Received, tab: u64) -> Option<Frame> {
+    frames_until(h, rx, tab, true).pop()
+}
+
 const TALL: &str = "<html><body style='margin:0'><div style='height:5000px;background:linear-gradient(red,blue)'>tall</div></body></html>";
 
 /// A Rust panic on a content thread is reported as `Crashed` (instead of
@@ -158,13 +208,30 @@ fn content_thread_panic_reports_crash() {
 }
 
 #[test]
+fn a_tab_sent_to_the_background_asks_for_a_purge() {
+    // Dropping the hidden tab's paint cache frees memory the allocator keeps
+    // resident until it is purged (S8 idle renderers held ~20 MB free).
+    let (sink, rx) = sink();
+    let h = spawn(61, &sink);
+    load(&h, "<p>hello</p>");
+    assert!(wait_for(&rx, 61, Duration::from_secs(20), is_frame).is_some(), "first frame");
+    let before = crate::gui::memlog::purge_requests();
+    h.send(ToContent::SetActive(false));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while crate::gui::memlog::purge_requests() == before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(crate::gui::memlog::purge_requests() > before, "no purge was requested when the tab went to the background");
+}
+
+#[test]
 fn first_frame_and_commit_for_html() {
     let (sink, rx) = sink();
     let h = spawn(1, &sink);
     load(&h, "<html><head><title>Hi</title></head><body><p>hello</p></body></html>");
     let (_, c) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::Committed { .. })).expect("commit");
     match c {
-        FromContent::Committed { url, title, push_history } => {
+        FromContent::Committed { url, title, push_history, .. } => {
             assert_eq!(url.host, "example.test");
             assert_eq!(title, "Hi");
             assert!(push_history);
@@ -194,7 +261,7 @@ fn remote_frame_placement_precedes_each_matching_raster() {
         fn read_file(&self, _: &Url) -> Result<Response, FetchError> {
             Err(FetchError::Other("unexpected file request".into()))
         }
-        fn websocket_connect(&self, _: &Url, _: &[String], _: Option<&Url>) -> Result<BrokeredSocket, String> {
+        fn websocket_connect(&self, _: &Url, _: &[String], _: &rabbithole_engine::net::Initiator) -> Result<BrokeredSocket, String> {
             Err("unexpected WebSocket request".into())
         }
     }
@@ -302,6 +369,22 @@ fn frames_keep_arriving_while_a_slow_script_runs() {
     let FromContent::EvalResult(r) = r else { unreachable!() };
     assert_eq!(r.trim(), "2");
     assert!(slow.busy_for().map(|d| d < Duration::from_secs(1)).unwrap_or(true));
+}
+
+/// A page that was idle and starts a long task tells the UI, which sleeps
+/// while nobody touches the screen.
+#[test]
+fn a_tab_that_starts_to_hang_is_reported_once_and_an_idle_one_never() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body><p>idle</p></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    assert!(wait_for(&rx, 1, Duration::from_secs(4), |m| matches!(m, FromContent::Hanging)).is_none(), "an idle page");
+    h.send(ToContent::Eval("{ const t = Date.now(); while (Date.now() - t < 6000); }".into()));
+    wait_for(&rx, 1, Duration::from_secs(30), |m| matches!(m, FromContent::Hanging)).expect("a report");
+    assert!(h.busy_for().is_some_and(|d| d >= crate::gui::HANG_AFTER), "{:?}", h.busy_for());
+    let (_, next) = wait_for(&rx, 1, Duration::from_secs(30), |m| matches!(m, FromContent::Hanging | FromContent::EvalResult(_))).expect("the task ends");
+    assert!(matches!(next, FromContent::EvalResult(_)), "reported twice");
 }
 
 #[test]
@@ -898,6 +981,17 @@ fn print_to_pdf_writes_pages() {
     // 5000 px tall at 800 px wide → 5 A4 pages (800 × 1131).
     assert!(String::from_utf8_lossy(&data).contains("/Count 5"));
     let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn find_reaches_text_skipped_far_from_the_viewport() {
+    let (sink, rx) = sink();
+    let h = spawn(1, &sink);
+    load(&h, "<html><body><div style='height:5000px'></div><div style='content-visibility:auto'>needle</div></body></html>");
+    wait_for(&rx, 1, Duration::from_secs(10), is_frame).expect("frame");
+    h.send(ToContent::Find("needle".into()));
+    let (_, m) = wait_for(&rx, 1, Duration::from_secs(10), |m| matches!(m, FromContent::FindResult { .. })).expect("find result");
+    assert!(matches!(m, FromContent::FindResult { count: 1, current: 0 }), "{m:?}");
 }
 
 #[test]

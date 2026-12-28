@@ -44,7 +44,7 @@ pub(super) fn headless_app(tag: &str) -> App {
     let _ = std::fs::remove_dir_all(&dir);
     let profile = Profile::at(&dir);
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    App::new(Vec::new(), GuiOptions { private: false, new_window: true }, profile, sink)
+    App::new(Vec::new(), GuiOptions { private: false, new_window: true, from_page: None }, profile, sink)
 }
 
 /// Render HTML with our engine into a canvas.
@@ -69,7 +69,7 @@ fn frame_from(canvas: &mut Canvas, content_h: f32) -> Frame {
         origin: (0.0, 0.0),
         scale: 1.0,
         scroll: (0.0, 0.0),
-        content: (canvas.width as f32, content_h),
+        content: (canvas.width as f32, content_h), min_scroll_x: 0.0,
         background: Color::WHITE,
         #[cfg(target_os = "android")]
         hold_scroll: false,
@@ -470,11 +470,11 @@ fn session_restore_loads_only_the_active_tab() {
     let profile = Profile::at(&dir);
     let tabs: Vec<crate::profile::SessionTab> = ["a", "b", "c"]
         .iter()
-        .map(|n| crate::profile::SessionTab { history: vec![format!("https://{n}.example.test/")], index: 0, pinned: false, title: format!("Tab {n}") })
+        .map(|n| crate::profile::SessionTab { history: vec![format!("https://{n}.example.test/")], index: 0, pinned: false, title: format!("Tab {n}"), ..Default::default() })
         .collect();
     crate::profile::Session { tabs, active: 1 }.save(&profile.session_path());
     let sink: super::content::Sink = Arc::new(|_, _, _| {});
-    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false }, profile, sink);
+    let mut app = App::new(Vec::new(), GuiOptions { private: false, new_window: false, from_page: None }, profile, sink);
     app.settings.restore_session = true;
     app.open_initial_tabs();
     assert_eq!(app.tabs.len(), 3);
@@ -613,7 +613,7 @@ fn crash_page_paint_allows_recovery_from_a_later_failure() {
     app.on_content(None, id, epoch, FromContent::Committed {
         url,
         title: "This tab crashed".into(),
-        push_history: false,
+        push_history: false, source: Default::default(), opaque: false,
     });
     let frame = frame_from(&mut Canvas::new(1, 1), 1.0);
     app.on_content(None, id, epoch, FromContent::Frame(frame));
@@ -639,6 +639,21 @@ fn crash_notice_and_toolbar_are_reused_without_changing_pixels() {
     app.crash_banner = None;
     app.paint(1200, 800);
     assert!(app.canvas.data != first);
+}
+
+#[test]
+fn a_page_process_notice_stands_on_the_color_its_text_is_made_for() {
+    let _guard = lock();
+    let mut app = headless_app("process-notice");
+    let idx = tab(&mut app, "Stopped", "about:blank");
+    app.active = idx;
+    app.tabs[idx].frame = None;
+    app.tabs[idx].isolation_notice = Some(crate::gui::site_navigation::Notice::Redirects);
+    app.paint(1200, 800);
+    let area = app.chrome().page_area();
+    let corner = app.canvas.data[(area.bottom() as usize - 4) * 1200 + area.x as usize + 4];
+    // On Android the area waits for a page in the launch screen's dark color.
+    assert_eq!(corner, crate::gui::chrome::pal().chrome_bg.to_u32());
 }
 
 #[test]
@@ -668,4 +683,304 @@ fn hiding_the_app_keeps_background_tabs_and_only_pressure_discards_them() {
     assert!(app.is_backgrounded());
     app.apply_trim(80);
     assert!(app.tabs[active].discarded);
+}
+
+/// The page paints anew when the app comes back, but its thread can be busy
+/// then: until it has, the window shows what it showed before.
+#[test]
+fn the_page_in_front_keeps_its_picture_while_the_app_is_hidden() {
+    use crate::gui::content::FromContent;
+    let _guard = lock();
+    let mut app = headless_app("keep-picture");
+    let idx = app.new_tab(Some("data:text/html,x"), false);
+    app.active = idx;
+    let area = app.chrome().page_area();
+    let (aw, ah) = (area.w as u32, area.h as u32);
+    // A page of rows of many colors, painted far beyond the window, scrolled.
+    let page = |seed: u32| {
+        let mut c = Canvas::new(aw, ah * 3);
+        for (i, px) in c.data.iter_mut().enumerate() { *px = 0xff00_0000 | (i as u32 / aw + seed) * 7919 % 0xff_ffff; }
+        frame_from(&mut c, ah as f32 * 3.0)
+    };
+    // What the window shows, without the bars around the page (the loading line moves with time).
+    let show = |app: &mut App| {
+        app.paint(1200, 800);
+        app.canvas.data.chunks(1200).skip(area.y as usize).take(ah as usize).flatten().copied().collect::<Vec<u32>>()
+    };
+    let same = |a: &[u32], b: &[u32], what: &str| {
+        let bad: Vec<(usize, usize)> = a.iter().zip(b).enumerate().filter(|(_, (p, q))| p != q).map(|(i, _)| (i % 1200, i / 1200)).collect();
+        assert!(a.len() == b.len() && bad.is_empty(), "{what}: {} of {} pixels differ, from {:?} to {:?}", bad.len(), a.len(), bad.first(), bad.last());
+    };
+    let bytes = |app: &App| app.tabs[idx].frame.as_ref().map_or(0, |f| f.pixel_bytes());
+    let hide = |app: &mut App| { app.release_for_background(); app.apply_trim(20); };
+    app.tabs[idx].scroll = (0.0, 333.0);
+    app.tabs[idx].frame = Some(page(1));
+    let before = show(&mut app);
+    let empty = { let f = app.tabs[idx].frame.take(); app.tabs[idx].frame = Some(crate::gui::content::Frame { canvas: Arc::new(crate::gui::content::Pixels::none()), ..f.unwrap() }); show(&mut app) };
+    assert_ne!(before, empty);
+
+    // Hidden and back, twice, before the page has painted.
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert_eq!(bytes(&app), (aw * ah * 4) as usize, "only the visible part is kept");
+    same(&show(&mut app), &before, "the page as it was");
+    hide(&mut app);
+    same(&show(&mut app), &before, "hidden again");
+    // The page has painted: its own picture shows, and that is kept next.
+    let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
+    app.on_content(None, id, epoch, FromContent::Frame(page(5)));
+    let newer = show(&mut app);
+    assert_ne!(newer, before);
+    hide(&mut app);
+    same(&show(&mut app), &newer, "the newer picture");
+
+    // A level that waited until the app was on its way back takes nothing of the tab in front.
+    for level in [40, 60, 80] { app.apply_trim_to(level, false); }
+    same(&show(&mut app), &newer, "back after the system asked for memory");
+    hide(&mut app);
+    // The system asks for memory: nothing is kept.
+    app.apply_trim(40);
+    assert_eq!(bytes(&app), 0);
+    same(&show(&mut app), &empty, "nothing kept");
+    // Never in a window or at a zoom it was not painted for, nor for a page that has gone.
+    let mut kept = |app: &mut App| { app.tabs[idx].frame = Some(page(1)); app.tabs[idx].kept = false; hide(app); assert!(app.tabs[idx].kept); };
+    kept(&mut app);
+    app.settings.show_bookmarks_bar = !app.settings.show_bookmarks_bar;
+    show(&mut app);
+    assert_eq!(bytes(&app), 0, "another size");
+    app.settings.show_bookmarks_bar = !app.settings.show_bookmarks_bar;
+    kept(&mut app);
+    app.tabs[idx].zoom = 1.5;
+    show(&mut app);
+    assert_eq!(bytes(&app), 0, "another zoom");
+    app.tabs[idx].zoom = 1.0;
+    kept(&mut app);
+    let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
+    app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    assert!(app.tabs[idx].frame.as_ref().is_none_or(|f| f.pixel_bytes() == 0), "another page");
+    // Hidden after the commit, before the new page has painted: the picture on
+    // show is still the old page's and is not kept under the new address.
+    let next = |app: &mut App, n: u32| {
+        let epoch = app.tabs[idx].content.as_ref().unwrap().epoch;
+        app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse(&format!("https://example.test/{n}")).unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+    };
+    app.on_content(None, id, epoch, FromContent::Frame(page(1)));
+    next(&mut app, 2);
+    hide(&mut app);
+    assert!(!app.tabs[idx].kept && bytes(&app) == 0, "the page before");
+    app.on_content(None, id, epoch, FromContent::Frame(page(2)));
+    hide(&mut app);
+    assert!(app.tabs[idx].kept, "the new page has painted");
+    // Another renderer takes the tab over.
+    app.replace_renderer(idx, None);
+    assert!(!app.tabs[idx].kept && app.tabs[idx].frame.is_none(), "another renderer");
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert!(!app.tabs[idx].kept && bytes(&app) == 0, "a picture carried over to another renderer");
+    app.tabs[idx].outlived = false;
+    // A private window keeps none.
+    app.options.private = true;
+    app.tabs[idx].frame = Some(page(1));
+    hide(&mut app);
+    assert_eq!(bytes(&app), 0);
+}
+
+/// Out of view (the app hidden, or another tab in front) the next page does not
+/// paint when it takes the place of the one on show. What the user finds on the
+/// way back under its address is never a picture of the last one, whichever
+/// way that one came and in whichever order.
+#[test]
+fn no_picture_of_the_last_page_waits_under_the_address_of_the_next() {
+    use crate::gui::content::{FromContent, LayerInfo, LayerTree, Pixels, TileData, TileKey, TileLayerKind, TileUpdate, TiledFrame};
+    const PAGE: u32 = 0xff12_3456;
+    const BEHIND: u32 = 0xff65_4321;
+    let _guard = lock();
+    let frame = |tiles: bool, (w, h): (u32, u32)| {
+        let mut c = Canvas::new(w, h * 2);
+        c.data.fill(PAGE);
+        let mut f = frame_from(&mut c, h as f32 * 2.0);
+        f.background = Color::rgb(0x65, 0x43, 0x21);
+        if tiles {
+            f.canvas = Arc::new(Pixels::default());
+            let base = LayerInfo { id: 0, kind: TileLayerKind::Base, origin_dev: (0, 0), size_dev: (w, h), offset_dev: (0, 0), opaque: true, sticky: None, props: None };
+            let at = (0..h.div_ceil(256)).flat_map(|row| (0..w.div_ceil(256)).map(move |col| (col, row)));
+            let updates = at.map(|(col, row)| TileUpdate { key: TileKey { layer: 0, col: col as _, row: row as _ }, gen: 1, data: TileData::Solid(PAGE), patch: None }).collect();
+            f.tiles = Some(TiledFrame::new(Arc::new(LayerTree { layers: vec![base], scale: 1.0, background: Color::WHITE }), updates));
+        }
+        f
+    };
+    let mut wrong = Vec::new();
+    for hidden in [true, false] {
+        for tiles in [false, true] {
+            for order in ["frame commit", "commit", "frame back commit", "back commit", "frame frame commit", "commit old", "first", "first commit", "frame", "none"] {
+                let mut app = headless_app("last-picture");
+                let other = app.new_tab(Some("data:text/html,other"), false);
+                let idx = app.new_tab(Some("data:text/html,x"), false);
+                app.activate_tab(idx);
+                let (id, epoch) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch);
+                let area = app.chrome().page_area();
+                let size = (area.w as u32, area.h as u32);
+                let commit = |app: &mut App| app.on_content(None, id, epoch, FromContent::Committed { url: Url::parse("https://example.test/next").unwrap(), title: String::new(), push_history: true, source: Default::default(), opaque: false });
+                let shown = |app: &mut App, color: u32| {
+                    app.paint(1200, 800);
+                    app.canvas.data.chunks(1200).skip(area.y as usize).take(area.h as usize).flatten().filter(|p| **p == color).count()
+                };
+                app.on_content(None, id, epoch, FromContent::Frame(frame(tiles, size)));
+                assert!(shown(&mut app, PAGE) > 100_000, "the page is on show");
+                // (In view the last picture stays until the next page paints.)
+                if order.starts_with("first") { commit(&mut app); }
+                if hidden {
+                    app.in_background = true;
+                    app.release_for_background();
+                    app.apply_trim(20);
+                } else {
+                    app.activate_tab(other);
+                }
+                let back = |app: &mut App| if hidden { app.in_background = false } else { app.activate_tab(idx) };
+                let mut away = true;
+                for step in order.split(' ') {
+                    match step {
+                        // Painted before the page heard that it is out of view.
+                        "frame" => app.on_content(None, id, epoch, FromContent::Frame(frame(tiles, size))),
+                        // Of the renderer the tab had before.
+                        "old" => app.on_content(None, id, epoch.wrapping_sub(1), FromContent::Frame(frame(tiles, size))),
+                        "commit" => commit(&mut app),
+                        "back" => { back(&mut app); away = false; }
+                        _ => {}
+                    }
+                }
+                if away { back(&mut app); }
+                let (page, behind) = (shown(&mut app, PAGE), shown(&mut app, BEHIND));
+                if ["frame", "none"].contains(&order) {
+                    assert!(page > 100_000, "its own page is on show again: hidden {hidden} tiles {tiles} {order}");
+                } else if page + behind > 0 { wrong.push(format!("{} {} [{order}]: {page} pixels of the page, {behind} of its background", if hidden { "hidden" } else { "other tab" }, if tiles { "tiles" } else { "canvas" })); }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} cases:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Events that come before the time to wake up do not put it off.
+#[test]
+fn a_time_to_wake_up_is_not_put_off_by_the_events_before_it() {
+    let mut app = headless_app("wake-up");
+    let (t, ms) = (std::time::Instant::now(), std::time::Duration::from_millis);
+    assert!(!app.wake_due(t) && app.arm_wakeup(None).is_none(), "an idle window sleeps");
+    assert_eq!(app.arm_wakeup(Some(t + ms(500))), Some(t + ms(500)));
+    // An event, or a wait that ended just too early.
+    for at in [100, 300, 499] {
+        assert!(!app.wake_due(t + ms(at)));
+        assert_eq!(app.arm_wakeup(Some(t + ms(at + 500))), Some(t + ms(500)));
+    }
+    assert!(app.wake_due(t + ms(500)) && !app.wake_due(t + ms(500)), "once");
+    assert_eq!(app.arm_wakeup(Some(t + ms(1000))), Some(t + ms(1000)), "the next one");
+    assert_eq!(app.arm_wakeup(Some(t + ms(600))), Some(t + ms(600)), "a nearer one");
+    assert!(app.arm_wakeup(None).is_none() && !app.wake_due(t + ms(5000)), "nothing to wait for any more");
+}
+
+/// A tab that loads is drawn again and again only where that shows.
+#[test]
+fn a_loading_tab_asks_for_redraws_only_where_it_shows() {
+    let mut app = headless_app("loading-redraws");
+    for _ in 0..2 {
+        let id = app.next_tab_id;
+        app.next_tab_id += 1;
+        app.tabs.push(Tab::new(id));
+    }
+    app.active = app.tabs.len() - 1;
+    let behind = app.active - 1;
+    assert!(app.next_wakeup().is_none(), "nothing loads");
+    app.tabs[behind].loading = Some(Url::parse("http://localhost/").unwrap());
+    let now = std::time::Instant::now();
+    assert!(app.next_wakeup().is_some_and(|at| at >= now + std::time::Duration::from_millis(100)), "it turns in the tab bar, ten steps a second");
+    app.force_mobile = true;
+    assert!(app.next_wakeup().is_none(), "a phone has no tab bar");
+    app.active = behind;
+    assert!(app.next_wakeup().is_some(), "the line under the toolbar");
+    app.fullscreen = true;
+    assert!(app.next_wakeup().is_none(), "there is no toolbar");
+    app.force_mobile = false;
+    assert!(app.next_wakeup().is_none(), "nor a tab bar");
+}
+
+#[test]
+fn a_download_asks_for_a_redraw_only_when_what_shows_of_it_changes() {
+    use super::downloads::DownloadItem;
+    use super::loader::DownloadEvent;
+    let mut app = headless_app("download-redraws");
+    let id = app.next_tab_id;
+    app.next_tab_id += 1;
+    app.tabs.push(Tab::new(id));
+    app.active = app.tabs.len() - 1;
+    app.downloads.items.clear();
+    app.downloads.items.push(DownloadItem::new(1, "u".into(), "a.bin".into(), "/tmp/a.bin".into(), Some(1_000_000), true, Default::default()));
+    for mobile in [true, false] {
+        app.force_mobile = mobile;
+        app.downloads.get_mut(1).unwrap().done = 0;
+        app.paint(1200, 800);
+        assert!(app.next_wakeup().is_none(), "a download that stands still draws nothing");
+        // 1000 messages of a thousandth each.
+        let (mut asked, now) = (0, std::time::Instant::now());
+        for i in 1..=1000u64 {
+            app.on_download(DownloadEvent::Progress { id: 1, done: i * 1000, total: Some(1_000_000) });
+            if let Some(at) = app.next_wakeup() {
+                assert!(at >= now + std::time::Duration::from_millis(100), "ten a second at most");
+                asked += 1;
+                let before = app.canvas.data.clone();
+                app.paint(1200, 800);
+                assert!(app.canvas.data != before, "mobile {mobile}, message {i}: there is something new to see");
+                assert!(app.next_wakeup().is_none(), "once");
+            }
+        }
+        // (48 pieces of the ring.)
+        let expected = if mobile { 0..=0 } else { 40..=48 };
+        assert!(expected.contains(&asked), "mobile {mobile}: {asked} redraws");
+    }
+    // Without a size there is no ring, and nothing to draw.
+    app.downloads.get_mut(1).unwrap().total = None;
+    for (mobile, done) in [(true, 5_000_000), (false, 9_000_000)] {
+        app.force_mobile = mobile;
+        app.paint(1200, 800);
+        app.on_download(DownloadEvent::Progress { id: 1, done, total: None });
+        assert!(app.next_wakeup().is_none(), "mobile {mobile}");
+    }
+}
+
+/// The bar goes once the page answers, also when another event comes first and
+/// ends the redraws of a busy page.
+#[test]
+fn the_not_responding_bar_is_drawn_over_once_the_page_answers() {
+    let mut app = headless_app("hang-bar");
+    let id = app.next_tab_id;
+    app.next_tab_id += 1;
+    let mut tab = Tab::new(id);
+    let (handle, _) = super::content::ContentHandle::detached(id, 1, None);
+    tab.content = Some(handle);
+    app.tabs.push(tab);
+    app.active = app.tabs.len() - 1;
+    let busy = |app: &App, since| app.tabs[app.active].content.as_ref().unwrap().set_busy(since);
+    app.paint(1200, 800);
+    assert!(!app.hang_bar_outdated(), "nothing was drawn");
+    assert!(app.next_wakeup().is_none(), "nothing to wake up for");
+    busy(&app, super::content::now_ms());
+    assert!(app.next_wakeup().is_none(), "a busy page alone is not drawn again and again");
+    std::thread::sleep(super::HANG_AFTER + std::time::Duration::from_millis(50));
+    let without = app.canvas.data.clone();
+    app.paint(1200, 800);
+    assert!(app.canvas.data != without, "the bar shows");
+    assert!(app.next_wakeup().is_some() && !app.hang_bar_outdated(), "it stays while the page is busy");
+    let (bar, wait, stop) = app.hang_bar().unwrap();
+    // The page does not hear of a finger on it.
+    assert!(app.over_page_bar(bar.x + 5.0, bar.y + 5.0) && app.over_page_bar(wait.x + 5.0, wait.y + 5.0) && app.over_page_bar(stop.x + 5.0, stop.y + 5.0));
+    assert!(!app.over_page_bar(bar.x + 5.0, bar.bottom() + 5.0));
+    // Its shortest text is whole on a phone 320 wide.
+    let room = 320.0 - (bar.right() - wait.x) - 24.0;
+    let width = app.engine.fonts.measure(app.ui_font, super::chrome::UI_FONT, super::render::HANG_SHORT);
+    assert!(width <= room, "{width} of {room}");
+    busy(&app, 0);
+    assert!(app.hang_bar_outdated(), "a redraw is due");
+    assert!(!app.hang_bar_outdated(), "one is enough");
+    app.paint(1200, 800);
+    assert!(app.canvas.data == without, "the bar is gone");
+    assert!(!app.hang_bar_outdated());
 }

@@ -8,14 +8,13 @@
 //! mapped buffer with the renderer. macOS sends bounded pixel chunks before
 //! the commit and keeps all image storage in the browser.
 
-use rabbithole_engine::net::{CookieContext, FetchError, Request, Response, ResponseType, Url};
+use rabbithole_engine::net::{Initiator, CookieContext, FetchError, Request, Response, ResponseType, Url};
 use rabbithole_engine::script::{
     CacheCall, CacheReply, IdbChange, IdbChangeReply, IdbStoreUpdate, WindowInfo, WindowOpenRequest,
     IDB_SCOPE_BYTES_LIMIT, IDB_SCOPE_COUNT_LIMIT,
 };
 
 use super::wire::{Decode, Encode, Reader, WireError, Writer};
-use crate::gui::browsing_context::BlankOrigin;
 use crate::gui::content::{ContentSettings, FromContent, ToContent, ViewSize};
 
 mod cache;
@@ -121,6 +120,10 @@ pub enum ToRenderer {
     /// reading (`want_memory` false: CPU time only). The renderer answers
     /// with [`ToBrowser::Stats`] from a helper thread, never a page thread.
     StatsRequest { seq: u32, want_memory: bool },
+    /// The browser's cookies changed: the answers to [`RpcCall::CookieScript`]
+    /// this process holds are out of date. Sent once after such an answer,
+    /// and before anything the renderer could learn the change from.
+    CookiesChanged,
 }
 
 /// One face of the system font catalog (see [`ToRenderer::FontCatalog`]).
@@ -230,6 +233,8 @@ pub struct NetHeadData {
     pub content_length: Option<u64>,
     pub kind: ResponseType,
     pub url_list: Vec<Url>,
+    /// See `Response::opaque`.
+    pub opaque: bool,
 }
 
 /// What a brokered WebSocket negotiated.
@@ -257,6 +262,8 @@ pub enum ToBrowser {
     /// the browser granted this tab (`BUFFER_TILES`), the rest are colours
     /// or `Unchanged`.
     TileFrame { tab: u64, epoch: u64, meta: Vec<u8> },
+    /// The tab's document is gone: it has run what it runs on leaving.
+    Unloaded { tab: u64, epoch: u64 },
     /// The tab's busy state changed: None idle, else how long ago the
     /// current task started.
     Busy { tab: u64, epoch: u64, since_ms_ago: Option<u64> },
@@ -274,7 +281,7 @@ pub enum ToBrowser {
     NetCancel { id: u64 },
     RedirectCheckReply { id: u64, allow: bool },
     /// Open a WebSocket. The answer is `WsOpen`, then `WsData`/`WsClose` both ways.
-    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Option<Url> },
+    WsConnect { id: u64, url: Url, protocols: Vec<String>, initiator: Initiator },
     WsData { id: u64, bytes: Vec<u8> },
     WsClose { id: u64 },
     /// The sandbox the renderer entered, sent once before it starts any tab:
@@ -364,8 +371,8 @@ pub enum RpcCall {
     // Registry calls of the worker
     Ready { id: u64 },
     Acknowledge { id: u64, ticket: u64 },
-    PrepareBlank { id: u64, seed: BlankOrigin },
-    AllowJavascript { id: u64, key: String },
+    PrepareBlank { id: u64, ticket: u64 },
+    AllowJavascript { id: u64, ticket: u64 },
     // `CookieBroker`
     CookieRequestHeader { url: Url, ctx: CookieContext },
     CookieStoreResponse { url: Url, ctx: CookieContext, values: Vec<String> },
@@ -387,6 +394,12 @@ pub enum RpcCall {
     AudioOpen,
     /// Close audio stream `stream`.
     AudioClose { stream: u32 },
+    // `sessionStorage` of the calling tab
+    SessionLoad { origin: String },
+    SessionSet { origin: String, key: String, value: Option<String> },
+    SessionClear { origin: String },
+    /// Whether an entry of `cost` units still fits the session limits.
+    SessionRoom { origin: String, growth: u64 },
 }
 
 /// Answers to calls that expect one.
@@ -398,6 +411,8 @@ pub enum RpcReply {
     Id(Option<u64>),
     Info(Option<WindowInfo>),
     Text(Option<String>),
+    /// `document.cookie`, and for how many seconds none of it expires.
+    Cookies { text: String, lasts: Option<u64> },
     /// A `file:` read.
     File(Result<Response, FetchError>),
     /// `localStorage` entries of an origin.
@@ -459,6 +474,7 @@ impl Encode for ToRenderer {
             ToRenderer::FontCatalog { faces } => { w.tag(15); faces.encode(w); }
             ToRenderer::Avc(reply) => { w.tag(16); reply.encode(w); }
             ToRenderer::StatsRequest { seq, want_memory } => { w.tag(17); seq.encode(w); want_memory.encode(w); }
+            ToRenderer::CookiesChanged => w.tag(20),
             ToRenderer::ReleaseTiles { tab, epoch, buffer, slots } => { w.tag(18); tab.encode(w); epoch.encode(w); buffer.encode(w); slots.encode(w); }
             ToRenderer::ResyncTiles { tab, epoch } => { w.tag(19); tab.encode(w); epoch.encode(w); }
             ToRenderer::AudioCredit { stream, frames, latency_s } => { w.tag(13); stream.encode(w); frames.encode(w); latency_s.encode(w); }
@@ -506,6 +522,7 @@ impl Decode for ToRenderer {
             15 => ToRenderer::FontCatalog { faces: Vec::<FontFace>::decode(r)? },
             16 => ToRenderer::Avc(AvcReply::decode(r)?),
             17 => ToRenderer::StatsRequest { seq: u32::decode(r)?, want_memory: bool::decode(r)? },
+            20 => ToRenderer::CookiesChanged,
             18 => ToRenderer::ReleaseTiles { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, slots: Vec::<u32>::decode(r)? },
             19 => ToRenderer::ResyncTiles { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             t => return Err(WireError::Tag("ToRenderer", t)),
@@ -559,6 +576,7 @@ impl Encode for ToBrowser {
                 write_tile_frame_message(w, *tab, *epoch, |w| w.bytes(meta));
             }
             ToBrowser::Busy { tab, epoch, since_ms_ago } => { w.tag(2); tab.encode(w); epoch.encode(w); since_ms_ago.encode(w); }
+            ToBrowser::Unloaded { tab, epoch } => { w.tag(24); tab.encode(w); epoch.encode(w); }
             ToBrowser::Call { id, tab, epoch, call } => { w.tag(3); id.encode(w); tab.encode(w); epoch.encode(w); call.encode(w); }
             ToBrowser::Download { tab, epoch, request } => { w.tag(4); tab.encode(w); epoch.encode(w); request.encode(w); }
             ToBrowser::NetStart { id, req, cancellable, has_redirect_check } => {
@@ -605,7 +623,7 @@ impl Encode for ToBrowser {
                 buffer.encode(w);
             }
             ToBrowser::FontOpen { id, file } => { w.tag(20); id.encode(w); file.encode(w); }
-            ToBrowser::GraphicsOpen { id } => { w.tag(24); id.encode(w); }
+            ToBrowser::GraphicsOpen { id } => { w.tag(25); id.encode(w); }
             ToBrowser::Avc(request) => { w.tag(21); request.encode(w); }
             ToBrowser::Stats { seq, at_ms, cpu_ms, memory_kb, memory_is_rss, read_us } => {
                 w.tag(22); seq.encode(w); at_ms.encode(w); cpu_ms.encode(w); memory_kb.encode(w); memory_is_rss.encode(w); read_us.encode(w);
@@ -651,13 +669,14 @@ impl ToBrowser {
             0 => ToBrowser::FromTab { tab: u64::decode(r)?, epoch: u64::decode(r)?, msg: FromContent::decode_message(r, allow_inline_frame)? },
             1 => ToBrowser::Frame { tab: u64::decode(r)?, epoch: u64::decode(r)?, buffer: u32::decode(r)?, buffer_len: u64::decode(r)?, meta: r.byte_vec()? },
             2 => ToBrowser::Busy { tab: u64::decode(r)?, epoch: u64::decode(r)?, since_ms_ago: Option::<u64>::decode(r)? },
+            24 => ToBrowser::Unloaded { tab: u64::decode(r)?, epoch: u64::decode(r)? },
             3 => ToBrowser::Call { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, call: RpcCall::decode(r)? },
             4 => ToBrowser::Download { tab: u64::decode(r)?, epoch: u64::decode(r)?, request: Request::decode(r)? },
             5 => ToBrowser::NetStart { id: u64::decode(r)?, req: Request::decode(r)?, cancellable: bool::decode(r)?, has_redirect_check: bool::decode(r)? },
             6 => ToBrowser::NetAck { id: u64::decode(r)?, bytes: u32::decode(r)? },
             7 => ToBrowser::NetCancel { id: u64::decode(r)? },
             8 => ToBrowser::RedirectCheckReply { id: u64::decode(r)?, allow: bool::decode(r)? },
-            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Option::<Url>::decode(r)? },
+            9 => ToBrowser::WsConnect { id: u64::decode(r)?, url: Url::decode(r)?, protocols: Vec::<String>::decode(r)?, initiator: Initiator::decode(r)? },
             10 => ToBrowser::WsData { id: u64::decode(r)?, bytes: r.byte_vec()? },
             11 => ToBrowser::WsClose { id: u64::decode(r)? },
             12 => ToBrowser::Sandbox { layers: Vec::<String>::decode(r)? },
@@ -684,7 +703,7 @@ impl ToBrowser {
             18 => ToBrowser::AllocBuffer { id: u64::decode(r)?, tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, len: u64::decode(r)? },
             19 => ToBrowser::FreeBuffer { tab: u64::decode(r)?, epoch: u64::decode(r)?, kind: u8::decode(r)?, stream: u32::decode(r)?, buffer: u32::decode(r)? },
             20 => ToBrowser::FontOpen { id: u64::decode(r)?, file: u32::decode(r)? },
-            24 => ToBrowser::GraphicsOpen { id: u64::decode(r)? },
+            25 => ToBrowser::GraphicsOpen { id: u64::decode(r)? },
             21 => ToBrowser::Avc(AvcRequest::decode(r)?),
             23 => ToBrowser::TileFrame { tab: u64::decode(r)?, epoch: u64::decode(r)?, meta: r.byte_vec()? },
             22 => ToBrowser::Stats { seq: u32::decode(r)?, at_ms: u64::decode(r)?, cpu_ms: u64::decode(r)?, memory_kb: Option::<u64>::decode(r)?, memory_is_rss: bool::decode(r)?, read_us: u32::decode(r)? },
@@ -730,8 +749,8 @@ impl Encode for RpcCall {
             RpcCall::WindowDocumentChanged { id, url, origin } => { w.tag(8); id.encode(w); url.encode(w); origin.encode(w); }
             RpcCall::Ready { id } => { w.tag(9); id.encode(w); }
             RpcCall::Acknowledge { id, ticket } => { w.tag(10); id.encode(w); ticket.encode(w); }
-            RpcCall::PrepareBlank { id, seed } => { w.tag(11); id.encode(w); seed.encode(w); }
-            RpcCall::AllowJavascript { id, key } => { w.tag(12); id.encode(w); key.encode(w); }
+            RpcCall::PrepareBlank { id, ticket } => { w.tag(11); id.encode(w); ticket.encode(w); }
+            RpcCall::AllowJavascript { id, ticket } => { w.tag(12); id.encode(w); ticket.encode(w); }
             RpcCall::CookieRequestHeader { url, ctx } => { w.tag(13); url.encode(w); ctx.encode(w); }
             RpcCall::CookieStoreResponse { url, ctx, values } => { w.tag(14); url.encode(w); ctx.encode(w); values.encode(w); }
             RpcCall::CookieScript { url } => { w.tag(15); url.encode(w); }
@@ -749,6 +768,10 @@ impl Encode for RpcCall {
             RpcCall::Cache { origin, call } => { w.tag(27); origin.encode(w); call.encode(w); }
             RpcCall::AudioOpen => w.tag(24),
             RpcCall::AudioClose { stream } => { w.tag(25); stream.encode(w); }
+            RpcCall::SessionLoad { origin } => { w.tag(28); origin.encode(w); }
+            RpcCall::SessionSet { origin, key, value } => { w.tag(29); origin.encode(w); key.encode(w); value.encode(w); }
+            RpcCall::SessionClear { origin } => { w.tag(30); origin.encode(w); }
+            RpcCall::SessionRoom { origin, growth } => { w.tag(31); origin.encode(w); growth.encode(w); }
         }
     }
 }
@@ -772,8 +795,8 @@ impl Decode for RpcCall {
             8 => RpcCall::WindowDocumentChanged { id: u64::decode(r)?, url: Url::decode(r)?, origin: String::decode(r)? },
             9 => RpcCall::Ready { id: u64::decode(r)? },
             10 => RpcCall::Acknowledge { id: u64::decode(r)?, ticket: u64::decode(r)? },
-            11 => RpcCall::PrepareBlank { id: u64::decode(r)?, seed: BlankOrigin::decode(r)? },
-            12 => RpcCall::AllowJavascript { id: u64::decode(r)?, key: String::decode(r)? },
+            11 => RpcCall::PrepareBlank { id: u64::decode(r)?, ticket: u64::decode(r)? },
+            12 => RpcCall::AllowJavascript { id: u64::decode(r)?, ticket: u64::decode(r)? },
             13 => RpcCall::CookieRequestHeader { url: Url::decode(r)?, ctx: CookieContext::decode(r)? },
             14 => RpcCall::CookieStoreResponse { url: Url::decode(r)?, ctx: CookieContext::decode(r)?, values: Vec::<String>::decode(r)? },
             15 => RpcCall::CookieScript { url: Url::decode(r)? },
@@ -787,6 +810,10 @@ impl Decode for RpcCall {
             23 => RpcCall::IdbDelete { origin: String::decode(r)?, name: String::decode(r)? },
             24 => RpcCall::AudioOpen,
             25 => RpcCall::AudioClose { stream: u32::decode(r)? },
+            28 => RpcCall::SessionLoad { origin: String::decode(r)? },
+            29 => RpcCall::SessionSet { origin: String::decode(r)?, key: String::decode(r)?, value: Option::<String>::decode(r)? },
+            30 => RpcCall::SessionClear { origin: String::decode(r)? },
+            31 => RpcCall::SessionRoom { origin: String::decode(r)?, growth: u64::decode(r)? },
             26 => RpcCall::IdbChange { origin: String::decode(r)?, name: String::decode(r)?,
                 revision: u64::decode(r)?, change: IdbChange::decode(r)? },
             27 => RpcCall::Cache { origin: cache::origin(r)?, call: CacheCall::decode(r)? },
@@ -817,6 +844,7 @@ impl Encode for RpcReply {
             RpcReply::Audio(result) => { w.tag(9); encode_result(result, w); }
             RpcReply::IdbChange(result) => { w.tag(10); encode_result(result, w); }
             RpcReply::Cache(reply) => { w.tag(11); reply.encode(w); }
+            RpcReply::Cookies { text, lasts } => { w.tag(12); text.encode(w); lasts.encode(w); }
         }
     }
 }
@@ -844,6 +872,7 @@ impl Decode for RpcReply {
             9 => RpcReply::Audio(decode_result(r)?),
             10 => RpcReply::IdbChange(decode_result(r)?),
             11 => RpcReply::Cache(CacheReply::decode(r)?),
+            12 => RpcReply::Cookies { text: String::decode(r)?, lasts: Option::<u64>::decode(r)? },
             t => return Err(WireError::Tag("RpcReply", t)),
         })
     }
@@ -998,6 +1027,7 @@ impl Encode for NetHeadData {
         self.content_length.encode(w);
         self.kind.encode(w);
         self.url_list.encode(w);
+        self.opaque.encode(w);
     }
 }
 impl Decode for NetHeadData {
@@ -1010,6 +1040,7 @@ impl Decode for NetHeadData {
             content_length: Option::<u64>::decode(r)?,
             kind: ResponseType::decode(r)?,
             url_list: Vec::<Url>::decode(r)?,
+            opaque: bool::decode(r)?,
         })
     }
 }
@@ -1049,7 +1080,7 @@ mod tests {
             window: None, site: Some("https://child.test".into()),
             embedding: Some(Embedding {
                 name: "child".into(), partition: 3, ancestors: vec!["https://parent.test".into()],
-                scripts_disabled: true, forms_disabled: false, frame_policy: vec!["frame-src 'self'".into()],
+                scripts_disabled: true, forms_disabled: false, popups_disabled: true, frame_policy: vec!["frame-src 'self'".into()], delegation: Default::default(),
             }),
         };
         let ToRenderer::StartTab { tab: 4, epoch: 9, window: None, site, embedding: Some(embedding), .. } =
@@ -1057,7 +1088,7 @@ mod tests {
         assert_eq!(site.as_deref(), Some("https://child.test"));
         assert_eq!(embedding.partition, 3);
         assert_eq!(embedding.ancestors, ["https://parent.test"]);
-        assert!(embedding.scripts_disabled && !embedding.forms_disabled);
+        assert!(embedding.scripts_disabled && !embedding.forms_disabled && embedding.popups_disabled);
         assert!(embedding.frame_policy.is_empty());
     }
 
@@ -1078,8 +1109,8 @@ mod tests {
             RpcCall::WindowNavigate { source: 1, target: 2, url: url("https://a.example.test/"), replace: true },
             RpcCall::WindowPostMessage { source: 1, target: 2, data: "{}".into(), target_origin_key: Some("k".into()) },
             RpcCall::WindowDocumentChanged { id: 1, url: url("about:blank"), origin: "null".into() },
-            RpcCall::PrepareBlank { id: 1, seed: BlankOrigin { origin: "o".into(), key: "k".into(), base_url: url("https://a.example.test/") } },
-            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(None, &url("https://a.example.test/"), true, "GET") },
+            RpcCall::PrepareBlank { id: 1, ticket: 3 },
+            RpcCall::CookieRequestHeader { url: url("https://a.example.test/"), ctx: CookieContext::new(&Initiator::Browser, &url("https://a.example.test/"), true, "GET") },
             RpcCall::CookieStoreResponse { url: url("https://a.example.test/"), ctx: CookieContext::default(), values: vec!["a=b".into(), "c=d; Secure".into()] },
             RpcCall::CookieStoreScript { url: url("https://a.example.test/"), value: "x=y".into() },
         ];
@@ -1091,7 +1122,7 @@ mod tests {
                 assert!(from_bytes::<RpcCall>(&bytes[..n]).is_err());
             }
         }
-        for reply in [RpcReply::None, RpcReply::Bool(true), RpcReply::Id(Some(9)), RpcReply::Text(Some("a=b".into())), RpcReply::Text(None)] {
+        for reply in [RpcReply::None, RpcReply::Bool(true), RpcReply::Id(Some(9)), RpcReply::Text(Some("a=b".into())), RpcReply::Text(None), RpcReply::Cookies { text: "a=b".into(), lasts: Some(3) }, RpcReply::Cookies { text: String::new(), lasts: None }] {
             assert_eq!(format!("{:?}", from_bytes::<RpcReply>(&to_bytes(&reply)).unwrap()), format!("{reply:?}"));
         }
     }
@@ -1285,8 +1316,10 @@ mod tests {
             ancestors: vec!["https://parent.test:8443".into()],
             scripts_disabled: false,
             forms_disabled: false,
-            origin_sandboxed: false,
+            origin_sandboxed: false, popups_disabled: false,
             frame_policy: Vec::new(),
+            containers: Vec::new(),
+            fullscreen: false,
         };
         let placement = RemoteFrame {
             id: 12,
@@ -1297,7 +1330,7 @@ mod tests {
         };
         let envelope = ToBrowser::FromTab {
             tab: 4, epoch: 9,
-            msg: FromContent::RemoteFrames(Snapshot { revision: 23, frames: vec![navigation, placement] }),
+            msg: FromContent::RemoteFrames(Snapshot { revision: 23, sender: Default::default(), frames: vec![navigation, placement] }),
         };
         let ToBrowser::FromTab { tab: 4, epoch: 9, msg: FromContent::RemoteFrames(snapshot) } =
             complete_message(&envelope, decode_renderer_envelope)
@@ -1372,6 +1405,7 @@ mod tests {
             content_length: Some(5),
             kind: ResponseType::Cors,
             url_list: vec![url("https://a.example.test/"), url("https://a.example.test/x")],
+            opaque: true,
         };
         for m in [
             ToRenderer::NetHead { id: 1, result: Ok(head.clone()) },
@@ -1394,6 +1428,7 @@ mod tests {
                 id: 9,
                 payload: RpcReply::File(Ok(Response {
                     url: url("file:///tmp/a.txt"),
+                    opaque: true,
                     status: 200,
                     content_type: "text/plain".into(),
                     charset: None,
@@ -1406,14 +1441,15 @@ mod tests {
         ] {
             same(&m);
         }
-        let req = Request::get(url("https://a.example.test/")).with_header("x", "y");
+        // What crosses the wire names its client; an unset one arrives as opaque.
+        let req = Request::get(url("https://a.example.test/")).with_header("x", "y").from_client(Default::default());
         for m in [
             ToBrowser::NetStart { id: 1, req, cancellable: true, has_redirect_check: true },
-            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }), cancellable: false, has_redirect_check: false },
+            ToBrowser::NetStartNav { id: 2, tab: 3, epoch: 4, req: Request::post(url("https://a.example.test/f"), rabbithole_engine::net::Body { content_type: "text/plain".into(), data: b"x".to_vec() }).from_client(Default::default()), cancellable: false, has_redirect_check: false },
             ToBrowser::NetAck { id: 1, bytes: 65536 },
             ToBrowser::NetCancel { id: 1 },
             ToBrowser::RedirectCheckReply { id: 1, allow: false },
-            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Some(url("https://a.example.test/")) },
+            ToBrowser::WsConnect { id: 2, url: url("wss://a.example.test/s"), protocols: vec!["a".into(), "b".into()], initiator: Initiator::of(&url("https://a.example.test/")) },
             ToBrowser::WsData { id: 2, bytes: vec![9; 10] },
             ToBrowser::WsClose { id: 2 },
             ToBrowser::Sandbox { layers: vec!["seccomp".into(), "landlock".into()] },
@@ -1442,6 +1478,7 @@ mod tests {
             ToRenderer::ReleaseTiles { tab: 1, epoch: 2, buffer: 3, slots: Vec::new() },
             ToRenderer::ResyncTiles { tab: 4, epoch: 5 },
             ToRenderer::StatsRequest { seq: 10, want_memory: false },
+            ToRenderer::CookiesChanged,
             ToRenderer::FontCatalog { faces: vec![FontFace { file: 3, index: 1, family: "Example Sans".into(), full_name: "Example Sans Bold".into(), weight: 700, italic: false }] },
             ToRenderer::FontCatalog { faces: Vec::new() },
             ToRenderer::Reply { id: 3, payload: RpcReply::Audio(Ok(AudioFormat { stream: 1, rate: 48000, channels: 2, name: "null".into(), latency_s: 0.0 })) },
@@ -1459,6 +1496,11 @@ mod tests {
             RpcCall::LocalLoad { origin: "https://a.example.test".into() },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
             RpcCall::LocalSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionLoad { origin: "https://a.example.test".into() },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: Some("v".into()) },
+            RpcCall::SessionSet { origin: "o".into(), key: "k".into(), value: None },
+            RpcCall::SessionClear { origin: "o".into() },
+            RpcCall::SessionRoom { origin: "o".into(), growth: 40 },
             RpcCall::LocalClear { origin: "o".into() },
             RpcCall::IdbLoad { origin: "o".into() },
             RpcCall::IdbSave { origin: "o".into(), name: "\"db\"".into(), snapshot: vec![1, 2, 3] },
@@ -1519,6 +1561,7 @@ mod tests {
             base_url: url("https://a.example.test/"),
             origin: "https://a.example.test".into(),
             origin_key: "https://a.example.test".into(),
+            file_origin: false,
             opener: Some(4),
             closed: false,
             name: "w".into(),

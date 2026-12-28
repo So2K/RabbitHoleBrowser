@@ -79,7 +79,7 @@ pub fn is_math_function(name: &str) -> bool {
     MATH_FUNCTIONS.iter().any(|f| name.eq_ignore_ascii_case(f))
 }
 
-fn angle_deg(v: f64, unit: &str) -> Option<f64> {
+pub(crate) fn angle_deg(v: f64, unit: &str) -> Option<f64> {
     Some(match unit {
         "deg" => v,
         "rad" => v.to_degrees(),
@@ -647,7 +647,8 @@ impl Calc {
                         let p = (v - from) / (to - from);
                         // (A zero-length range gives 0 rather than NaN.)
                         let p = if p.is_nan() { 0.0 } else { p };
-                        if name == "progress" { p.clamp(0.0, 1.0) } else { p }
+                        // (progress() clamps to the range, which is empty when from == to.)
+                        if name == "progress" { if from == to { 0.0 } else { p.clamp(0.0, 1.0) } } else { p }
                     }
                     n => {
                         let x = a(0)?;
@@ -1012,6 +1013,8 @@ impl Calc {
             Calc::Pct(n) if !n.is_finite() => special(*n, "%"),
             Calc::Pct(n) => format!("{}%", fmt_number(*n)),
             Calc::Dim(n, u) if !n.is_finite() => special(*n, u),
+            // (A negative zero keeps its sign: 1 / sign(-0em) is -infinity.)
+            Calc::Dim(n, u) if *n == 0.0 && n.is_sign_negative() => format!("-0{u}"),
             Calc::Dim(n, u) => format!("{}{u}", fmt_number(*n)),
             Calc::Key(k) => k.clone(),
             Calc::Sum(v) => {
@@ -1182,6 +1185,8 @@ mod tests {
     #[test]
     fn simplified_serialization() {
         assert_eq!(css("calc(r)", &["r"]), "calc(r)");
+        // The sign of a zero dimension survives: sign(-0em) is -0.
+        assert!(css("calc(1 / sign(-0em))", &[]).contains("-0em"));
         assert_eq!(css("calc(g * 2)", &["g"]), "calc(2 * g)");
         assert_eq!(css("calc(r * .5)", &["r"]), "calc(0.5 * r)");
         assert_eq!(css("calc(g * .5 + g * .5)", &["g"]), "calc((0.5 * g) + (0.5 * g))");

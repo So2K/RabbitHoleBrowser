@@ -211,6 +211,11 @@ impl Pixels {
         Pixels { width, height, data: data.to_vec().into() }
     }
 
+    /// No picture.
+    pub fn none() -> Pixels {
+        Pixels { width: 0, height: 0, data: Vec::new().into() }
+    }
+
     /// Take the pixels of a painted canvas.
     pub fn from_canvas(canvas: &mut Canvas) -> Pixels {
         Pixels { width: canvas.width, height: canvas.height, data: std::mem::take(&mut canvas.data).into() }
@@ -226,6 +231,7 @@ pub(crate) const MOBILE_LAYER_BYTES: usize = 8 << 20;
 /// staging, when combining cached and new layers, and in the browser.
 #[cfg(any(test, target_os = "android"))]
 pub(crate) struct MobileLayerBudget {
+    layers: usize,
     remaining: usize,
     bands: usize,
     work: rabbithole_engine::layout::paint::SolidBudget,
@@ -233,16 +239,22 @@ pub(crate) struct MobileLayerBudget {
 
 #[cfg(any(test, target_os = "android"))]
 impl MobileLayerBudget {
+    /// Layers of one frame: those of a plan that are painted as bands, and the two
+    /// the worker adds over them. (A plan for tiled layers may hold more: declined
+    /// by the tiles, its bands are flattened.)
+    pub(crate) const MAX_LAYERS: usize = rabbithole_engine::layout::LayerPlan::MAX_LAYERS + 2;
+
     pub(crate) fn new() -> Self {
         // Even many single-pixel runs must fit an independent limit on
         // per-band allocations and dispatches across the whole frame.
-        Self { remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
+        Self { layers: Self::MAX_LAYERS, remaining: MOBILE_LAYER_BYTES, bands: 16384, work: Default::default() }
     }
 
     pub(crate) fn remaining(&self) -> usize { self.remaining }
     pub(crate) fn remaining_bands(&self) -> usize { self.bands }
 
     pub(crate) fn charge(&mut self, layer: &PageLayer) -> Option<()> {
+        self.layers = self.layers.checked_sub(1)?;
         self.remaining = self.remaining.checked_sub(layer.approx_bytes())?;
         self.bands = self.bands.checked_sub(layer.band_list().len())?;
         for &band in layer.solid_bands() { self.work.charge(band)?; }
@@ -286,6 +298,9 @@ pub struct Frame {
     pub mattes: Arc<Vec<rabbithole_engine::RemoteMatte>>,
     /// Document size (CSS px).
     pub content: (f32, f32),
+    /// Lowest horizontal page scroll: negative when the document overflows
+    /// to the left (`vertical-rl` roots), else 0.
+    pub min_scroll_x: f32,
     /// Page background (fills what the frame does not cover).
     pub background: Color,
     /// Scroll containers (document rect, `position: fixed`, can scroll
@@ -314,6 +329,18 @@ impl std::fmt::Debug for Frame {
 }
 
 impl Frame {
+    /// `min_scroll_x` comes from the content process, which is not trusted,
+    /// and is used as a clamp bound: anything but a finite value up to zero
+    /// reads as zero.
+    pub fn sanitize_min_scroll_x(value: f32) -> f32 {
+        if value.is_finite() && value <= 0.0 { value } else { 0.0 }
+    }
+
+    /// [`Frame::min_scroll_x`], safe to clamp with however the frame arrived.
+    pub fn min_scroll_x(&self) -> f32 {
+        Self::sanitize_min_scroll_x(self.min_scroll_x)
+    }
+
     /// Document rect (CSS px) covered by the pixels.
     #[allow(dead_code)]
     pub fn covered(&self) -> Rect {
@@ -420,7 +447,7 @@ impl Frame {
         // A zoom change is shown at the old scale until the repaint.
         let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
         let x = area.x + ((self.origin.0 - scroll.0) * s).round();
-        let y = area.y + ((self.origin.1 - scroll.1) * s).round();
+        let y = area.y + canvas_offset(self.origin.1, scroll.1, s);
         (s, x, y)
     }
 
@@ -428,7 +455,7 @@ impl Frame {
     /// painted for, whole device px (the anchor of sticky layers).
     pub(crate) fn painted_origin(&self, area: Rect, s: f32) -> (i32, i32) {
         let x = area.x + ((self.origin.0 - self.scroll.0) * s).round();
-        let y = area.y + ((self.origin.1 - self.scroll.1) * s).round();
+        let y = area.y + canvas_offset(self.origin.1, self.scroll.1, s);
         (x as i32, y as i32)
     }
 
@@ -610,6 +637,30 @@ impl Frame {
         missing
     }
 
+    /// The share (0 to 1) of that viewport's area with no painted pixels, and the part of it that lies
+    /// beyond the canvas (painted for another position): the rows the canvas does
+    /// not reach and the tiles the frame lacks (scroll stats: [`Frame::missing_px`] counts a row of
+    /// tiles with one gap as a whole gap).
+    pub fn missing_share(&self, vh: f32, scroll: f32, scale: f32) -> (f32, f32) {
+        #[cfg(target_os = "android")]
+        let scroll = if self.hold_scroll { self.scroll.1 } else { scroll };
+        let s = if (scale - self.scale).abs() < 1e-3 { scale } else { self.scale };
+        let view = vh * s;
+        if view < 1.0 {
+            return (0.0, 0.0);
+        }
+        let Some(t) = &self.tiles else {
+            let share = (self.missing_px(vh, scroll, scale) / view).min(1.0);
+            return (share, share);
+        };
+        let top = if self.origin.1 <= 0.0 { 0.0 } else { (self.origin.1 - scroll).max(0.0) };
+        let covered_bottom = self.origin.1 + self.canvas_size().1 as f32 / s;
+        let bottom = if covered_bottom >= self.content.1 - 0.5 { 0.0 } else { (scroll + vh - covered_bottom).max(0.0) };
+        let rows = ((scroll - self.origin.1) * s).round() as i32;
+        let tiles = t.missing_area(0, rows, rows + view.round() as i32) as f32 / self.canvas_size().0.max(1) as f32;
+        ((((top + bottom) * s + tiles) / view).min(1.0), ((top + bottom) * s / view).min(1.0))
+    }
+
     /// Will `blit` of the base layer at window position (`x`, `y`) overwrite
     /// every pixel `fill_rect(clip)` would touch in a `dw` x `dh` canvas?
     fn covers_at(&self, dw: u32, dh: u32, x: i32, y: i32, clip: Rect) -> bool {
@@ -676,6 +727,15 @@ pub(crate) fn clip_ints(dw: u32, dh: u32, clip: Rect) -> Option<(i32, i32, i32, 
     let cx1 = (clip.right().ceil() as i32).min(dw as i32);
     let cy1 = (clip.bottom().ceil() as i32).min(dh as i32);
     Some((cx0, cy0, cx1, cy1))
+}
+
+/// Device rows from the top of the window to the top of a canvas painted from
+/// `origin` (CSS px, on a whole device row) when the page is scrolled to
+/// `scroll`. Each position is rounded on its own, so the row shown does not
+/// depend on where the canvas starts: rounding their difference put it one row
+/// apart between canvases when the scroll was on half a device pixel.
+pub(super) fn canvas_offset(origin: f32, scroll: f32, scale: f32) -> f32 {
+    (origin * scale).round() - (scroll * scale).round()
 }
 
 /// Copy the base layer's tiles to `dst`, the window's corner at (x, y), only inside `clip`.
@@ -828,7 +888,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::WHITE,
             #[cfg(target_os = "android")]
             hold_scroll: false,
@@ -860,7 +920,7 @@ mod tests {
             remote_revision: 0,
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             mattes: Default::default(),
-            content: (2.0, 1000.0),
+            content: (2.0, 1000.0), min_scroll_x: 0.0,
             background: Color::rgb(1, 2, 3),
             #[cfg(target_os = "android")]
             hold_scroll: false,

@@ -4,9 +4,12 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc::Sender};
-use rabbithole_engine::net::{Request, Url};
+use rabbithole_engine::net::{Initiator, Request, Url};
 use rabbithole_engine::script::{WindowContext, WindowHost, WindowInfo, WindowMessage, WindowOpenRequest};
+use rabbithole_engine::LocalStorage;
 use super::content::{FromContent, Inbox, Sink, ToContent};
+use super::popup::{Blocked, Presses};
+use super::tab::ACTIVATION;
 
 const MAX_CONTEXTS: usize = 256;
 const MAX_PENDING: usize = 256;
@@ -17,10 +20,15 @@ const MAX_GLOBAL_BYTES: usize = 64 * 1024 * 1024;
 const MAX_GLOBAL_COMMANDS: usize = 4096;
 const MAX_URL_BYTES: usize = 64 * 1024;
 
+/// A tab's `sessionStorage`. It lasts as long as the tab, whatever happens to
+/// the tab's content thread or renderer, and is never written to disk.
+pub type Session = Arc<Mutex<LocalStorage>>;
+
 #[derive(Clone, Debug)]
 pub struct BlankOrigin {
     pub origin: String,
     pub key: String,
+    pub file_origin: bool,
     pub base_url: Url,
 }
 /// What a content worker asks of the context owner. In the browser process
@@ -30,8 +38,8 @@ pub struct BlankOrigin {
 pub trait ContextBackend: Send + Sync {
     fn ready(&self, id: u64, tab: u64, epoch: u64);
     fn acknowledge(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool;
-    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, seed: BlankOrigin) -> bool;
-    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, expected: &str) -> bool;
+    fn prepare_blank(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool;
+    fn allow_javascript(&self, id: u64, tab: u64, epoch: u64, ticket: u64) -> bool;
     fn host(&self, id: u64, tab: u64, epoch: u64) -> Arc<dyn WindowHost>;
 }
 
@@ -70,11 +78,12 @@ impl WindowBinding {
     pub fn acknowledge(&self, ticket: u64) -> bool {
         match &self.backend { Backend::Local(r) => r.acknowledge(self.id, self.tab, self.epoch, ticket), Backend::Remote(b) => b.acknowledge(self.id, self.tab, self.epoch, ticket) }
     }
-    pub fn prepare_blank(&self, seed: BlankOrigin) -> bool {
-        match &self.backend { Backend::Local(r) => r.prepare_blank(self.id, self.tab, self.epoch, seed), Backend::Remote(b) => b.prepare_blank(self.id, self.tab, self.epoch, seed) }
+    /// Apply the blank document the browser prepared for command `ticket`.
+    pub fn prepare_blank(&self, ticket: u64) -> bool {
+        match &self.backend { Backend::Local(r) => r.prepare_blank(self.id, self.tab, self.epoch, ticket), Backend::Remote(b) => b.prepare_blank(self.id, self.tab, self.epoch, ticket) }
     }
-    pub fn allow_javascript(&self, expected: &str) -> bool {
-        match &self.backend { Backend::Local(r) => r.allow_javascript(self.id, self.tab, self.epoch, expected), Backend::Remote(b) => b.allow_javascript(self.id, self.tab, self.epoch, expected) }
+    pub fn allow_javascript(&self, ticket: u64) -> bool {
+        match &self.backend { Backend::Local(r) => r.allow_javascript(self.id, self.tab, self.epoch, ticket), Backend::Remote(b) => b.allow_javascript(self.id, self.tab, self.epoch, ticket) }
     }
     /// The content for this binding ended (browser side bookkeeping; a
     /// renderer process leaves it to the browser, which sees the exit).
@@ -95,13 +104,20 @@ struct Record {
     queued: VecDeque<ToContent>,
     focus_when_attached: bool,
     focus_notified: bool,
+    /// The tab whose page asked for the focus last.
+    focus_asked_by: Option<u64>,
     creation_notified: bool,
+    /// The press that opened it asked for a tab in front.
+    front: bool,
     pending: BTreeMap<u64, Pending>,
     pending_bytes: usize,
+    /// What the last acknowledged command may apply, once.
+    prepared: Option<Prepared>,
 }
-struct Pending { bytes:usize, owner:Option<(u64,u64)> }
+struct Prepared { ticket: u64, blank: Option<BlankOrigin>, javascript: Option<String> }
+struct Pending { bytes:usize, owner:Option<(u64,u64)>, blank:Option<BlankOrigin>, javascript:Option<String> }
 #[derive(Default)]
-struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record> }
+struct State { next:u64, opaque:u64, ticket:u64, pending_bytes:usize, pending_commands:usize, creations:usize, records:BTreeMap<u64,Record>, sessions:BTreeMap<u64,Session>, presses:BTreeMap<u64,Arc<Presses>>, blocked:BTreeMap<u64,Blocked>, seeds:BTreeMap<u64,LocalStorage>, session_total:Arc<rabbithole_engine::SessionTotal> }
 pub struct BrowsingContexts { state: Mutex<State>, sink: Sink, nonce: u64 }
 impl BrowsingContexts {
     pub fn new(sink: Sink) -> Arc<Self> {
@@ -118,7 +134,7 @@ impl BrowsingContexts {
         }
         if s.records.len()>4096{s.records.retain(|_,r|!r.info.closed||r.owner.is_some()||!r.pending.is_empty()||r.creation_notified);}
         s.next+=1;let id=s.next;let key=self.opaque(&mut s);
-        s.records.insert(id,Record { info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,creation_notified:false,pending:BTreeMap::new(),pending_bytes:0 });
+        s.records.insert(id,Record { prepared:None, info:WindowInfo { url:Self::blank(),base_url:Self::blank(),origin:"null".into(),origin_key:key,file_origin:false,opener:None,closed:false,name:String::new() }, group:id,script_opened:false,owner:Some((tab,epoch)),creator_owner:(tab,epoch),route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:false,focus_notified:false,focus_asked_by:None,creation_notified:false,front:false,pending:BTreeMap::new(),pending_bytes:0 });
         WindowBinding { backend:Backend::Local(self.clone()),id,initial_blank:false,tab,epoch }
     }
     /// UI adopts an already reserved popup, never a second context identity.
@@ -126,8 +142,23 @@ impl BrowsingContexts {
         let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;
         if r.info.closed || !r.script_opened || r.owner.is_some() { return None; }
         r.owner=Some((tab,epoch));
+        if let Some(seed)=s.seeds.remove(&id){s.sessions.insert(tab,Arc::new(Mutex::new(seed)));}
         Some(WindowBinding {backend:Backend::Local(self.clone()),id,initial_blank:true,tab,epoch})
     }
+    /// The `sessionStorage` of `tab`, created empty when it has none.
+    pub fn session(&self,tab:u64)->Session{
+        let mut s=self.state.lock().unwrap();let total=s.session_total.clone();
+        s.sessions.entry(tab).or_insert_with(||Arc::new(Mutex::new(LocalStorage::session(total)))).clone()
+    }
+    pub fn sessions(&self)->Vec<Session>{self.state.lock().unwrap().sessions.values().cloned().collect()}
+    /// The tab closed.
+    pub fn end_session(&self,tab:u64){let mut s=self.state.lock().unwrap();s.sessions.remove(&tab);s.presses.remove(&tab);s.blocked.remove(&tab);}
+    /// The record of the user's presses in `tab`.
+    pub fn presses(&self,tab:u64)->Arc<Presses>{self.state.lock().unwrap().presses.entry(tab).or_default().clone()}
+    /// The windows blocked in `tab` since the last call.
+    pub fn take_blocked(&self,tab:u64)->Blocked{self.state.lock().unwrap().blocked.remove(&tab).unwrap_or_default()}
+    /// Did the press that opened `id` ask for a tab in front?
+    pub fn front(&self,id:u64)->bool{self.state.lock().unwrap().records.get(&id).is_some_and(|r|r.front)}
     pub(crate) fn attach(&self,id:u64,tab:u64,epoch:u64,tx:Sender<Inbox>,site_routing:bool) {
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return};
         if !r.info.closed&&r.owner==Some((tab,epoch)){r.route=Some(tx);r.site_routing=site_routing;Self::dispatch(r);}
@@ -147,6 +178,7 @@ impl BrowsingContexts {
             if r.pending.get(&ticket).is_none_or(|p|p.owner!=Some((tab,epoch))){return false;}
             let p=r.pending.remove(&ticket).unwrap();r.pending_bytes-=p.bytes;
             let current=!r.info.closed&&r.owner==Some((tab,epoch));
+            r.prepared=current.then_some(Prepared{ticket,blank:p.blank,javascript:p.javascript});
             if current{Self::dispatch(r);}
             (p.bytes,current)
         };s.pending_bytes-=bytes;s.pending_commands-=1;current
@@ -203,7 +235,7 @@ impl BrowsingContexts {
             let tickets:Vec<_>=r.pending.iter().filter(|(_,p)|p.owner==Some((tab,epoch))).map(|(&ticket,_)|ticket).collect();
             let mut bytes=0;let count=tickets.len();for ticket in tickets{bytes+=r.pending.remove(&ticket).unwrap().bytes;}
             r.pending_bytes-=bytes;
-            if r.owner==Some((tab,epoch)){r.route=None;r.ready=false;}(bytes,count)
+            if r.owner==Some((tab,epoch)){r.route=None;r.ready=false;r.prepared=None;}(bytes,count)
         };s.pending_bytes-=bytes;s.pending_commands-=count;
     }
     fn clear_unsent(s:&mut State,id:u64){
@@ -217,26 +249,35 @@ impl BrowsingContexts {
         if current{Self::clear_unsent(&mut s,id);let r=s.records.get_mut(&id).unwrap();r.info.closed=true;r.route=None;r.ready=false;r.owner=None;}
     }
     pub fn creation_consumed(&self,id:u64){let mut s=self.state.lock().unwrap();let notify=s.records.get(&id).is_some_and(|r|r.creation_notified);if notify{s.records.get_mut(&id).unwrap().creation_notified=false;s.creations-=1;}}
-    pub fn focus_consumed(&self,id:u64){if let Some(r)=self.state.lock().unwrap().records.get_mut(&id){r.focus_notified=false;}}
+    /// The tab that asked (none: the context is new).
+    pub fn focus_consumed(&self,id:u64)->Option<u64>{let mut s=self.state.lock().unwrap();let r=s.records.get_mut(&id)?;r.focus_notified=false;r.focus_asked_by.take()}
     /// Trusted UI inspection; script receives only a renderer-leased adapter.
     pub fn info(&self,id:u64)->Option<WindowInfo>{self.state.lock().unwrap().records.get(&id).map(|r|r.info.clone())}
     pub fn owner(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).and_then(|r|r.owner)}
     pub fn creator_tab(&self,id:u64)->Option<u64>{self.creator(id).map(|(tab,_)|tab)}
     pub(crate) fn creator(&self,id:u64)->Option<(u64,u64)>{self.state.lock().unwrap().records.get(&id).map(|r|r.creator_owner)}
-    pub(crate) fn prepare_blank(&self,id:u64,tab:u64,epoch:u64,seed:BlankOrigin)->bool{
+    /// The origin of the blank document prepared for `ticket`.
+    pub(crate) fn prepared_origin(&self,id:u64,ticket:u64)->Option<String>{
+        let s=self.state.lock().unwrap();let p=s.records.get(&id)?.prepared.as_ref()?;
+        if p.ticket!=ticket{return None;}p.blank.as_ref().map(|seed|seed.origin.clone())
+    }
+    pub(crate) fn prepare_blank(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
         let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
         if r.info.closed||r.owner!=Some((tab,epoch)){return false;}
-        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.base_url=seed.base_url;true
+        let Some(seed)=r.prepared.as_mut().filter(|p|p.ticket==ticket).and_then(|p|p.blank.take())else{return false};
+        r.info.url=Self::blank();r.info.origin=seed.origin;r.info.origin_key=seed.key;r.info.file_origin=seed.file_origin;r.info.base_url=seed.base_url;true
     }
-    pub(crate) fn allow_javascript(&self,id:u64,tab:u64,epoch:u64,expected:&str)->bool{
-        let s=self.state.lock().unwrap();!expected.is_empty()&&s.records.get(&id).is_some_and(|r|!r.info.closed&&r.owner==Some((tab,epoch))&&r.info.origin_key==expected)
+    pub(crate) fn allow_javascript(&self,id:u64,tab:u64,epoch:u64,ticket:u64)->bool{
+        let mut s=self.state.lock().unwrap();let Some(r)=s.records.get_mut(&id)else{return false};
+        if r.info.closed||r.owner!=Some((tab,epoch)){return false;}
+        r.prepared.as_mut().filter(|p|p.ticket==ticket).and_then(|p|p.javascript.take()).is_some_and(|key|key==r.info.origin_key)
     }
     pub fn same_document_url(&self,id:u64,url:Url){let mut s=self.state.lock().unwrap();if let Some(r)=s.records.get_mut(&id){if !r.info.closed{r.info.url=url;}}}
     fn related(s:&State,source:u64,target:u64)->bool{
         matches!((s.records.get(&source),s.records.get(&target)),(Some(a),Some(b)) if !a.info.closed&&!b.info.closed&&a.group==b.group)
     }
     fn url_bytes(url:&Url)->usize{url.scheme.len().saturating_add(url.host.len()).saturating_add(url.path.len()).saturating_add(url.query.as_ref().map_or(0,String::len)).saturating_add(url.fragment.as_ref().map_or(0,String::len)).saturating_add(url.username.len()).saturating_add(url.password.len())}
-    fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||(url.scheme=="about"&&url.path=="blank"))}
+    fn allowed_url(url:&Url)->bool{Self::url_bytes(url)<=MAX_URL_BYTES&&(matches!(url.scheme.as_str(),"http"|"https"|"data"|"javascript")||url.is_blank_document())}
     fn ticket_of(command:&ToContent)->u64{match command{ToContent::ContextNavigate{ticket,..}|ToContent::ContextMessage{ticket,..}=>*ticket,_=>unreachable!("only context commands are queued")}}
     fn dispatch(record: &mut Record) {
         if record.handoff.is_some() { return; }
@@ -260,34 +301,40 @@ impl BrowsingContexts {
             if record.site_routing { break; }
         }
     }
-    fn enqueue(s:&mut State,target:u64,bytes:usize,command:impl FnOnce(u64)->ToContent)->bool{
+    fn enqueue(s:&mut State,target:u64,bytes:usize,blank:Option<BlankOrigin>,javascript:Option<String>,command:impl FnOnce(u64)->ToContent)->bool{
         let Some(r)=s.records.get(&target)else{return false};
         if r.info.closed||r.pending.len()>=MAX_PENDING||bytes>MAX_CONTEXT_BYTES.saturating_sub(r.pending_bytes)||bytes>MAX_GLOBAL_BYTES.saturating_sub(s.pending_bytes)||s.pending_commands>=MAX_GLOBAL_COMMANDS{return false;}
         let Some(ticket)=s.ticket.checked_add(1)else{return false};s.ticket=ticket;s.pending_bytes+=bytes;s.pending_commands+=1;
-        let r=s.records.get_mut(&target).unwrap();r.pending_bytes+=bytes;r.pending.insert(ticket,Pending{bytes,owner:None});
+        let r=s.records.get_mut(&target).unwrap();r.pending_bytes+=bytes;r.pending.insert(ticket,Pending{bytes,owner:None,blank,javascript});
         r.queued.push_back(command(ticket));
         Self::dispatch(r);
         true
+    }
+    /// The request of the document `from` for `url`.
+    fn request_of(from:&WindowInfo,url:Url,noreferrer:bool)->Request{
+        let mut request=Request::get(url);
+        // An inherited blank still has a real initiator even though its URL is
+        // opaque. Keep that origin separate from the permitted referrer.
+        request.set_client(Initiator::page(&from.origin).unwrap_or_else(||Initiator::Opaque(Initiator::of(&from.url).creator().cloned())));
+        request.referer=if from.url.is_http(){Some(from.url.clone())}else{Url::parse_absolute(&format!("{}/",from.origin))};
+        if noreferrer {request.referrer_policy=rabbithole_engine::net::ReferrerPolicy::NoReferrer;}
+        request
     }
     fn navigate_locked(s:&mut State,source:u64,target:u64,url:Url,replace:bool,noreferrer:bool,base_override:Option<&Url>)->bool{
         if !Self::related(s,source,target)||!Self::allowed_url(&url){return false;}
         let from=s.records[&source].info.clone();let to=&s.records[&target].info;
         if url.scheme=="javascript"&&from.origin_key!=to.origin_key{return false;}
-        let blank=if url.scheme=="about"&&url.path=="blank"{Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
+        let blank=if url.is_blank_document(){Some(BlankOrigin{origin:from.origin.clone(),key:from.origin_key.clone(),file_origin:from.file_origin,base_url:base_override.unwrap_or(&from.base_url).clone()})}else{None};
         let javascript_origin=if url.scheme=="javascript"{Some(from.origin_key.clone())}else{None};
-        let mut request=Request::get(url);
-        // An inherited blank still has a real initiator even though its URL is
-        // opaque. Keep that origin separate from the permitted referrer.
-        request.initiator=Url::parse_absolute(&format!("{}/",from.origin));
-        request.referer=if from.url.is_http(){Some(from.url)}else{request.initiator.clone()};
-        if noreferrer {request.referrer_policy=rabbithole_engine::net::ReferrerPolicy::NoReferrer;}
+        let request=Self::request_of(&from,url,noreferrer);
         let bytes=Self::url_bytes(&request.url)
             .saturating_add(request.referer.as_ref().map_or(0,Self::url_bytes))
-            .saturating_add(request.initiator.as_ref().map_or(0,Self::url_bytes))
+            .saturating_add(request.client().creator().map_or(0,Self::url_bytes))
             .saturating_add(javascript_origin.as_ref().map_or(0,String::len))
             .saturating_add(blank.as_ref().map_or(0,|seed|Self::url_bytes(&seed.base_url).saturating_add(seed.origin.len()).saturating_add(seed.key.len())))
             .saturating_add(512);
-        Self::enqueue(s,target,bytes,|ticket|ToContent::ContextNavigate{id:target,ticket,request,replace,blank,javascript_origin})
+        let (seed,key)=(blank.clone(),javascript_origin.clone());
+        Self::enqueue(s,target,bytes,seed,key,|ticket|ToContent::ContextNavigate{id:target,ticket,request,replace,blank,javascript_origin})
     }
 }
 struct RendererWindowHost { registry:Arc<BrowsingContexts>,id:u64,tab:u64,epoch:u64 }
@@ -303,7 +350,7 @@ impl WindowHost for RendererWindowHost {
         if !self.valid(&s,request.source){return None;}
         let source=s.records.get(&request.source)?;
         if source.info.closed||source.info.origin!=request.source_origin||request.name.len()>MAX_NAME_BYTES||BrowsingContexts::url_bytes(&request.source_base_url)>MAX_URL_BYTES||request.url.as_ref().is_some_and(|url|!BrowsingContexts::allowed_url(url)){return None;}
-        let group=source.group;let owner=source.owner?;let source_info=source.info.clone();
+        let group=source.group;let owner=source.owner?;let source_info=source.info.clone();let source_origin=source_info.origin.clone();
         let special=request.name.to_ascii_lowercase();
         let existing=if matches!(special.as_str(),"_self"|"_top"|"_parent"){Some(request.source)}else if !request.noopener&&special!="_blank"&&!request.name.is_empty(){s.records.iter().find(|(_,r)|!r.info.closed&&r.group==group&&r.info.name==request.name).map(|(&id,_)|id)}else{None};
         if let Some(id)=existing{
@@ -311,10 +358,19 @@ impl WindowHost for RendererWindowHost {
             return Some(id);
         }
         if s.creations>=MAX_CONTEXTS||s.records.values().filter(|r|!r.info.closed).count()>=MAX_CONTEXTS{return None;}
+        // A new window takes a press of the user in this tab, and spends it.
+        let Some(press)=s.presses.get(&owner.0).and_then(|presses|presses.take(ACTIVATION)) else{
+            let blocked=request.url.filter(Url::is_http).map(|url|BrowsingContexts::request_of(&source_info,url,request.noreferrer));
+            // One message until the tab has read it, however often the page asks.
+            let first=!s.blocked.contains_key(&owner.0);s.blocked.entry(owner.0).or_default().add(1,blocked);
+            drop(s);
+            if first{(self.registry.sink)(owner.0,owner.1,FromContent::PopupBlocked(None));}
+            return None;
+        };
         s.next+=1;let id=s.next;
         let name=if special=="_blank"{String::new()}else{request.name};
-        s.records.insert(id,Record{info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,creation_notified:true,pending:BTreeMap::new(),pending_bytes:0});
-        if let Some(url)=request.url.filter(|url|!(url.scheme=="about"&&url.path=="blank")){
+        s.records.insert(id,Record{prepared:None,info:WindowInfo{url:BrowsingContexts::blank(),base_url:request.source_base_url.clone(),origin:source_info.origin,origin_key:source_info.origin_key,file_origin:source_info.file_origin,opener:if request.noopener{None}else{Some(request.source)},closed:false,name},group:if request.noopener{id}else{group},script_opened:true,owner:None,creator_owner:owner,route:None,site_routing:false,handoff:None,ready:false,queued:VecDeque::new(),focus_when_attached:true,focus_notified:false,focus_asked_by:None,creation_notified:true,front:!press.background,pending:BTreeMap::new(),pending_bytes:0});
+        if let Some(url)=request.url.filter(|url|!url.is_blank_document()){
             // noopener changes familiarity only after the creation navigation.
             let old=s.records[&id].group;s.records.get_mut(&id).unwrap().group=group;
             let success=BrowsingContexts::navigate_locked(&mut s,request.source,id,url,false,request.noreferrer,Some(&request.source_base_url));
@@ -322,17 +378,37 @@ impl WindowHost for RendererWindowHost {
             if !success{s.records.remove(&id);return None;}
         }
         s.creations+=1;
-        drop(s);(self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
+        // With an opener the new tab starts with a copy of this tab's area for
+        // the opener's origin, taken now: later writes stay apart. It is made
+        // without holding the registry.
+        let origin=if source_info.file_origin{"file://".to_string()}else{source_origin};
+        let area=s.sessions.get(&owner.0).filter(|_|!request.noopener&&origin!="null").cloned();
+        drop(s);
+        if let Some(area)=area{
+            let copy=area.lock().unwrap_or_else(|poisoned|poisoned.into_inner()).copy_origin(&origin);
+            let mut s=self.registry.state.lock().unwrap();
+            // Closed meanwhile: no tab will come for it.
+            if s.records.get(&id).is_some_and(|record|!record.info.closed){s.seeds.insert(id,copy);}
+        }
+        (self.registry.sink)(owner.0,owner.1,FromContent::OpenContext(id));Some(id)
     }
-    fn info(&self,id:u64)->Option<WindowInfo>{let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}s.records.get(&id).map(|r|r.info.clone())}
+    fn info(&self,id:u64)->Option<WindowInfo>{
+        let s=self.registry.state.lock().unwrap();if !self.valid(&s,self.id){return None;}
+        let own=s.records.get(&self.id)?;let r=s.records.get(&id)?;
+        // Only its own group (closed members too, `closed` stays readable), and of another origin only that and the opener.
+        if id!=self.id&&r.group!=own.group{return None;}
+        let mut info=r.info.clone();
+        if id!=self.id&&info.origin_key!=own.info.origin_key{info.url=BrowsingContexts::blank();info.base_url=BrowsingContexts::blank();info.origin="null".into();info.origin_key=String::new();info.name=String::new();}
+        Some(info)
+    }
     fn navigate(&self,source:u64,target:u64,url:Url,replace:bool)->bool{let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return false;}BrowsingContexts::navigate_locked(&mut s,source,target,url,replace,false,None)}
     fn focus(&self,source:u64,target:u64)->bool{
-        let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
+        let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target){return false;}let asker=s.records.get(&source).and_then(|r|r.owner).map(|(tab,_)|tab);let r=s.records.get_mut(&target).unwrap();r.focus_when_attached=true;r.focus_asked_by=asker;if r.focus_notified{return true;}let owner=r.owner.filter(|_|r.ready);r.focus_notified=owner.is_some();owner};
         if let Some((tab,epoch))=owner{(self.registry.sink)(tab,epoch,FromContent::FocusContext(target));}true
     }
     fn close(&self,source:u64,target:u64)->bool{
         let owner={let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||!BrowsingContexts::related(&s,source,target)||!s.records[&target].script_opened{return false;}
-            BrowsingContexts::clear_unsent(&mut s,target);
+            BrowsingContexts::clear_unsent(&mut s,target);s.seeds.remove(&target);
             let r=s.records.get_mut(&target).unwrap();r.info.closed=true;if let Some(tx)=&r.route{let _=tx.send(Inbox::Ui(ToContent::Shutdown));}r.owner};
         if let Some((tab,epoch))=owner{(self.registry.sink)(tab,epoch,FromContent::CloseContext(target));}true
     }
@@ -343,15 +419,15 @@ impl WindowHost for RendererWindowHost {
         let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source)||data.len()>MAX_MESSAGE_BYTES||!BrowsingContexts::related(&s,source,target){return false;}
         let origin=s.records[&source].info.origin.clone();
         let bytes=data.len().saturating_add(origin.len()).saturating_add(target_origin_key.as_ref().map_or(0,String::len)).saturating_add(256);
-        BrowsingContexts::enqueue(&mut s,target,bytes,|ticket|ToContent::ContextMessage{id:target,ticket,message:WindowMessage{source,data,origin,target_origin_key}})
+        BrowsingContexts::enqueue(&mut s,target,bytes,None,None,|ticket|ToContent::ContextMessage{id:target,ticket,message:WindowMessage{source,data,origin,target_origin_key}})
     }
     fn disown(&self,source:u64){let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,source){return;}if let Some(r)=s.records.get_mut(&source){r.info.opener=None;}}
     fn document_changed(&self,id:u64,url:Url,origin:String){
         let mut s=self.registry.state.lock().unwrap();if !self.valid(&s,id){return;}let Some(r)=s.records.get(&id)else{return};if r.info.closed{return;}
-        let blank=url.scheme=="about"&&url.path=="blank";
+        let blank=url.is_blank_document();
         let key=if blank{r.info.origin_key.clone()}else if origin=="null"{self.registry.opaque(&mut s)}else{origin.clone()};
-        let r=s.records.get_mut(&id).unwrap();r.info.url=url.clone();
-        if !blank{r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
+        let r=s.records.get_mut(&id).unwrap();r.info.url=url.clone();r.prepared=None;
+        if !blank{r.info.file_origin=url.scheme=="file"&&origin=="null";r.info.origin=origin;r.info.origin_key=key;r.info.base_url=url;}
     }
 }
 
@@ -361,26 +437,28 @@ mod tests {
     fn url(value:&str)->Url{Url::parse_absolute(value).unwrap()}
     fn registry()->Arc<BrowsingContexts>{BrowsingContexts::new(Arc::new(|_,_,_|{}))}
     fn request(source:u64,origin:&str,name:&str)->WindowOpenRequest{WindowOpenRequest{source,source_origin:origin.into(),source_url:url(&format!("{origin}/page")),source_base_url:url(&format!("{origin}/base/")),url:None,name:name.into(),noopener:false,noreferrer:false}}
+    /// `host`, just after the user pressed in tab 1.
+    fn pressed<'a>(registry:&BrowsingContexts,host:&'a Arc<dyn WindowHost>)->&'a Arc<dyn WindowHost>{registry.presses(1).grant();host}
     fn parent(registry:&Arc<BrowsingContexts>)->WindowBinding{
         let binding=registry.reserve_tab(1,1);binding.context().host.document_changed(binding.id,url("https://one.example.test/page"),"https://one.example.test".into());binding
     }
     #[test]
     fn renderer_rebind_keeps_identity_and_atomically_revokes_old_capability(){
         let registry=registry();let binding=parent(&registry);let old=binding.context();
-        let child=old.host.open(request(old.id,"https://one.example.test","auth")).unwrap();
+        let child=pressed(&registry,&old.host).open(request(old.id,"https://one.example.test","auth")).unwrap();
         let replacement=registry.reserve_tab(1,2);assert_eq!(replacement.id,binding.id);
         replacement.context().host.document_changed(binding.id,url("https://two.example.test/new"),"https://two.example.test".into());
-        assert!(old.host.info(binding.id).is_none());assert!(old.host.open(request(old.id,"https://one.example.test","late")).is_none());
+        assert!(old.host.info(binding.id).is_none());assert!(pressed(&registry,&old.host).open(request(old.id,"https://one.example.test","late")).is_none());
         assert!(!old.host.navigate(old.id,child,url("https://one.example.test/stale"),false));assert!(!old.host.focus(old.id,child));assert!(!old.host.close(old.id,child));assert!(!old.host.set_name(old.id,child,"stale".into()));
         assert!(!old.host.post_message(old.id,child,"payload".into(),None));
         old.host.document_changed(old.id,url("https://one.example.test/stale"),"https://one.example.test".into());
-        assert!(!registry.prepare_blank(old.id,1,1,BlankOrigin{origin:"null".into(),key:"stale".into(),base_url:url("about:blank")}));
+        assert!(!registry.prepare_blank(old.id,1,1,1));
         registry.detach(old.id,1,1);assert_eq!(registry.info(old.id).unwrap().origin,"https://two.example.test");assert!(!registry.info(old.id).unwrap().closed);
     }
     #[test]
     fn commands_before_attachment_are_fifo_and_acknowledged_by_renderer_lease(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
-        let child=host.open(request(parent.id,"https://one.example.test","auth")).unwrap();
+        let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","auth")).unwrap();
         assert!(host.navigate(parent.id,child,url("https://one.example.test/callback"),false));assert!(host.post_message(parent.id,child,"owned-clone".into(),None));
         let binding=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx,false);assert!(rx.try_recv().is_err());registry.ready(child,2,1);
         let first=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{id,ticket,request,..})=>{assert_eq!(id,child);assert_eq!(request.url.path,"/callback");ticket},_=>panic!("navigation first")};
@@ -397,7 +475,7 @@ mod tests {
         let target = url("https://other.test/callback");
         let mut open = request(parent.id, "https://one.example.test", "auth");
         open.url = Some(target.clone());
-        let id = opener.open(open).unwrap();
+        let id = pressed(&registry,&opener).open(open).unwrap();
         assert!(opener.post_message(parent.id, id, "payload".into(), Some("https://other.test".into())));
 
         let old = registry.popup_binding(id, 2, 1).unwrap();
@@ -419,7 +497,7 @@ mod tests {
         assert!(registry.send_handoff(id, 2, 2, command));
         let Inbox::ContextHandoff(ToContent::ContextNavigate { request, replace, .. }) = rx.try_recv().unwrap() else { panic!("replacement navigation") };
         assert_eq!(request.url, target);
-        assert_eq!(request.initiator, Some(url("https://one.example.test/")));
+        assert_eq!(*request.client(), Initiator::of(&url("https://one.example.test/")));
         assert_eq!(request.referer, Some(url("https://one.example.test/page")));
         assert!(!replace);
         assert!(!old.acknowledge(ticket));
@@ -457,7 +535,7 @@ mod tests {
     #[test]
     fn post_message_captures_send_origin_and_survives_sender_close(){
         let registry=registry();let parent=parent(&registry);let parent_host=parent.context().host;
-        let child=parent_host.open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let child_host=child.context().host;
+        let child=pressed(&registry,&parent_host).open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let child_host=child.context().host;
         let(tx,rx)=std::sync::mpsc::channel();registry.attach(parent.id,1,1,tx,false);registry.ready(parent.id,1,1);
         assert!(child_host.post_message(child.id,parent.id,"callback".into(),Some("https://one.example.test".into())));
         child_host.document_changed(child.id,url("https://two.example.test/callback"),"https://two.example.test".into());assert!(child_host.close(child.id,child.id));
@@ -467,19 +545,83 @@ mod tests {
     #[test]
     fn queued_javascript_cannot_cross_an_intervening_document_origin_change(){
         let registry=registry();let parent=parent(&registry);let host=parent.context().host;
-        let child=host.open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child.id,2,1,tx,false);registry.ready(child.id,2,1);
+        let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","auth")).unwrap();let child=registry.popup_binding(child,2,1).unwrap();let(tx,rx)=std::sync::mpsc::channel();registry.attach(child.id,2,1,tx,false);registry.ready(child.id,2,1);
         assert!(host.navigate(parent.id,child.id,url("javascript:document.title='injected'"),false));
-        let key=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{javascript_origin:Some(key),..})=>key,_=>panic!("guarded JS navigation")};
+        let ticket=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{javascript_origin:Some(_),ticket,..})=>ticket,_=>panic!("guarded JS navigation")};
         child.context().host.document_changed(child.id,url("https://two.example.test/"),"https://two.example.test".into());
-        assert!(!registry.allow_javascript(child.id,2,1,&key));
+        assert!(registry.acknowledge(child.id,2,1,ticket));
+        assert!(!registry.allow_javascript(child.id,2,1,ticket));
     }
+    #[test]
+    fn a_window_of_another_origin_says_only_whether_it_is_closed_and_who_opened_it(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","named")).unwrap();
+        registry.popup_binding(child,2,1).unwrap().context().host.document_changed(child,url("https://two.example.test/secret?token=1"),"https://two.example.test".into());
+        let stranger=registry.reserve_tab(9,1);
+        let seen=host.info(child).unwrap();
+        assert_eq!((seen.url.to_string(),seen.origin.as_str(),seen.origin_key.as_str(),seen.name.as_str()),("about:blank".to_string(),"null","",""));
+        assert_eq!((seen.opener,seen.closed),(Some(parent.id),false));
+        assert!(stranger.context().host.info(parent.id).is_none(),"an unrelated window");
+        assert!(host.info(stranger.id).is_none());
+        assert!(host.close(parent.id,child));
+        assert!(host.info(child).unwrap().closed,"a closed window of the group stays readable");
+        assert_eq!(host.info(parent.id).unwrap().url,url("https://one.example.test/page"));
+    }
+    #[test]
+    fn about_with_no_path_is_the_blank_document(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","empty")).unwrap();
+        assert!(host.navigate(parent.id,child,url("about:"),false));
+    }
+
+    #[test]
+    fn a_blank_document_comes_only_from_the_command_that_carried_it(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let child=pressed(&registry,&host).open(request(parent.id,"https://one.example.test","auth")).unwrap();let binding=registry.popup_binding(child,2,1).unwrap();
+        let(tx,rx)=std::sync::mpsc::channel();registry.attach(child,2,1,tx,false);registry.ready(child,2,1);
+        assert!(host.navigate(parent.id,child,url("about:blank"),false));
+        let ticket=match rx.recv().unwrap(){Inbox::Ui(ToContent::ContextNavigate{ticket,..})=>ticket,_=>panic!("blank navigation")};
+        // Not before the command is acknowledged, not for another ticket, once.
+        assert!(!binding.prepare_blank(ticket));
+        assert!(binding.acknowledge(ticket));
+        assert!(!binding.prepare_blank(ticket+1));
+        assert!(!binding.allow_javascript(ticket));
+        assert!(binding.prepare_blank(ticket));
+        assert!(!binding.prepare_blank(ticket));
+        assert_eq!(registry.info(child).unwrap().origin,"https://one.example.test");
+    }
+
     #[test]
     fn opaque_identities_and_noopener_are_not_familiar_named_targets(){
         let registry=registry();let source=registry.reserve_tab(1,1);let unrelated=registry.reserve_tab(2,1);
         let source_info=registry.info(source.id).unwrap();let other=registry.info(unrelated.id).unwrap();assert_eq!(source_info.origin,"null");assert_eq!(other.origin,"null");assert_ne!(source_info.origin_key,other.origin_key);
         let host=source.context().host;let make=|noopener|WindowOpenRequest{source:source.id,source_origin:"null".into(),source_url:url("about:blank"),source_base_url:url("https://one.example.test/base/"),url:None,name:"auth".into(),noopener,noreferrer:false};
-        let child=host.open(make(false)).unwrap();assert_eq!(host.open(make(false)),Some(child));assert_eq!(registry.info(child).unwrap().origin_key,source_info.origin_key);
-        let isolated=host.open(make(true)).unwrap();assert_ne!(child,isolated);assert_eq!(registry.info(isolated).unwrap().opener,None);assert!(!host.navigate(source.id,isolated,url("https://one.example.test/"),false));
+        let child=pressed(&registry,&host).open(make(false)).unwrap();assert_eq!(pressed(&registry,&host).open(make(false)),Some(child));assert_eq!(registry.info(child).unwrap().origin_key,source_info.origin_key);
+        let isolated=pressed(&registry,&host).open(make(true)).unwrap();assert_ne!(child,isolated);assert_eq!(registry.info(isolated).unwrap().opener,None);assert!(!host.navigate(source.id,isolated,url("https://one.example.test/"),false));
         assert!(!host.close(source.id,source.id),"normal user tabs are not script-closable");
+    }
+    #[test]
+    fn a_new_tab_copies_the_openers_area_for_its_origin_only_with_an_opener(){
+        let registry=registry();let parent=parent(&registry);let host=parent.context().host;
+        let (own,other)=("https://one.example.test","https://two.example.test");
+        let area=registry.session(1);
+        area.lock().unwrap().set(own,"k",Some("v"));area.lock().unwrap().set(other,"k",Some("elsewhere"));
+        let read=|tab:u64,origin:&str|registry.session(tab).lock().unwrap().get(origin,"k");
+        let child=pressed(&registry,&host).open(request(parent.id,own,"named")).unwrap();
+        area.lock().unwrap().set(own,"k",Some("later"));
+        registry.popup_binding(child,2,1).unwrap();
+        assert_eq!(read(2,own).as_deref(),Some("v"),"the copy is taken when the window is opened");
+        assert_eq!(read(2,other),None,"only the opener's origin");
+        registry.session(2).lock().unwrap().set(own,"k",Some("own"));
+        assert_eq!(pressed(&registry,&host).open(request(parent.id,own,"named")),Some(child));
+        assert_eq!(read(2,own).as_deref(),Some("own"),"reopening a named window copies nothing");
+        assert_eq!(read(1,own).as_deref(),Some("later"));
+        let alone=pressed(&registry,&host).open(WindowOpenRequest{noopener:true,..request(parent.id,own,"")}).unwrap();
+        registry.popup_binding(alone,3,1).unwrap();
+        assert_eq!(read(3,own),None);
+        // A renderer cannot have another origin's area copied by claiming it.
+        assert_eq!(pressed(&registry,&host).open(request(parent.id,other,"claimed")),None);
+        registry.end_session(1);
+        assert_eq!(read(1,own),None,"a closed tab's area is gone");
     }
 }

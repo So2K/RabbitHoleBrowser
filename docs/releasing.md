@@ -56,6 +56,15 @@ python3 scripts/release-version.py check
 git diff --check
 ```
 
+Check signing in through other sites with the built browser and, for the APK,
+on a phone with USB debugging. Both run 96 sign-ins over three loopback sites,
+with and without service workers, and end with one line:
+
+```sh
+python3 scripts/check-sign-in.py --browser target/release/rabbithole
+python3 scripts/check-sign-in.py --phone SERIAL
+```
+
 Build the delivered executables from that revision. Confirm their `--version`
 and the full version on `about:home`; include the revision and checksums in the
 artifact manifest. Update measured compatibility and performance records with
@@ -121,6 +130,15 @@ from the workspace root with the renderer sandbox enabled.
 ```sh
 cargo test --release --locked -p rabbithole --test isolated_frames -- --test-threads=1
 ```
+
+On a Windows machine that is also used for other work, run these tests with
+at most eight threads (`RUST_TEST_THREADS=8`) and let nothing else run, builds
+and tests inside WSL included. Windows kept a run over SSH on the eight
+efficiency cores of a machine with 20 logical processors, at normal priority
+as well, while the others were almost idle. With 20 threads some tests ran out
+of time in every run, and with seven busy processes beside them most did. The
+published version behaved the same, so repeat such failures under these
+conditions before looking for a cause in the code.
 
 The workspace tests also exercise the file broker. To run those tests
 separately on Windows, use a volume that supports NTFS directory junctions.

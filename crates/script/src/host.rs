@@ -90,7 +90,10 @@ pub struct ObserverReg {
     pub target: NodeRef,
     pub target_object: ObjectId,
     /// Removed subtrees still covered by this registration until notification.
-    pub transient_targets: Vec<NodeRef>,
+    pub transient_targets: HashSet<NodeRef>,
+    /// The page's own paint tracker: it reads only what is in the page when
+    /// it is notified, so it gets no record of nodes that are gone by then.
+    pub present_only: bool,
     pub child_list: bool,
     pub attributes: bool,
     pub character_data: bool,
@@ -100,8 +103,94 @@ pub struct ObserverReg {
     pub attribute_filter: Option<Vec<String>>,
 }
 
+/// A value and how many times it was open to changes: the same revision
+/// means the same value.
+#[derive(Default)]
+pub struct Revised<T> {
+    value: T,
+    revision: u64,
+}
+
+impl<T> std::ops::Deref for Revised<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.value }
+}
+
+impl<T> std::ops::DerefMut for Revised<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.revision += 1;
+        &mut self.value
+    }
+}
+
+/// The event types the page listens for anywhere. The embedder asks after
+/// every step of the page, and pages have thousands of listeners.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Listened {
+    /// Types with a listener or handler.
+    pub types: std::collections::HashSet<String>,
+    /// Types with a listener that may cancel the event (not passive).
+    pub blocking: std::collections::HashSet<String>,
+    /// See `ScriptHost::touch_listeners`.
+    pub touch: (bool, bool),
+}
+
+/// Debug builds, and runs with `RH_VERIFY_LISTENERS=1`, read the listener
+/// tables also when the kept answer is given, and compare.
+fn verify_listeners() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| cfg!(debug_assertions) || std::env::var("RH_VERIFY_LISTENERS").is_ok_and(|v| v == "1"))
+}
+
+impl HostState {
+    /// [`Listened`] of the listeners there are now.
+    pub(crate) fn listened(&self) -> Rc<Listened> {
+        let at = (self.listeners.revision, self.listener_counts.revision);
+        let mut kept = self.listened.borrow_mut();
+        if let Some((seen, l)) = kept.as_ref() {
+            if *seen == at {
+                if verify_listeners() { assert_eq!(**l, self.read_listened(), "the listeners changed without a new revision"); }
+                return l.clone();
+            }
+        }
+        let l = Rc::new(self.read_listened());
+        self.listened_reads.set(self.listened_reads.get() + 1);
+        *kept = Some((at, l.clone()));
+        l
+    }
+
+    fn read_listened(&self) -> Listened {
+        let mut out = Listened::default();
+        for l in self.listeners.values().flatten() {
+            if !l.passive && !l.removed.get() && !out.blocking.contains(&l.ty) { out.blocking.insert(l.ty.clone()); }
+        }
+        let (mut blocking, mut any) = (false, false);
+        for ((key, ty), count) in self.listener_counts.iter() {
+            if *count == 0 { continue; }
+            if !out.types.contains(ty) { out.types.insert(ty.clone()); }
+            if ty.starts_with("touch") || ty.starts_with("pointer") || ty.ends_with("pointercapture") { any = true; }
+            if ty != "touchstart" && ty != "touchmove" { continue; }
+            let (mut registered, mut cancels) = (0, false);
+            for l in self.listeners.get(key).into_iter().flatten().filter(|l| l.ty == *ty && !l.removed.get()) {
+                registered += 1;
+                cancels |= !l.passive;
+            }
+            blocking |= cancels || *count > registered && !matches!(key, TargetKey::Window);
+        }
+        out.touch = (blocking, any);
+        out
+    }
+}
+
 #[allow(dead_code)]
 pub struct HostState {
+    /// The document has had a user activation.
+    pub(crate) has_been_active: bool,
+    /// When the document's own transient user activation ends, on the clock
+    /// of [`crate::env::HostEnv::now_ms`].
+    pub(crate) activation_until: f64,
+    /// Which realms this one may exchange compiled modules with.
+    pub(crate) agent_cluster: std::sync::Arc<crate::agent_cluster::AgentCluster>,
     pub(crate) indexed_db: Option<crate::indexed_db::Binding>,
     pub wrappers: HashMap<NodeRef, ObjectId>,
     pub(crate) frame_retirement_epoch: u64,
@@ -123,6 +212,9 @@ pub struct HostState {
     /// Private property keys for URL <-> query-list GC edges. The keys do
     /// not root any instances; the owning objects hold the traced values.
     pub url_links: (rabbithole_js::SymbolId, rabbithole_js::SymbolId),
+    /// The same for the collections a document keeps (`node::DocumentList`
+    /// order).
+    pub document_lists: [rabbithole_js::SymbolId; 6],
     /// Request/Response internal slots (`fetch::FETCH_SLOTS` order).
     pub fetch_slots: Vec<rabbithole_js::SymbolId>,
     /// Private GC edges for files in form entries and the source of each iterator.
@@ -139,13 +231,20 @@ pub struct HostState {
     pub focus_event_view: rabbithole_js::SymbolId,
     /// Traced arguments exposed by ErrorEvent to global error handlers.
     pub error_event_arguments: rabbithole_js::SymbolId,
-    pub listeners: HashMap<TargetKey, Vec<Listener>>,
+    pub listeners: Revised<HashMap<TargetKey, Vec<Listener>>>,
     /// Count of listeners per (node, type) for fast existence checks.
-    pub listener_counts: HashMap<(TargetKey, String), usize>,
+    pub listener_counts: Revised<HashMap<(TargetKey, String), usize>>,
+    /// What the whole tables say, for the revisions it was read at.
+    pub(crate) listened: RefCell<Option<((u64, u64), Rc<Listened>)>>,
+    /// How often the tables were read through (tests).
+    pub(crate) listened_reads: std::cell::Cell<u64>,
     pub timers: Vec<Timer>,
     pub rafs: Vec<RafCallback>,
     pub next_timer_id: u32,
     pub last_frame: f64,
+    /// Number of animation-frame batches run so far: lets a canvas tell
+    /// consecutive animation frames from several draws in one frame.
+    pub frame_serial: u64,
     /// Rendering is suppressed (a view transition waits for its update
     /// callback): no animation frames run.
     pub render_suppressed: bool,
@@ -216,6 +315,10 @@ pub struct HostState {
     /// Elements focusable through a platform-provided behavior.
     pub implicitly_focusable: HashSet<NodeRef>,
     pub mutation_records: HashMap<ObjectId, Vec<MutationRecord>>,
+    /// Documents that nodes of the queued records and of the transient
+    /// targets belong to (or did): an adoption out of any other document
+    /// has no node to look for in them.
+    pub recorded_docs: HashSet<u32>,
     pub pending_observers: Vec<ObjectId>,
     /// Select wrappers with a queued selectedcontent update.
     pub pending_selectedcontent_updates: HashSet<ObjectId>,
@@ -274,8 +377,9 @@ pub struct HostState {
     pub report_buffer: std::collections::VecDeque<String>,
     /// A ReportingObserver is observing: new reports go to the JS module.
     pub reporting_observed: bool,
-    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type).
-    pub blob_urls: HashMap<String, (Vec<u8>, String)>,
+    /// `URL.createObjectURL` store: blob URL → (bytes, MIME type, the
+    /// creator's [`crate::HostEnv::origin_identity`]).
+    pub blob_urls: HashMap<String, (Vec<u8>, String, String)>,
     /// WebSocket / EventSource connections.
     pub sockets: crate::sockets::Sockets,
     /// Media players and MediaSources.
@@ -301,7 +405,6 @@ pub struct HostState {
     pub script_referrer_policies: HashMap<String, rabbithole_net::ReferrerPolicy>,
     pub service_worker: crate::service_worker::Context,
     /// Canvas 2D surfaces.
-    pub canvases: crate::canvas2d::CanvasStore,
     /// Live range / iterator slots of collected handles (see `live.rs`).
     pub live_freed: crate::live::FreedSlots,
     /// Script-created parsers (`document.open()`) of this realm's
@@ -720,7 +823,7 @@ pub(crate) fn mark_dirty() {
         let st = state();
         let mut st = st.borrow_mut();
         st.dirty = true;
-        st.render.dirty = true;
+        st.render.mutated();
     }
     with_env(|env| env.mark_dom_dirty());
 }
@@ -1760,8 +1863,18 @@ pub(crate) fn log(level: &str, msg: &str) {
     with_env(|env| env.log(level, msg));
 }
 
+/// Note why a request failed, for whoever reads the console. Script is only
+/// told that it failed: the reason can name where a redirect led or quote
+/// the headers of another origin.
+pub(crate) fn log_network_failure(what: &str, detail: &str) {
+    log("warn", &format!("Failed to load {what}: {detail}"));
+}
+
 /// Report an uncaught exception.
 pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
+    if realm.is_muted_error(e) {
+        return report_muted_error(realm, e);
+    }
     // "Report the exception": an ErrorEvent at the global (which logs it
     // unless canceled). Exceptions while reporting are only logged.
     rabbithole_tls::thread_local! {
@@ -1783,6 +1896,49 @@ pub(crate) fn report_error(realm: &mut Realm, e: &Value, context: &str) {
     log("error", &text);
 }
 
+/// "Muted errors": a classic script of another origin, loaded without CORS,
+/// shows the page only that it failed. The console gets the exception.
+pub(crate) fn report_muted_error(realm: &mut Realm, e: &Value) {
+    let _error_root = realm.root(e.clone());
+    let report = state().borrow().factories.get("reportMutedError").cloned();
+    let unhandled = report.is_none_or(|report| match realm.call(report, Value::Undefined, &[]) {
+        Ok(result) => realm.to_boolean(&result),
+        Err(_) => true,
+    });
+    if unhandled {
+        let text = quiet_error_text(realm, e);
+        with_env(|env| env.log_muted_error(&format!("Uncaught {text}")));
+    }
+}
+
+/// `N.reportMuted(e)`: whether `e` comes from a muted script; if so it has
+/// been reported as such.
+pub(crate) fn report_if_muted(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let e = args.first().cloned().unwrap_or(Value::Undefined);
+    let muted = realm.is_muted_error(&e);
+    if muted {
+        report_muted_error(realm, &e);
+    }
+    Ok(Value::Bool(muted))
+}
+
+/// An exception as text, running none of the page's code (which must not get
+/// to see the object): its own string `stack` or `message`, or the value
+/// itself when it is a primitive.
+pub(crate) fn quiet_error_text(realm: &mut Realm, e: &Value) -> String {
+    let Some(object) = e.as_object() else {
+        return realm.to_rust_string(e.clone()).unwrap_or_else(|_| "exception".into());
+    };
+    for key in ["stack", "message"] {
+        if let Some(property) = realm.get_own_property(object, &PropertyKey::str(key)) {
+            if let V::String(text) = property.value.v() {
+                return text.to_rust_string();
+            }
+        }
+    }
+    "exception".into()
+}
+
 /// Report an exception to the realm of the function that was invoked.
 pub(crate) fn report_callback_exception(realm: &mut Realm, function: ObjectId, error: Value, context: &str) {
     let _error_root = realm.root(error.clone());
@@ -1794,6 +1950,17 @@ pub(crate) fn report_callback_exception(realm: &mut Realm, function: ObjectId, e
         }
     }
     report_error(realm, &error, context);
+}
+
+/// `N.reportCallbackError(e, callback)`: for the built-in scripts that call
+/// the page's functions themselves.
+pub(crate) fn report_callback_error(realm: &mut Realm, _: Value, args: &[Value]) -> JsResult<Value> {
+    let e = args.first().cloned().unwrap_or(Value::Undefined);
+    match args.get(1).and_then(Value::as_object) {
+        Some(callback) => report_callback_exception(realm, callback, e, "callback"),
+        None => report_error(realm, &e, "callback"),
+    }
+    Ok(Value::Undefined)
 }
 
 /// Element tag of a node (lower-case) or None for non-elements.

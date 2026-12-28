@@ -221,7 +221,7 @@ impl<'a> Layouter<'a> {
             } else {
                 (w, w)
             }
-        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && (!style.writing_mode.is_vertical() || style.layout_transposed)))
+        } else if (style.contain_size || style.container_size || ((style.contain_inline_size || style.container_inline) && style.writing_mode.is_vertical() == style.layout_transposed))
             && size_containment_applies(&style)
             && b.kind != BoxKind::Image
         {
@@ -230,18 +230,29 @@ impl<'a> Layouter<'a> {
             if style.multicol && cis_w.is_none() {
                 // Columns of nothing: their widths and gaps still count.
                 crate::multicol::intrinsic(&style, (0.0, 0.0))
+            } else if b.formatting == Formatting::Grid && cis_w.is_none() {
+                // The explicit tracks of an empty grid still have a size.
+                let children = std::mem::take(&mut b.children);
+                let empty = self.intrinsic_contents(b, outer_h);
+                b.children = children;
+                empty
             } else {
                 (w, w)
             }
         } else if b.kind == BoxKind::Image {
             let pct = style.height.has_percent() || style.max_height.has_percent() || style.min_height.has_percent();
             reads_outer |= pct;
+            // A ratio without any natural or specified size contributes
+            // nothing (CSS Sizing 3 §5.2.1).
+            let sizeless = b.ratio_only && style.width.is_auto() && style.height.is_auto() && forced_h.is_none()
+                && !(style.contain_size || style.container_size || style.contain_inline_size || style.container_inline);
             let (w, _) = match forced_h {
                 // A stretched image's width follows its ratio.
                 Some(h) if style.width.is_auto() => match crate::flex::item_ratio(b) {
                     Some(r) => (h * r, h),
                     None => self.replaced_size(b, None, None, pb),
                 },
+                _ if sizeless => (0.0, 0.0),
                 _ => self.replaced_size(b, None, if pct { outer_h } else { None }, pb),
             };
             // A percentage width makes a replaced element compressible: no
@@ -252,6 +263,25 @@ impl<'a> Layouter<'a> {
                 (0.0, w)
             } else {
                 (w, w)
+            }
+        } else if rabbithole_style::is_calc_size(style.width) && b.kind != BoxKind::Image && b.formatting != Formatting::Table && {
+            // (Not when it depends on a percentage of the containing block.)
+            let w = |base: f32| rabbithole_style::resolve_calc_size(style.width, Some(base), Some(0.0));
+            w(0.0) == w(1000.0)
+        } {
+            // `width: calc-size(<basis>, ...)` contributes the expression
+            // with the basis' contribution (in the box-sizing box) as `size`.
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let kw = match rabbithole_style::calc_size_of(style.width).as_deref() {
+                Some(rabbithole_style::MathNode::CalcSize(c)) => crate::block::innermost_keyword(&c.0),
+                _ => None,
+            };
+            let extra = if style.box_sizing == BoxSizing::BorderBox { pb } else { 0.0 };
+            let at = |c: f32| rabbithole_style::resolve_calc_size(style.width, None, Some(c + extra)).map_or(c, |v| adj(v.max(0.0)));
+            match kw {
+                Some("min-content") => (at(cmin), at(cmin)),
+                Some("max-content") => (at(cmax), at(cmax)),
+                _ => (at(cmin), at(cmax)),
             }
         } else if matches!(style.width, Length::MinContent | Length::MaxContent) && b.kind != BoxKind::Image && b.formatting != Formatting::Table {
             // An intrinsic keyword width contributes that size to both
@@ -316,6 +346,36 @@ impl<'a> Layouter<'a> {
         // contribution to other formatting contexts.
         let cacheable = !reads_outer && table_available.is_none();
         result = self.finish_intrinsic(&style, result, adj);
+        // `min-width` / `max-width: calc-size(<basis>, ...)` limit the
+        // contributions with the contents' sizes as `size`.
+        if (rabbithole_style::is_calc_size(style.min_width) || rabbithole_style::is_calc_size(style.max_width))
+            && b.kind != BoxKind::Image
+            && b.formatting != Formatting::Table
+        {
+            let (cmin, cmax) = self.intrinsic_contents(b, outer_h);
+            let extra = if style.box_sizing == BoxSizing::BorderBox { pb } else { 0.0 };
+            let limit = |l: Length| -> Option<(f32, f32)> {
+                if !rabbithole_style::calc_size_needs_intrinsic(l, None) {
+                    return None;
+                }
+                let kw = match rabbithole_style::calc_size_of(l).as_deref() {
+                    Some(rabbithole_style::MathNode::CalcSize(c)) => crate::block::innermost_keyword(&c.0),
+                    _ => return None,
+                };
+                let at = |c: f32| rabbithole_style::resolve_calc_size(l, None, Some(c + extra)).map(|v| adj(v.max(0.0)));
+                match kw {
+                    Some("min-content") => Some((at(cmin)?, at(cmin)?)),
+                    Some("max-content") => Some((at(cmax)?, at(cmax)?)),
+                    _ => Some((at(cmin)?, at(cmax)?)),
+                }
+            };
+            if let Some((lo, hi)) = limit(style.max_width) {
+                result = (result.0.min(lo), result.1.min(hi));
+            }
+            if let Some((lo, hi)) = limit(style.min_width) {
+                result = (result.0.max(lo), result.1.max(hi));
+            }
+        }
         if let Some((lo, hi)) = kw_floor {
             result = (result.0.max(lo), result.1.max(hi));
         }

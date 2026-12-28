@@ -1935,7 +1935,7 @@ fn selector_text_preserves_namespace_matching_and_quoted_attribute_spaces() {
         plain.replaceSync('*|*#a > *|span:is(*.x) { color: red }');
         return [parsed,assigned,plain.cssRules[0].selectorText].join(' / ');
     })()"#);
-    assert_eq!(result, ".x > b|*[*|key='a  b'] / *|*.x > span / #a > span:is(.x)");
+    assert_eq!(result, ".x > b|*[*|key=\"a  b\"] / *|*.x > span / #a > span:is(.x)");
 }
 
 #[test]
@@ -2109,7 +2109,7 @@ fn position_visibility_is_a_supported_property() {
     let mut e = engine(true);
     let mut page = load(&mut e, "<div id=a style='position-visibility:no-overflow anchors-visible'></div><div id=b style='position-visibility:always no-overflow'></div><div id=c></div>");
     assert_eq!(eval(&e, &mut page, "[CSS.supports('position-visibility','always'),getComputedStyle(a).positionVisibility,getComputedStyle(b).positionVisibility,getComputedStyle(c).positionVisibility].join('|')"),
-        "true|anchors-visible no-overflow|anchors-visible|anchors-visible");
+        "true|anchor-visible no-overflow|anchor-visible|anchor-visible");
 }
 
 #[test]
@@ -2338,4 +2338,47 @@ fn svg_presentation_attribute_with_var() {
     let s = page.styles.get(by_id(&page, "r")).expect("styled");
     let fill = s.svg_props.iter().find(|(n, _)| n == "fill").map(|(_, v)| rabbithole_svg::tokens_to_string(v));
     assert_eq!(fill.as_deref().map(str::trim), Some("rgb(255, 0, 0)"));
+}
+
+#[test]
+fn a_position_area_inside_an_absolutely_positioned_container_is_placed_in_the_document() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>#c{position:absolute;left:50px;top:30px;width:400px;height:400px;border:2px solid}#t{position:absolute;position-anchor:--a;position-area:top left;align-self:stretch;justify-self:stretch}#a{margin:150px 0 0 100px;width:150px;height:75px;anchor-name:--a}#u{position:absolute;position-anchor:--a;justify-self:anchor-center;width:20px;height:10px;top:0}</style><div id=c><div id=t></div><div id=u></div><div id=a></div></div>");
+    let r = eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(), u = document.getElementById('u').getBoundingClientRect(); return [r.x, r.y, r.width, r.height, u.x].join(','); })()");
+    assert_eq!(r, "52,32,100,150,217");
+}
+
+#[test]
+fn position_anchor_keeps_its_keyword_and_a_number_typed_fallback_is_rejected() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<div id=a></div><div id=b style='position-anchor:none'></div><div id=c style='position-anchor:match-parent'></div><div id=d style='position-anchor:auto'></div>");
+    assert_eq!(eval(&e, &mut page, "[a,b,c,d].map(x => getComputedStyle(x).positionAnchor).join('|')"), "normal|none|match-parent|auto");
+    assert_eq!(eval(&e, &mut page, "(() => { const x = document.createElement('div'); const out = []; for (const v of ['anchor-size(width, calc(0))','anchor-size(width, min(0, 0))','anchor-size(width, 0)','anchor-size(width, 10px)','anchor-size(width, calc(1px + 0px))']) { x.style.width = ''; x.style.width = v; out.push(x.style.width !== ''); } return out.join(); })()"),
+        "false,false,true,true,true");
+}
+
+#[test]
+fn a_shadow_tree_resolves_position_try_names_in_its_outer_trees() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}@position-try --doc{left:100px}.abs{position:absolute;width:10px;left:999999px}</style><div id=host><template shadowrootmode=open><style>@position-try --own{left:200px}.abs{position:absolute;left:999999px}#a{position-try-fallbacks:--doc}#b{position-try-fallbacks:--own}#c{position-try-fallbacks:--missing}</style><div id=a class=abs></div><div id=b class=abs></div><div id=c class=abs></div></template></div>");
+    assert_eq!(eval(&e, &mut page, "['a','b','c'].map(i => host.shadowRoot.getElementById(i).offsetLeft).join()"), "100,200,999999");
+}
+
+#[test]
+fn a_position_area_target_in_an_orthogonal_writing_mode_fills_its_area() {
+    let css = "#c{position:absolute;left:50px;top:30px;width:400px;height:400px}#t{position:absolute;position-anchor:--a;align-self:stretch;justify-self:stretch;position-area:start start}#a{margin:150px 175px 0 100px;width:150px;height:75px;anchor-name:--a}";
+    let mut e = engine(true);
+    // A vertical target in a horizontal container.
+    let mut page = load(&mut e, &format!("<style>body{{margin:0}}{css}#t{{writing-mode:vertical-lr}}</style><div id=c><div id=t></div><div id=a></div></div>"));
+    assert_eq!(eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); })()"), "50,30,100,150");
+    // A horizontal target in a vertical container.
+    let mut page = load(&mut e, &format!("<style>body{{margin:0}}{css}#c{{writing-mode:vertical-lr}}</style><div id=c><div id=t style='writing-mode:horizontal-tb'></div><div id=a></div></div>"));
+    assert_eq!(eval(&e, &mut page, "(() => { const r = t.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].join(','); })()"), "50,30,100,150");
+}
+
+#[test]
+fn an_anchored_container_query_sees_the_applied_position_try_fallback() {
+    let mut e = engine(true);
+    let mut page = load(&mut e, "<style>body{margin:0}#anchor{anchor-name:--a;margin-top:100px;width:100px;height:100px}.anchored{position:absolute;position-anchor:--a;position-area:top;position-try-fallbacks:flip-block;width:100px;height:100px;container-type:anchored}.anchored+.anchored{height:200px}@container anchored(fallback: none){div{--f:no}}@container anchored(fallback: flip-block){div{--f:yes}}</style><div id=anchor></div><div class=anchored><div id=t1></div></div><div class=anchored><div id=t2></div></div>");
+    assert_eq!(eval(&e, &mut page, "[getComputedStyle(t1).getPropertyValue('--f'), getComputedStyle(t2).getPropertyValue('--f'), getComputedStyle(t1.parentNode).containerType].join()"), "no,yes,anchored");
 }

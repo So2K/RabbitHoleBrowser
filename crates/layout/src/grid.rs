@@ -6,7 +6,7 @@
 use crate::block::{Cb, Layouter, WidthMode};
 use crate::flex::{distribute, resolve_size, Axis, ItemEdges};
 use crate::float::Bfc;
-use crate::tree::{BoxKind, Flow, LayoutBox};
+use crate::tree::{BoxKind, Flow, LayoutBox, WmKind};
 use rabbithole_style::{BoxSizing, ComputedStyle, ContentDistribution, GridAutoFlow, GridLine, ItemAlign, Length, TrackListItem, TrackSize};
 use std::collections::HashSet;
 use rabbithole_gfx::Rect;
@@ -42,6 +42,9 @@ enum GridSpace {
     /// the shipped indefinite algorithm, including flexible-track sizing;
     /// it is not an intrinsic constraint or a completed per-axis result.
     LegacyIndefinite,
+    /// The same for a row axis, whose automatic minimums keep the
+    /// min-content contribution unclamped by an explicit minimum height.
+    LegacyIndefiniteRows,
 }
 
 /// Grid2 §12.1 permits one adjustment after the opposite axis is known.
@@ -149,6 +152,19 @@ fn wrapped_padding_border(wrapper: &LayoutBox, cbw: f32) -> f32 {
         let s = &r.style;
         s.padding.top.resolve_or_zero(cbw) + s.padding.bottom.resolve_or_zero(cbw) + s.border_width.top + s.border_width.bottom
     })
+}
+
+/// The preferred aspect ratio (width / height) of a grid item in physical
+/// terms. An orthogonal item's wrapper does not carry the property: its
+/// transposed inner box holds the inverted ratio.
+fn item_aspect_ratio(child: &LayoutBox) -> Option<f32> {
+    if !child.wm_wrapper {
+        return child.style.aspect_ratio();
+    }
+    if child.wm_kind == WmKind::Flip {
+        return child.children.first().and_then(|r| r.style.aspect_ratio());
+    }
+    child.children.first().filter(|r| r.style.layout_transposed).and_then(|r| r.style.aspect_ratio()).map(|r| 1.0 / r)
 }
 
 /// Physical vertical padding and border of an orthogonal item, which its
@@ -351,6 +367,8 @@ fn expand_tracks_for(style: &ComputedStyle, rows: bool, list: &[TrackListItem], 
     // (Percentages of the containing block when it is known.)
     let (own_cb, other_cb) = if rows { (cb.1, cb.0) } else { (cb.0, cb.1) };
     if let Some(v) = max.resolve_definite(own_cb) {
+        // (A minimum size above the maximum wins: CSS Sizing 3 §5.2.)
+        let v = min.resolve_definite(own_cb).map_or(v, |m| v.max(m));
         return expand_tracks(list, Some(content(v, rows)), gap);
     }
     let min = match (min.resolve_definite(own_cb), style.aspect_ratio(), other_min.resolve_definite(other_cb)) {
@@ -788,8 +806,11 @@ fn distribute_extra(tracks: &mut [Track], candidates: &[usize], extra: f32, beyo
 #[derive(Clone, Copy, PartialEq)]
 enum SpanPhase {
     /// Base sizes of tracks with intrinsic minimums, from the items'
-    /// minimum contributions (steps 3.1-3.2).
+    /// minimum contributions (step 3.1).
     IntrinsicMinimums,
+    /// Base sizes of tracks with min-content or max-content minimums, from
+    /// the items' min-content contributions (step 3.2).
+    ContentMinimums,
     /// Base sizes of tracks with max-content minimums, from max-content
     /// contributions (step 3.3).
     MaxContentMinimums,
@@ -812,6 +833,7 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
             let t = &tracks[i];
             match phase {
                 SpanPhase::IntrinsicMinimums => t.min.is_intrinsic(),
+                SpanPhase::ContentMinimums => matches!(t.min, Sizing::MinContent | Sizing::MaxContent),
                 SpanPhase::MaxContentMinimums => matches!(t.min, Sizing::MaxContent),
                 SpanPhase::IntrinsicMaximums => t.max.is_intrinsic(),
                 SpanPhase::MaxContentMaximums => max_content_max(t),
@@ -824,7 +846,8 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
     let limits_phase = matches!(phase, SpanPhase::IntrinsicMaximums | SpanPhase::MaxContentMaximums);
     let size = |t: &Track| if limits_phase { t.limit.unwrap_or(t.base) } else { t.base };
     let contribution = match phase {
-        SpanPhase::IntrinsicMinimums | SpanPhase::IntrinsicMaximums => c.min,
+        SpanPhase::IntrinsicMinimums => c.minimum,
+        SpanPhase::ContentMinimums | SpanPhase::IntrinsicMaximums => c.min,
         SpanPhase::MaxContentMinimums | SpanPhase::MaxContentMaximums => c.max,
     };
     let gaps = gap * ((c.end - c.start) as f32 - 1.0);
@@ -872,12 +895,11 @@ fn distribute_span(tracks: &[Track], c: &Contribution, gap: f32, phase: SpanPhas
     // Beyond the limits.
     if space > 0.001 {
         let beyond: Vec<usize> = match phase {
-            SpanPhase::IntrinsicMinimums => (0..affected.len()).filter(|&k| tracks[affected[k]].max.is_intrinsic()).collect(),
+            SpanPhase::IntrinsicMinimums | SpanPhase::ContentMinimums => (0..affected.len()).filter(|&k| tracks[affected[k]].max.is_intrinsic()).collect(),
             SpanPhase::MaxContentMinimums => (0..affected.len()).filter(|&k| max_content_max(&tracks[affected[k]])).collect(),
-            _ => (0..affected.len()).filter(|&k| {
-                let t = &tracks[affected[k]];
-                t.limit.is_none() || t.infinitely_growable
-            }).collect(),
+            // §12.5.1: when handling any intrinsic growth limit, the space
+            // beyond the limits goes to all the affected tracks.
+            _ => (0..affected.len()).collect(),
         };
         let beyond = if beyond.is_empty() && !limits_phase { (0..affected.len()).collect() } else { beyond };
         if !beyond.is_empty() {
@@ -901,6 +923,24 @@ fn size_tracks(tracks: &mut [Track], contribs: &[Contribution], avail: Option<f3
 }
 
 fn size_tracks_with_space(tracks: &mut [Track], contribs: &[Contribution], space: GridSpace, gap: f32, stretch: bool) {
+    if matches!(space, GridSpace::LegacyIndefinite | GridSpace::LegacyIndefiniteRows) {
+        // The compatibility sizing of an axis crossed with an inherited one
+        // never maximizes its tracks: automatic minimums take the full
+        // (min-content) contribution, as they did before the minimum
+        // contribution was kept apart from it.
+        let legacy: Vec<Contribution> = contribs
+            .iter()
+            .map(|c| {
+                // Columns took the item's min-content contribution clamped
+                // by an explicit minimum width; rows did not clamp it.
+                let min = if space == GridSpace::LegacyIndefinite { c.minimum.min(c.min) } else { c.min };
+                Contribution { min, minimum: min, ..*c }
+            })
+            .collect();
+        resolve_intrinsic_tracks(tracks, &legacy, gap);
+        complete_track_sizing(tracks, &legacy, space, gap, stretch);
+        return;
+    }
     resolve_intrinsic_tracks(tracks, contribs, gap);
     complete_track_sizing(tracks, contribs, space, gap, stretch);
 }
@@ -935,7 +975,10 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
             continue;
         }
         match t.min {
-            Sizing::MinContent | Sizing::Auto => t.base = t.base.max(c.min),
+            // §12.5 step 2: an automatic minimum takes the item's minimum
+            // contribution, a min-content minimum its min-content one.
+            Sizing::Auto => t.base = t.base.max(c.minimum),
+            Sizing::MinContent => t.base = t.base.max(c.min),
             Sizing::MaxContent => t.base = t.base.max(c.max),
             _ => {}
         }
@@ -952,6 +995,12 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
             if l < t.base {
                 t.limit = Some(t.base);
             }
+            // A content-based growth limit that is empty or only rose to the
+            // base size stays open to the spanning items below (as in
+            // Chrome): its items did not ask for that size.
+            if l < t.base && !matches!(t.max, Sizing::Fixed(_) | Sizing::Flex(_)) {
+                t.infinitely_growable = true;
+            }
         }
     }
     // §12.5 step 3: items spanning several tracks (none flexible), in
@@ -964,7 +1013,7 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
         if group.is_empty() {
             continue;
         }
-        for phase in [SpanPhase::IntrinsicMinimums, SpanPhase::MaxContentMinimums, SpanPhase::IntrinsicMaximums, SpanPhase::MaxContentMaximums] {
+        for phase in [SpanPhase::IntrinsicMinimums, SpanPhase::ContentMinimums, SpanPhase::MaxContentMinimums, SpanPhase::IntrinsicMaximums, SpanPhase::MaxContentMaximums] {
             planned.iter_mut().for_each(|p| *p = 0.0);
             let mut any = false;
             for c in &group {
@@ -978,7 +1027,7 @@ fn resolve_intrinsic_tracks(tracks: &mut [Track], contribs: &[Contribution], gap
                     continue;
                 }
                 match phase {
-                    SpanPhase::IntrinsicMinimums | SpanPhase::MaxContentMinimums => t.base += planned[i],
+                    SpanPhase::IntrinsicMinimums | SpanPhase::ContentMinimums | SpanPhase::MaxContentMinimums => t.base += planned[i],
                     SpanPhase::IntrinsicMaximums => {
                         if t.limit.is_none() {
                             t.infinitely_growable = true;
@@ -1124,12 +1173,13 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
                 }
                 fr
             }
-            GridSpace::MaxContent | GridSpace::LegacyIndefinite => {
+            GridSpace::MaxContent | GridSpace::LegacyIndefinite | GridSpace::LegacyIndefiniteRows => {
                 let mut fr: f32 = 0.0;
                 for &i in &flex_idx {
                     let f = factor(&tracks[i]);
                     if f > 0.0 {
-                        fr = fr.max(tracks[i].base / f);
+                        // (A flex factor below one divides as one: §12.7.1.)
+                        fr = fr.max(tracks[i].base / f.max(1.0));
                     }
                 }
                 for c in contribs {
@@ -1172,6 +1222,44 @@ fn complete_track_sizing(tracks: &mut [Track], contribs: &[Contribution], space:
             t.base = 0.0;
         }
     }
+}
+
+/// Whether an item has a scrollable overflow value (`hidden`, `scroll`,
+/// `auto`) in the grid axis: only then is its automatic minimum size zero
+/// in that axis (Grid Layout 2 section 6.6). `clip`, like `visible`, keeps it.
+fn scrolls_in_axis(style: &ComputedStyle, rows: bool) -> bool {
+    let scrollable = |overflow| matches!(overflow, rabbithole_style::Overflow::Hidden | rabbithole_style::Overflow::Scroll | rabbithole_style::Overflow::Auto);
+    scrollable(if rows { style.overflow_y } else { style.overflow_x })
+}
+
+/// Whether a grid container has percentage min/max sizes that resolve
+/// against its containing block: automatic repetitions fit them
+/// (Grid2 §7.2.3.2) and flexible rows are limited by a percentage
+/// `max-height` (§12.7.1) when its height is indefinite.
+pub(crate) fn sized_against_containing_block(b: &LayoutBox) -> bool {
+    b.formatting == crate::tree::Formatting::Grid
+        && !b.style.grid_lanes
+        && (b.style.min_height.has_percent() || b.style.max_height.has_percent()
+            || ((b.style.min_width.has_percent() || b.style.max_width.has_percent())
+                && b.style.grid_template_columns.iter().chain(b.style.grid_template_rows.iter()).any(|t| matches!(t, TrackListItem::Repeat { count: None, .. }))))
+}
+
+/// The content distribution of an axis as laid out left to right (or top to
+/// bottom): `left` / `right` name a physical side, which is the end of the
+/// logical axis when `mirror` (an RTL container), and `safe` overflow
+/// alignment falls back to `start` when the tracks overflow the content box
+/// (CSS Align 3 §4.4, §6).
+fn safe_content(dist: ContentDistribution, flags: rabbithole_style::AlignFlags, list: &TrackList, gap: f32, avail: Option<f32>, mirror: bool) -> ContentDistribution {
+    use rabbithole_style::AlignFlags as F;
+    let dist = if matches!(dist, ContentDistribution::FlexStart | ContentDistribution::FlexEnd) && (flags.has(F::LEFT) || flags.has(F::RIGHT)) {
+        if flags.has(F::LEFT) == mirror { ContentDistribution::FlexEnd } else { ContentDistribution::FlexStart }
+    } else {
+        dist
+    };
+    let Some(avail) = avail.filter(|_| flags.has(F::SAFE)) else { return dist };
+    let visible = list.tracks.iter().filter(|t| !t.collapsed).count();
+    let sum = list.tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
+    if sum > avail { ContentDistribution::FlexStart } else { dist }
 }
 
 /// Track offsets (start positions) and total extent, honouring gaps,
@@ -1344,7 +1432,13 @@ impl ItemBases {
 /// A definite `min-height` / `max-height` as a content-box height
 /// (lengths only).
 fn definite_height_limit(style: &ComputedStyle, cbw: f32, max: bool) -> Option<f32> {
-    let Length::Px(v) = (if max { style.max_height } else { style.min_height }) else { return None };
+    definite_height_limit_in(style, cbw, None, max)
+}
+
+/// [`definite_height_limit`] with the containing block's height, against
+/// which a percentage limit resolves.
+fn definite_height_limit_in(style: &ComputedStyle, cbw: f32, cb_h: Option<f32>, max: bool) -> Option<f32> {
+    let v = (if max { style.max_height } else { style.min_height }).resolve_definite(cb_h)?;
     let pad = crate::block::resolve_edges(&style.padding, cbw);
     let pb = pad.top + pad.bottom + style.border_width.top + style.border_width.bottom;
     let v = if style.box_sizing == BoxSizing::BorderBox { v - pb } else { v };
@@ -1355,15 +1449,19 @@ fn definite_height_limit(style: &ComputedStyle, cbw: f32, max: bool) -> Option<f
 /// `min-height` are maximized/stretched/flexed in that size instead
 /// (§12.6-12.8); flexible rows that make it taller than `max-height` are
 /// redone in that size (§12.7.1). Returns the size used.
-fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style: &ComputedStyle, cbw: f32, gap: f32, stretch: bool) -> Option<f32> {
+fn resize_rows_to_limits(tracks: &mut [Track], contribs: &[Contribution], style: &ComputedStyle, cbw: f32, cb_h: Option<f32>, gap: f32, stretch: bool) -> Option<f32> {
     let visible = tracks.iter().filter(|t| !t.collapsed).count();
     let used = tracks.iter().map(|t| t.base).sum::<f32>() + gap * visible.saturating_sub(1) as f32;
-    if let Some(min) = definite_height_limit(style, cbw, false).filter(|&min| used + 0.01 < min) {
+    if let Some(min) = definite_height_limit_in(style, cbw, cb_h, false).filter(|&min| used + 0.01 < min) {
         size_tracks_with_space(tracks, contribs, GridSpace::Definite(min), gap, stretch);
         return Some(min);
     }
-    if let Some(max) = definite_height_limit(style, cbw, true).filter(|&max| used > max + 0.01 && tracks.iter().any(|t| t.is_flex())) {
-        size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+    if let Some(max) = definite_height_limit_in(style, cbw, cb_h, true).filter(|&max| used > max + 0.01) {
+        // (Only flexible rows are sized again: the others keep their sizes
+        // and are aligned in the clamped height.)
+        if tracks.iter().any(|t| t.is_flex()) {
+            size_tracks_with_space(tracks, contribs, GridSpace::Definite(max), gap, stretch);
+        }
         return Some(max);
     }
     None
@@ -1432,8 +1530,21 @@ impl<'a> Layouter<'a> {
         self.grid_layouts += 1;
         if self.grid_publication.enabled() { b.used_grid_tracks = [None, None]; }
         b.subgrid_baselines = None;
+        // Size containment (CSS Contain 2 §3.1): the automatic height is that
+        // of the same grid without items.
+        let empty_height = (cb.height.is_none()
+            && (b.style.contain_size || b.style.container_size)
+            && b.style.contain_intrinsic_height.is_none()
+            && !b.children.is_empty())
+        .then(|| {
+            let children = std::mem::take(&mut b.children);
+            let height = self.layout_grid(b, cb);
+            b.children = children;
+            height
+        });
         if b.style.grid_lanes || subgrid::inherits_stacking(b) {
-            return self.layout_grid_lanes(b, cb);
+            let height = self.layout_grid_lanes(b, cb);
+            return empty_height.unwrap_or(height);
         }
         let style = b.style.clone();
         let cbw = cb.width;
@@ -1457,7 +1568,7 @@ impl<'a> Layouter<'a> {
             let spaces=[phases::AvailableSpace::Definite(cbw),cb.height.map(phases::AvailableSpace::Definite).unwrap_or(phases::AvailableSpace::Indefinite)];
             let inputs=traversal::ordinary_inputs(b,spaces,[col_gap,row_gap]);
             (cols,rows)=self.ordinary_grid_axis_tracks(b,&items,cols,rows,inputs,phases::OperationKind::Layout,cbw);
-            col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+            col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
         } else {
             let mut col_contribs=Vec::new();
             let mut row_contribs=Vec::new();
@@ -1473,7 +1584,7 @@ impl<'a> Layouter<'a> {
                 col_contribs=if project {self.projected_columns(b,&items,&cols,Some(&rows),col_gap,row_gap,cbw,GridGeometry{inline:Some(cbw),block:cb.height},MeasurePhase::Initial)} else {self.column_contributions(b,&items,cbw,Some((&cols,col_gap)),Some((&rows,row_gap)))};
                 size_tracks(&mut cols.tracks, &col_contribs, Some(cbw), col_gap, col_stretch);
             }
-            col_pos = subgrid::positions(&cols, col_gap, Some(cbw), style.justify_content).0;
+            col_pos = subgrid::positions(&cols, col_gap, Some(cbw), safe_content(style.justify_content, style.justify_content_flags, &cols, col_gap, Some(cbw), mirror)).0;
 
             // Row sizing: contributions are item heights at their column width.
             if rows.inherited.is_none() {
@@ -1484,13 +1595,13 @@ impl<'a> Layouter<'a> {
                 // min-height is the free space for maximizing, flexible and
                 // stretched tracks.
                 if cb.height.is_none() && space == GridSpace::MaxContent {
-                    row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, row_gap, row_stretch).or(row_avail);
+                    row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, self.repeat_cb.1, row_gap, row_stretch).or(row_avail);
                 }
                 // Grid2 §7.2.1: percentage rows of an indefinite height
                 // sized the grid as `auto`; they then resolve against the
                 // resulting content height for laying out the items.
                 if cb.height.is_none() && row_avail.is_none() && rows.tracks.iter().any(|t| t.deferred.is_some()) {
-                    let height = subgrid::positions(&rows, row_gap, row_avail, style.align_content).1;
+                    let height = subgrid::positions(&rows, row_gap, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, row_gap, row_avail, false)).1;
                     for t in rows.tracks.iter_mut() {
                         if let Some(size) = t.deferred.take() {
                             (t.min, t.max) = sizing_of(&size, Some(height));
@@ -1512,7 +1623,7 @@ impl<'a> Layouter<'a> {
                     let adjusted=self.projected_columns(b,&items,&cols,Some(&rows),col_gap,row_gap,cbw,GridGeometry{inline:Some(cbw),block:cb.height},MeasurePhase::Adjusted);
                     if adjusted!=col_contribs {
                         size_tracks(&mut cols.tracks,&adjusted,Some(cbw),col_gap,col_stretch);
-                        col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+                        col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
                     }
                 }
                 if rows.inherited.is_none() {
@@ -1542,29 +1653,29 @@ impl<'a> Layouter<'a> {
                     self.column_baseline_shims(b,&items,&mut adjusted,cbw,Some(&col_template),Some((&used_rows,row_gap)));
                     cols=col_template;
                     size_tracks(&mut cols.tracks,&adjusted,Some(cbw),col_gap,col_stretch);
-                    col_pos=subgrid::positions(&cols,col_gap,Some(cbw),style.justify_content).0;
+                    col_pos=subgrid::positions(&cols,col_gap,Some(cbw),safe_content(style.justify_content,style.justify_content_flags,&cols,col_gap,Some(cbw),mirror)).0;
                     rows=row_template;
                     row_contribs=self.row_contributions(b,&items,&cols,&col_pos,col_gap,cbw,&rows,row_gap);
                     let space=subgrid::standalone_space(b,true,cb.height);
                     size_tracks_with_space(&mut rows.tracks,&row_contribs,space,row_gap,row_stretch);
                     if cb.height.is_none() && space == GridSpace::MaxContent {
-                        row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, row_gap, row_stretch).or(cb.height);
+                        row_avail = resize_rows_to_limits(&mut rows.tracks, &row_contribs, &style, cbw, self.repeat_cb.1, row_gap, row_stretch).or(cb.height);
                     }
                 }
             }
         }
-        let (mut row_pos, rows_extent) = subgrid::positions(&rows, row_gap, row_avail, style.align_content);
+        let (mut row_pos, rows_extent) = subgrid::positions(&rows, row_gap, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, row_gap, row_avail, false));
         let rows_extent = content_height.unwrap_or(rows_extent);
         // A percentage row gap of an indefinite height is zero for sizing,
         // then resolves against the resulting height for layout (CSS Align 3 §8.1).
         let row_gap = if cb.height.is_none() && rows.inherited.is_none() && !style.row_gap_normal && matches!(style.row_gap, Length::Percent(_) | Length::Calc(..) | Length::Math(_)) {
             // (Against the content height the container takes: the rows'
             // extent within its definite min-/max-height.)
-            let min_h = definite_height_limit(&style, cbw, false).unwrap_or(0.0);
-            let max_h = definite_height_limit(&style, cbw, true).unwrap_or(f32::INFINITY);
+            let min_h = definite_height_limit_in(&style, cbw, self.repeat_cb.1, false).unwrap_or(0.0);
+            let max_h = definite_height_limit_in(&style, cbw, self.repeat_cb.1, true).unwrap_or(f32::INFINITY);
             let used = style.row_gap.resolve_or_zero(rows_extent.min(max_h).max(min_h)).max(0.0);
             if used != row_gap {
-                row_pos = subgrid::positions(&rows, used, row_avail, style.align_content).0;
+                row_pos = subgrid::positions(&rows, used, row_avail, safe_content(style.align_content, style.align_content_flags, &rows, used, row_avail, false)).0;
             }
             used
         } else {
@@ -1610,6 +1721,16 @@ impl<'a> Layouter<'a> {
                 let (x, w, m) = (child.rect.x, child.rect.w, child.margin);
                 child.translate(2.0 * content_x + cbw - 2.0 * x - w - m.right + m.left, 0.0);
             }
+        }
+        if matches!(b.column_groups.as_deref(), Some(crate::multicol::ColumnGroups::Flex(_))) {
+            b.column_groups = None;
+        }
+        if self.in_column_flow && b.flow == Flow::InFlow
+            && items.iter().all(|it| it.area.row.1 == it.area.row.0 + 1 && !rows.tracks.get(it.area.row.0 as usize).is_some_and(|t| t.collapsed))
+        {
+            let tracks: Vec<(f32, f32)> = rows.tracks.iter().zip(&row_pos).map(|(t, &y)| (y, t.base)).collect();
+            let placed = items.iter().filter(|it| b.children[it.idx].flow != Flow::Absolute).map(|it| (it.idx, it.area.row.0 as usize)).collect();
+            crate::multicol::record_grid_rows(b, &tracks, placed, row_gap);
         }
         // Gap decorations (CSS Gaps 1), only for containers with rules.
         if crate::gap_rules::has_rules(&style) {
@@ -1770,7 +1891,7 @@ impl<'a> Layouter<'a> {
             b.used_grid_tracks[0] = resolved::capture(b, false, &cols, GridSpace::Definite(cbw), &mut self.grid_work);
             b.used_grid_tracks[1] = resolved::capture(b, true, &rows, subgrid::standalone_space(b, true, cb.height), &mut self.grid_work);
         }
-        rows_extent.max(0.0)
+        empty_height.unwrap_or(rows_extent).max(0.0)
     }
 
     /// Build tracks, resolve placements (§8) and collapse auto-fit tracks.
@@ -1899,8 +2020,13 @@ impl<'a> Layouter<'a> {
             }
         }
         b.grid_items_overlap = overlap;
-        // Items with a span larger than the minor axis grow the explicit grid.
+        // Items with a span larger than the minor axis grow the explicit grid,
+        // as do those with a definite minor position (§8.5 step 2: the
+        // implicit grid contains every column line an item names).
         for p in &pending {
+            if let Ok((_, end)) = if column_flow { p.row } else { p.col } {
+                n_minor = n_minor.max(end);
+            }
             let minor_span = if column_flow {
                 match p.row {
                     Err(k) => k,
@@ -2139,6 +2265,12 @@ impl<'a> Layouter<'a> {
         (items, cols, rows)
     }
 
+    /// Whether `overflow` does not make the item a scroll container: text
+    /// fields (`<input>`) ignore it (CSS Overflow 3 section 3).
+    fn ignores_overflow(&self, child: &LayoutBox) -> bool {
+        child.node.is_some_and(|n| self.ctx.doc.tag(n) == Some("input"))
+    }
+
     /// Column contributions: min-/max-content widths incl. margins/padding/border.
     fn column_contributions(&mut self,b:&mut LayoutBox,items:&[GridItem],cbw:f32,cols:Option<(&TrackList,f32)>,rows:Option<(&TrackList,f32)>)->Vec<Contribution> {
         let mut out:Vec<Contribution>=items.iter().map(|it|self.column_contribution(&mut b.children[it.idx],it,cbw,ItemBases::new(it,cols,rows))).collect();
@@ -2234,9 +2366,13 @@ impl<'a> Layouter<'a> {
         let pct=|l:Length|matches!(l,Length::Percent(_)|Length::Calc(..)|Length::Math(_));
         // A preferred aspect ratio transfers a block size definite against
         // fixed rows (Grid2 §6.6 / CSS Sizing 4 §5).
-        let ratio_width=match (child.style.aspect_ratio(),child.kind) {
-            (Some(r),k) if k!=BoxKind::Image&&r>0.&&child.style.width.is_auto()&&pct(child.style.height)=>bases.row_basis.and_then(|basis|resolve_size(child.style.height,Some(basis),bb,it.edges.pb_v)).map(|h|{
-                if bb {((h+it.edges.pb_v)*r-it.edges.pb_h).max(0.)} else {h*r}
+        // (An orthogonal item's padding and border sit in its wrapper's box.)
+        let wrapped=child.wm_wrapper&&it.edges.pb_h==0.;
+        let (pbh,pbv)=if wrapped {(wrapped_padding_border(child,cbw),wrapped_padding_border_v(child,cbw))} else {(it.edges.pb_h,it.edges.pb_v)};
+        let ratio_width=match (item_aspect_ratio(child),child.kind) {
+            (Some(r),k) if k!=BoxKind::Image&&r>0.&&child.style.width.is_auto()&&pct(child.style.height)=>bases.row_basis.and_then(|basis|resolve_size(child.style.height,Some(basis),bb,pbv)).map(|h|{
+                let w=if bb {((h+pbv)*r-pbh).max(0.)} else {h*r};
+                if wrapped {w+pbh} else {w}
             }),
             _=>None,
         };
@@ -2259,16 +2395,28 @@ impl<'a> Layouter<'a> {
         };
         // Grid2 §12.5: a definite preferred size supplies the min-content
         // contribution. A smaller minimum only affects auto-sized items.
-        let min=match child.style.min_width {
+        // An orthogonal item's wrapper carries no padding or border of its
+        // own and its intrinsic widths include the item's: split them off so
+        // that content-box limits apply to the content only (Grid2 §6.6).
+        let wpb=if child.wm_wrapper&&it.edges.pb_h==0. {wrapped_padding_border(child,cbw)} else {0.};
+        // The minimum contribution (§6.6) is the item's minimum size when
+        // its preferred size is automatic or depends on the grid area, and
+        // the automatic minimum otherwise. A percentage minimum size is
+        // cyclic here and resolves against zero. The min-content
+        // contribution keeps the unclamped `min` (§12.5 step 2).
+        let minimum=match child.style.min_width {
             _ if preferred.is_some() => min,
-            Length::Px(m) if child.kind!=BoxKind::Image=>if bb {(m-it.edges.pb_h).max(0.).min(min)} else {m.min(min)},
-            Length::Auto if child.kind!=BoxKind::Image&&crate::flex::is_scroll_container(&child.style)=>0.,
+            Length::Px(m) if child.kind!=BoxKind::Image=>if bb {(m-it.edges.pb_h).max(0.).min(min)} else {(m+wpb).min(min)},
+            Length::Percent(_)|Length::Calc(..)|Length::Math(_) if child.kind!=BoxKind::Image=>resolve_size(child.style.min_width,Some(0.),bb,it.edges.pb_h).map_or(min,|m|if bb {m} else {m+wpb}),
+            // A max-content minimum size is the item's max-content size.
+            Length::MaxContent if child.kind!=BoxKind::Image=>max.max(min),
+            Length::Auto if child.kind!=BoxKind::Image&&scrolls_in_axis(&child.style,false)&&!self.ignores_overflow(child)=>0.,
             // The automatic minimum fits an area of fixed maximum tracks.
-            Length::Auto if child.style.width.is_auto()||pct(child.style.width)=>match bases.min_limit {Some(limit)=>min.min((limit-extras).max(0.)),None=>min},
+            Length::Auto if child.style.width.is_auto()||pct(child.style.width)=>match bases.min_limit {Some(limit)=>(min-wpb).max(0.).min((limit-extras-wpb).max(0.))+wpb,None=>min},
             _=>min,
         };
         let auto_min=child.kind!=BoxKind::Image&&child.style.min_width.is_auto()&&(child.style.width.is_auto()||pct(child.style.width))&&ratio_width.is_none();
-        Contribution{start:it.area.col.0.max(0)as usize,end:it.area.col.1.max(1)as usize,min:min+extras,max:max.max(min)+extras,auto_min,minimum:min+extras,baseline:None}
+        Contribution{start:it.area.col.0.max(0)as usize,end:it.area.col.1.max(1)as usize,min:min+extras,max:max.max(min)+extras,auto_min,minimum:minimum+extras,baseline:None}
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2329,8 +2477,16 @@ impl<'a> Layouter<'a> {
             // Percentages of the block size resolve against the grid area
             // only when its rows have fixed sizes; otherwise they are cyclic.
             let cbh = if rows.sized() { fixed_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap) } else { None };
+            // A percentage height that cannot resolve behaves as `auto`. For an
+            // orthogonal item that height is its inline size, which the
+            // wrapper would otherwise resolve against the initial containing
+            // block: measure the inner box's intrinsic inline size instead.
+            let cyclic_orthogonal = child.wm_wrapper && child.wm_kind != WmKind::Flip && !baseline
+                && matches!(child.style.height, Length::Percent(_) | Length::Calc(..) | Length::Math(_))
+                && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none();
             let h = match resolve_size(child.style.height, cbh, bb, it.edges.pb_v) {
                 Some(h) if !baseline => h + extras_v,
+                _ if cyclic_orthogonal => child.children.first_mut().map_or(0.0, |r| self.intrinsic(r).1) + extras_v,
                 _ => {
                     let columns = subgrid::requests(child).0.then(|| {
                         let source = subgrid::physical_columns(subgrid::section(cols,col_pos,it.area.col.0 as usize,it.area.col.1 as usize,col_gap,true),mirror);
@@ -2354,17 +2510,33 @@ impl<'a> Layouter<'a> {
             // minimum in `auto` minimum tracks is clamped as well.)
             let auto_minimum_tracks = rows.tracks.get(it.area.row.0.max(0) as usize..(it.area.row.1.max(0) as usize).min(rows.tracks.len())).is_some_and(|t| t.iter().all(|t| t.min == Sizing::Auto));
             let auto_height = child.style.height.is_auto() || (auto_minimum_tracks && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
-            let min = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
-                Some(limit) if auto_height && child.style.min_height.is_auto() && !crate::flex::is_scroll_container(&child.style) => h.min(limit.max(extras_v)),
-                _ => h,
+            // An orthogonal item with a cyclic percentage inline size has the
+            // intrinsic inline size of its inner box as min-content size too.
+            let min_content = if cyclic_orthogonal {
+                child.children.first_mut().map_or(h, |r| (self.intrinsic(r).0 + extras_v).min(h))
+            } else {
+                h
+            };
+            let clamped = match fixed_max_span(&rows.tracks, it.area.row.0, it.area.row.1, row_gap).filter(|_| rows.sized()) {
+                Some(limit) if auto_height && child.style.min_height.is_auto() && (!scrolls_in_axis(&child.style, true) || self.ignores_overflow(child)) => min_content.min(limit.max(extras_v)),
+                _ => min_content,
             };
             // With an automatic preferred height, an explicit minimum height
             // is the minimum contribution (Grid2 §6.6), which items spanning
-            // flexible tracks contribute.
-            let minimum = match resolve_size(child.style.min_height, cbh, bb, it.edges.pb_v) {
-                Some(m) if child.style.height.is_auto() && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(min),
-                _ => min,
+            // flexible tracks contribute. A percentage minimum height is
+            // cyclic against rows that are not fixed and resolves against
+            // zero. The min-content contribution stays `h` (§12.5 step 2).
+            // (A percentage height that cannot resolve behaves as `auto`.)
+            let height_auto_like = child.style.height.is_auto() || (child.style.height.has_percent() && resolve_size(child.style.height, cbh, bb, it.edges.pb_v).is_none());
+            let min_height_basis = cbh.or_else(|| matches!(child.style.min_height, Length::Percent(_) | Length::Calc(..) | Length::Math(_)).then_some(0.0));
+            let minimum = match resolve_size(child.style.min_height, min_height_basis, bb, it.edges.pb_v) {
+                Some(m) if height_auto_like && !child.style.min_height.is_auto() && !baseline => (m + extras_v).min(min_content),
+                // The automatic minimum size of a scroll container is zero
+                // (Grid2 §6.6), as it already is in the column axis.
+                _ if height_auto_like && child.style.min_height.is_auto() && child.kind != BoxKind::Image && !baseline && scrolls_in_axis(&child.style, true) && !self.ignores_overflow(child) => extras_v.min(min_content),
+                _ => clamped,
             };
+            let min = min_content;
             out.push(Contribution {
                 start: it.area.row.0.max(0) as usize,
                 end: it.area.row.1.max(1) as usize,
@@ -2394,6 +2566,11 @@ impl<'a> Layouter<'a> {
         let avail_inner = (aw - it.edges.pb_h - it.edges.margin_sum(Axis::Row)).max(0.0);
         // A control whose width is only the UA's default stretches.
         if child.style.ua_default_size & 1 != 0 && matches!(it.justify, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto) && !it.edges.auto.left && !it.edges.auto.right {
+            return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
+        }
+        // `stretch` fills the area whatever the item's alignment (CSS
+        // Sizing 4 §6).
+        if rabbithole_style::is_stretch(child.style.width) && !child.wm_wrapper {
             return self.clamp_width(&child.style.clone(), avail_inner, aw, it.edges.pb_h);
         }
         match resolve_size(child.style.width, Some(aw), bb, it.edges.pb_h) {
@@ -2438,20 +2615,23 @@ impl<'a> Layouter<'a> {
         // (`normal` behaves as `start` when the block size is definite, as
         // it is for a stretched item: CSS Align 3 §6.1.)
         let normal_j = matches!(it.justify, ItemAlign::Normal | ItemAlign::Auto);
-        let ratio_w = match child.style.aspect_ratio() {
+        let wrapped = child.wm_wrapper && it.edges.pb_h == 0.0;
+        let (pbh, pbv) = if wrapped { (wrapped_padding_border(child, cbw), wrapped_padding_border_v(child, cbw)) } else { (it.edges.pb_h, it.edges.pb_v) };
+        let ratio_w = match item_aspect_ratio(child) {
             Some(r) if r > 0.0 && child.kind != BoxKind::Image && child.style.width.is_auto()
                 && !matches!(it.justify, ItemAlign::Stretch) => {
                 let bb = child.style.box_sizing == BoxSizing::BorderBox;
                 let stretched_h = it.align == ItemAlign::Stretch && child.style.height.is_auto() && !it.edges.auto.top && !it.edges.auto.bottom;
                 let h = if stretched_h {
-                    Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0))
+                    Some((ah - pbv - it.edges.margin_sum(Axis::Column)).max(0.0))
                 } else {
-                    resolve_size(child.style.height, Some(block_basis), bb, it.edges.pb_v)
+                    resolve_size(child.style.height, Some(block_basis), bb, pbv)
                 };
                 match h {
                     Some(h) if !normal_j || stretched_h || !child.style.height.is_auto() => {
-                        let w = if bb { ((h + it.edges.pb_v) * r - it.edges.pb_h).max(0.0) } else { h * r };
-                        Some(self.clamp_width(&child.style.clone(), w, aw, it.edges.pb_h))
+                        let w = if bb { ((h + pbv) * r - pbh).max(0.0) } else { h * r };
+                        let w = self.clamp_width(&child.style.clone(), w, aw, pbh);
+                        Some(if wrapped { w + pbh } else { w })
                     }
                     _ => None,
                 }
@@ -2468,13 +2648,14 @@ impl<'a> Layouter<'a> {
         // automatic preferred size is eligible for stretch (§6.2).
         // `normal` behaves as `start` for an item whose aspect ratio
         // transfers a definite width (CSS Align 3 §6.1).
-        let ratio_sized = child.style.aspect_ratio().is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
+        let ratio_sized = item_aspect_ratio(child).is_some() && it.align != ItemAlign::Stretch && (!child.style.width.is_auto() || matches!(it.align, ItemAlign::Normal | ItemAlign::Auto));
         let stretch_h = matches!(it.align, ItemAlign::Stretch | ItemAlign::Normal | ItemAlign::Auto)
             && !it.edges.auto.top
             && !it.edges.auto.bottom
             && (child.style.height.is_auto() || child.style.ua_default_size & 2 != 0)
             && child.kind != BoxKind::Image
-            && !ratio_sized;
+            && !ratio_sized
+            || rabbithole_style::is_stretch(child.style.height) && !child.wm_wrapper && child.kind != BoxKind::Image;
         let forced = if stretch_h { Some((ah - it.edges.pb_v - it.edges.margin_sum(Axis::Column)).max(0.0)) } else { None };
         let cb = Cb {
             x: 0.0,
@@ -2495,6 +2676,7 @@ impl<'a> Layouter<'a> {
             self.layout_block(child, &cb, 0.0, &mut bfc, WidthMode::Fixed(inner_w));
         }
         self.forced_content_height = None;
+        child.rel_basis = Some((aw, ah));
 
         // Horizontal alignment.
         let mut margin = it.edges.margin;

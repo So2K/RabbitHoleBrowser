@@ -2,6 +2,7 @@
 //! stacking order, transforms, opacity layers, fixed positioning and the
 //! sticky offset applied at paint time.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use crate::background::{self, box_radii, BoxGeometry};
 use crate::tree::{BoxKind, DecorationInfo, Flow, Formatting, Fragment, FragmentKind, LayoutBox, LayoutTree, TablePaint};
@@ -899,13 +900,86 @@ pub fn build(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbith
 /// transform, nothing fixed or sticky inside). Their transform and group
 /// are always emitted, so the list keeps its shape while they animate.
 pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: Option<&std::collections::HashSet<NodeId>>) -> DisplayList {
+    build_with_vt(tree, ctx, highlights, filter_resources, promoted, None)
+}
+
+/// The snapshot of element `n` for the transition `vt`: what it paints
+/// (the whole page for the root element) without the elements `vt` hides.
+pub fn capture_snapshot(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, vt: &crate::view_transition::VtPaint, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
+    use crate::view_transition::VtMode;
+    let root = n == vt.root_node;
+    let rect = if root {
+        Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height)
+    } else {
+        match tree.box_in_document(ctx.doc, n) {
+            Some((_, rect)) => rect,
+            None => tree.inline_client_rects(ctx.doc, n).into_iter().reduce(|a, b| a.union(&b))?,
+        }
+    };
+    let mode = if root { VtMode::CaptureRoot } else { VtMode::Capture(n) };
+    let mut items = build_with_vt(tree, ctx, highlights, filter_resources, None, Some((vt, mode))).items;
+    let (sx, sy) = ctx.page_scroll;
+    if root && (sx != 0.0 || sy != 0.0) {
+        // The root's snapshot is the viewport: the scrolled content moves
+        // back by the scroll offset, the viewport-fixed parts stay.
+        for item in items.iter_mut() {
+            match item {
+                DisplayItem::PushFixed => *item = DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, sx, sy]),
+                DisplayItem::PopFixed => *item = DisplayItem::PopTransform,
+                _ => {}
+            }
+        }
+        items.insert(0, DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, -sx, -sy]));
+        items.push(DisplayItem::PopTransform);
+    } else {
+        // (Fixed parts of an element's snapshot are flattened.)
+        items.retain(|i| !matches!(i, DisplayItem::PushFixed | DisplayItem::PopFixed));
+        // Inside the wrapper of a vertical writing mode the element paints
+        // in its logical coordinates: the wrappers around it turn them to
+        // the physical ones its rect is in.
+        if let Some((_, Some(m))) = tree.box_and_coordinates(ctx.doc, n) {
+            items.insert(0, DisplayItem::PushTransform(m));
+            items.push(DisplayItem::PopTransform);
+        }
+    }
+    if root && vt.opaque_canvas {
+        // The root's image includes the canvas under the page (CSS View
+        // Transitions 1 §capture the image): it is opaque.
+        items.insert(0, DisplayItem::Rect { rect, color: Color::WHITE, radius: 0.0 });
+    }
+    let backdrop = items.iter().any(|i| matches!(i, DisplayItem::BackdropFilter { .. }));
+    Some(crate::view_transition::VtSnapshot { rect, items, backdrop })
+}
+
+/// The snapshot of the `::backdrop` of the top-layer element `n`: its own
+/// painting at its box in the viewport.
+pub fn capture_backdrop_snapshot(tree: &LayoutTree, ctx: &LayoutContext, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, n: NodeId) -> Option<crate::view_transition::VtSnapshot> {
+    if !ctx.doc.top_layer.contains(&n) || tree.top_layer_box(ctx.doc, n).is_none() {
+        return None;
+    }
+    let style = crate::pseudo_style(ctx.styles, n, rabbithole_css::PseudoElement::Marker).filter(|s| s.display != rabbithole_style::Display::None)?;
+    let rect = crate::view_transition::abs_box(&style, Rect::new(0.0, 0.0, ctx.viewport_width, ctx.viewport_height), None).border;
+    let items = paint_detached_box(ctx, filter_resources, &style, rect);
+    Some(crate::view_transition::VtSnapshot { rect, items, backdrop: false })
+}
+
+/// [`build_promoting`] during a view transition (see
+/// [`crate::view_transition`]): `vt` is the pseudo-element tree and what to
+/// build, where the elements it hides are left out of the page.
+pub fn build_with_vt(tree: &LayoutTree, ctx: &LayoutContext, highlights: Option<&rabbithole_style::highlight::PaintHighlights>, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, promoted: Option<&std::collections::HashSet<NodeId>>, vt: Option<(&crate::view_transition::VtPaint, crate::view_transition::VtMode)>) -> DisplayList {
+    use crate::view_transition::VtMode;
     let mut list = DisplayList::default();
     // The selection and custom highlights (nothing to do, and no
     // per-fragment cost, without them).
     let sel = crate::selection::highlight_paint(&tree.root, ctx.doc, ctx.styles, highlights);
     list.selection = ctx.doc.selection().filter(|s| !s.is_collapsed());
     list.highlights_key = ctx.doc.custom_highlights_key();
-    let bounds = Rect::new(0.0, 0.0, tree.width, tree.height);
+    let mut bounds = Rect::new(0.0, 0.0, tree.width, tree.height);
+    // A captured element may lie outside the page (a fixed one past its
+    // end, in any writing mode): culling must not drop it.
+    if let Some((_, VtMode::Capture(_))) = vt {
+        bounds = Rect::new(-1.0e7, -1.0e7, 2.0e7, 2.0e7);
+    }
     // Canvas background: the root's background propagates to the viewport,
     // falling back to the body's.
     let root = &tree.root;
@@ -989,53 +1063,79 @@ pub fn build_promoting(tree: &LayoutTree, ctx: &LayoutContext, highlights: Optio
         (o || paint_effects(s).0 < 1.0, l || (s.outline_width > 0.0 && s.outline_style.is_visible()))
     });
     let mut p = Painter {
-        ellipsis_widths: crate::text::Measurer::new(ctx.fonts),
-        list: &mut list,
-        ctx,
-        filter_resources,
-        bounds,
-        root,
         skip_root_bg: root_bg_painted,
         canvas_source,
         propagated_body,
         canvas_bg: !bg.is_transparent(),
-        blends: 0,
-        snap_origin: (0.0, 0.0),
-        sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
-        nested_port: false,
-        collecting_scroller: None,
-        page_sticky: None,
-        flow_cb: Rect::default(),
-        hits: HitList::default(),
-        scope: None,
         hoisted: top_layer.iter().map(|(_, b)| *b as *const LayoutBox as usize).collect(),
-        listed: std::collections::HashSet::new(),
-        flipped: false,
-        wm_bg: None,
-        piece_geom: None,
-        column_background_table: None,
-        collapsed_cell_borders: Vec::new(),
-        wm_m: None,
-        in_clamped: false,
-        parents3d: Vec::new(),
-        child3d: 0,
-        next3d: 0,
-        split_clips: None,
-        inline_group: None,
         any_inline_opacity,
         any_inline_outline,
         sel,
         promoted,
+        vt_hidden: vt.map(|(v, _)| &v.hidden),
+        vt_hidden_backdrops: vt.map(|(v, _)| &v.hidden_backdrops),
+        vt_keep: vt.and_then(|(v, m)| match m {
+            VtMode::Page => None,
+            VtMode::CaptureRoot => Some(v.root_node),
+            VtMode::Capture(n) => Some(n),
+        }),
+        ..Painter::new(ctx, &mut list, root, bounds, filter_resources)
     };
-    p.paint_stacking_context(root, bounds);
-    for (node, b) in top_layer {
-        p.paint_top_layer(node, b);
+    if let Some((_, VtMode::Capture(n))) = vt {
+        // One element: what it paints without its own transform (the
+        // group of the transition carries it).
+        let Some(b) = tree.box_of(ctx.doc, n) else {
+            // An inline element: its pieces in the lines of its block.
+            let mut parent = ctx.doc.flat_parent(n);
+            while let Some(a) = parent {
+                if let Some(b) = tree.box_of(ctx.doc, a) {
+                    p.list.items.clear();
+                    p.paint_inline_capture(b, n);
+                    break;
+                }
+                parent = ctx.doc.flat_parent(a);
+            }
+            drop(p);
+            return list;
+        };
+        p.list.items.clear();
+        let start = p.list.items.len();
+        // (The snapshot goes under the mapping of the wrappers around the
+        // element: a reflecting one flips its text back.)
+        p.flipped = tree.box_and_coordinates(ctx.doc, n).and_then(|(_, m)| m).is_some_and(|m| m[0] * m[3] - m[1] * m[2] < 0.0);
+        p.paint_stacking_context(b, bounds);
+        // (A vertical writing mode's own transform stays.)
+        if let Some(inverse) = b.transform_matrix().filter(|_| b.wm_transform.is_none()).and_then(crate::tree::invert_matrix) {
+            p.list.items.insert(start, DisplayItem::PushTransform(inverse));
+            p.list.items.push(DisplayItem::PopTransform);
+        }
+    } else {
+        p.paint_stacking_context(root, bounds);
+        for (node, b) in top_layer {
+            p.paint_top_layer(node, b);
+        }
     }
     let hits = std::mem::take(&mut p.hits);
     list.hits = hits;
     // (A fixed box may also be below the end of a short page.)
     let seen = Rect::new(bounds.x, bounds.y, bounds.w.max(ctx.viewport_width - bounds.x), bounds.h.max(ctx.viewport_height - bounds.y));
     list.lift_out_of_clips(seen);
+    if let Some((v, VtMode::Page)) = vt {
+        // The root group shows the whole page: nothing of it is painted
+        // here, not even its canvas.
+        if v.hidden.contains(&v.root_node) {
+            list.items.clear();
+        }
+        let viewport = (ctx.viewport_width, ctx.viewport_height);
+        let mut capture = |n: NodeId, backdrop: bool| if backdrop {
+            capture_backdrop_snapshot(tree, ctx, filter_resources, n)
+        } else {
+            capture_snapshot(tree, ctx, highlights, filter_resources, v, n)
+        };
+        let mut decorate = |style: &std::rc::Rc<rabbithole_style::ComputedStyle>, rect: Rect| paint_detached_box(ctx, filter_resources, style, rect);
+        let overlay = crate::view_transition::overlay(v, viewport, &mut decorate, &mut capture);
+        list.items.extend(overlay);
+    }
     list.validate_animated();
     list
 }
@@ -1199,6 +1299,73 @@ fn outline_rect(rect: Rect, w: f32, off: f32) -> Rect {
     Rect::new(ix - w, iy - w, iw + 2.0 * w, ih + 2.0 * w)
 }
 
+impl<'l, 't, 'a> Painter<'l, 't, 'a> {
+    /// A painter of `list` with nothing special about the page: no canvas,
+    /// top layer, highlights or view transition.
+    fn new(ctx: &'l LayoutContext<'a>, list: &'l mut DisplayList, root: &'t LayoutBox, bounds: Rect, filter_resources: Option<&'l dyn rabbithole_svg::FilterResources>) -> Self {
+        Painter {
+            ellipsis_widths: crate::text::Measurer::new(ctx.fonts),
+            list,
+            ctx,
+            filter_resources,
+            bounds,
+            root,
+            skip_root_bg: false,
+            canvas_source: None,
+            propagated_body: 0,
+            canvas_bg: false,
+            blends: 0,
+            snap_origin: (0.0, 0.0),
+            sticky_scrollport: Rect::new(ctx.page_scroll.0, ctx.page_scroll.1, ctx.viewport_width, ctx.viewport_height),
+            nested_port: false,
+            collecting_scroller: None,
+            page_sticky: None,
+            flow_cb: Rect::default(),
+            hits: HitList::default(),
+            scope: None,
+            hoisted: Default::default(),
+            listed: std::collections::HashSet::new(),
+            flipped: false,
+            wm_bg: None,
+            piece_geom: None,
+            column_background_table: None,
+            collapsed_cell_borders: Vec::new(),
+            wm_m: None,
+            in_clamped: false,
+            parents3d: Vec::new(),
+            child3d: 0,
+            next3d: 0,
+            split_clips: None,
+            inline_group: None,
+            any_inline_opacity: false,
+            any_inline_outline: false,
+            sel: None,
+            promoted: None,
+            vt_hidden: None,
+            vt_hidden_backdrops: None,
+            vt_keep: None,
+        }
+    }
+}
+
+/// The backgrounds, borders, shadows and outline of a box of `style` whose
+/// border box is `rect`: the painting of the view transition
+/// pseudo-elements, which have no boxes in the layout tree.
+pub(crate) fn paint_detached_box(ctx: &LayoutContext, filter_resources: Option<&dyn rabbithole_svg::FilterResources>, style: &std::rc::Rc<rabbithole_style::ComputedStyle>, rect: Rect) -> Vec<DisplayItem> {
+    let mut list = DisplayList::default();
+    if rect.w > 0.0 || rect.h > 0.0 {
+        let mut b = LayoutBox::new(crate::tree::BoxKind::Block, None, style.clone());
+        let (bw, p) = (style.border_width, style.padding);
+        let pad = |l: rabbithole_style::Length| l.resolve_or_zero(rect.w);
+        b.rect = rect;
+        b.content_rect = Rect::new(rect.x + bw.left + pad(p.left), rect.y + bw.top + pad(p.top), (rect.w - bw.left - bw.right - pad(p.left) - pad(p.right)).max(0.0), (rect.h - bw.top - bw.bottom - pad(p.top) - pad(p.bottom)).max(0.0));
+        let mut painter = Painter::new(ctx, &mut list, &b, Rect::new(-1.0e6, -1.0e6, 2.0e6, 2.0e6), filter_resources);
+        painter.paint_background_and_border(&b, false);
+        painter.paint_outline(&b);
+    }
+    list.items
+}
+
 struct Painter<'l, 't, 'a> {
     /// Share short widths across overflowing lines within this display
     /// list. The first actual cut allocates the lookup table.
@@ -1206,6 +1373,12 @@ struct Painter<'l, 't, 'a> {
     list: &'l mut DisplayList,
     /// Elements to record as [`AnimatedRun`]s.
     promoted: Option<&'l std::collections::HashSet<NodeId>>,
+    /// Elements a view transition paints through its pseudo-elements
+    /// instead (left out here), except `vt_keep`.
+    vt_hidden: Option<&'l std::collections::HashSet<NodeId>>,
+    /// Elements whose `::backdrop` a view transition paints instead.
+    vt_hidden_backdrops: Option<&'l std::collections::HashSet<NodeId>>,
+    vt_keep: Option<NodeId>,
     /// While painting an inline element with opacity as a group: only its
     /// fragments (and floats) are painted.
     inline_group: Option<NodeId>,
@@ -1532,12 +1705,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let clips = self.piece_clips(c, p);
         for d in out {
             let r = d.b.rect;
-            let best = clips.iter().max_by(|a, b| {
-                let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
-                area(a).total_cmp(&area(b))
-            });
-            if let (Some(best), Some(slot)) = (best, d.clips.get_mut(at)) {
-                *slot = ClipEdge { rect: *best, radii: [(0.0, 0.0); 4] };
+            // A descendant broken along with the box has a part in
+            // several of its fragments.
+            let area = |x: &Rect| { let i = x.intersect(&r); i.w.max(0.0) * i.h.max(0.0) };
+            let touched = clips.iter().filter(|c| area(c) > 0.0).fold(None::<Rect>, |u, c| Some(u.map_or(*c, |u| u.union(c))));
+            if let (Some(rect), Some(slot)) = (touched.or_else(|| clips.first().copied()), d.clips.get_mut(at)) {
+                *slot = ClipEdge { rect, radii: [(0.0, 0.0); 4] };
             }
         }
     }
@@ -1552,6 +1725,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// Paint `root` as a stacking context (CSS 2.1 Appendix E).
     fn paint_stacking_context(&mut self, root: &'t LayoutBox, cb: Rect) {
         let split = self.split_clips.take();
+        if let (Some(hidden), Some(n)) = (self.vt_hidden, root.node) {
+            if root.pseudo.is_none() && hidden.contains(&n) && self.vt_keep != Some(n) {
+                return;
+            }
+        }
         // (`url()` filters can paint without any content: feFlood.)
         if root.is_fully_collapsed_table_cell() {
             return;
@@ -1605,7 +1783,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     margin_rect: root.sticky_margin_rect_for(cb.w),
                     border_rect: root.rect,
                     cb,
-                    inset: root.style.inset,
+                    inset: root.sticky_inset(self.sticky_scrollport.w),
                     bounds: root.clipped_bounds(),
                     port: self.nested_port.then_some(self.sticky_scrollport),
                 });
@@ -1977,7 +2155,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// A mask layer `url(#id)` naming an SVG `<mask>` of the document:
     /// its content rendered for the box's border box.
     fn svg_mask_image(&self, b: &LayoutBox, layer: &rabbithole_style::BackgroundLayer) -> Option<Arc<rabbithole_gfx::Image>> {
-        let rabbithole_style::BackgroundImage::Url(url) = &layer.image else { return None };
+        let rabbithole_style::BackgroundImage::Url(url) = layer.image.used() else { return None };
         let (_, id) = url.rsplit_once('#')?;
         let doc = self.ctx.doc;
         let node = doc.element_by_id(id)?;
@@ -2009,6 +2187,16 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         style.background_image = None;
         let geom = BoxGeometry { border: b.rect, padding: b.padding_rect(), content: b.content_rect, radii: [(0.0, 0.0); 4], border_width: style.border_width, scrolled: None };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
+        // (Mask images are asked for with CORS and kept under keys of their
+        // own.)
+        let mut images = HashMap::new();
+        for layer in b.style.mask_layers.iter() {
+            layer.image.for_each_url(&mut |u| {
+                if let Some(image) = self.ctx.background_images.get(&format!("{}{u}", crate::MASK_IMAGE_KEY_PREFIX)) {
+                    images.insert(u.clone(), image.clone());
+                }
+            });
+        }
         // Layers combined by other operators than `add`, read by their
         // luminance, or referencing an SVG `<mask>`, are rendered one by one.
         let layers = &b.style.mask_layers;
@@ -2024,14 +2212,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     let mut one = style.clone();
                     one.background_layers = vec![l.clone()];
                     let mut tmp = DisplayList::default();
-                    background::paint_backgrounds(&mut tmp, &geom, &one, self.ctx.background_images, vp);
+                    background::paint_backgrounds(&mut tmp, &geom, &one, &images, vp);
                     (tmp.items, l.mask_composite, l.mask_mode == 2)
                 }
             }).collect();
             return Some(vec![DisplayItem::MaskComposite(parts)]);
         }
         let mut tmp = DisplayList::default();
-        background::paint_backgrounds(&mut tmp, &geom, &style, self.ctx.background_images, vp);
+        background::paint_backgrounds(&mut tmp, &geom, &style, &images, vp);
         Some(tmp.items)
     }
 
@@ -2218,8 +2406,17 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(bs) = crate::pseudo_style(self.ctx.styles, node, rabbithole_css::PseudoElement::Marker) {
             let visible = bs.display != rabbithole_style::Display::None && bs.visibility == Visibility::Visible;
             backdrop_hit = visible && bs.pointer_events != PointerEvents::None;
-            if visible && !bs.background_color.is_transparent() {
-                self.list.push(DisplayItem::Rect { rect: vp, color: bs.background_color.scale_alpha(paint_effects(&bs).0), radius: 0.0 });
+            if visible && !self.vt_hidden_backdrops.is_some_and(|h| h.contains(&node)) {
+                // The backdrop is a positioned box (UA: `inset: 0`) the
+                // author may size.
+                let rect = crate::view_transition::abs_box(&bs, vp, None).border;
+                let mut items = paint_detached_box(self.ctx, self.filter_resources, &bs, rect);
+                let opacity = paint_effects(&bs).0;
+                if opacity < 1.0 && !items.is_empty() {
+                    items.insert(0, DisplayItem::PushLayer(vp));
+                    items.push(DisplayItem::PopLayer(opacity));
+                }
+                self.list.items.extend(items);
             }
         }
         if backdrop_hit { self.record_hit(vp, Some(node)); }
@@ -2479,6 +2676,14 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             .then_some(self.collapsed_cell_borders.len());
         if phase == Phase::Content {
             if let Some(m) = b.marker.as_ref().filter(|_| b.style.visibility != Visibility::Hidden) {
+                // An outside marker is hit as its list item (CSS Pseudo 4:
+                // events on a pseudo-element target its element). Its box is
+                // as tall as a line, centred on the middle of the text.
+                if b.style.pointer_events != PointerEvents::None {
+                    let height = if m.height > 0.0 { m.height } else { b.style.line_height.unwrap_or(m.size * 1.15) };
+                    let top = if m.height > 0.0 { m.baseline - m.height } else { m.baseline - m.size * 0.3 - height / 2.0 };
+                    self.record_hit(Rect::new(m.x, top, m.width, height), b.node);
+                }
                 if let Some(image) = b.style.list_style_image.as_deref().filter(|_| b.marker_image.is_some()) {
                     let rect = Rect::new(m.x, m.baseline - m.height, m.width, m.height);
                     background::paint_marker(self.list, rect, &b.style, image, self.ctx.background_images);
@@ -2777,7 +2982,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if let Some(p) = b.col_pieces.as_deref().filter(|_| self.piece_geom.is_none()) {
             // Broken across columns: each fragment is a slice of the
             // unfragmented box (`box-decoration-break: slice`).
-            for piece in &p.pieces {
+            for (index, piece) in p.pieces.iter().enumerate() {
                 if let Some(node) = in_flow_block {
                     self.record_inline_shadow_hosts(piece.rect, node, &[]);
                 }
@@ -2788,14 +2993,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                     continue;
                 }
                 // (Unclipped across the column: shadows and outsets.)
-                let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y, piece.rect.w + 2.0e4, piece.rect.h);
-                self.list.push(DisplayItem::PushClip(clip));
+                let clone = b.style.box_decoration_clone;
+                let geom = if clone {
+                    // Each fragment is a box of its own, with all its
+                    // borders, padding and shadows.
+                    let border = Rect::new(p.border.x, piece.rect.y - piece.dy, p.border.w, piece.rect.h);
+                    let inset = |outer: Rect, inner: Rect| {
+                        let (left, top) = (inner.x - outer.x, inner.y - outer.y);
+                        let (right, bottom) = (outer.right() - inner.right(), outer.bottom() - inner.bottom());
+                        Rect::new(border.x + left, border.y + top, (border.w - left - right).max(0.0), (border.h - top - bottom).max(0.0))
+                    };
+                    (border, inset(p.border, p.padding), inset(p.border, p.content))
+                } else {
+                    // The box's own start and end are not cuts: its shadows
+                    // spill past them.
+                    let shadowed = !b.style.box_shadow.is_empty();
+                    let above = if shadowed && index == 0 { 1.0e4 } else { 0.0 };
+                    let below = if shadowed && index + 1 == p.pieces.len() { 1.0e4 } else { 0.0 };
+                    let clip = Rect::new(piece.rect.x - 1.0e4, piece.rect.y - above, piece.rect.w + 2.0e4, piece.rect.h + above + below);
+                    self.list.push(DisplayItem::PushClip(clip));
+                    (p.border, p.padding, p.content)
+                };
                 self.list.push(DisplayItem::PushTransform([1.0, 0.0, 0.0, 1.0, piece.dx, piece.dy]));
-                self.piece_geom = Some((p.border, p.padding, p.content));
+                self.piece_geom = Some(geom);
                 self.paint_background_and_border(b, skip_bg);
                 self.piece_geom = None;
                 self.list.push(DisplayItem::PopTransform);
-                self.list.push(DisplayItem::PopClip);
+                if !clone {
+                    self.list.push(DisplayItem::PopClip);
+                }
             }
             return;
         }
@@ -2819,7 +3045,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         let skip_bg = skip_bg || (self.propagated_body != 0 && self.propagated_body == b as *const LayoutBox as usize);
         let visible = pieced || self.visible(&rect);
         let hit = !pieced && style.pointer_events != PointerEvents::None && b.node.is_some();
-        if style.visibility == Visibility::Hidden || rect.is_empty() || (!visible && !hit) {
+        // (An empty box still casts the shadows its spread and blur size.)
+        let empty = rect.is_empty() && style.box_shadow.iter().all(|s| s.inset || (s.spread <= 0.0 && s.blur <= 0.0));
+        if style.visibility == Visibility::Hidden || empty || (!visible && !hit) {
             return;
         }
         let mut shaped_radii = box_radii(b);
@@ -2857,10 +3085,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         };
         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
         let widget = crate::widgets::widget(b, self.ctx);
-        background::paint_box_shadows(self.list, &geom, &style.box_shadow, false);
-        // `border-shape` / `corner-shape`: the background and border are
-        // clipped to the shape (the border is not drawn along it).
-        let shaped = self.push_border_shape(b, shaped_radii, true);
+        // With `border-shape`, shadows follow the edges of the shaped border.
+        let shape_geom = style.border_shape.as_deref().and_then(|s| Self::border_shape_geometry(b, s, &geom));
+        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, false);
+        // `corner-shape`: the background and border are clipped to the
+        // shape. `border-shape`: the background is, and the border follows.
+        let mut shaped = self.push_border_shape(b, shaped_radii, true);
         // A border along shaped corners. An opaque one is painted first, as
         // the whole shape, with the backgrounds over it inside its inner
         // edge (no background shows through the antialiased edges).
@@ -2898,18 +3128,35 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             // or the painted border. (Mixing both kinds masks by the first.)
             let (boxed, texty, by_text) = split_masked_backgrounds(style);
             background::paint_backgrounds(self.list, &geom, &boxed, self.ctx.background_images, vp);
-            let mask = if by_text {
-                self.text_mask_items(b)
+            // The border of a `border-shape` lies around the shape that clips
+            // the other backgrounds, and may leave the border box: those
+            // layers repeat over all of it.
+            let ring = style.border_shape.as_deref().filter(|_| !by_text && shaped && !clipped_table_part).map(|s| Self::border_shape_ring(b, s));
+            if let Some(ring) = ring {
+                self.list.push(DisplayItem::PopClip);
+                if let Some((bounds, clip, _)) = ring {
+                    self.list.push(DisplayItem::PushClipPath { bounds, clip, anchor: Point::new(b.rect.x, b.rect.y) });
+                    if !texty.background_color.is_transparent() {
+                        self.list.push(DisplayItem::Rect { rect: bounds, color: texty.background_color, radius: 0.0 });
+                    }
+                    background::paint_canvas_layers(self.list, &geom, &texty, self.ctx.background_images, vp, bounds);
+                    self.list.push(DisplayItem::PopClip);
+                }
+                shaped = self.push_border_shape(b, shaped_radii, true);
             } else {
-                // The border's painted shape (styles, widths, radii), opaque.
-                let bw = style.border_width;
-                let bs = style.border_style;
-                vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }]
-            };
-            self.list.push(DisplayItem::PushLayer(rect));
-            background::paint_backgrounds(self.list, &geom, &texty, self.ctx.background_images, vp);
-            self.list.push(DisplayItem::LayerMask(mask));
-            self.list.push(DisplayItem::PopLayer(1.0));
+                let mask = if by_text {
+                    self.text_mask_items(b)
+                } else {
+                    // The border's painted shape (styles, widths, radii), opaque.
+                    let bw = style.border_width;
+                    let bs = style.border_style;
+                    vec![DisplayItem::Border { rect, widths: [bw.top, bw.right, bw.bottom, bw.left], colors: [Color::BLACK; 4], styles: [bs.top, bs.right, bs.bottom, bs.left], radii: geom.radii }]
+                };
+                self.list.push(DisplayItem::PushLayer(rect));
+                background::paint_backgrounds(self.list, &geom, &texty, self.ctx.background_images, vp);
+                self.list.push(DisplayItem::LayerMask(mask));
+                self.list.push(DisplayItem::PopLayer(1.0));
+            }
         } else if !skip_bg && self.wm_m.is_some_and(|m| m[0] == 0.0) && style.layout_transposed && (style.background_image.is_some() || !style.background_layers.is_empty()) {
             // A box of a vertical subtree: its background images keep the
             // page's orientation (only the box turns).
@@ -2938,7 +3185,11 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if border_first {
             self.list.push(DisplayItem::PopClip);
         }
-        background::paint_box_shadows(self.list, &geom, &style.box_shadow, true);
+        background::paint_box_shadows(self.list, shape_geom.as_ref().unwrap_or(&geom), &style.box_shadow, true);
+        if shaped && style.border_shape.is_some() {
+            self.list.push(DisplayItem::PopClip);
+            shaped = false;
+        }
         // A border image replaces the border styles (CSS Backgrounds 3 §6).
         let border_image = style.border_image.as_deref().is_some_and(|bi| {
             crate::border_image::paint_border_image(self.list, &geom, bi, self.ctx.background_images, style)
@@ -2947,6 +3198,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             if !border_first {
                 self.paint_shaped_border(b, sb);
             }
+        } else if let Some(shape) = style.border_shape.as_deref().filter(|_| !border_image) {
+            self.paint_border_shape(b, shape);
         } else if style.has_visible_border() && !border_image
             && !(b.has_straight_table_border() && (Self::table_border_layer(b) || b.projected_table_border))
         {
@@ -3151,7 +3404,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     /// `border-shape`.
     fn push_border_shape(&mut self, b: &LayoutBox, radii: Radii, corners: bool) -> bool {
         let style = &b.style;
-        let path = match style.border_shape.as_deref() {
+        // The background and the contents stay inside the inner shape.
+        let border_shape = style.border_shape.as_deref().map(|s| s.inner.as_ref().unwrap_or(&s.outer));
+        let path = match border_shape {
             Some(rabbithole_style::ClipPath::Shape(shape, which)) => {
                 let (r, _) = crate::clip_path::reference_box(b, *which);
                 rabbithole_style::shapes::basic_shape_path(shape, r)
@@ -3161,19 +3416,136 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
             }
             _ => return false,
         };
-        let poly = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.25);
-        let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
         let anchor = Point::new(b.rect.x, b.rect.y);
         // Circles and ellipses clip like `clip-path` ones (rounded-box
         // coverage).
-        let rounded = match style.border_shape.as_deref() {
+        let rounded = match border_shape {
             Some(rabbithole_style::ClipPath::Shape(shape @ (rabbithole_style::BasicShape::Circle { .. } | rabbithole_style::BasicShape::Ellipse { .. }), which)) => {
                 rabbithole_style::shapes::basic_shape_rounded(shape, crate::clip_path::reference_box(b, *which).0)
             }
             _ => None,
         };
+        // The contents stay inside the inner edge of a border stroked along
+        // a lone shape.
+        let half = style.border_shape.as_deref().filter(|s| !corners && s.inner.is_none())
+            .and_then(|_| Self::border_shape_side(b)).map_or(0.0, |(w, _)| w / 2.0);
+        // (Not as a rounded box: its pixels have to match the stroke's.)
+        let (path, rounded) = if half > 0.0 { (Self::inside_stroke(b, path, half), None) } else { (path, rounded) };
+        let poly = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.25);
+        let bounds = rabbithole_gfx::path::polylines_bounds(&poly).unwrap_or_default();
         self.list.push(DisplayItem::PushClipPath { bounds, clip: PaintClip::path(path.0, path.1, rounded), anchor });
         true
+    }
+
+    /// The part of a lone `border-shape` (`path`) inside a stroke that
+    /// reaches `half` into it. Shapes of several contours keep their own edge.
+    fn inside_stroke(b: &LayoutBox, path: (Vec<PathSeg>, FillRule), half: f32) -> (Vec<PathSeg>, FillRule) {
+        let shape = match b.style.border_shape.as_deref().map(|s| &s.outer) {
+            Some(rabbithole_style::ClipPath::Shape(s, which)) => rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0),
+            _ => None,
+        };
+        // (Corners narrower than the stroke turn into sharp ones.)
+        if let Some((r, radii)) = shape.filter(|(_, radii)| radii.iter().any(|(x, y)| x.min(*y) < half)) {
+            let r = Rect::new(r.x + half, r.y + half, (r.w - 2.0 * half).max(0.0), (r.h - 2.0 * half).max(0.0));
+            let radii = radii.map(|(x, y)| ((x - half).max(0.0), (y - half).max(0.0)));
+            return (rabbithole_gfx::path::rounded_rect_path(r, radii), FillRule::NonZero);
+        }
+        // (Flattened like the stroke, so that both edges are the same.)
+        let flat = rabbithole_gfx::path::flatten(&path.0, &rabbithole_gfx::IDENTITY, 0.02);
+        let [contour] = &flat.contours[..] else { return path };
+        let mut points = contour.points.clone();
+        let twice_area = |p: &[Point]| (0..p.len()).map(|i| (p[i], p[(i + 1) % p.len()])).map(|(a, b)| a.x * b.y - b.x * a.y).sum::<f32>();
+        if twice_area(&points) < 0.0 {
+            points.reverse();
+        }
+        let inner = rabbithole_style::shapes::inset_contour(&points, [half; 4]);
+        if inner.len() < 3 {
+            return path;
+        }
+        (Self::polygon_path(&inner), path.1)
+    }
+
+    /// The boxes that stand for a `border-shape` when painting shadows: the
+    /// outer and inner edge of its border. `None` unless both edges are
+    /// rounded rectangles or ellipses.
+    fn border_shape_geometry(b: &LayoutBox, shape: &rabbithole_style::BorderShape, geom: &BoxGeometry) -> Option<BoxGeometry> {
+        let (outer, radii) = Self::border_shape_edge(b, shape)?;
+        let inner = match &shape.inner {
+            Some(rabbithole_style::ClipPath::Shape(s, which)) => rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0)?.0,
+            Some(_) => return None,
+            None => {
+                let w = Self::border_shape_side(b).map_or(0.0, |(w, _)| w);
+                Rect::new(outer.x + w, outer.y + w, (outer.w - 2.0 * w).max(0.0), (outer.h - 2.0 * w).max(0.0))
+            }
+        };
+        Some(BoxGeometry {
+            border: outer,
+            padding: inner,
+            content: inner,
+            radii,
+            border_width: rabbithole_style::Edges {
+                top: (inner.y - outer.y).max(0.0),
+                right: (outer.right() - inner.right()).max(0.0),
+                bottom: (outer.bottom() - inner.bottom()).max(0.0),
+                left: (inner.x - outer.x).max(0.0),
+            },
+            scrolled: geom.scrolled,
+        })
+    }
+
+    /// The outer edge of a `border-shape`'s border, when it is a rounded
+    /// rectangle or an ellipse: the outer shape, or a lone shape grown by
+    /// half the stroke.
+    fn border_shape_edge(b: &LayoutBox, shape: &rabbithole_style::BorderShape) -> Option<(Rect, Radii)> {
+        let rabbithole_style::ClipPath::Shape(s, which) = &shape.outer else { return None };
+        let (r, radii) = rabbithole_style::shapes::basic_shape_rounded(s, crate::clip_path::reference_box(b, *which).0)?;
+        if shape.inner.is_some() {
+            return Some((r, radii));
+        }
+        let half = Self::border_shape_side(b).map_or(0.0, |(w, _)| w / 2.0);
+        let grow = |v: f32| if v > 0.0 { v + half } else { 0.0 };
+        Some((Rect::new(r.x - half, r.y - half, r.w + 2.0 * half, r.h + 2.0 * half), radii.map(|(x, y)| (grow(x), grow(y)))))
+    }
+
+    /// The width and color a lone `border-shape` is stroked with: those of
+    /// the first side that has a visible border (from the top, clockwise).
+    fn border_shape_side(b: &LayoutBox) -> Option<(f32, Color)> {
+        let (bw, bs, bc) = (b.style.border_width, b.style.border_style, b.style.border_color);
+        [(bw.top, bs.top, bc.top), (bw.right, bs.right, bc.right), (bw.bottom, bs.bottom, bc.bottom), (bw.left, bs.left, bc.left)]
+            .into_iter()
+            .find(|(w, s, _)| *w > 0.0 && s.is_visible())
+            .map(|(w, _, c)| (w, c))
+    }
+
+    /// The border of a `border-shape`, with its bounds and color: the area
+    /// between two shapes (in the top border color, whatever its style), or
+    /// a stroke along one.
+    fn border_shape_ring(b: &LayoutBox, shape: &rabbithole_style::BorderShape) -> Option<(Rect, PaintClip, Color)> {
+        let path = |clip: &rabbithole_style::ClipPath| match clip {
+            rabbithole_style::ClipPath::Shape(s, which) => Some(rabbithole_style::shapes::basic_shape_path(s, crate::clip_path::reference_box(b, *which).0).0),
+            _ => None,
+        };
+        let mut outer = path(&shape.outer)?;
+        let (ring, rule, color) = if let Some(inner) = shape.inner.as_ref() {
+            outer.extend(path(inner)?);
+            (outer, FillRule::EvenOdd, b.style.border_color.top)
+        } else {
+            let (width, color) = Self::border_shape_side(b)?;
+            let flat = rabbithole_gfx::path::flatten(&outer, &rabbithole_gfx::IDENTITY, 0.02);
+            let stroke = rabbithole_gfx::StrokeStyle { width, miter_limit: 1000.0, ..Default::default() };
+            let outline = rabbithole_gfx::stroke::stroke_polylines(&flat, &stroke);
+            (outline.contours.iter().flat_map(|c| Self::polygon_path(&c.points)).collect(), FillRule::NonZero, color)
+        };
+        let flat = rabbithole_gfx::path::flatten(&ring, &rabbithole_gfx::IDENTITY, 0.25);
+        Some((rabbithole_gfx::path::polylines_bounds(&flat)?, PaintClip::path(ring, rule, None), color))
+    }
+
+    /// Paint the border of a `border-shape`.
+    fn paint_border_shape(&mut self, b: &LayoutBox, shape: &rabbithole_style::BorderShape) {
+        let Some((bounds, clip, color)) = Self::border_shape_ring(b, shape).filter(|r| !r.2.is_transparent()) else { return };
+        self.list.push(DisplayItem::PushClipPath { bounds, clip, anchor: Point::new(b.rect.x, b.rect.y) });
+        self.list.push(DisplayItem::Rect { rect: bounds, color, radius: 0.0 });
+        self.list.push(DisplayItem::PopClip);
     }
 
     fn paint_outline(&mut self, b: &LayoutBox) {
@@ -3185,14 +3557,25 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         if matches!(s.display, rabbithole_style::Display::TableColumn | rabbithole_style::Display::TableColumnGroup) {
             return;
         }
+        // Each cloned fragment has an outline of its own.
+        match b.col_pieces.as_deref().filter(|_| s.box_decoration_clone) {
+            Some(p) => p.pieces.iter().for_each(|piece| self.paint_outline_at(b, piece.rect)),
+            None => self.paint_outline_at(b, b.rect),
+        }
+    }
+
+    fn paint_outline_at(&mut self, b: &LayoutBox, rect: Rect) {
+        let s = &b.style;
         let w = s.outline_width;
         let off = s.used_outline_offset();
-        let r = outline_rect(b.rect, w, off);
+        // An outline follows a rounded `border-shape`.
+        let edge = s.border_shape.as_deref().and_then(|shape| Self::border_shape_edge(b, shape));
+        let r = outline_rect(edge.map_or(rect, |e| e.0), w, off);
         if !self.visible(&r) {
             return;
         }
         let color = s.outline_color.unwrap_or(if s.outline_auto { s.accent_color.unwrap_or(s.color) } else { s.color });
-        let radii = box_radii(b);
+        let radii = edge.map_or_else(|| box_radii(b), |e| e.1);
         let g = |r: f32| (r + off + w).max(0.0);
         let grown: Radii = [(g(radii[0].0), g(radii[0].1)), (g(radii[1].0), g(radii[1].1)), (g(radii[2].0), g(radii[2].1)), (g(radii[3].0), g(radii[3].1))];
         let has_radius = radii.iter().any(|(h, v)| *h > 0.0 && *v > 0.0);
@@ -3496,9 +3879,12 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                 None => boxed,
             },
             ObjectFit::None => crate::background::concrete_size((None, None), natural, boxed),
-            ObjectFit::ScaleDown => {
+            ObjectFit::ScaleDown | ObjectFit::CoverScaleDown => {
                 let none = crate::background::concrete_size((None, None), natural, boxed);
-                let c = contain();
+                let c = match natural.2 {
+                    Some(r) if fit == ObjectFit::CoverScaleDown => crate::background::fit_ratio(r, boxed, true),
+                    _ => contain(),
+                };
                 if none.0 * none.1 <= c.0 * c.1 { none } else { c }
             }
         };
@@ -3770,6 +4156,47 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         }
     }
 
+    /// What the inline element `root` paints in the block `b`: its pieces
+    /// on the lines and the blocks that split it.
+    fn paint_inline_capture(&mut self, b: &'t LayoutBox, root: NodeId) {
+        let saved = self.inline_group.replace(root);
+        for (index, line) in b.lines.iter().enumerate() {
+            let mut ellipsis = self.line_ellipsis(b, line, index);
+            for f in &line.fragments {
+                if self.in_inline(f.node, root, b) {
+                    self.paint_fragment(b, line, f, ellipsis.as_mut());
+                }
+            }
+        }
+        self.inline_group = saved;
+        for c in &b.children {
+            match c.node {
+                Some(n) if self.ctx.doc.is_shadow_including_inclusive_ancestor(root, n) => {
+                    if !b.lines.iter().flat_map(|l| l.fragments.iter()).any(|f| f.node == Some(n)) {
+                        self.paint_stacking_context(c, c.rect);
+                    }
+                }
+                None => self.paint_inline_capture(c, root),
+                Some(_) if c.kind == BoxKind::AnonymousBlock => self.paint_inline_capture(c, root),
+                Some(_) => {}
+            }
+        }
+    }
+
+    /// Whether the fragment `f` of the block `b` belongs to an inline element
+    /// a view transition paints through its pseudo-elements.
+    fn vt_hides_fragment(&self, f: &Fragment, b: &LayoutBox) -> bool {
+        let Some(hidden) = self.vt_hidden.filter(|h| !h.is_empty()) else { return false };
+        let mut cur = f.node;
+        while let Some(n) = cur.filter(|&n| Some(n) != b.node) {
+            if hidden.contains(&n) {
+                return self.vt_keep != Some(n);
+            }
+            cur = self.ctx.doc.parent(n);
+        }
+        false
+    }
+
     /// One inline element with opacity, its fragments on every line and its
     /// floats, composited as a single layer.
     fn paint_inline_group(&mut self, b: &'t LayoutBox, root: NodeId) {
@@ -3822,6 +4249,26 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
         self.list.push(DisplayItem::PopLayer(opacity));
     }
 
+    /// The box shadows of an inline box fragment. `cut` names the broken
+    /// (left, right) sides of a sliced one: its shadows are those of a box
+    /// that goes on past them, cut off there (`box-decoration-break: slice`).
+    fn paint_fragment_shadows(&mut self, geom: &BoxGeometry, shadows: &[Shadow], cut: Option<(bool, bool)>, inset: bool) {
+        let Some((left, right)) = cut else {
+            background::paint_box_shadows(self.list, geom, shadows, inset);
+            return;
+        };
+        let reach = shadows.iter().map(|s| s.x.abs() + s.y.abs() + s.spread.abs() + 2.0 * s.blur).fold(1.0, f32::max);
+        let (before, after) = (if left { 2.0 * reach } else { 0.0 }, if right { 2.0 * reach } else { 0.0 });
+        let widen = |r: Rect| Rect::new(r.x - before, r.y, r.w + before + after, r.h);
+        let longer = BoxGeometry { border: widen(geom.border), padding: widen(geom.padding), ..*geom };
+        let b = geom.border;
+        let from = if left { b.x } else { b.x - 1.0e4 };
+        let to = if right { b.right() } else { b.right() + 1.0e4 };
+        self.list.push(DisplayItem::PushClip(Rect::new(from, b.y - 1.0e4, to - from, b.h + 2.0e4)));
+        background::paint_box_shadows(self.list, &longer, shadows, inset);
+        self.list.push(DisplayItem::PopClip);
+    }
+
     fn paint_lines_only(&mut self, b: &'t LayoutBox) {
         for (index, line) in b.lines.iter().enumerate() {
             if !self.visible(&line.rect) && !line.rect.is_empty() && line.fragments.iter().all(|f| !self.visible(&f.rect)) {
@@ -3838,6 +4285,9 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
     }
 
     fn paint_fragment(&mut self, b: &'t LayoutBox, line: &'t crate::tree::LineBox, f: &Fragment, ellipsis: Option<&mut crate::ellipsis::Ellipsis<'_>>) {
+        if self.vt_hides_fragment(f, b) {
+            return;
+        }
         {
             {
                 match &f.kind {
@@ -3867,7 +4317,8 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                             scrolled: None,
                         };
                         let vp = Rect::new(self.ctx.page_scroll.0, self.ctx.page_scroll.1, self.ctx.viewport_width, self.ctx.viewport_height);
-                        background::paint_box_shadows(self.list, &geom, &style.box_shadow, false);
+                        let cut = (!style.box_shadow.is_empty() && !(*left_edge && *right_edge)).then_some((!*left_edge, !*right_edge));
+                        self.paint_fragment_shadows(&geom, &style.box_shadow, cut, false);
                         if shaped {
                             let path = rabbithole_style::shapes::corner_shaped_path(f.rect, shaped_radii, style.corner_shape);
                             self.list.push(DisplayItem::PushClipPath {
@@ -3889,7 +4340,7 @@ impl<'l, 't, 'a> Painter<'l, 't, 'a> {
                         } else {
                             background::paint_backgrounds(self.list, &geom, style, self.ctx.background_images, vp);
                         }
-                        background::paint_box_shadows(self.list, &geom, &style.box_shadow, true);
+                        self.paint_fragment_shadows(&geom, &style.box_shadow, cut, true);
                         if style.has_visible_border() {
                             let bs = style.border_style;
                             let bc = style.border_color;

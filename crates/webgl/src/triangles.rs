@@ -132,6 +132,11 @@ fn whole_quads(m: &Lanes) -> Lanes {
 }
 
 impl Context {
+    /// Are there draws that have not reached the images yet?
+    pub fn draws_waiting(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
     /// Fills the triangles of the waiting draws, in order. Large ones split
     /// the framebuffer into bands of rows shaded on several threads; each band
     /// still sees every triangle in draw order, so depth, stencil and blending
@@ -203,11 +208,12 @@ impl Context {
                         total.fetch_add(band.samples, std::sync::atomic::Ordering::Relaxed);
                     }
                 };
+                // (The caller only sleeps: a tab's watchdog counts what its own
+                // thread computes, and the shading is not the script's work.)
                 std::thread::scope(|s| {
-                    for _ in 1..threads {
+                    for _ in 0..threads {
                         s.spawn(run);
                     }
-                    run();
                 });
                 total.into_inner()
             }

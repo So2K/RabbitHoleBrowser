@@ -253,7 +253,8 @@ pub enum Action {
     Quit,
     OpenInNewTab(Url),
     OpenInNewWindow(Url),
-    OpenInPrivateWindow(Url),
+    /// A link of the page in a new window; `true`: a private one.
+    OpenLinkInWindow(Url, bool),
     CopyLink(Url),
     SaveUrl(Url),
     CopySelection,
@@ -1088,6 +1089,11 @@ pub fn draw_spinner(sheet: &mut Sheet, center: (f32, f32), radius: f32, t: f32, 
         let (x, y) = (center.0 + a.cos() * (radius - dot), center.1 + a.sin() * (radius - dot));
         sheet.fill_rounded_rect(Rect::new(x - dot, y - dot, dot * 2.0, dot * 2.0), dot, color.with_alpha(alpha));
     }
+}
+
+/// How many of the 48 pieces of the downloads ring are lit at `fraction`.
+pub fn ring_lit(fraction: f32) -> u32 {
+    (0..48).take_while(|&i| (i as f32 / 48.0) < fraction).count() as u32
 }
 
 /// Shared device-pixel geometry for painting and interacting with the page

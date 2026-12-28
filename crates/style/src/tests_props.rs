@@ -211,6 +211,25 @@ fn transforms_and_matrix() {
 }
 
 #[test]
+fn a_non_finite_rotation_angle_is_a_zero_angle() {
+    // CSS Values 4 §10.9.1: infinite and NaN angles have no direction.
+    for angle in ["calc(infinity * 1deg)", "calc(-infinity * 1turn)", "calc(NaN * 1rad)", "calc(1deg / sign(1em - 16px))"] {
+        let s = one(&format!("transform: rotate({angle})"));
+        let m = transform_matrix(&s.transform, 100.0, 50.0, 16.0);
+        assert!(m.iter().all(|v| v.is_finite()), "{angle}: {m:?}");
+        assert!((m[0] - 1.0).abs() < 1e-4 && m[1].abs() < 1e-4, "{angle}: {m:?}");
+    }
+}
+
+#[test]
+fn a_negative_calculation_clamps_tab_size_to_zero() {
+    assert_eq!(one("tab-size: calc(2 * -4)").tab_size, 0.0);
+    assert_eq!(one("tab-size: calc(2 * 3)").tab_size, 6.0);
+    // A negative literal is invalid and leaves the inherited value.
+    assert_eq!(one("tab-size: -4").tab_size, ComputedStyle::initial().tab_size);
+}
+
+#[test]
 fn shadows_outline_filter() {
     let s = one("box-shadow: 0 2px 4px rgba(0,0,0,.5), inset 0 0 0 1px red; text-shadow: 1px 1px 2px black; outline: 2px dashed blue; outline-offset: 3px; opacity: 0.8; filter: opacity(0.5) blur(2px)");
     assert_eq!(s.box_shadow.len(), 2);
@@ -565,6 +584,17 @@ fn transitions_animations_misc() {
     assert_eq!(s.transitions.len(), 2);
     assert_eq!(s.transitions[1].property, "background-color");
     assert_eq!(s.transitions[1].duration, 1.0);
+    // The properties (names) set how many transitions (animations) there
+    // are, whatever the order; what other lists have beyond them is not one.
+    let properties = |css: &str| one(css).transitions.iter().map(|t| (t.property.clone(), t.duration)).collect::<Vec<_>>();
+    let t = |p: &str, d: f32| (p.to_string(), d);
+    assert_eq!(properties("transition: opacity 2s; transition-delay: 0s, 0s"), [t("opacity", 2.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s; transition-property: opacity"), [t("opacity", 1.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s"), [t("all", 1.0), t("", 2.0)]);
+    assert_eq!(properties("transition-duration: 1s, 2s; transition-property: opacity; transition-property: color, width, left"), [t("color", 1.0), t("width", 2.0), t("left", 1.0)]);
+    let names = |css: &str| one(css).animations.iter().map(|a| (a.name.clone(), a.duration)).collect::<Vec<_>>();
+    assert_eq!(names("animation: a 1s; animation-delay: 0s, 0s"), [t("a", 1.0), t("", 1.0)]);
+    assert_eq!(names("animation-duration: 1s, 2s; animation-name: a"), [t("a", 1.0), t("", 2.0)]);
 }
 
 #[test]
@@ -681,9 +711,9 @@ fn wikipedia_grid_template_shorthand_and_areas() {
 #[test]
 fn image_set_picks_supported_1x() {
     let s = one("background-image: image-set(url(a.jxl) type('image/jxl') 1x, url(b.avif) type('image/avif') 1x, url(c.png) 2x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::Url("b.avif".into()));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::Url("b.avif".into()));
     let s = one("background-image: -webkit-image-set(url(hi.png) 2x, url(lo.png) 1x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::Url("lo.png".into()));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::Url("lo.png".into()));
 }
 
 struct DprRestore(f32);
@@ -699,7 +729,7 @@ fn image_set_follows_the_device_pixel_ratio() {
     let set = "background-image: image-set(url(a.png) 1x, url(b.png) 2x, url(c.png) 3x)";
     let chosen = |dpr: f32, decls: &str| {
         rabbithole_css::media::set_device_pixel_ratio(dpr);
-        one(decls).background_layers[0].image.clone()
+        one(decls).background_layers[0].image.used().clone()
     };
     assert_eq!(chosen(1.0, set), BackgroundImage::Url("a.png".into()));
     assert_eq!(chosen(2.0, set), BackgroundImage::ScaledUrl("b.png".into(), 2.0));
@@ -924,9 +954,11 @@ fn clip_path_basic_shapes() {
     assert!(one("clip-path: circle(10px)").creates_stacking_context);
     assert_eq!(clip("circle()"), Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::ClosestSide, at: (pc(50.0), pc(50.0)) }, ShapeBox::Border)));
     assert_eq!(
-        clip("circle(farthest-side at right 10px top) padding-box"),
-        Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::FarthestSide, at: (Length::Calc(-10.0, 100.0), pc(0.0)) }, ShapeBox::Padding))
+        clip("circle(farthest-side at right 10px top 5px) padding-box"),
+        Some(ClipPath::Shape(BasicShape::Circle { r: ShapeRadius::FarthestSide, at: (Length::Calc(-10.0, 100.0), px(5.0)) }, ShapeBox::Padding))
     );
+    // Only `background-position` takes three values (CSS Values 4 §9).
+    assert_eq!(clip("circle(farthest-side at right 10px top) padding-box"), None);
     assert_eq!(
         clip("content-box ellipse(20px 50% at 0 0)"),
         Some(ClipPath::Shape(BasicShape::Ellipse { rx: ShapeRadius::Len(px(20.0)), ry: ShapeRadius::Len(pc(50.0)), at: (px(0.0), px(0.0)) }, ShapeBox::Content))
@@ -1015,8 +1047,11 @@ fn legacy_clip_rect() {
 
 #[test]
 fn border_shape_and_corner_shape() {
-    assert!(matches!(one("border-shape: circle(50%) padding-box").border_shape.as_deref(), Some(ClipPath::Shape(BasicShape::Circle { .. }, ShapeBox::Padding))));
-    assert!(matches!(one("border-shape: circle(50%)").border_shape.as_deref(), Some(ClipPath::Shape(_, ShapeBox::HalfBorder))));
+    let shape = |css: &str| one(css).border_shape.map(|s| (*s).clone());
+    assert!(matches!(shape("border-shape: circle(50%) padding-box"), Some(BorderShape { outer: ClipPath::Shape(BasicShape::Circle { .. }, ShapeBox::Padding), inner: None, .. })));
+    assert!(matches!(shape("border-shape: circle(50%)"), Some(BorderShape { outer: ClipPath::Shape(_, ShapeBox::HalfBorder), inner: None, .. })));
+    assert!(matches!(shape("border-shape: circle() inset(2px)"), Some(BorderShape { outer: ClipPath::Shape(_, ShapeBox::Border), inner: Some(ClipPath::Shape(_, ShapeBox::Padding)), .. })));
+    assert_eq!(shape("border-shape: circle() padding-box margin-box"), None);
     assert_eq!(one("border-shape: none").border_shape, None);
     assert_eq!(one("corner-shape: bevel").corner_shape, [CornerShape::Bevel; 4]);
     assert_eq!(
@@ -1199,6 +1234,10 @@ fn object_view_box_and_background_clip_values() {
     let s = one("background: red linear-gradient(red, blue) border-area; background-attachment: local");
     let l = &s.background_layers[0];
     assert!(l.clip_border_area && !l.clip_text && l.local);
+    // Also without an image: the color shows only through the text.
+    let s = one("background: red text");
+    assert!(s.background_layers.len() == 1 && s.background_layers[0].clip_text && !s.background_color.is_transparent());
+    assert!(one("background: red").background_layers.is_empty());
     let s = one("-webkit-background-clip: text; -webkit-text-fill-color: transparent");
     assert!(s.background_layers[0].clip_text);
     assert_eq!(s.text_fill_color, Some(rabbithole_gfx::Color::TRANSPARENT));
@@ -1607,6 +1646,39 @@ fn typed_attr_substitution() {
 }
 
 #[test]
+fn attr_takes_var_in_its_descriptor_and_a_braced_fallback() {
+    // CSS Values 5 §7.7: var() substitutes in the name and type; a braced
+    // fallback may hold bare commas.
+    let (doc, t) = styled(
+        "<div data-foo=10 style='--x: data-foo type(<number>); --bad: data-foo type(<number>), 10'><p>x</p><span>y</span><i>z</i></div>",
+        "div { width: calc(attr(var(--x)) * 1px) } p { height: attr(var(--bad), 9px) } \
+         span { background-color: attr(data-missing type(<color>), {rgb(1, 2, 3)}) } \
+         i { font-family: attr(data-missing, {Arial, sans-serif}) }",
+    );
+    assert_eq!(style_of(&doc, &t, "div").width, Length::Px(10.0));
+    assert_eq!(style_of(&doc, &t, "span").background_color, rabbithole_gfx::Color::rgb(1, 2, 3));
+    assert_eq!(style_of(&doc, &t, "i").font_family_list, vec!["Arial".to_string()]);
+    // A substituted descriptor with a top-level comma is invalid.
+    assert_eq!(style_of(&doc, &t, "p").height, Length::Auto);
+}
+
+#[test]
+fn attr_type_keywords_calculations_and_unknown_units() {
+    let (doc, t) = styled(
+        "<div><a data-w=lighter>x</a><b data-n='calc(3 + 3)'>y</b><i data-u=10>z</i></div>",
+        "div a { font-weight: attr(data-w type(<number> | lighter | bold), bold) } \
+         div b { z-index: attr(data-n type(<number>), 7); position: relative } \
+         div i { width: attr(data-u xx, 3px) }",
+    );
+    // A keyword alternative of type() matches an identifier of the attribute.
+    assert_eq!(style_of(&doc, &t, "a").font_weight, 100);
+    // A calculation is a <number>.
+    assert_eq!(style_of(&doc, &t, "b").z_index, Some(6));
+    // An unknown unit is invalid at computed-value time: the fallback applies.
+    assert_eq!(style_of(&doc, &t, "i").width, Length::Px(3.0));
+}
+
+#[test]
 fn stepped_and_trigonometric_math_functions() {
     assert_eq!(one("width: round(12.4px, 5px)").width, Length::Px(10.0));
     assert_eq!(one("width: round(up, 12.4px, 5px)").width, Length::Px(15.0));
@@ -1759,12 +1831,12 @@ fn image_set_accepts_composed_images_but_not_nested_image_sets() {
     let url = |name: &str| BackgroundImage::Url(name.into());
     for weight in ["25%", "0.25"] {
         let s = one(&format!("color-scheme: dark; background-image: image-set(-webkit-cross-fade({a}, {b}, {weight}) 1x)"));
-        assert_eq!(s.background_layers[0].image, BackgroundImage::CrossFade(vec![
+        assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::CrossFade(vec![
             (url("dark-a.png"), Some(75.0)), (url("dark-b.png"), Some(25.0)),
         ]));
     }
     let s = one(&format!("color-scheme: light; background-image: image-set({a} 2x)"));
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("light-a.png".into(), 2.0));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("light-a.png".into(), 2.0));
     for option in [
         "image-set(url(a.png) 1x)",
         "unknown-image-set(url(a.png) 1x)",
@@ -1807,9 +1879,9 @@ fn nested_images_have_a_depth_limit() {
 #[test]
 fn image_values_keep_resolution_fallbacks_and_cross_fades() {
     let s = one("background-image: image-set(url(a.png) 0.5x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.5));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("a.png".into(), 0.5));
     let s = one("background-image: image-set(url(a.png) 0x)");
-    assert_eq!(s.background_layers[0].image, BackgroundImage::ScaledUrl("a.png".into(), 0.0));
+    assert_eq!(*s.background_layers[0].image.used(), BackgroundImage::ScaledUrl("a.png".into(), 0.0));
     let s = one("background-image: image(\"a.png\", \"b.png\")");
     assert!(matches!(&s.background_layers[0].image, BackgroundImage::Fallback(l) if l.len() == 2));
     let s = one("background-image: cross-fade(50% red, url(b.png))");
@@ -2104,6 +2176,9 @@ fn scroll_keyword_properties_validate_their_values() {
     assert_eq!(ok("overscroll-behavior", "contain none"), Some(true));
     assert_eq!(ok("overscroll-behavior", "contain contain contain"), Some(false));
     assert_eq!(ok("overscroll-behavior-x", "normal"), Some(false));
+    assert_eq!(ok("scroll-behavior", "smooth"), Some(true));
+    assert_eq!(ok("scroll-behavior", "normal"), Some(false));
+    assert_eq!(ok("scroll-behavior", "auto smooth"), Some(false));
     assert_eq!(ok("scrollbar-color", "red blue"), Some(true));
     assert_eq!(ok("scrollbar-color", "red"), Some(false));
     assert_eq!(ok("scrollbar-color", "auto auto"), Some(false));
@@ -2669,7 +2744,7 @@ fn background_value_lists_keep_their_own_length_and_the_clip_of_a_color() {
 
 #[test]
 fn background_repeat_does_not_disable_the_native_appearance_of_a_widget() {
-    let (doc, t) = styled("<button>x</button>", "button { background-repeat: repeat; background-blend-mode: multiply }");
+    let (doc, t) = styled("<button>x</button>", "button { background-repeat: repeat; background-blend-mode: multiply; border-shape: none }");
     assert!(!style_of(&doc, &t, "button").author_widget_style);
     let (doc, t) = styled("<button>x</button>", "button { background-position: 1px 1px }");
     assert!(style_of(&doc, &t, "button").author_widget_style);
@@ -2721,4 +2796,102 @@ fn comparisons_inside_a_calculation_keep_every_argument() {
     near("calc(1px + clamp(10px, 100vw, 400px))", 401.0);
     let s = one("grid-auto-rows: calc(0.01 * max(420px, 100vw))");
     assert!(matches!(&s.grid_auto_rows[..], [TrackSize::Length(Length::Px(v))] if (v - vw / 100.0).abs() < 0.01), "{:?}", s.grid_auto_rows);
+}
+
+#[test]
+fn registered_url_values_resolve_against_the_declaring_sheet() {
+    // CSS Properties and Values 1 §2.4.1: a relative URL in a registered
+    // <url> property is made absolute against its sheet, also when read
+    // through var() by another property.
+    let doc = rabbithole_html::parse("<div><p>x</p></div>");
+    let mut sheet = parse_stylesheet(
+        "@property --u { syntax: '<url>'; inherits: true; initial-value: url(/none.png) } \
+         @property --v { syntax: '<url>'; inherits: false; initial-value: url(/none.png) } \
+         div { --u: url(a.png); --raw: url(b.png); --v: var(--raw) } p { background-image: var(--u) } div { background-image: var(--v) }",
+    );
+    sheet.base_url = Some("https://cdn.example/css/site.css".into());
+    let state = MatchState::default();
+    let resolve = |base: &str, raw: &str| -> Option<String> {
+        if raw.contains("://") { return Some(raw.into()); }
+        Some(format!("{}/{raw}", base.rsplit_once('/').map_or(base, |(d, _)| d)))
+    };
+    let opts = StyleOptions { state: &state, resolve_url: &resolve, document_base: "https://example.com/page" };
+    let t = style_tree_with(&doc, &[sheet], &env(), &opts);
+    for (tag, url) in [("p", "https://cdn.example/css/a.png"), ("div", "https://cdn.example/css/b.png")] {
+        let style = style_of(&doc, &t, tag);
+        assert!(format!("{:?}", style.background_image).contains(url), "{tag}: {:?}", style.background_image);
+    }
+}
+
+#[test]
+fn a_var_cycle_through_registered_properties_leaves_initial_values() {
+    // CSS Variables 2 §2.3: every member of the cycle is invalid at
+    // computed-value time, so its fallback is not used either; registered
+    // ones take their initial value (and compute transform math).
+    let doc = rabbithole_html::parse("<div>x</div>");
+    let sheet = parse_stylesheet(
+        "@property --a { syntax: '<length>'; inherits: false; initial-value: 1px } \
+         @property --b { syntax: '<length>'; inherits: false; initial-value: 2px } \
+         @property --s { syntax: '<transform-list>'; inherits: false; initial-value: scale(calc(2 + 2)) } \
+         div { --a: var(--b, 10px); --b: var(--a, 20px); width: var(--a, 50px); height: var(--b, 60px) }",
+    );
+    let state = MatchState::default();
+    let opts = StyleOptions { state: &state, resolve_url: &|_, r| Some(r.to_string()), document_base: "https://t.test/" };
+    let t = style_tree_with(&doc, &[sheet], &env(), &opts);
+    let div = style_of(&doc, &t, "div");
+    assert_eq!((div.width, div.height), (Length::Px(1.0), Length::Px(2.0)));
+}
+
+#[test]
+fn font_shorthand_takes_oblique_angles_and_number_calculations() {
+    use crate::cascade::supports_declaration as check;
+    let ok = |n: &str, v: &str| check(n, &rabbithole_css::Tokenizer::tokenize(v));
+    for v in ["oblique 45deg 24px serif", "calc(200 + 300) oblique 24px serif", "oblique calc(900 + 300) 24px serif", "calc(24px) serif"] {
+        assert_eq!(ok("font", v), Some(true), "{v}");
+    }
+    for v in ["oblique 100deg 24px serif", "0.9 24px serif", "1700.5 24px serif", "-webkit-control"] {
+        assert_eq!(ok("font", v), Some(false), "{v}");
+    }
+    for v in ["wider", "100% 110%", "condensed expanded", "calc(100)", "calc(100px)", "-1%"] {
+        assert_eq!(ok("font-stretch", v), Some(false), "{v}");
+    }
+    assert_eq!(ok("font-stretch", "calc(50%*2 - 20%)"), Some(true));
+
+    let initial = ComputedStyle::initial();
+    let apply = |v: &str| {
+        let d = rabbithole_css::Declaration { name: "font".into(), value: rabbithole_css::Tokenizer::tokenize(v), important: false };
+        crate::cascade::apply_over(&initial, &initial, std::slice::from_ref(&d), 16.0, (800.0, 600.0))
+    };
+    let s = apply("calc(200 + 300) oblique 45deg 24px serif");
+    assert_eq!(s.computed_font_weight(), 500.0);
+    assert_eq!(s.font_size, 24.0);
+    assert_eq!(s.rare.as_ref().and_then(|r| r.font_oblique()), Some(Some(45.0)));
+    let s = apply("oblique 24px serif");
+    assert_eq!(s.rare.as_ref().and_then(|r| r.font_oblique()), Some(None));
+}
+
+#[test]
+fn font_size_adjust_computes_from_font_and_clamps_calculations() {
+    let (doc, t) = styled("<p>x</p><div>y</div>", "p { font-size-adjust: from-font } div { font-size-adjust: cap-height calc(-0.5) }");
+    let p = style_of(&doc, &t, "p");
+    assert!(matches!(p.font_size_adjust, Some((FontSizeAdjust::ExHeight, Some(v))) if v > 0.0));
+    let d = style_of(&doc, &t, "div");
+    assert_eq!(d.font_size_adjust, Some((FontSizeAdjust::CapHeight, Some(0.0))));
+}
+
+#[test]
+fn quoted_css_wide_keywords_are_family_names() {
+    let (doc, t) = styled("<p>x</p>", "p { font-family: \"inherit\", serif }");
+    let list = format!("{:?}", style_of(&doc, &t, "p"));
+    assert!(list.contains("\"inherit\""));
+}
+
+#[test]
+fn combine_digits_calculations_and_percentage_thickness() {
+    assert_eq!(one("text-combine-upright: digits calc(1 + 2)").text_combine_upright, 4);
+    for v in ["digits calc(2 + 3)", "digits calc(4 - 3)", "digits calc(3 * 1.0)"] {
+        assert_eq!(one(&format!("text-combine-upright: {v}")).text_combine_upright, 0, "{v}");
+    }
+    assert_eq!(one("text-decoration-thickness: calc(200% - 50%)").text_decoration_thickness_pct, Some(150.0));
+    assert_eq!(one("line-break: normal").line_break, 4);
 }

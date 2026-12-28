@@ -55,6 +55,7 @@ pub mod smooth;
 pub mod memlog;
 pub mod perfstat;
 mod overlay;
+mod popup;
 mod press;
 pub mod scrollstats;
 pub(crate) mod present_damage;
@@ -75,6 +76,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rabbithole_engine::gfx::{Canvas, Family, FontId, Rect};
+use rabbithole_engine::net::Initiator;
 use rabbithole_engine::net::{CookieJar, Request, Url};
 use rabbithole_engine::{Engine, Viewport};
 use winit::application::ApplicationHandler;
@@ -86,7 +88,7 @@ use winit::window::{CursorIcon, Fullscreen, Window, WindowAttributes, WindowId};
 
 use crate::bookmarks::Bookmarks;
 use crate::history::History;
-use crate::profile::{clamp_zoom, AdblockSites, Profile, Session, SessionTab, ZoomLevels};
+use crate::profile::{clamp_zoom, AdblockSites, EntrySource, Profile, Session, SessionTab, ZoomLevels};
 use crate::settings::{Settings, ThemeChoice};
 use chrome::{Menu, ToolButton};
 use crate::autocookies::{AutoCookies, ConsentEvent, ConsentPolicy, SiteRule};
@@ -140,6 +142,9 @@ pub struct MouseDown {
     pub on_page: bool,
 }
 
+/// Shown when anything but a page of the browser asks for an internal action.
+const BLOCKED_ACTION: &str = "Blocked an internal action from a web page";
+
 /// "Save download as" prompt.
 pub struct SavePrompt {
     pub url: String,
@@ -177,12 +182,38 @@ pub enum UserEvent {
 pub(crate) type Task = Box<dyn FnOnce(&mut App) + Send>;
 
 /// How this window was started.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GuiOptions {
     /// Private window: throwaway profile, nothing persisted.
     pub private: bool,
     /// An additional window (does not restore or save the session).
     pub new_window: bool,
+    /// Set when the start URLs are links a page offered, not something
+    /// typed: who that page is.
+    pub from_page: Option<Initiator>,
+}
+
+const FROM_PAGE: &str = "--from-page";
+
+/// `--from-page[=ORIGIN]` of a further window's command line. Only an exact
+/// http(s) origin names the page; anything else leaves it opaque, as does a
+/// private window.
+pub fn from_page_arg(arg: &str, private: bool) -> Option<Initiator> {
+    let rest = arg.strip_prefix(FROM_PAGE)?;
+    let origin = match rest.strip_prefix('=') {
+        None if rest.is_empty() => None,
+        None => return None,
+        Some(value) => Url::parse_absolute(value).filter(|url| !private && url.is_http() && url.origin() == value),
+    };
+    Some(origin.map_or_else(Initiator::default, |url| Initiator::of(&url)))
+}
+
+/// The argument that says `from` offered a further window's URL.
+fn from_page_flag(from: &Initiator, private: bool) -> String {
+    match from {
+        Initiator::Page(url) if url.is_http() && !private => format!("{FROM_PAGE}={}", url.origin()),
+        _ => FROM_PAGE.to_string(),
+    }
 }
 
 /// A busy content thread shows the "not responding" bar after this long.
@@ -322,6 +353,8 @@ pub struct App {
     pub(crate) unpainted: u32,
     /// Width of the tab strip in the last picture.
     pub(crate) strip_width: f32,
+    /// The tab told that the user's scroll goes on (`ToContent::ScrollHeld`).
+    pub(crate) scroll_held: Option<u64>,
     pub(crate) window: Option<Rc<Window>>,
     pub(crate) surface: Option<softbuffer::Surface<Rc<Window>, Rc<Window>>>,
     pub(crate) sink: Sink,
@@ -425,6 +458,8 @@ pub struct App {
     /// Transient banners for script dialogs (`alert`, ...).
     pub(crate) toasts: Vec<(String, Instant)>,
     pub(crate) save_prompt: Option<SavePrompt>,
+    /// The wording of the report in the bar, longest first.
+    crash_words: Vec<String>,
     /// Name of the report selected for the "closed unexpectedly" bar at startup.
     crash_banner: Option<String>,
     pub(crate) scroll_anim: Option<ScrollAnim>,
@@ -446,6 +481,8 @@ pub struct App {
     pub(crate) stats: UiStats,
     /// Show the frame-time overlay (Ctrl+Shift+U).
     pub(crate) show_stats: bool,
+    /// What the window says of the downloads has changed since the last paint.
+    pub(crate) downloads_moved: bool,
     /// The performance overlay's sampler (running only while the setting is on).
     pub(crate) perf_sampler: Option<overlay::Sampler>,
     /// A tap on the play button of a blocked video that the page has not answered yet.
@@ -461,9 +498,37 @@ pub struct App {
     pub(crate) perf_frames: perfstat::FrameMeter,
     /// A redraw other than the overlay's own was asked for since the last one.
     pub(crate) real_redraw: std::cell::Cell<bool>,
+    /// Counts the paints.
+    pub(crate) paint_no: u64,
+    /// The last redraw showed the "not responding" bar.
+    hang_bar_drawn: bool,
+    /// The last redraw showed the notice of a blocked window: when the one
+    /// without it is due.
+    popup_redraw: Option<Instant>,
+    /// When the redraws of `next_wakeup` are due.
+    wake_at: Option<Instant>,
     /// A full site-process pool discards the least recently used background
     /// tab instead of refusing the visible navigation (Android's fixed pool).
     pub(crate) evict_on_full: bool,
+}
+
+/// May a document whose requests are `client`'s send the browser to `url`?
+/// The tab it is in does not count: a web frame of a local file or of one of
+/// the browser's pages is still the web.
+pub(crate) fn client_may_open(client: &Initiator, url: &Url) -> bool {
+    let local = *client == Initiator::Browser
+        || client.creator().is_some_and(|from| from.scheme == "file" || Initiator::is_browser_page(from));
+    local || match url.scheme.as_str() {
+        "file" | "rabbithole" => false,
+        _ => true,
+    }
+}
+
+/// Is `page` the reader view of the local file `url`? Only the user gets one.
+fn reader_of(page: &Url, url: &Url) -> bool {
+    page.scheme == "about" && page.path == "reader"
+        && reader_page::source_of(page, &Initiator::Browser)
+            .is_some_and(|source| source.scheme == "file" && source.without_fragment() == url.without_fragment())
 }
 
 impl App {
@@ -532,6 +597,7 @@ impl App {
             closed: ClosedTabs::default(),
             tab_drag: None,
             scrollbar_drag: None,
+            scroll_held: None,
             window: None,
             surface: None,
             sink,
@@ -602,6 +668,9 @@ impl App {
             toasts: Vec::new(),
             save_prompt: None,
             crash_banner: crash::global_dir().and_then(|d| d.banner_report(crash::unix_now())),
+            crash_words: crash::global_dir()
+                .and_then(|d| d.banner_report(crash::unix_now()).map(|n| crash::report_words(crash::name_kind(&n), &d.read(&n).unwrap_or_default())))
+                .unwrap_or_else(|| crash::report_words("unexpected", "")),
             scroll_anim: None,
             #[cfg(windows)]
             rows: Default::default(),
@@ -621,6 +690,7 @@ impl App {
             autocookies,
             stats: UiStats::new(std::env::var_os("RH_UI_STATS").is_some()),
             show_stats: false,
+            downloads_moved: false,
             perf_sampler: None,
             button_press: None,
             press_candidate: None,
@@ -629,6 +699,10 @@ impl App {
             overlay_layouts: Default::default(),
             perf_frames: Default::default(),
             real_redraw: std::cell::Cell::new(false),
+            paint_no: 0,
+            hang_bar_drawn: false,
+            popup_redraw: None,
+            wake_at: None,
             evict_on_full: cfg!(target_os = "android"),
         };
         app.apply_engine_settings();
@@ -658,7 +732,20 @@ impl App {
         } else {
             local.clear_all();
         }
+        // Renderers ask again for what they had cached.
+        for tab in &self.tabs {
+            tab.send(ToContent::ForgetStorage);
+        }
         let local_saved = local.save();
+        for area in self.browsing_contexts.sessions() {
+            let Ok(mut area) = area.lock() else { continue };
+            match host {
+                Some(_) => for origin in area.origins() {
+                    if Url::parse(&origin).is_some_and(|url| Some(url.host.as_str()) == host) { area.clear_origin(&origin); }
+                },
+                None => area.clear_all(),
+            }
+        }
         db_saved.and(caches_saved).and(local_saved)
     }
 
@@ -710,6 +797,13 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return 0.0 };
         let Some(frame) = tab.frame.as_ref() else { return 0.0 };
         frame.missing_px(self.css_viewport().height, tab.scroll.1, self.page_scale())
+    }
+
+    /// Share of the viewport's area the last frame does not paint (scroll stats).
+    fn missing_page_share(&self) -> (f32, f32) {
+        let Some(tab) = self.tabs.get(self.active) else { return (0.0, 0.0) };
+        let Some(frame) = tab.frame.as_ref() else { return (0.0, 0.0) };
+        frame.missing_share(self.css_viewport().height, tab.scroll.1, self.page_scale())
     }
 
     pub(crate) fn page_scale(&self) -> f32 {
@@ -815,6 +909,10 @@ impl App {
     }
 
     pub(crate) fn request_redraw(&self) {
+        self.ask_for_redraw();
+    }
+
+    fn ask_for_redraw(&self) {
         self.real_redraw.set(true);
         // Android: a parked redraw runs when the present thread returns a
         // canvas buffer. Asking again before that would spin the loop.
@@ -1011,6 +1109,7 @@ impl App {
             loader: self.engine.loader.clone(),
             settings: self.content_settings(),
             local_storage: self.engine.local_storage.clone(),
+            session_storage: self.browsing_contexts.session(tab_id),
             indexed_db: self.engine.indexed_db.clone(),
             cache_storage: self.engine.service_workers.cache_storage(),
             next_download_id: self.next_download_id.clone(),
@@ -1029,6 +1128,9 @@ impl App {
     /// to paint, receive a pointer release or traverse in place.
     fn replace_renderer(&mut self, idx: usize, replacement: Option<(ContentHandle, ViewSize)>) {
         let tab = &mut self.tabs[idx];
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
+        tab.leaving = None;
         tab.frame = None;
         tab.reset_page_state();
         tab.document = 0;
@@ -1090,6 +1192,7 @@ impl App {
         let html = pages::error_page(&url.to_string(), reason);
         tab.generated_docs = 1;
         tab.redirect_swapped = false;
+        tab.keep_source = tab.history.get(tab.index) == Some(&url);
         tab.send(ToContent::LoadHtml { html, url, push_history: false });
         if active {
             self.set_status(reason);
@@ -1112,11 +1215,13 @@ impl App {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id);
+        tab.presses = self.browsing_contexts.presses(id);
         let insert_at = insert_at.min(self.tabs.len());
         // Background tabs load for the active tab's view size.
         let view = self.view_for(self.active.min(self.tabs.len().saturating_sub(1)));
         let site = self.site_for_new_tab(id, context, hint, true);
         tab.content = Some(self.spawn_context_content(id, view, context, site)?);
+        tab.initial_blank = context.is_some();
         tab.view = Some(view);
         self.tabs.insert(insert_at, tab);
         if insert_at <= self.active && self.tabs.len() > 1 {
@@ -1129,11 +1234,18 @@ impl App {
     fn open_context_tab(&mut self, context: u64) {
         self.browsing_contexts.creation_consumed(context);
         if self.browsing_contexts.info(context).is_none_or(|info| info.closed) { return; }
-        let at = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id)).map(|index| index + 1).unwrap_or(self.active + 1).max(self.first_unpinned());
-        if let Some(index) = self.insert_context_tab(at, Some(context), None) {
-            self.activate_tab(index);
-            self.ui_focus = UiFocus::Page;
-            if let Some(window) = &self.window { window.focus_window(); }
+        let creator = self.browsing_contexts.creator_tab(context).and_then(|id| self.tab_index(id));
+        let front = creator == Some(self.active) && self.browsing_contexts.front(context);
+        let opener = creator.map(|index| self.tabs[index].id);
+        let at = creator.unwrap_or(self.active) + 1;
+        if let Some(index) = self.insert_context_tab(at.max(self.first_unpinned()), Some(context), None) {
+            self.tabs[index].for_link = true;
+            if front {
+                self.bring_to_front(index, opener);
+                if let Some(window) = &self.window { window.focus_window(); }
+            } else {
+                self.toast_new_tab();
+            }
         }
     }
 
@@ -1165,6 +1277,48 @@ impl App {
         insert_at
     }
 
+    /// Open what a page asked for in a tab after `from`, keeping who asked:
+    /// in the background, unless `front`.
+    fn open_link_tab(&mut self, from: usize, request: Request, front: bool) {
+        let at = if self.tabs.is_empty() { 0 } else { from + 1 };
+        let opener = self.tabs.get(from).map(|tab| tab.id);
+        let insert_at = self.insert_tab_for(at.max(self.first_unpinned()), Some(&request.url));
+        if front {
+            self.bring_to_front(insert_at, opener);
+        } else if self.tabs.len() == 1 {
+            self.activate_tab(insert_at);
+        }
+        self.tabs[insert_at].for_link = true;
+        self.navigate_request(insert_at, request, true);
+    }
+
+    /// Open the tab the page of tab `from`, or a frame in it, asked for.
+    fn open_page_tab(&mut self, from: usize, request: Request) {
+        let Some(press) = self.tabs.get(from).and_then(|tab| tab.presses.take(popup::LINK_ACTIVATION)) else {
+            let mut blocked = popup::Blocked::default();
+            blocked.add(1, Some(request));
+            return self.popup_blocked(from, blocked);
+        };
+        let front = !press.background && press.at.elapsed() < tab::ACTIVATION && from == self.active;
+        self.open_link_tab(from, request, front);
+        if !front {
+            self.toast_new_tab();
+        }
+    }
+
+    /// May the page of tab `from` bring another tab to the front? Only the
+    /// tab on screen may, once per press, and not when the press asked for
+    /// the background.
+    fn may_take_front(&self, from: usize) -> bool {
+        self.tabs.get(from).and_then(|tab| tab.presses.take(tab::ACTIVATION)).is_some_and(|press| !press.background) && from == self.active
+    }
+
+    /// Show tab `idx`, which the page of tab `opener` just opened.
+    fn bring_to_front(&mut self, idx: usize, opener: Option<u64>) {
+        self.tabs[idx].return_to = opener;
+        self.activate_tab(idx);
+    }
+
     pub(crate) fn activate_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() {
             return;
@@ -1176,14 +1330,17 @@ impl App {
             if let Some(old) = self.tabs.get_mut(self.active) {
                 old.send(ToContent::SetActive(false));
                 old.last_used = tab::next_use_stamp();
+                old.turn_away();
             }
             self.scroll_anim = None;
             self.stop_autoscroll();
             self.begin_crossfade();
+            self.tabs[idx].turn_away();
         }
         self.active = idx;
         self.chrome_fresh = false;
         self.tabs[idx].last_used = tab::next_use_stamp();
+        if let Some(notice) = &mut self.tabs[idx].popup_notice { notice.seen(); }
         crash::event(format_args!("tab switch {idx}"));
         self.wake_tab(idx, true);
         self.note_tab_urls();
@@ -1229,17 +1386,38 @@ impl App {
         memlog::purge_later();
     }
 
+    /// The visible part of the tab in front, one picture of the page area
+    /// without the margins around it. The page paints anew when the app
+    /// comes back, but its thread may be busy until then.
+    fn keep_front_picture(&mut self) {
+        let (area, scale) = (self.chrome().page_area(), self.page_scale());
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        let Some(frame) = tab.frame.as_ref().filter(|_| !tab.kept && !tab.outlived && !self.options.private) else { return };
+        let (w, h) = (area.w as u32, area.h as u32);
+        if frame.canvas_size().0 == 0 || w == 0 || h == 0 || (frame.scale - scale).abs() >= 1e-3 { return; }
+        let mut canvas = Canvas::new(w, h);
+        let at = Rect::new(0.0, 0.0, w as f32, h as f32);
+        frame.present(&mut canvas, at, tab.scroll, scale);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        tab.embeds.present(frame, &mut canvas, at, tab.scroll, scale);
+        tab.keep_picture(content::Pixels::from_canvas(&mut canvas));
+    }
+
     /// App out of view: the UI's own large buffers go; they are rebuilt on
-    /// the next redraw or repaint.
-    pub(crate) fn drop_ui_buffers(&mut self) {
+    /// the next redraw or repaint. `keep_front`: but not what the tab in
+    /// front shows (the system has not asked for memory).
+    pub(crate) fn drop_ui_buffers(&mut self, keep_front: bool) {
+        if keep_front { self.keep_front_picture(); }
         self.canvas.resize(0, 0);
         self.canvas.data.shrink_to_fit();
-        for tab in &mut self.tabs {
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            tab.turn_away();
+            tab.kept &= keep_front && i == self.active;
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
             tab.embeds.drop_rasters();
             if let Some(f) = &mut tab.frame {
                 // The content thread repaints when the tab is shown again.
-                f.canvas = Arc::new(content::Pixels { width: 0, height: 0, data: Vec::new().into() });
+                if !tab.kept { f.canvas = Arc::new(content::Pixels::none()); }
                 f.tiles = None;
                 f.layers.clear();
                 f.video.clear();
@@ -1270,7 +1448,7 @@ impl App {
         self.discard_background_tabs();
         self.trim_live_tabs();
         if no_surface {
-            self.drop_ui_buffers();
+            self.drop_ui_buffers(false);
         }
     }
 
@@ -1279,18 +1457,23 @@ impl App {
     /// (`trim_response`, onLowMemory, the 30 s heap check) discards them.
     pub(crate) fn release_for_background(&mut self) {
         self.trim_live_tabs();
-        self.drop_ui_buffers();
+        self.drop_ui_buffers(true);
+    }
+
+    #[cfg(test)]
+    fn apply_trim(&mut self, level: i32) {
+        self.apply_trim_to(level, self.is_backgrounded());
     }
 
     /// Act on an `onTrimMemory` level (see `trim_response`).
     #[cfg_attr(not(target_os = "android"), allow(dead_code))]
-    pub(crate) fn apply_trim(&mut self, level: i32) {
-        let hidden = self.is_backgrounded();
+    fn apply_trim_to(&mut self, level: i32, hidden: bool) {
         let r = trim_response(level, hidden);
         memlog::log_line(&format!("trim level={level} response={r:?}"));
         self.trim_live_tabs();
         if hidden {
-            self.drop_ui_buffers();
+            // (Every hide sends a level that is no sign of pressure.)
+            self.drop_ui_buffers(r == TrimResponse::Caches);
         }
         if r != TrimResponse::Caches {
             #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -1355,6 +1538,7 @@ impl App {
             return;
         }
         self.in_background = false;
+        self.tabs.iter_mut().for_each(Tab::turn_away);
         self.apply_perf_overlay();
         self.suspended_at = None;
         // A discarded active tab reloads; otherwise it repaints (its
@@ -1381,6 +1565,8 @@ impl App {
             self.save_prompt.is_some(),
             self.ui_focus,
             self.tab().is_some_and(|t| t.index > 0),
+            // On a desktop the key only goes through the history.
+            cfg!(target_os = "android") && self.opener_of(self.active).is_some(),
             self.fullscreen_exit_sent.is_some_and(|t| t.elapsed() < FULLSCREEN_BACK_GRACE),
         );
         nav_event(format_args!("back_action {step:?} index={:?} history={:?}", self.tab().map(|t| t.index), self.tab().map(|t| t.history.len())));
@@ -1389,10 +1575,7 @@ impl App {
             // `fullscreenchange`, as with `document.exitFullscreen()`); the
             // key does not reach the history.
             BackStep::ExitFullscreen => {
-                self.fullscreen_exit_sent = Some(Instant::now());
-                if let Some(tab) = self.tabs.get_mut(self.active) {
-                    tab.send(ToContent::ExitFullscreen);
-                }
+                self.leave_page_fullscreen();
             }
             BackStep::ClosePopups => {
                 self.close_popups();
@@ -1408,6 +1591,7 @@ impl App {
             }
             BackStep::Ignore => {}
             BackStep::History => self.go_history(-1),
+            BackStep::CloseTab => self.close_to_opener(),
             BackStep::Background => {
                 #[cfg(target_os = "android")]
                 android::move_task_to_back();
@@ -1459,6 +1643,19 @@ impl App {
         }
     }
 
+    /// The tab whose page opened tab `idx` in front of it, while it is open.
+    fn opener_of(&self, idx: usize) -> Option<usize> {
+        self.tabs.get(idx)?.return_to.and_then(|id| self.tab_index(id))
+    }
+
+    /// Close the active tab and show the one whose page opened it.
+    pub(crate) fn close_to_opener(&mut self) {
+        // With an opener it is not the last tab.
+        if self.opener_of(self.active).is_some() {
+            self.close_tab_keep_app(self.active);
+        }
+    }
+
     /// `close_tab` without the event loop: true when the last tab was closed
     /// and the caller must shut the app down (`ui-session` has no event loop).
     pub(crate) fn close_tab_keep_app(&mut self, idx: usize) -> bool {
@@ -1469,15 +1666,17 @@ impl App {
         if idx == self.active {
             self.stop_autoscroll();
         }
+        let opener = self.opener_of(idx).filter(|_| idx == self.active).map(|at| if at > idx { at - 1 } else { at });
         // Dropping the tab's handle shuts its content thread down.
         let tab = self.tabs.remove(idx);
-        self.closed.push(ClosedTab { history: tab.history_strings(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
+        self.browsing_contexts.end_session(tab.id);
+        self.closed.push(ClosedTab { history: tab.history_strings(), sources: tab.sources.clone(), index: tab.index, pinned: tab.pinned, title: tab.title.clone(), position: idx });
         self.session_dirty = true;
         if self.tabs.is_empty() {
             return true;
         }
         let new_active = if idx < self.active || (idx == self.active && idx >= self.tabs.len()) { self.active.saturating_sub(1) } else { self.active };
-        self.active = new_active.min(self.tabs.len() - 1);
+        self.active = opener.unwrap_or(new_active).min(self.tabs.len() - 1);
         let a = self.active;
         self.activate_tab(a);
         false
@@ -1492,7 +1691,7 @@ impl App {
         let pos = if c.pinned { c.position.min(self.first_unpinned()) } else { c.position.max(self.first_unpinned()) };
         let hint = c.history.get(c.index.min(c.history.len().saturating_sub(1))).and_then(|u| Url::parse(u));
         let idx = self.insert_tab_for(pos, hint.as_ref());
-        self.restore_tab_state(idx, &SessionTab { history: c.history, index: c.index, pinned: c.pinned, title: c.title });
+        self.restore_tab_state(idx, &SessionTab { history: c.history, sources: c.sources, index: c.index, pinned: c.pinned, title: c.title });
         self.activate_tab(idx);
     }
 
@@ -1504,7 +1703,9 @@ impl App {
     /// `load` false: keep the tab discarded (no content thread, nothing
     /// loads) until it is activated.
     fn restore_tab_state_opt(&mut self, idx: usize, st: &SessionTab, load: bool) {
-        let history: Vec<Url> = st.history.iter().filter_map(|u| Url::parse(u)).collect();
+        let (history, sources): (Vec<Url>, Vec<EntrySource>) = st.history.iter().enumerate()
+            .filter_map(|(i, u)| Some((Url::parse(u)?, st.sources.get(i).cloned().unwrap_or_default())))
+            .unzip();
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.pinned = st.pinned;
         if !st.title.is_empty() {
@@ -1513,6 +1714,7 @@ impl App {
         let index = st.index.min(history.len().saturating_sub(1));
         let url = history.get(index).map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
         tab.history = history;
+        tab.sources = sources;
         tab.index = index;
         if !load {
             tab.discarded = true;
@@ -1520,7 +1722,7 @@ impl App {
             self.session_dirty = true;
             return;
         }
-        self.navigate_tab(idx, &url, false);
+        self.navigate_entry(idx, &url, false);
     }
 
     /// A discarded tab for restoring a session: no content thread.
@@ -1528,6 +1730,7 @@ impl App {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
         let mut tab = Tab::new(id);
+        tab.presses = self.browsing_contexts.presses(id);
         tab.discarded = true;
         let insert_at = insert_at.min(self.tabs.len());
         self.tabs.insert(insert_at, tab);
@@ -1564,7 +1767,7 @@ impl App {
         if load {
             let url = hint.map(|u| u.to_string()).unwrap_or_else(|| "about:home".into());
             let restore = tab.restore_scroll.take();
-            self.navigate_tab(idx, &url, false);
+            self.navigate_entry(idx, &url, false);
             self.tabs[idx].restore_scroll = restore;
         }
     }
@@ -1606,10 +1809,17 @@ impl App {
 
     pub(crate) fn duplicate_tab(&mut self, idx: usize) {
         let Some(t) = self.tabs.get(idx) else { return };
-        let st = SessionTab { history: t.history_strings(), index: t.index, pinned: false, title: t.title.clone() };
+        let st = SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: false, title: t.title.clone() };
         let at = (idx + 1).max(self.first_unpinned());
         let hint = t.history.get(t.index).cloned();
+        let source = self.browsing_contexts.session(t.id);
         let new = self.insert_tab_for(at, hint.as_ref());
+        // A duplicate starts with a copy of the session it was made from,
+        // before its document runs.
+        let copy = source.lock().map(|area| area.copy_all()).unwrap_or_default();
+        if let Ok(mut area) = self.browsing_contexts.session(self.tabs[new].id).lock() {
+            *area = copy;
+        }
         self.restore_tab_state(new, &st);
         self.activate_tab(new);
     }
@@ -1640,19 +1850,33 @@ impl App {
 
     /// Open a new browser window (a separate process sharing the profile)
     /// or a private window (a throwaway profile).
-    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool) {
+    pub(crate) fn open_window(&mut self, url: Option<&str>, private: bool, from_page: Option<Initiator>) {
         let exe = match std::env::current_exe() {
             Ok(e) => e,
             Err(e) => return self.set_status(format!("Could not open a window: {e}")),
         };
         let mut cmd = std::process::Command::new(exe);
         cmd.arg(if private { "--private" } else { "--new-window" });
+        if let Some(from) = &from_page {
+            cmd.arg(from_page_flag(from, private));
+        }
         if let Some(u) = url {
             cmd.arg(u);
         }
         if let Err(e) = cmd.spawn() {
             self.set_status(format!("Could not open a window: {e}"));
         }
+    }
+
+    /// Who the page on screen is, for a link of it opened in another window:
+    /// its http(s) origin, opaque for anything else.
+    pub(crate) fn page_on_screen(&self) -> Initiator {
+        let page = self.tabs.get(self.active)
+            .filter(|tab| !tab.opaque && !matches!(tab.source_at(tab.index).client, Initiator::Opaque(_)))
+            .and_then(|tab| tab.current_url.as_ref())
+            .filter(|url| url.is_http())
+            .and_then(|url| Url::parse_absolute(&url.origin()));
+        page.map_or_else(Initiator::default, |url| Initiator::of(&url))
     }
 
     pub(crate) fn update_title(&self) {
@@ -1718,7 +1942,7 @@ impl App {
             self.show_internal(idx, &html, url, push_history);
             return;
         };
-        self.navigate_request(idx, Request::get(parsed), push_history);
+        self.navigate_request(idx, Request::get(parsed).from_client(Initiator::Browser), push_history);
     }
 
     /// Navigate a tab with an arbitrary request (form submissions use
@@ -1731,11 +1955,18 @@ impl App {
         self.wake_tab(idx, false);
         let url = req.url.clone();
         if url.scheme == "rabbithole" {
-            self.handle_internal_action(idx, &url);
+            // Only a page of the browser gives these (`FromContent::Navigate`),
+            // never an address: history, sessions and links may hold what a
+            // web page chose.
+            self.set_status(BLOCKED_ACTION);
             return;
         }
         if url.scheme == "about" && url.path == "newtab" {
             return self.navigate_tab(idx, "about:home", push_history);
+        }
+        if url.scheme == "about" && url.path == "reader" {
+            self.show_reader_view(idx, &url, push_history, req.client().clone());
+            return;
         }
         // Phones keep the engine's own start page.
         if url.scheme == "about" && (url.path != "home" || !cfg!(target_os = "android")) {
@@ -1751,6 +1982,16 @@ impl App {
             return;
         }
         crash::event(format_args!("nav start {url}"));
+        // (A redirect goes on with the load it belongs to.)
+        if req.navigation_redirect.is_none() {
+            let tab = &mut self.tabs[idx];
+            tab.by_page = std::mem::take(&mut tab.page_asks);
+            if push_history { tab.forget_traversal(); }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if sites::active() && self.ask_early(idx, &req, push_history) {
+            return;
+        }
         // Site processes: a document of another site goes to the renderer of
         // that site (the request, body included, is sent after the swap).
         if sites::active() && !self.prepare_site_navigation(idx, &req, push_history) {
@@ -1762,8 +2003,11 @@ impl App {
 
     fn begin_tab_navigation(&mut self, idx: usize, url: Url, method: &str) {
         let tab = &mut self.tabs[idx];
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
         tab.generated_docs = 0;
         tab.redirect_swapped = false;
+        tab.keep_source = false;
         tab.nav_not_replayable = !matches!(method, "GET" | "HEAD");
         tab.restore_scroll = None;
         tab.loading = Some(url.clone());
@@ -1777,7 +2021,8 @@ impl App {
             self.scrollbar_drag = None;
             self.ui_focus = UiFocus::Page;
             self.url_edited = false;
-            self.url_field.set_text(&url.to_string());
+            let address = self.tabs[idx].display_url();
+            self.url_field.set_text(&address);
             self.close_popups();
             self.scroll_anim = None;
         }
@@ -1792,6 +2037,9 @@ impl App {
         }
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         let parsed = Url::parse(url).unwrap_or_else(about_url);
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { tab.early = None; }
+        tab.by_page = false;
         tab.loading = tab.current_url.is_none().then(|| parsed.clone());
         tab.generated_docs = tab.generated_docs.saturating_add(1);
         self.tabs[idx].send(ToContent::LoadHtml { html: html.to_string(), url: parsed, push_history });
@@ -1829,26 +2077,43 @@ impl App {
         }
     }
 
+    /// The reader view `about` names, asked for by `client`. It is extracted
+    /// from the page on its content thread.
+    fn show_reader_view(&mut self, idx: usize, about: &Url, push_history: bool, client: Initiator) {
+        if idx >= self.tabs.len() {
+            return;
+        }
+        let Some(source) = reader_page::source_of(about, &client) else {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        };
+        // The reader fetches the source: in the source site's renderer.
+        if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
+            self.set_status(site_navigation::Notice::Full.hint());
+            return;
+        }
+        // (An answer still on its way is not wanted any more.)
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        { self.tabs[idx].early = None; }
+        self.tabs[idx].send(ToContent::ShowReader { source, push_history, client });
+    }
+
     pub(crate) fn show_about_page(&mut self, idx: usize, url: &Url, push_history: bool) {
         self.show_about_page_with(idx, url, push_history, None)
     }
 
     fn show_about_page_with(&mut self, idx: usize, url: &Url, push_history: bool, notice: Option<&str>) {
         if url.path == "reader" {
-            // Extracted from the page on its content thread.
-            if let (true, Some(source)) = (idx < self.tabs.len(), reader_page::source_of(url)) {
-                // The reader fetches the source: in the source site's renderer.
-                if sites::active() && !self.ensure_process(idx, Some(sites::key_for_url(&source))) {
-                    self.set_status(site_navigation::Notice::Full.hint());
-                    return;
-                }
-                self.tabs[idx].send(ToContent::ShowReader { source, push_history });
-            }
+            // Shown again: for whoever asked the first time.
+            let shown = self.tabs.get(idx).filter(|tab| tab.current_url.as_ref() == Some(url)).map(|tab| tab.source_at(tab.index).client);
+            self.show_reader_view(idx, url, push_history, shown.unwrap_or_default());
             return;
         }
         if url.path == "text" {
             // Built from the page on its content thread.
-            if let Some(t) = self.tabs.get(idx) {
+            if let Some(t) = self.tabs.get_mut(idx) {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                { t.early = None; }
                 t.send(ToContent::ShowText);
             }
             return;
@@ -1857,7 +2122,8 @@ impl App {
         self.show_internal(idx, &html, &url.to_string(), push_history);
     }
 
-    /// `rabbithole://...` links and forms of the internal pages.
+    /// `rabbithole://...` links and forms of the internal pages. The caller has
+    /// checked that one of them, and not a web page, asked.
     fn handle_internal_action(&mut self, idx: usize, url: &Url) {
         let path = url.path.trim_start_matches('/').to_string();
         let q = url.query.clone();
@@ -2056,10 +2322,10 @@ impl App {
             ("pause", Some(id)) => self.downloads.pause(id),
             ("resume", Some(id)) => self.resume_download(id),
             ("retry", Some(id)) => {
-                if let Some(u) = self.downloads.get(id).and_then(|d| Url::parse(&d.url)) {
+                if let Some((u, source)) = self.downloads.get(id).and_then(|d| Some((Url::parse(&d.url)?, d.source.clone()))) {
                     self.downloads.remove(id);
                     self.save_downloads();
-                    self.start_download(u);
+                    self.spawn_download(source.request(u));
                 }
             }
             ("open", Some(id)) => {
@@ -2115,8 +2381,17 @@ impl App {
 
     /// Download a URL directly (save link / image as, retry).
     pub(crate) fn start_download(&mut self, url: Url) {
+        self.spawn_download(Request::get(url).from_client(Initiator::Browser));
+    }
+
+    fn spawn_download(&mut self, request: Request) {
+        // The list may hold what a page asked for.
+        if !matches!(request.url.scheme.as_str(), "http" | "https" | "data") {
+            self.set_status("This download cannot be repeated.");
+            return;
+        }
         let sink = self.sink.clone();
-        loader::spawn_download(self.engine.loader.clone(), Request::get(url), self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
+        loader::spawn_download(self.engine.loader.clone(), request, self.download_prefs(), move |d| sink(0, 0, FromContent::Download(d)));
     }
 
     fn resume_download(&mut self, id: u64) {
@@ -2128,13 +2403,13 @@ impl App {
         d.control.pause.store(false, std::sync::atomic::Ordering::SeqCst);
         d.state = DownloadState::InProgress;
         d.sample = None;
-        let (path, control) = (d.path.clone(), d.control.clone());
+        let (path, control, source) = (d.path.clone(), d.control.clone(), d.source.clone());
         let sink = self.sink.clone();
-        loader::spawn_resume(self.engine.loader.clone(), url, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
+        loader::spawn_resume(self.engine.loader.clone(), url, source, path, id, control, move |e| sink(0, 0, FromContent::Download(e)));
     }
 
     /// A new document was committed on a tab's content thread.
-    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool) {
+    fn on_committed(&mut self, idx: usize, url: Url, title: String, push_history: bool, source: EntrySource) {
         if idx == self.active { self.scrollbar_drag = None; }
         let host = url.host.clone();
         let url_str = url.to_string();
@@ -2159,13 +2434,20 @@ impl App {
             tab.title = title.clone();
             tab.current_url = Some(url.clone());
             tab.loading = None;
+            tab.traversed_from = None;
             tab.new_document();
-            if push_history || tab.history.is_empty() {
+            tab.commit_leaving();
+            let blank = tab.initial_blank && tab.history.len() == 1;
+            if tab.history.is_empty() || push_history && !blank {
                 tab.push_history(url.clone());
             } else {
                 // Redirects: keep the final URL in the history entry.
                 tab.replace_history(url.clone());
             }
+            if !std::mem::take(&mut tab.keep_source) || push_history {
+                tab.set_source(source);
+            }
+            tab.initial_blank &= url_str == "about:blank";
             tab.zoom = zoom;
         }
         if idx == self.active {
@@ -2219,7 +2501,9 @@ impl App {
             self.set_status(site_navigation::Notice::Full.hint());
             return;
         }
-        self.tabs[idx].index = target;
+        let tab = &mut self.tabs[idx];
+        let from = std::mem::replace(&mut tab.index, target);
+        if !same_document && tab.frame.is_some() { tab.traversed_from.get_or_insert(from); }
         if same_document {
             if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
             let tab = &mut self.tabs[idx];
@@ -2234,7 +2518,20 @@ impl App {
             }
             return;
         }
-        self.navigate_tab(idx, &url.to_string(), false);
+        self.navigate_entry(idx, &url.to_string(), false);
+    }
+
+    /// Load the current history entry of a tab again, as whoever asked for
+    /// it; any other address is the browser's own load.
+    fn navigate_entry(&mut self, idx: usize, url: &str, push_history: bool) {
+        let entry = self.tabs.get(idx).and_then(|tab| {
+            let current = tab.history.get(tab.index).filter(|u| u.to_string() == url)?;
+            Some((current.clone(), tab.source_at(tab.index)))
+        });
+        match entry {
+            Some((url, source)) if source != EntrySource::default() => self.navigate_request(idx, source.request(url), push_history),
+            _ => self.navigate_tab(idx, url, push_history),
+        }
     }
 
     pub(crate) fn reload(&mut self, bypass_cache: bool) {
@@ -2251,7 +2548,7 @@ impl App {
         if let Some(url) = tab.current_url.as_ref().or(recovering_url) {
             let url = url.to_string();
             let push = tab.isolation_notice.is_some() && tab.retry_push;
-            self.navigate_tab(idx, &url, push);
+            self.navigate_entry(idx, &url, push);
         }
     }
 
@@ -2261,6 +2558,22 @@ impl App {
         if !tab.is_loading() {
             return;
         }
+        // The browser's own request: the page has nothing to stop.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if tab.early.take().is_some() {
+            tab.loading = None;
+            tab.load_started = None;
+            tab.handoffs = 0;
+            tab.initial_get = None;
+            tab.nav_not_replayable = false;
+            tab.forget_traversal();
+            self.sync_url_field();
+            self.set_status("Stopped");
+            self.request_redraw();
+            return;
+        }
+        tab.forget_traversal();
+        tab.drop_leaving();
         tab.loading = None;
         tab.load_phase = None;
         // A content thread stuck in a long task cannot read the request.
@@ -2274,10 +2587,29 @@ impl App {
         self.set_status("Stopped");
     }
 
+    /// May the document of tab `idx` send the browser to `url`? Not for a
+    /// frame in another process: see `embedded`.
+    pub(crate) fn page_may_open(&self, idx: usize, url: &Url, client: &Initiator, new_tab: bool) -> bool {
+        // The reader view of a local file has no client of its own, so the
+        // browser's record of the tab's address says what it is.
+        let original = client.creator().is_none()
+            && self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref()).is_some_and(|page| reader_of(page, url));
+        (original || client_may_open(client, url)) && self.accepts_page_link(idx, url, new_tab)
+    }
+
     /// Only browser input can select a local object. A renderer-provided
     /// link can reuse the current selection in this tab, never create one.
     fn accepts_page_link(&self, idx: usize, url: &Url, new_tab: bool) -> bool {
-        if !sites::active() { return true; }
+        if !sites::active() {
+            let source = self.tabs.get(idx).and_then(|tab| tab.current_url.as_ref());
+            let own = source.is_some_and(Initiator::is_browser_page);
+            return match url.scheme.as_str() {
+                // Only local documents and the browser's own pages link to files.
+                "file" => own || source.is_some_and(|s| s.scheme == "file" || reader_of(s, url)),
+                "rabbithole" => !new_tab && own,
+                _ => true,
+            };
+        }
         if Url::parse_absolute(&url.to_string()).as_ref() != Some(url) { return false; }
         let source = self.tabs.get(idx).and_then(|tab| tab.content.as_ref());
         match url.scheme.as_str() {
@@ -2287,21 +2619,44 @@ impl App {
         }
     }
 
-    /// Follow a link from the UI (context menu).
+    /// Open a link of the page in a new window (context menu).
+    pub(crate) fn open_link_window(&mut self, link: Url, private: bool) {
+        // The new process cannot tell the link from a typed address.
+        if link.scheme == "rabbithole" || !self.accepts_page_link(self.active, &link, false) {
+            self.set_status("This link requires an explicit selection.");
+            return;
+        }
+        let from = if private { Initiator::default() } else { self.page_on_screen() };
+        self.open_window(Some(&link.to_string()), private, Some(from));
+    }
+
+    /// Follow a link from the UI (context menu). A new tab stays in the
+    /// background unless Shift is held.
     pub(crate) fn follow_link(&mut self, link: Url, new_tab: bool) {
         if !self.accepts_page_link(self.active, &link, new_tab) {
             self.set_status("This link requires an explicit selection.");
             return;
         }
-        if new_tab {
-            self.new_tab(Some(&link.to_string()), true);
-            return;
-        }
         // A link of the current page: the page is the initiator.
         let idx = self.active;
         let mut req = Request::get(link);
-        if let Some(r) = self.tabs.get(idx).and_then(|t| t.current_url.clone()).filter(|u| u.is_http()) {
-            req = req.with_referer(r);
+        match self.tabs.get(idx).and_then(|t| t.current_url.clone()) {
+            Some(r) if r.is_http() => {
+                let client = Initiator::of(&r);
+                req = req.with_referer(r);
+                if self.tabs[idx].opaque { req.set_client(Initiator::Opaque(client.creator().cloned())); }
+            }
+            // The browser's own pages (bookmarks, the home page) act for the user.
+            Some(r) if !Initiator::is_browser_page(&r) => req.set_client(Initiator::of(&r)),
+            _ => req.set_client(Initiator::Browser),
+        }
+        if new_tab {
+            let front = self.modifiers.shift_key();
+            self.open_link_tab(idx, req, front);
+            if !front {
+                self.toast_new_tab();
+            }
+            return;
         }
         self.navigate_request(idx, req, true);
     }
@@ -2341,7 +2696,7 @@ impl App {
     fn set_scroll_now(&mut self, x: f32, y: f32) {
         let vp = self.css_viewport();
         let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        let nx = x.clamp(0.0, tab.max_scroll_x(vp.width));
+        let nx = x.clamp(tab.min_scroll_x(), tab.max_scroll_x(vp.width));
         let ny = y.clamp(0.0, tab.max_scroll(vp.height));
         if (nx, ny) != tab.scroll {
             tab.scroll = (nx, ny);
@@ -2366,7 +2721,7 @@ impl App {
             tab.restore_scroll = None;
             return;
         }
-        if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5) {
+        if last || (y <= tab.max_scroll(vp.height) + 0.5 && x <= tab.max_scroll_x(vp.width) + 0.5 && x >= tab.min_scroll_x() - 0.5) {
             tab.restore_scroll = None;
             memlog::log_line(&format!("restore scroll to ({x}, {y}) last={last}"));
             self.set_scroll_now(x, y);
@@ -2395,7 +2750,7 @@ impl App {
         }
         let vp = self.css_viewport();
         let Some(tab) = self.tab() else { return };
-        let max = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
+        let (min_x, max) = (tab.min_scroll_x(), (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height)));
         let now = Instant::now();
         let from = tab.scroll;
         match self.scroll_anim.as_mut() {
@@ -2403,7 +2758,7 @@ impl App {
             None => self.scroll_anim = Some(ScrollAnim::new(from, (from.0 + dx, from.1 + dy), now)),
         }
         if let Some(a) = self.scroll_anim.as_mut() {
-            a.clamp_target(max);
+            a.clamp_target(min_x, max);
             if a.target == from {
                 self.scroll_anim = None;
             }
@@ -2416,8 +2771,26 @@ impl App {
     pub(crate) fn scroll_to_smooth(&mut self, x: f32, y: f32) {
         let (cx, cy) = self.scroll_target();
         let vp = self.css_viewport();
-        let max = self.tab().map(|t| (t.max_scroll_x(vp.width), t.max_scroll(vp.height))).unwrap_or((0.0, 0.0));
-        self.scroll_by_smooth(x.clamp(0.0, max.0) - cx, y.clamp(0.0, max.1) - cy);
+        let (min_x, max) = self.tab().map(|t| (t.min_scroll_x(), (t.max_scroll_x(vp.width), t.max_scroll(vp.height)))).unwrap_or_default();
+        self.scroll_by_smooth(x.clamp(min_x, max.0) - cx, y.clamp(0.0, max.1) - cy);
+    }
+
+    /// Tell the page when a scroll of the user starts and when it is over:
+    /// one message each, none for the steps between.
+    pub(crate) fn sync_scroll_held(&mut self) {
+        let moving = self.scrollbar_drag.is_some() || self.scroll_anim.is_some();
+        #[cfg(target_os = "android")]
+        let moving = moving || self.touch.scrolls_page();
+        let now = if moving { self.tab().map(|t| t.id) } else { None };
+        if now == self.scroll_held {
+            return;
+        }
+        for (id, held) in [(self.scroll_held, false), (now, true)] {
+            if let Some(tab) = id.and_then(|id| self.tabs.iter().find(|t| t.id == id)) {
+                tab.send(ToContent::ScrollHeld(held));
+            }
+        }
+        self.scroll_held = now;
     }
 
     /// The page on show is about to be replaced: let it fade out.
@@ -2587,8 +2960,13 @@ impl App {
         // Reserved contexts may outlive their opener or its renderer epoch.
         if let FromContent::OpenContext(id) = msg { self.open_context_tab(id); return; }
         if let FromContent::FocusContext(id) = msg {
-            self.browsing_contexts.focus_consumed(id);
-            if let Some(index) = self.context_tab(id) { self.activate_tab(index); if let Some(window) = &self.window { window.focus_window(); } }
+            // A new tab was placed when it was opened.
+            let asked_by = self.browsing_contexts.focus_consumed(id).and_then(|tab| self.tab_index(tab));
+            let (Some(asker), Some(index)) = (asked_by, self.context_tab(id)) else { return };
+            if index != self.active && self.may_take_front(asker) {
+                self.activate_tab(index);
+                if let Some(window) = &self.window { window.focus_window(); }
+            }
             return;
         }
         if let FromContent::CloseContext(id) = msg {
@@ -2605,19 +2983,50 @@ impl App {
             self.on_download(d);
             return;
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if let FromContent::Arrived(arrived) = msg { return self.on_arrived(tab_id, arrived); }
         let Some(idx) = self.tab_index(tab_id) else { return };
         if self.tabs[idx].content.as_ref().map(|c| c.epoch) != Some(epoch) {
             return; // from a replaced content thread
         }
-        if sites::active() {
-            let tab = &self.tabs[idx];
+        // The page on show goes on while the browser asks for the next one, but
+        // the load the tab shows is not that page's.
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+        if let Some(early) = &self.tabs[idx].early {
             match &msg {
-                FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } => {
-                    if !sites::same_document_url(tab.current_url.as_ref(), url) { return; }
+                FromContent::Loading(_) | FromContent::Status(_) | FromContent::NoDocument => return,
+                // What the user asked for only the user replaces.
+                FromContent::Navigate { request, .. } if !early.by_page && !request.user_activation => return,
+                FromContent::HistoryGo(_) | FromContent::ReloadEntry(_) if !early.by_page => return,
+                // A document or a crash of the page's own changes the page only.
+                FromContent::Committed { .. } | FromContent::Crashed(_) => {
+                    let tab = &mut self.tabs[idx];
+                    let kept = (tab.early.take(), tab.loading.take(), tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get.take(), tab.retry_push);
+                    self.on_content(event_loop, tab_id, epoch, msg);
+                    if let Some(idx) = self.tab_index(tab_id) {
+                        let tab = &mut self.tabs[idx];
+                        (tab.early, tab.loading, tab.load_started, tab.by_page, tab.nav_not_replayable, tab.initial_get, tab.retry_push) = kept;
+                        if idx == self.active { self.sync_url_field(); }
+                    }
+                    return;
                 }
-                FromContent::Navigate { request, .. } if !self.accepts_page_link(idx, &request.url, false) => return,
-                FromContent::OpenTab(url) if !self.accepts_page_link(idx, url, true) => return,
                 _ => {}
+            }
+        }
+        if let FromContent::UrlChanged { url, .. } | FromContent::HistoryTraversed { url, .. } = &msg {
+            if !sites::same_document_url(self.tabs[idx].current_url.as_ref(), url) { return; }
+        }
+        let link = match &msg {
+            FromContent::Navigate { request, .. } => Some((&request.url, request.client(), false)),
+            FromContent::OpenTab(request) => Some((&request.url, request.client(), true)),
+            _ => None,
+        };
+        if let Some((url, client, new_tab)) = link {
+            if !self.page_may_open(idx, url, client, new_tab) {
+                if url.scheme == "rabbithole" {
+                    self.set_status(BLOCKED_ACTION);
+                }
+                return;
             }
         }
         let active = idx == self.active;
@@ -2631,6 +3040,10 @@ impl App {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
+            }
+            // (From here on the bar keeps the UI awake, see `next_wakeup`.)
+            FromContent::Hanging => {
+                if active { self.request_redraw(); }
             }
             FromContent::VideoReady => {
                 if active {
@@ -2699,6 +3112,12 @@ impl App {
                     self.begin_crossfade();
                 }
                 self.tabs[idx].frame = Some(frame);
+                self.tabs[idx].leaving = None;
+                (self.tabs[idx].kept, self.tabs[idx].outlived) = (false, false);
+                self.tabs[idx].stale = self.in_background || !active;
+                // Painted before the page heard that the app is hidden: only
+                // what is kept of a picture stays in memory.
+                if self.in_background { self.drop_ui_buffers(true); }
                 self.press_after_frame(tab_id);
                 if active {
                     // The document may have shrunk under the scroll position.
@@ -2706,24 +3125,29 @@ impl App {
                     let tab = &mut self.tabs[idx];
                     let (x, y) = tab.scroll;
                     let (mx, my) = (tab.max_scroll_x(vp.width), tab.max_scroll(vp.height));
-                    if x > mx || y > my {
-                        tab.scroll = (x.min(mx), y.min(my));
+                    let min_x = tab.min_scroll_x();
+                    if x > mx || x < min_x || y > my {
+                        tab.scroll = (x.clamp(min_x, mx), y.min(my));
                         tab.send(ToContent::Scroll { x: tab.scroll.0, y: tab.scroll.1 });
                     }
                     self.request_redraw();
                     self.apply_restore_scroll(idx, false);
                 }
             }
-            FromContent::Committed { url, title, push_history } => {
+            FromContent::Committed { url, title, push_history, source, opaque } => {
                 if self.button_press.as_ref().is_some_and(|p| p.tab_id == tab_id) {
                     self.clear_button_press();
                 }
                 // The answer of the page before must not count for this one.
                 self.pending_ask = None;
-                if self.commit_needs_swap(idx, &url, push_history) {
+                if self.commit_needs_swap(idx, &url, push_history, &source) {
                     return;
                 }
-                self.on_committed(idx, url, title, push_history)
+                self.on_committed(idx, url, title, push_history, source);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+                    tab.opaque = opaque;
+                    tab.forget_press();
+                }
             }
             FromContent::Loading(phase) => {
                 let tab = &mut self.tabs[idx];
@@ -2765,11 +3189,8 @@ impl App {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
                 let tab = &mut self.tabs[idx];
                 tab.current_url = Some(url.clone());
-                if push_history {
-                    tab.push_history(url);
-                } else {
-                    tab.replace_history(url);
-                }
+                let gone = tab.own_history(|tab| if push_history { tab.push_history(url) } else { tab.replace_history(url) });
+                if gone && active { self.stop_loading(); }
                 self.note_video(idx);
                 self.session_dirty = true;
                 if active {
@@ -2780,7 +3201,7 @@ impl App {
             FromContent::HistoryGo(delta) => self.go_history_tab(idx, delta as isize),
             FromContent::HistoryTraversed { delta, url } => {
                 if let Some(id) = self.tabs[idx].content.as_ref().and_then(ContentHandle::context_id) { self.browsing_contexts.same_document_url(id, url.clone()); }
-                self.tabs[idx].follow_traversal(delta as isize, url);
+                self.tabs[idx].own_history(|tab| tab.follow_traversal(delta as isize, url));
                 self.note_video(idx);
                 self.session_dirty = true;
                 if active {
@@ -2815,7 +3236,11 @@ impl App {
                 #[cfg(not(target_os = "android"))]
                 let _ = (seq, prevented, touch_action);
             }
-            FromContent::ShortcutLinks(links) => self.pin_shortcut(links),
+            FromContent::ShortcutLinks(links) => {
+                if let Some(links) = self.asked_shortcut(idx, links) {
+                    self.pin_shortcut(links);
+                }
+            }
             FromContent::Console(lines) => {
                 self.tabs[idx].console.extend(lines);
                 if self.devtools_open && active {
@@ -2827,6 +3252,13 @@ impl App {
                 tab.console.push("result", r);
                 tab.console_scroll = 0;
                 self.request_redraw();
+            }
+            FromContent::ReloadEntry(url) => {
+                let tab = &self.tabs[idx];
+                if tab.history.get(tab.index) == Some(&url) {
+                    let request = tab.source_at(tab.index).request(url);
+                    self.navigate_request(idx, request, false);
+                }
             }
             FromContent::Navigate { request, push_history } => {
                 // This link is only an invitation to show a native prompt.
@@ -2840,19 +3272,27 @@ impl App {
                     }
                     return;
                 }
-                // Internal actions are for internal pages only: a web page
-                // linking to or scripting `rabbithole://` does nothing.
-                if request.url.scheme == "rabbithole" && !self.tabs[idx].current_url.as_ref().is_some_and(|u| u.scheme == "about") {
-                    self.set_status("Blocked an internal action from a web page".to_string());
-                    return;
-                }
                 if active && self.tabs[idx].state.editing {
                     self.ui_focus = UiFocus::Page;
                 }
+                if request.url.scheme == "rabbithole" && *request.client() == Initiator::Browser {
+                    self.wake_tab(idx, false);
+                    self.handle_internal_action(idx, &request.url);
+                    return;
+                }
+                self.tabs[idx].page_asks = true;
                 self.navigate_request(idx, request, push_history);
+                if let Some(idx) = self.tab_index(tab_id) { self.tabs[idx].page_asks = false; }
             }
-            FromContent::OpenTab(url) => {
-                self.new_tab(Some(&url.to_string()), true);
+            FromContent::OpenTab(request) => self.open_page_tab(idx, request),
+            // (The browser's end of the channel makes a `Navigate` of it.)
+            FromContent::Redirected { .. } => {}
+            FromContent::NoDocument => self.no_document(idx),
+            #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+            FromContent::Arrived(_) => {}
+            FromContent::PopupBlocked(_) => {
+                let blocked = self.browsing_contexts.take_blocked(tab_id);
+                self.popup_blocked(idx, blocked);
             }
             FromContent::Dialog(note) => self.push_toast(note),
             FromContent::ScrollTo { x, y } => {
@@ -3072,13 +3512,15 @@ impl App {
                 self.sync_view(i);
                 self.request_redraw();
             }
-            DownloadEvent::Started { id, url, filename, path, total, resumable, control } => {
+            DownloadEvent::Started { id, url, filename, path, total, resumable, control, source } => {
                 if let Some(d) = self.downloads.get_mut(id) {
                     // A retried / resumed entry.
                     d.total = total;
                     d.state = DownloadState::InProgress;
                 } else {
-                    self.downloads.items.push(DownloadItem::new(id, url, filename.clone(), path, total, resumable, control));
+                    let mut item = DownloadItem::new(id, url, filename.clone(), path, total, resumable, control);
+                    item.source = source;
+                    self.downloads.items.push(item);
                 }
                 #[cfg(target_os = "android")]
                 {
@@ -3090,6 +3532,8 @@ impl App {
                 self.set_status(format!("Downloading {filename}…"));
             }
             DownloadEvent::Progress { id, done, total } => {
+                // (Up to hundreds a second on a fast line.)
+                let before = self.downloads.shown();
                 if let Some(d) = self.downloads.get_mut(id) {
                     d.progress(done, Instant::now());
                     if total.is_some() {
@@ -3099,7 +3543,8 @@ impl App {
                     android::download_progress(id, &d.filename, d.done, d.total);
                 }
                 self.refresh_downloads_page(false);
-                self.request_redraw();
+                // The phone layout has no button with the ring.
+                self.downloads_moved |= !self.chrome().mobile && self.downloads.shown() != before;
             }
             DownloadEvent::Paused { id, done } => {
                 if let Some(d) = self.downloads.get_mut(id) {
@@ -3251,6 +3696,13 @@ impl App {
         }
     }
 
+    /// Has the page answered since the "not responding" bar was drawn? Said
+    /// once, for the redraw without it. (The redraws of a busy page stop with
+    /// the first event after its task, which may come before the last one.)
+    fn hang_bar_outdated(&mut self) -> bool {
+        self.hang_bar_drawn && !self.active_hanging() && std::mem::take(&mut self.hang_bar_drawn)
+    }
+
     /// Geometry of the "not responding" bar: (bar, wait button, stop button).
     pub(crate) fn hang_bar(&self) -> Option<(Rect, Rect, Rect)> {
         if !self.active_hanging() {
@@ -3396,6 +3848,13 @@ impl App {
         self.request_redraw();
     }
 
+    /// Tell the user a link opened in a background tab (once, not stacked).
+    pub(crate) fn toast_new_tab(&mut self) {
+        const NOTE: &str = "Opened in a new tab";
+        self.toasts.retain(|(t, _)| t != NOTE);
+        self.push_toast(NOTE.to_string());
+    }
+
     pub(crate) fn expire_toasts(&mut self) {
         if self.drop_expired_toasts(Instant::now()) {
             self.request_redraw();
@@ -3534,7 +3993,9 @@ impl App {
     pub(crate) fn clipboard_get(&mut self) -> Option<String> {
         #[cfg(target_os = "android")]
         {
-            self.clipboard.clone()
+            // The system clipboard (text copied in other apps), then the
+            // in-process copy when it is unavailable.
+            android::app().and_then(crash_native::clipboard_get).or_else(|| self.clipboard.clone())
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -3567,7 +4028,7 @@ impl App {
             .tabs
             .iter()
             .filter(|t| !t.history.is_empty())
-            .map(|t| SessionTab { history: t.history_strings(), index: t.index, pinned: t.pinned, title: t.title.clone() })
+            .map(|t| SessionTab { history: t.history_strings(), sources: t.sources.clone(), index: t.index, pinned: t.pinned, title: t.title.clone() })
             .collect();
         let active_id = self.tab().map(|t| t.id);
         let active = self.tabs.iter().filter(|t| !t.history.is_empty()).position(|t| Some(t.id) == active_id).unwrap_or(0);
@@ -3639,7 +4100,10 @@ impl App {
         let explicit: Vec<String> = std::mem::take(&mut self.start_urls).into_iter().map(|u| self.resolve_input(&u)).collect();
         if !explicit.is_empty() {
             for (i, u) in explicit.iter().enumerate() {
-                self.new_tab(Some(u), i > 0);
+                match self.options.from_page.clone().zip(Url::parse(u)) {
+                    Some((from, url)) => self.open_link_tab(self.active, Request::get(url).from_client(from), false),
+                    None => { self.new_tab(Some(u), i > 0); }
+                }
             }
         } else if self.is_main_window() && (self.settings.restore_session || self.recovered_crash || self.restore_after_background) {
             let session = Session::load(&self.profile.session_path());
@@ -3689,9 +4153,25 @@ impl App {
         }
     }
 
-    /// Any tab (or download) animating?
+    /// Any tab animating?
     fn animating(&self) -> bool {
-        self.tabs.iter().any(|t| t.is_loading()) || self.downloads.active().next().is_some()
+        // The line under the toolbar is the active tab's; where there is a tab
+        // bar each loading tab turns in it.
+        let chrome = self.chrome();
+        !chrome.fullscreen
+            && if chrome.tab_bar().h > 0.0 { self.tabs.iter().any(|t| t.is_loading()) } else { self.tab().is_some_and(|t| t.is_loading()) }
+    }
+
+    /// The time to wake up at, with `wanted` counted from now: one that is
+    /// set stays, or the events that come before it would put it off.
+    fn arm_wakeup(&mut self, wanted: Option<Instant>) -> Option<Instant> {
+        self.wake_at = wanted.map(|at| self.wake_at.map_or(at, |set| set.min(at)));
+        self.wake_at
+    }
+
+    /// Is it time? Said once.
+    fn wake_due(&mut self, now: Instant) -> bool {
+        self.wake_at.take_if(|at| *at <= now).is_some()
     }
 
     /// Wake-up deadline for animations, banners and hang detection.
@@ -3700,17 +4180,20 @@ impl App {
             return Some(t + Duration::from_secs(30) + Duration::from_millis(50));
         }
         let transient = self.status.as_ref().map(|(_, t)| t.elapsed() < Duration::from_secs(4)).unwrap_or(false) || !self.toasts.is_empty();
-        // Watch a busy content thread so the "not responding" bar shows up.
-        let busy = self.tab().and_then(|t| t.content.as_ref()).and_then(|c| c.busy_for()).is_some();
+        // The "not responding" bar counts the seconds. (`FromContent::Hanging`
+        // says when it is due: a page that is only busy needs no redraw.)
+        let hanging = self.active_hanging();
         // The clock steps what moves, where there is one.
         let clocked = self.clock.as_ref().is_some_and(|c| c.on);
         if self.scroll_anim.is_some() && !clocked {
             Some(Instant::now() + Duration::from_millis(8))
-        } else if self.animating() || self.show_stats {
+        } else if self.show_stats {
+            Some(Instant::now() + Duration::from_millis(50))
+        } else if self.animating() || self.downloads_moved {
             // Fluid at first; a page that loads for long is not worth it.
             let fresh = self.motion.enabled && self.tab().and_then(|t| t.load_started).is_some_and(|t| t.elapsed() < Duration::from_secs(8));
-            Some(Instant::now() + Duration::from_millis(if fresh { 16 } else { 50 }))
-        } else if busy || self.button_press.is_some() {
+            Some(Instant::now() + Duration::from_millis(if fresh { 16 } else { 100 }))
+        } else if hanging || self.button_press.is_some() {
             // (A pending press moves its ring a step each time.)
             Some(Instant::now() + if self.button_press.is_some() { press::RING_STEP } else { Duration::from_millis(250) })
         } else if transient || self.session_dirty {
@@ -3743,7 +4226,7 @@ fn keeps_toolbar(event: &UserEvent) -> bool {
     if matches!(msg, FromContent::RemoteFrames(_) | FromContent::RemoteMessage(_)) {
         return true;
     }
-    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
+    matches!(msg, FromContent::Frame(_) | FromContent::LayerProps { .. } | FromContent::VideoReady | FromContent::Hanging | FromContent::Hover { .. } | FromContent::State(_) | FromContent::TouchAck { .. } | FromContent::ScrollTo { .. } | FromContent::ScrollBy { .. } | FromContent::Status(_) | FromContent::Network(_) | FromContent::Console(_) | FromContent::Title(_) | FromContent::Favicon(_) | FromContent::Loading(_))
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -3814,6 +4297,8 @@ impl ApplicationHandler<UserEvent> for App {
         self.window = Some(window);
         // Elsewhere nothing steps the animations yet.
         self.motion.enabled = cfg!(windows) && self.settings.animations;
+        #[cfg(target_os = "android")]
+        self.presenter.cover(android::reveal_content);
         self.apply_theme();
         self.open_initial_tabs();
         #[cfg(target_os = "android")]
@@ -3832,6 +4317,7 @@ impl ApplicationHandler<UserEvent> for App {
         // thread finish a frame it may still be copying (a queued job keeps
         // its own window reference, so the wait is bounded).
         self.presenter.drain(&mut self.canvas, true, std::time::Duration::from_millis(250));
+        self.presenter.cover(android::reveal_content);
         self.surface = None;
         self.surface_geometry = None;
         self.enter_background("app suspended, surface lost");
@@ -3916,7 +4402,9 @@ impl ApplicationHandler<UserEvent> for App {
                     crash::event(format_args!("trim memory level={level}"));
                     self.log_memory("trim");
                     crash_native::persist_events(true);
-                    self.apply_trim(level);
+                    // The event loop sleeps while the app is hidden: a level may have
+                    // waited until the user is back, who wants the page as it was.
+                    self.apply_trim_to(level, self.is_backgrounded() && !android::coming_back());
                 }
             }
         }
@@ -3931,15 +4419,18 @@ impl ApplicationHandler<UserEvent> for App {
         }
         #[cfg(not(target_os = "android"))]
         let _ = event_loop;
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
+        if self.wake_due(Instant::now()) || matches!(cause, StartCause::ResumeTimeReached { .. }) {
             self.expire_toasts();
             self.tick_scroll();
+            // (A hidden window does not paint.)
+            self.downloads_moved = false;
             rabbithole_engine::script::perf::add(rabbithole_engine::script::perf::Counter::RedrawsTimer, 1);
             self.request_redraw();
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.sync_scroll_held();
         self.sync_page_fullscreen();
         self.stats.report();
         self.check_background_memory();
@@ -3958,9 +4449,20 @@ impl ApplicationHandler<UserEvent> for App {
             self.status = None;
             self.request_redraw();
         }
-        let wakeup = self.next_wakeup();
+        if self.hang_bar_outdated() {
+            self.request_redraw();
+        }
+        self.expire_popup_notice(Instant::now());
+        // (Not in the background, where nothing is painted.)
+        let notice = self.popup_redraw.filter(|_| self.suspended_at.is_none() && !self.hidden);
+        let wakeup = self.next_wakeup().into_iter().chain(notice).min();
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
-        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).min();
+        let wakeup = wakeup.into_iter().chain(self.check_embedded_loads()).chain(self.expire_leaving()).min();
+        let wakeup = self.arm_wakeup(wakeup);
+        // Android waits for whole milliseconds, rounded down: a millisecond
+        // more, not to wake just before the time and wait again.
+        #[cfg(target_os = "android")]
+        let wakeup = wakeup.map(|at| at + Duration::from_millis(1));
         #[cfg(target_os = "android")]
         let wakeup = match (wakeup, self.touch_wakeup()) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -4026,8 +4528,8 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.redraw();
                 if scrollstats::on() {
-                    let missing = self.missing_page_px();
-                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing);
+                    let (missing, share) = (self.missing_page_px(), self.missing_page_share());
+                    self.stats.scroll.redraw(t.elapsed().as_secs_f32() * 1000.0, missing, share);
                 }
             }
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -4135,11 +4637,21 @@ impl App {
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i != active && tab.state.fullscreen {
-                tab.send(ToContent::ExitFullscreen);
+                tab.uncover();
             }
         }
+        let covers = self.tabs.get_mut(active).is_some_and(tab::Tab::covers_window);
         let (on, orientation) = match self.tabs.get(active) {
-            Some(t) if t.state.fullscreen => (true, t.state.orientation),
+            Some(t) if covers => {
+                #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+                let orientation = match t.state.orientation {
+                    content::OrientationLock::None => t.embeds.fullscreen_orientation(),
+                    own => own,
+                };
+                #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android", windows)))]
+                let orientation = t.state.orientation;
+                (true, orientation)
+            }
             _ => (false, content::OrientationLock::None),
         };
         if on == self.page_fullscreen && orientation == self.page_orientation {
@@ -4164,6 +4676,29 @@ impl App {
         }
         self.ui_focus = UiFocus::Page;
         self.request_redraw();
+    }
+
+    /// The user leaves the page's fullscreen: decided here and at once, also
+    /// when the page does not answer.
+    pub(crate) fn leave_page_fullscreen(&mut self) {
+        if let Some(tab) = self.tab_mut() {
+            tab.uncover();
+        }
+        self.fullscreen_exit_sent = Some(Instant::now());
+        self.close_popups();
+        self.sync_page_fullscreen();
+    }
+
+    /// Escape while the page covers the window leaves fullscreen before
+    /// anything else sees the key. With a keyboard lock the page gets the
+    /// key and holding it leaves.
+    pub(crate) fn escape_leaves_fullscreen(&mut self, repeat: bool) -> bool {
+        let locked = self.tab().is_some_and(|t| t.keyboard_locked());
+        if !self.page_fullscreen || (locked && !repeat) {
+            return false;
+        }
+        self.leave_page_fullscreen();
+        true
     }
 
     pub(crate) fn toggle_fullscreen(&mut self) {
@@ -4203,10 +4738,12 @@ pub(crate) enum BackStep {
     /// The press repeats the one that just left fullscreen.
     Ignore,
     History,
+    /// Close a tab a page opened in front of its own: back to that page.
+    CloseTab,
     Background,
 }
 
-pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, fullscreen_just_left: bool) -> BackStep {
+pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, focus: UiFocus, can_go_back: bool, has_opener: bool, fullscreen_just_left: bool) -> BackStep {
     if page_fullscreen {
         BackStep::ExitFullscreen
     } else if popup {
@@ -4221,6 +4758,8 @@ pub(crate) fn back_step(page_fullscreen: bool, popup: bool, save_prompt: bool, f
         BackStep::Ignore
     } else if can_go_back {
         BackStep::History
+    } else if has_opener {
+        BackStep::CloseTab
     } else {
         BackStep::Background
     }
@@ -4238,25 +4777,29 @@ mod back_step_tests {
     #[test]
     fn fullscreen_takes_the_back_press_before_anything_else() {
         // Even with history to go back to, a popup or a prompt open.
-        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false), BackStep::ExitFullscreen);
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, true, true, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, false), BackStep::ExitFullscreen);
     }
 
     #[test]
     fn without_fullscreen_back_goes_through_the_layers() {
-        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false), BackStep::ClosePopups);
-        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false), BackStep::SavePrompt);
-        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false), BackStep::CloseFind);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false), BackStep::History);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false), BackStep::Background);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, true, false, false), BackStep::ClosePopups);
+        assert_eq!(back_step(false, false, true, UiFocus::Page, true, false, false), BackStep::SavePrompt);
+        assert_eq!(back_step(false, false, false, UiFocus::Find, true, false, false), BackStep::CloseFind);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, false), BackStep::Background);
+        // A tab a page opened: its own history first, then the page before.
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true, false), BackStep::History);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true, false), BackStep::CloseTab);
+        assert_eq!(back_step(false, true, false, UiFocus::Page, false, true, false), BackStep::ClosePopups);
     }
 
     #[test]
     fn a_second_back_right_after_leaving_fullscreen_does_not_reach_the_history() {
-        assert_eq!(back_step(false, false, false, UiFocus::Page, true, true), BackStep::Ignore);
-        assert_eq!(back_step(false, false, false, UiFocus::Page, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, true, false, true), BackStep::Ignore);
+        assert_eq!(back_step(false, false, false, UiFocus::Page, false, false, true), BackStep::Ignore);
         // Still fullscreen (the page has not answered yet): the exit is sent again.
-        assert_eq!(back_step(true, false, false, UiFocus::Page, true, true), BackStep::ExitFullscreen);
+        assert_eq!(back_step(true, false, false, UiFocus::Page, true, false, true), BackStep::ExitFullscreen);
     }
 }
 
@@ -4329,5 +4872,20 @@ mod trim_tests {
             assert_eq!(trim_response(79, hidden), DiscardBackground);
         }
         assert_eq!(trim_response(100, true), DiscardAll);
+    }
+}
+
+#[cfg(test)]
+mod new_tab_toast_tests {
+    use super::snapshots::{headless_app, lock};
+
+    #[test]
+    fn opening_in_a_new_tab_shows_one_toast_even_when_repeated() {
+        let _g = lock();
+        let mut app = headless_app("newtab-toast");
+        app.toast_new_tab();
+        app.toast_new_tab();
+        let n = app.toasts.iter().filter(|(t, _)| t == "Opened in a new tab").count();
+        assert_eq!(n, 1);
     }
 }

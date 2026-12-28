@@ -187,7 +187,8 @@ impl App {
             return edge.into();
         }
         let over_hang_button = self.hang_bar().map(|(_, w, s)| w.contains(x, y) || s.contains(x, y)).unwrap_or(false)
-            || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false);
+            || self.crash_bar().map(|(_, c, d)| c.contains(x, y) || d.contains(x, y)).unwrap_or(false)
+            || self.popup_bar(chrome.page_area()).and_then(|(_, open)| open).is_some_and(|r| r.contains(x, y));
         let (pf, _, _) = chrome.prompt_controls();
         if chrome.url_text().contains(x, y) || (chrome.find_open && chrome.find_field().contains(x, y)) || (chrome.prompt_open && pf.contains(x, y)) {
             CursorIcon::Text
@@ -270,7 +271,8 @@ impl App {
             redraw = true;
         }
         let popup_open = self.menu.is_some() || self.context_menu.is_some() || self.dropdown.is_some();
-        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false);
+        let over_hang = self.hang_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false) || self.crash_bar().map(|(b, _, _)| b.contains(x, y)).unwrap_or(false)
+            || self.popup_bar(self.chrome().page_area()).is_some_and(|(b, _)| b.contains(x, y));
         match self.to_css(self.cursor) {
             Some(css) if !popup_open && !over_hang && self.page_hover_allowed() && self.scrollbar_drag.is_none() && !self.page_scrollbar().is_some_and(|bar| bar.track.contains(x, y)) => {
                 let mods = self.pointer_modifiers();
@@ -577,6 +579,11 @@ impl App {
             if button == MouseButton::Left {
                 self.devtools_click(x, y);
             }
+            return;
+        }
+
+        // "Pop-up blocked" and its button.
+        if self.press_popup_bar(x, y, button == MouseButton::Left) {
             return;
         }
 
@@ -1016,6 +1023,8 @@ impl App {
                 items.insert(7, MenuItem::new("Open with…", Action::OpenWith));
                 items.insert(8, MenuItem::new("Open in default browser", Action::OpenInDefaultBrowser).disabled(!page_external));
                 items.insert(9, MenuItem::new("Add to home screen", Action::AddToHomeScreen).disabled(self.active_web_site().is_none()));
+                // A private window is a second process, which Android has not.
+                items.retain(|i| i.action != Action::NewPrivateWindow);
             }
         }
         if !chrome.mobile {
@@ -1287,8 +1296,8 @@ impl App {
             Action::NewTab => {
                 self.new_tab(None, false);
             }
-            Action::NewWindow => self.open_window(None, false),
-            Action::NewPrivateWindow => self.open_window(None, true),
+            Action::NewWindow => self.open_window(None, false, None),
+            Action::NewPrivateWindow => self.open_window(None, true, None),
             Action::CloseTabAt(i) => self.close_tab(i, event_loop),
             Action::SelectTab(i) => {
                 if i < self.tabs.len() {
@@ -1317,8 +1326,9 @@ impl App {
             Action::PrintPdf => self.print_pdf(),
             Action::Quit => self.shutdown(event_loop),
             Action::OpenInNewTab(u) => self.follow_link(u, true),
-            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false),
-            Action::OpenInPrivateWindow(u) => self.open_window(Some(&u.to_string()), true),
+            // A bookmark is the user's own choice; a page's link is not.
+            Action::OpenInNewWindow(u) => self.open_window(Some(&u.to_string()), false, None),
+            Action::OpenLinkInWindow(u, private) => self.open_link_window(u, private),
             Action::CopyLink(u) => self.clipboard_set(&u.to_string()),
             Action::SaveUrl(u) => self.send_active(ToContent::SaveUrl(u)),
             Action::CopySelection => self.send_active(ToContent::CopySelection),
@@ -1493,6 +1503,9 @@ impl App {
         let shift = self.modifiers.shift_key();
         let idx = self.active;
 
+        if matches!(event.logical_key, Key::Named(NamedKey::Escape)) && self.escape_leaves_fullscreen(event.repeat) {
+            return;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if self.embedded_select_key(match &event.logical_key { Key::Named(key) => Some(*key), _ => None }) {
             return;
@@ -1549,7 +1562,7 @@ impl App {
                         self.new_tab(None, false);
                         return;
                     }
-                    "n" => return self.open_window(None, shift),
+                    "n" => return self.open_window(None, shift, None),
                     "l" if self.ui_focus != UiFocus::Console => return self.focus_url_field(),
                     "k" | "e" if !shift => {
                         // Focus the address bar for a search.
@@ -2083,7 +2096,7 @@ mod scrollbar_tests {
                 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
                 mattes: Default::default(),
                 seq: 1, canvas: Arc::new(Pixels::default()), tiles: None, origin: (0.0, 0.0),
-                scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0),
+                scale: zoom, scroll: (0.0, 0.0), content: (3000.0, 5000.0), min_scroll_x: 0.0,
                 #[cfg(target_os = "android")]
                 hold_scroll: false,
                 #[cfg(target_os = "android")]
@@ -2275,7 +2288,7 @@ mod scrollbar_tests {
         assert_eq!(app.tabs[1].scroll.1, 0.0, "a captured drag must not scroll the new tab");
         assert_eq!(app.tabs[0].scroll.1, 500.0);
         grab_thumb(&mut app);
-        app.on_committed(1, super::super::about_url(), "replacement".into(), true);
+        app.on_committed(1, super::super::about_url(), "replacement".into(), true, Default::default());
         assert!(app.scrollbar_drag.is_none(), "committing a document cancels capture");
         app.activate_tab(0);
         grab_thumb(&mut app);
@@ -2294,12 +2307,14 @@ pub(crate) fn link_menu_items(l: &Url, android: bool) -> Vec<MenuItem> {
     let mut items = vec![
         MenuItem::new("Open link in default browser", Action::OpenLinkInDefaultBrowser(l.clone())).prominent().disabled(external::external_url(&l.to_string()).is_none()),
         MenuItem::new("Open link in new tab", Action::OpenInNewTab(l.clone())).sep(),
-        MenuItem::new("Open link in new window", Action::OpenInNewWindow(l.clone())),
-        MenuItem::new("Open link in private window", Action::OpenInPrivateWindow(l.clone())),
+        MenuItem::new("Open link in new window", Action::OpenLinkInWindow(l.clone(), false)),
+        MenuItem::new("Open link in private window", Action::OpenLinkInWindow(l.clone(), true)),
         MenuItem::new("Save link as…", Action::SaveUrl(l.clone())),
         MenuItem::new("Copy link address", Action::CopyLink(l.clone())),
     ];
     if android {
+        // A private window is a second process, which Android has not.
+        items.retain(|i| !matches!(i.action, Action::OpenLinkInWindow(_, true)));
         items.push(MenuItem::new("Share link…", Action::ShareLink(l.clone())));
     }
     items
@@ -2320,8 +2335,55 @@ mod link_menu_tests {
             assert_eq!(items[1].label, "Open link in new tab");
             assert!(items[1].separator_before && !items[1].prominent);
             assert_eq!(items.iter().any(|i| i.label == "Share link…"), android);
+            assert_eq!(items.iter().any(|i| i.label == "Open link in private window"), !android);
             assert_eq!(items.iter().filter(|i| i.prominent).count(), 1);
         }
+    }
+
+    #[test]
+    fn a_web_page_reaches_no_internal_action_or_local_file() {
+        use crate::gui::content::FromContent;
+        let _guard = crate::gui::snapshots::lock();
+        let mut app = crate::gui::snapshots::headless_app("page-links");
+        let idx = app.new_tab(Some("data:text/html,x"), false);
+        app.active = idx;
+        let u = |s: &str| Url::parse_absolute(s).unwrap();
+        let clear = "rabbithole://history/clear";
+        use rabbithole_engine::net::{Initiator, Request};
+        let navigate_as = |client: Initiator, url: &str| FromContent::Navigate { request: Request::get(u(url)).from_client(client), push_history: true };
+        let navigate = |url: &str| navigate_as(Initiator::Browser, url);
+        let from = |app: &mut App, source: &str, msg: FromContent| {
+            app.tabs[idx].current_url = Some(u(source));
+            app.history.add("https://example.test/kept", "kept");
+            app.tabs[idx].presses.grant();
+            let (id, epoch, tabs) = (app.tabs[idx].id, app.tabs[idx].content.as_ref().unwrap().epoch, app.tabs.len());
+            app.on_content(None, id, epoch, msg);
+            let kept = app.about_html(&u("about:history"), None).contains("https://example.test/kept");
+            (kept, app.tabs.len() - tabs)
+        };
+        for source in ["https://example.test/", "about:blank", "data:text/html,x"] {
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(Request::get(u(clear)))), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, navigate(clear)), (true, 0), "{source}");
+            assert_eq!(from(&mut app, source, FromContent::OpenTab(Request::get(u("file:///etc/hosts")))), (true, 0), "{source}");
+            // The menu's window entries would start a process: refused before that.
+            app.open_link_window(u(clear), false);
+            app.open_link_window(u("file:///etc/hosts"), true);
+            assert_eq!(app.status.as_ref().unwrap().0, "This link requires an explicit selection.");
+        }
+        assert_eq!(from(&mut app, "https://example.test/", FromContent::OpenTab(Request::get(u("about:blank")))).1, 1);
+        if !crate::gui::ipc::sites::active() {
+            assert_eq!(from(&mut app, "about:history", navigate(clear)), (false, 0), "the browser's own page");
+        }
+        // The browser's page shown, but somebody else asking.
+        assert_eq!(from(&mut app, "about:history", navigate_as(Initiator::default(), clear)), (true, 0));
+        // An address a page left in the history is only an address.
+        app.history.add("https://example.test/kept", "kept");
+        app.tabs[idx].current_url = Some(u(clear));
+        app.reload_tab(idx);
+        app.new_tab(Some(clear), true);
+        assert!(app.about_html(&u("about:history"), None).contains("https://example.test/kept"));
+        app.start_download(u("file:///etc/hosts"));
+        assert_eq!(app.status.as_ref().unwrap().0, "This download cannot be repeated.");
     }
 
     #[test]

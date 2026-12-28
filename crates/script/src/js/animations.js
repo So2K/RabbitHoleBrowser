@@ -209,7 +209,7 @@
     'overflow-y overscroll-behavior overscroll-behavior-x overscroll-behavior-y padding padding-block padding-block-end padding-block-start ' +
     'padding-bottom padding-inline padding-inline-end padding-inline-start padding-left padding-right padding-top page-break-after ' +
     'page-break-before page-break-inside paint-order path-length perspective perspective-origin place-content place-items place-self pointer-events ' +
-    'position quotes r resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-padding scroll-snap-align scroll-snap-stop ' +
+    'position quotes r resize right rotate row-gap rx ry scale scroll-behavior scroll-margin scroll-padding scroll-snap-align scroll-snap-stop scroll-initial-target ' +
     'scroll-snap-type scrollbar-color scrollbar-gutter scrollbar-width shape-image-threshold shape-margin shape-outside shape-rendering ' +
     'stop-color stop-opacity stroke stroke-dasharray stroke-dashoffset stroke-linecap stroke-linejoin stroke-miterlimit stroke-opacity ' +
     'stroke-width tab-size table-layout text-align text-align-last text-anchor text-decoration text-decoration-color text-decoration-line ' +
@@ -217,14 +217,15 @@
     'text-emphasis-style text-indent text-justify text-overflow text-rendering text-shadow text-transform text-underline-offset ' +
     'text-underline-position text-wrap top touch-action transform transform-box transform-origin transform-style translate user-select ' +
     'vector-effect vertical-align visibility white-space widows orphans width word-break word-spacing word-wrap x y z-index zoom ' +
-    'alignment-baseline anchor-name anchor-scope appearance backface-visibility block-step-align block-step-insert block-step-round ' +
+    'alignment-baseline anchor-name anchor-scope appearance backface-visibility baseline-shift baseline-source block-step-align block-step-insert block-step-round ' +
     'block-step-size buffered-rendering color-adjust column-height column-wrap field-sizing font-variant-alternates font-variant-emoji ' +
     'font-width hanging-punctuation ime-mode initial-letter mask-position-x mask-position-y math-depth math-shift math-style path-length ' +
     'position-anchor position-try-fallbacks position-try-order position-visibility ruby-align ruby-position stroke-color text-autospace ' +
     'text-box text-box-edge text-box-trim text-decoration-skip text-group-align text-spacing-trim view-transition-class view-transition-name view-transition-group ' +
     'white-space-collapse position-area position-try inset-area overlay content-visibility contain-intrinsic-size contain-intrinsic-width contain-intrinsic-height contain-intrinsic-inline-size contain-intrinsic-block-size scroll-timeline view-timeline timeline-scope ' +
     'fit-tolerance flow-tolerance grid-lanes grid-lanes-direction grid-lanes-pack hyphenate-character text-wrap-style ' +
-    'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position'
+    'font-synthesis-weight font-synthesis-style font-synthesis-small-caps font-synthesis-position ' +
+    'border-shape dynamic-range-limit interactivity print-color-adjust scroll-axis-lock scroll-marker-group scroll-target-group forced-color-adjust text-size-adjust'
   ).split(' '));
   // IDL attribute name -> CSS property name, or null when not animatable.
   function cssName(idl) {
@@ -1150,13 +1151,16 @@
   let replaceCheck = false;     // a finished filling animation may replace others
   const cssAnims = new Map();  // engine id -> CSSAnimation / CSSTransition
   const cssTicking = new Set(); // those running (their finish is watched)
+  const cssHeld = new Set();    // ended in skipped contents, not reported yet
 
   function refreshActive() {
     // Frames are only needed for time-driven work. Animations on scroll or
     // view timelines only change when the timeline can have (scrolling,
     // layout), which the host watches: they ask for a frame then.
     let timed = pendingSet.size > 0 || eventQueue.length > 0 || cssTicking.size > 0 || replaceCheck;
-    let watch = false;
+    // What is held in skipped contents is looked at again when the
+    // geometry changes: no frames of its own.
+    let watch = cssHeld.size > 0;
     if (!timed) {
       for (const a of ticking) { if (isProgress(a[S].timeline)) watch = true; else { timed = true; break; } }
     }
@@ -1261,6 +1265,7 @@
   }
   function play(a, autoRewind) {
     const st = a[S];
+    if (!st.seq && !st.external) st.seq = ++animSeq;
     const abortedPause = st.pendingTask === 'pause';
     let hasPendingReady = false;
     let seek = null;
@@ -1373,7 +1378,11 @@
   }
   function finishNotification(a) {
     const st = a[S];
+    cssHeld.delete(a);
     if (playStateOf(a) !== 'finished') return;
+    // A CSS animation or transition in skipped contents reports its end
+    // when they are shown again.
+    if (st.external && st.effect && N.inSkippedContents(st.effect[S].target)) { cssHeld.add(a); return; }
     st.finishedState = 'resolved';
     st.finishedResolve(a);
     // Scheduled at the time the end was reached.
@@ -1424,7 +1433,7 @@
     if (!e || st.external) return;
     const es = e[S];
     // (The engine skips disconnected targets.)
-    const target = es.target && !es.pseudo ? es.target : null;
+    const target = es.target || null;
     let r = target ? effectState(a) : null;
     // commitStyles: an effect finished exactly at an end of its active
     // interval commits its final value.
@@ -1439,9 +1448,9 @@
     }
     let rows = null, sig = '';
     if (es.frames.some((f) => isTlOffset(f.offset))) { rows = framesForEngine(e); sig = rows.map((x) => x[0]).join(','); }
-    if (!es.pushed || es.pushedVersion !== es.version || es.pushedTarget !== target || es.pushedSig !== sig) {
-      N.animFrames(es.id, target, rows || framesForEngine(e));
-      es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target; es.pushedSig = sig;
+    if (!es.pushed || es.pushedVersion !== es.version || es.pushedTarget !== target || es.pushedPseudo !== es.pseudo || es.pushedSig !== sig) {
+      N.animFrames(es.id, target, rows || framesForEngine(e), es.pseudo || '');
+      es.pushed = true; es.pushedVersion = es.version; es.pushedTarget = target; es.pushedPseudo = es.pseudo; es.pushedSig = sig;
     }
     N.animProgress(es.id, progress, r.iteration === Infinity ? 1e9 : r.iteration, st.seq, es.composite + (es.iterationComposite === 'accumulate' ? ' accumulate' : '') + (r.before ? ' before' : ''));
   }
@@ -1519,6 +1528,7 @@
         updateFinishedState(a, false, false);
       }
       for (const a of Array.from(cssTicking)) cssRefresh(a);
+      for (const a of Array.from(cssHeld)) if (cssAnims.has(a[S].cssId)) cssRefresh(a); else finishNotification(a);
       replaceCheck = false;
       removeReplaced();
       refreshActive();
@@ -1783,7 +1793,7 @@
       initState(a, docTimeline, true);
       a[S].cssId = info.id;
       const effect = Object.create(KeyframeEffect.prototype);
-      hidden(effect, S, { id: 0, target: info.target, pseudo: null, frames: [], timing: Object.assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
+      hidden(effect, S, { id: 0, target: info.target, pseudo: info.pseudo, frames: [], timing: Object.assign({}, TIMING_DEFAULTS), composite: 'replace', iterationComposite: 'replace', animation: a, version: 1, pushed: false });
       a[S].effect = effect;
       cssAnims.set(info.id, a);
     }
@@ -1827,6 +1837,7 @@
     if (!st.effect) return;
     const es = st.effect[S];
     es.target = info.target;
+    es.pseudo = info.pseudo;
     es.timing = { delay: info.delay, direction: info.direction, duration: info.duration, easing: safeEasing(info.easing), endDelay: 0, fill: info.fill, iterationStart: 0, iterations: info.iterations };
     es.frames = cssFrames(info);
   }
@@ -1889,7 +1900,12 @@
         // Ran to its end: finished, held at the end.
         st.holdTime = st.rate < 0 ? 0 : effectEnd(a);
       } else {
-        // The style dropped it: cancelled.
+        // The style dropped it: cancelled, and from here on it is no
+        // longer the element's: an animation like a script's own, ordered
+        // by when it is next played (css-animations-2 §3).
+        st.external = false;
+        st.seq = 0;
+        if (st.effect) { st.effect[S].id = ++effectSeq; st.effect[S].pushed = false; }
         if (was !== 'idle') {
           resetPendingTasks(a);
           if (st.finishedState === 'pending') { handled(st.finished); st.finishedReject(abortError()); }
@@ -1904,7 +1920,7 @@
     if (st.pendingTask) return;
     const now = playStateOf(a);
     if (now === 'finished' && st.finishedState === 'pending' && (was !== 'finished' || !st.seenFinished)) finishNotification(a);
-    st.seenFinished = now === 'finished';
+    st.seenFinished = now === 'finished' && st.finishedState !== 'pending';
     if (now !== 'finished' && st.finishedState === 'resolved') newFinished(a);
     const runs = now === 'running';
     if (runs !== cssTicking.has(a)) { if (runs) cssTicking.add(a); else cssTicking.delete(a); refreshActive(); }
@@ -1974,8 +1990,10 @@
     a.play();
     return a;
   });
-  // Composite order: transitions, CSS animations (by element tree order),
-  // then script animations (creation order).
+  // Composite order: transitions, CSS animations (by owning element in tree
+  // order; an element before its ::marker, ::before, other pseudo-elements,
+  // ::after and children), then script animations (creation order).
+  const pseudoRank = (p) => (p === null ? 0 : p === '::marker' ? 1 : p === '::before' ? 2 : p === '::after' ? 4 : 3);
   function treeCmp(x, y) {
     if (x === y) return 0;
     return x.compareDocumentPosition(y) & 4 ? -1 : 1;
@@ -1983,13 +2001,15 @@
   function collect(pred) {
     const css = cssList().filter((a) => {
       const t = a[S].info.target;
-      return t && pred(t, null) && playStateOf(a) !== 'idle' && relevant(a);
+      return t && pred(t, a[S].info.pseudo) && playStateOf(a) !== 'idle' && relevant(a);
     });
     css.sort((x, y) => {
       const kx = x instanceof CSSTransition ? 0 : 1, ky = y instanceof CSSTransition ? 0 : 1;
       if (kx !== ky) return kx - ky;
       const c = treeCmp(x[S].info.target, y[S].info.target);
       if (c) return c;
+      const px = x[S].info.pseudo, py = y[S].info.pseudo;
+      if (px !== py) return pseudoRank(px) - pseudoRank(py) || (px < py ? -1 : 1);
       const o = x[S].info.order - y[S].info.order;
       if (o || kx === 1) return o;
       // Transitions of one style change: by property name.
@@ -2013,7 +2033,6 @@
       pseudo = v;
     }
     if (pseudo !== null) return collect((t, p) => p === pseudo && t === this);
-    void 0;
     return collect((t, p) => (t === this && p === null) || (subtree && (t === this || this.contains(t))));
   });
   hidden(g.Document.prototype, 'getAnimations', function getAnimations() {

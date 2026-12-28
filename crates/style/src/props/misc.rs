@@ -225,6 +225,34 @@ fn parse_transitions(comps: &[&[Token]]) -> Vec<Transition> {
     out
 }
 
+/// The longhand of the `animation` shorthand a keyword belongs to, by its
+/// place in the serialization: 1 easing, 3 count, 4 direction, 5 fill mode,
+/// 6 play state.
+pub fn animation_keyword_slot(c: &[Token]) -> Option<usize> {
+    if matches!(c, [Token::Ident(_)]) && timing_name(c).is_some() {
+        return Some(1);
+    }
+    Some(match values::ident(c)?.as_str() {
+        "infinite" => 3,
+        "normal" | "reverse" | "alternate" | "alternate-reverse" => 4,
+        "none" | "forwards" | "backwards" | "both" => 5,
+        "running" | "paused" => 6,
+        _ => return None,
+    })
+}
+
+/// A keyframes name given as a string. `"none"` is not the keyword: it is
+/// kept with a leading quote, which the computed value writes as a string.
+fn string_name(s: &str) -> String {
+    if s.eq_ignore_ascii_case("none") { format!("\"{s}") } else { s.to_string() }
+}
+
+/// The name of the `@keyframes` rule an [`Animation::name`] stands for (see
+/// [`string_name`]).
+pub fn plain_keyframes_name(name: &str) -> &str {
+    name.strip_prefix('"').filter(|n| n.eq_ignore_ascii_case("none")).unwrap_or(name)
+}
+
 fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
     if comps.len() == 1 && values::is_ident(comps[0], "none") {
         return Vec::new();
@@ -235,6 +263,7 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
             name: String::new(),
             name_scope: None,
             duration: 0.0,
+            duration_auto: false,
             delay: 0.0,
             timing: "ease".into(),
             iterations: Some(1.0),
@@ -246,9 +275,21 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
             range_end: Default::default(),
         };
         let mut times = 0;
+        // A keyword whose longhand is already given is the keyframes name.
+        let mut used = [false; 8];
         for c in item {
+            let slot = animation_keyword_slot(c);
+            if let Some(slot) = slot {
+                if std::mem::replace(&mut used[slot], true) {
+                    if let [Token::Ident(s)] = c {
+                        a.name = s.clone();
+                    }
+                    continue;
+                }
+            }
             if let Some(s) = super::seconds(c) {
                 if times == 0 {
+                    a.duration_auto = false;
                     a.duration = s;
                 } else {
                     a.delay = s;
@@ -276,11 +317,14 @@ fn parse_animations(comps: &[&[Token]]) -> Vec<Animation> {
                     }
                 }
             } else if let [Token::String(s)] = c {
-                a.name = s.clone();
+                a.name = string_name(s);
             }
         }
         // (An entry without a name still counts: the lists of the other
         // longhands and the serialization keep it.)
+        if a.name.is_empty() {
+            a.name = "none".into();
+        }
         out.push(a);
     }
     out
@@ -292,8 +336,18 @@ fn each_transition<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn
     if vals.is_empty() {
         return;
     }
-    if style.transitions.len() < vals.len() {
-        style.transitions.resize(vals.len(), Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() });
+    // A new entry repeats the lists already applied (CSS Transitions §2).
+    let old = style.transitions.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Transition { allow_discrete: false, property: "all".into(), duration: 0.0, delay: 0.0, timing: "ease".into() },
+            _ => style.transitions[i % old].clone(),
+        };
+        if i > 0 {
+            // (`transition-property` sets how many there are.)
+            entry.property.clear();
+        }
+        style.transitions.push(entry);
     }
     let n = style.transitions.len();
     for i in 0..n {
@@ -301,15 +355,29 @@ fn each_transition<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn
     }
 }
 
+/// `transition-property` sets the number of transitions: what the other lists
+/// have beyond it is kept, for their computed values, without a property.
+fn set_transition_properties(style: &mut ComputedStyle, names: Vec<String>) {
+    let count = names.len();
+    each_transition(style, names, |t, p| t.property = p);
+    style.transitions.iter_mut().skip(count).for_each(|t| t.property.clear());
+}
+
 fn each_animation<T: Clone>(style: &mut ComputedStyle, vals: Vec<T>, f: impl Fn(&mut Animation, T)) {
     if vals.is_empty() {
         return;
     }
-    if style.animations.len() < vals.len() {
-        style.animations.resize(
-            vals.len(),
-            Animation { name: String::new(), name_scope: None, duration: 0.0, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
-        );
+    // A new entry repeats the lists already applied, whichever longhand
+    // was declared first (CSS Animations §4.2); it has no name yet.
+    let old = style.animations.len();
+    for i in old..vals.len() {
+        let mut entry = match old {
+            0 => Animation { name: String::new(), name_scope: None, duration: 0.0, duration_auto: false, delay: 0.0, timing: "ease".into(), iterations: Some(1.0), direction: "normal".into(), fill_mode: "none".into(), paused: false, timeline: Default::default(), range_start: Default::default(), range_end: Default::default() },
+            _ => style.animations[i % old].clone(),
+        };
+        entry.name.clear();
+        entry.name_scope = None;
+        style.animations.push(entry);
     }
     let n = style.animations.len();
     for i in 0..n {
@@ -338,18 +406,54 @@ pub(crate) fn apply_animation_names(name: &str, comps: &[&[Token]], style: &mut 
             animation.name_scope = scope;
         }
     } else if let Some(names) = single_list(comps, |tokens| match tokens {
-        [Token::Ident(name) | Token::String(name)] => Some(name.clone()),
+        [Token::Ident(name)] => Some(name.clone()),
+        [Token::String(name)] => Some(string_name(name)),
         _ => None,
     }) {
         if comps.len() == 1 && values::is_ident(comps[0], "none") {
             style.animations.clear();
         } else {
+            // (The names set the number of animations, as `transition-property`
+            // does that of transitions.)
+            let count = names.len();
             each_animation(style, names, |animation, name| {
                 animation.name = name;
                 animation.name_scope = scope;
             });
+            style.animations.iter_mut().skip(count).for_each(|animation| animation.name.clear());
         }
     }
+}
+
+rabbithole_tls::thread_local! {
+    static CONTENT_AUTO_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether some element was styled `content-visibility: auto` since the
+/// last call (the engine then tracks relevancy after layout).
+pub fn take_content_auto_seen() -> bool {
+    CONTENT_AUTO_SEEN.with(|c| c.replace(false))
+}
+
+/// The containment of a `content-visibility: auto` element (CSS Contain 2
+/// §4): layout, style and paint, plus size while it skips its contents.
+/// `cv_contain` records the bits `contain` itself does not have.
+pub(crate) fn apply_content_auto(style: &mut ComputedStyle, skipped: bool) {
+    let mut add = 0u8;
+    for (bit, flag) in [(1, &mut style.contain_paint), (2, &mut style.contain_layout), (8, &mut style.contain_style)] {
+        if !*flag {
+            *flag = true;
+            add |= bit;
+        }
+    }
+    if skipped {
+        style.content_visibility_hidden = true;
+        if !style.contain_size {
+            style.contain_size = true;
+            add |= 4;
+        }
+    }
+    style.cv_contain |= add;
 }
 
 rabbithole_tls::thread_local! {
@@ -612,7 +716,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             }
         }
         "box-decoration-break" | "-webkit-box-decoration-break" => {
-            match values::ident(c0).as_deref() {
+            match values::ident(c0).filter(|_| comps.len() == 1).as_deref() {
                 Some("clone") => style.box_decoration_clone = true,
                 Some("slice") => style.box_decoration_clone = false,
                 _ => {}
@@ -622,6 +726,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             if let Some(kw) = values::ident(c0).filter(|k| comps.len() == 1 && matches!(k.as_str(), "visible" | "auto" | "hidden")) {
                 style.content_visibility_hidden = kw == "hidden";
                 style.content_visibility_auto = kw == "auto";
+                if kw == "auto" {
+                    CONTENT_AUTO_SEEN.with(|c| c.set(true));
+                }
                 if kw == "hidden" {
                     style.cv_contain |= (!style.contain_paint as u8) | ((!style.contain_layout as u8) << 1) | ((!style.contain_size as u8) << 2);
                     style.contain_paint = true;
@@ -655,7 +762,9 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             // Of `light` and `dark` the one the user prefers, when both are
             // listed; the order says nothing (CSS Color Adjust 1 §2.2).
             let kws: Vec<String> = comps.iter().filter_map(|c| values::ident(c)).collect();
-            if !kws.is_empty() {
+            let valid = super::keyword_props::valid("color-scheme", comps, &|_| None) == Some(true);
+            if valid {
+                super::keyword_props::apply("color-scheme", comps, style, &|_| None);
                 let has = |name: &str| kws.iter().any(|k| k == name);
                 style.color_scheme_dark = has("dark") && (!has("light") || rabbithole_css::media::prefers_dark());
             }
@@ -678,7 +787,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 if v.len() > 1 && v.iter().any(|n| n == "none") {
                     // (`none` cannot be listed with other properties.)
                 } else {
-                    each_transition(style, v, |t, p| t.property = p);
+                    set_transition_properties(style, v);
                 }
             }
         }
@@ -709,8 +818,8 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "animation" | "animation-name" => apply_animation_names(name, comps, style, None),
         "animation-duration" => {
             // (`auto` is the initial duration; it is 0s for time-based animations.)
-            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some(0.0) } else { duration(c) }) {
-                each_animation(style, v, |a, d| a.duration = d);
+            if let Some(v) = single_list(comps, |c| if values::is_ident(c, "auto") { Some((0.0, true)) } else { duration(c).map(|d| (d, false)) }) {
+                each_animation(style, v, |a, (d, auto)| (a.duration, a.duration_auto) = (d, auto));
             }
         }
         "animation-delay" => {
@@ -727,8 +836,11 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             let v = single_list(comps, |c| {
                 if values::is_ident(c, "infinite") {
                     Some(None)
+                } else if values::negative_literal(c) {
+                    None
                 } else {
-                    values::number(c).map(Some)
+                    // (A calculation is clamped to the range instead.)
+                    values::number(c).map(|n| Some(n.max(0.0)))
                 }
             });
             if let Some(v) = v {
@@ -793,6 +905,16 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
             _ => {}
         },
         "object-fit" => {
+            if let [a, b] = comps {
+                let pair = [values::ident(a), values::ident(b)];
+                let has = |k: &str| pair.iter().any(|w| w.as_deref() == Some(k));
+                if has("scale-down") && has("contain") {
+                    style.object_fit = ObjectFit::ScaleDown;
+                } else if has("scale-down") && has("cover") {
+                    style.object_fit = ObjectFit::CoverScaleDown;
+                }
+                return true;
+            }
             if let Some(kw) = values::ident(c0) {
                 style.object_fit = match kw.as_str() {
                     "fill" => ObjectFit::Fill,
@@ -806,7 +928,17 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "image-rendering" => {
             if let Some(kw) = values::ident(c0) {
-                style.image_rendering_pixelated = matches!(kw.as_str(), "pixelated" | "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges");
+                // (The legacy keywords compute to what they stand for.)
+                let index = match kw.as_str() {
+                    "auto" => 0,
+                    "smooth" | "optimizequality" => 1,
+                    "high-quality" => 2,
+                    "pixelated" => 3,
+                    "crisp-edges" | "-webkit-optimize-contrast" | "optimizespeed" | "-moz-crisp-edges" => 4,
+                    _ => return true,
+                };
+                style.image_rendering = index;
+                style.image_rendering_pixelated = index >= 3;
             }
         }
         "object-position" => {
@@ -842,28 +974,26 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         "zoom" => {}
         // Only the size containment of size containers matters to layout.
         "container-type" => {
-            if let Some((size, inline, scroll)) = container_type(comps) {
+            if let Some((size, inline, scroll, anchored)) = container_type_anchored(comps) {
                 style.container_size = size;
                 style.container_inline = inline;
                 style.container_scroll_state = scroll;
-                note_container(inline || scroll);
+                style.container_anchored = anchored;
+                note_container(inline || scroll || anchored);
             }
         }
         "margin-trim" => {
-            // `none | block | inline | [block-start || inline-start ||
-            // block-end || inline-end]`
+            // `none | block | [block-start || block-end]` (the inline sides
+            // are not accepted, as in Chrome).
             let kws: Option<Vec<String>> = comps.iter().map(|c| values::ident(c)).collect();
             let Some(kws) = kws else { return true };
             let bits = match kws.as_slice() {
                 [k] if k == "none" => Some(0),
                 [k] if k == "block" => Some(MARGIN_TRIM_BLOCK_START | MARGIN_TRIM_BLOCK_END),
-                [k] if k == "inline" => Some(MARGIN_TRIM_INLINE_START | MARGIN_TRIM_INLINE_END),
                 _ => kws.iter().try_fold(0u8, |acc, k| {
                     let bit = match k.as_str() {
                         "block-start" => MARGIN_TRIM_BLOCK_START,
                         "block-end" => MARGIN_TRIM_BLOCK_END,
-                        "inline-start" => MARGIN_TRIM_INLINE_START,
-                        "inline-end" => MARGIN_TRIM_INLINE_END,
                         _ => return None,
                     };
                     (acc & bit == 0).then_some(acc | bit)
@@ -885,12 +1015,13 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
                 Some(i) => (&comps[..i], Some(&comps[i + 1..])),
                 None => (comps, None),
             };
-            let (Some(names), Some((size, inline, scroll))) = (container_names(names), ty.map_or(Some((false, false, false)), container_type)) else { return true };
+            let (Some(names), Some((size, inline, scroll, anchored))) = (container_names(names), ty.map_or(Some((false, false, false, false)), container_type_anchored)) else { return true };
             style.container_names = names;
             style.container_size = size;
             style.container_inline = inline;
             style.container_scroll_state = scroll;
-            note_container(inline || scroll);
+            style.container_anchored = anchored;
+            note_container(inline || scroll || anchored);
         }
         "caret-color" => match comps {
             [c] if values::is_ident(c, "auto") => {
@@ -916,7 +1047,7 @@ pub fn apply(name: &str, comps: &[&[Token]], style: &mut ComputedStyle, ctx: &Ap
         }
         "column-gap-x"
         | "image-orientation" | "speak" | "size" | "marks" | "quotes-x" | "all-x"
-        | "anchor-name" | "position-anchor" | "forced-color-adjust"
+        | "anchor-name" | "position-anchor"
         | "-webkit-box-sizing" | "-moz-box-sizing" | "-webkit-user-drag" | "-webkit-user-modify" | "-webkit-locale"
         | "-webkit-margin-before" | "-webkit-margin-after" | "-webkit-margin-start" | "-webkit-margin-end"
         | "-webkit-padding-start" | "-webkit-padding-end" | "-webkit-border-image" | "border-image" | "border-image-source"

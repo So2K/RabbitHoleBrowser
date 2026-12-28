@@ -9,9 +9,11 @@ pub mod background;
 pub mod clip_path;
 pub mod content;
 pub mod corners;
+pub mod dynamic_range;
 pub mod effects;
 pub mod flex;
 pub mod gaps;
+pub mod grammar;
 pub mod grid;
 pub mod grid_css;
 pub mod keyword_props;
@@ -110,11 +112,24 @@ pub fn px_signed(c: &[Token], ctx: &LengthContext) -> Option<f32> {
 pub fn angle(c: &[Token]) -> Option<f32> {
     if let Some(Token::Function(_)) = c.first() {
         if let Some(deg) = values::math(c, crate::color_calc::Ty::ANGLE) {
-            return Some(if deg.is_nan() { 0.0 } else { deg.to_radians() as f32 });
+            // (A NaN or infinite angle is a zero angle: it has no direction.)
+            return Some(if !deg.is_finite() { 0.0 } else { deg.to_radians() as f32 });
         }
         return math_value(c, &|t| angle_unit(t, None));
     }
     angle_unit(c.first()?, None).filter(|_| c.len() == 1)
+}
+
+/// An `<angle>` in degrees, without a round trip through radians.
+pub fn angle_degrees(c: &[Token]) -> Option<f32> {
+    match c {
+        [Token::Dimension(v, unit)] => crate::color_calc::angle_deg(f64::from(*v), &unit.to_ascii_lowercase()).map(|d| d as f32),
+        [Token::Function(_), ..] => match values::math(c, crate::color_calc::Ty::ANGLE) {
+            Some(deg) => Some(if deg.is_finite() { deg as f32 } else { 0.0 }),
+            None => angle(c).map(f32::to_degrees),
+        },
+        _ => angle(c).map(f32::to_degrees),
+    }
 }
 
 /// An `<angle-percentage>` (conic gradient stops): percentages are

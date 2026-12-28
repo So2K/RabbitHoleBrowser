@@ -14,6 +14,142 @@ pub fn monospace_only(comps: &[&[Token]]) -> bool {
     fams.len() == 1 && matches!(fams[0].as_slice(), [[Token::Ident(s)]] if s.eq_ignore_ascii_case("monospace"))
 }
 
+/// A parsed `line-clamp` value (CSS Overflow 4 §4.1): `none | [ <integer
+/// [1,∞]> || auto || <'block-ellipsis'> ] -webkit-legacy?`.
+#[derive(Default)]
+pub struct LineClamp {
+    pub none: bool,
+    pub count: Option<u32>,
+    pub auto: bool,
+    /// The written block ellipsis: `Some(None)` is `no-ellipsis`.
+    pub ellipsis: Option<Option<Rc<str>>>,
+    pub legacy: bool,
+}
+
+/// `no-ellipsis | ellipsis | <string>`. The empty string is `no-ellipsis`.
+pub fn block_ellipsis_value(c: &[Token]) -> Option<Option<Rc<str>>> {
+    if let [Token::String(s)] = c {
+        return Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
+    }
+    match values::ident(c)?.as_str() {
+        "no-ellipsis" => Some(None),
+        "ellipsis" => Some(Some(default_block_ellipsis())),
+        _ => None,
+    }
+}
+
+pub fn line_clamp_value(comps: &[&[Token]]) -> Option<LineClamp> {
+    let mut v = LineClamp::default();
+    if let [c] = comps {
+        if values::is_ident(c, "none") {
+            v.none = true;
+            return Some(v);
+        }
+    }
+    let mut rest = comps;
+    if let [head @ .., last] = comps {
+        if values::is_ident(last, "-webkit-legacy") {
+            v.legacy = true;
+            rest = head;
+        }
+    }
+    for c in rest {
+        if let Some(n) = values::integer_at_least(c, 1.0) {
+            if v.count.replace(n as u32).is_some() {
+                return None;
+            }
+        } else if values::is_ident(c, "auto") {
+            if std::mem::replace(&mut v.auto, true) {
+                return None;
+            }
+        } else if v.ellipsis.replace(block_ellipsis_value(c)?).is_some() {
+            return None;
+        }
+    }
+    // (A block ellipsis alone clamps by height, like `auto`.)
+    (v.count.is_some() || v.auto || v.ellipsis.is_some()).then_some(v)
+}
+
+/// `max-lines: auto | <integer [1,∞]> && auto?`, as (count, auto).
+pub fn max_lines_value(comps: &[&[Token]]) -> Option<(Option<u32>, bool)> {
+    let auto = |c: &[Token]| values::is_ident(c, "auto");
+    let count = |c: &[Token]| values::integer_at_least(c, 1.0).map(|n| n as u32);
+    match comps {
+        [a] if auto(a) => Some((None, true)),
+        [a] => Some((Some(count(a)?), false)),
+        [a, b] if auto(b) => Some((Some(count(a)?), true)),
+        [a, b] if auto(a) => Some((Some(count(b)?), true)),
+        _ => None,
+    }
+}
+
+/// `continue: normal | discard | collapse | -webkit-legacy`.
+pub fn continue_value(comps: &[&[Token]]) -> Option<Continuation> {
+    let [c] = comps else { return None };
+    Some(match values::ident(c)?.as_str() {
+        "normal" => Continuation::Normal,
+        "discard" => Continuation::Discard,
+        "collapse" => Continuation::Collapse,
+        "-webkit-legacy" => Continuation::Legacy,
+        _ => return None,
+    })
+}
+
+/// Whether the value parses, for the line clamping longhands.
+pub fn clamp_valid(name: &str, value: &[Token]) -> Option<bool> {
+    let comps = || values::components(value);
+    Some(match name {
+        "line-clamp" => line_clamp_value(&comps()).is_some(),
+        "max-lines" => max_lines_value(&comps()).is_some(),
+        "continue" => continue_value(&comps()).is_some(),
+        "block-ellipsis" => matches!(comps().as_slice(), [c] if block_ellipsis_value(c).is_some()),
+        _ => return None,
+    })
+}
+
+fn apply_clamp(name: &str, comps: &[&[Token]], style: &mut ComputedStyle) {
+    match name {
+        "-webkit-line-clamp" => {
+            if matches!(comps, [c] if values::is_ident(c, "none")) {
+                (style.max_lines, style.max_lines_auto, style.continuation) = (None, false, Continuation::Normal);
+            } else if let Some(n) = comps.first().and_then(|c| values::integer_at_least(c, 1.0)).filter(|_| comps.len() == 1) {
+                (style.max_lines, style.max_lines_auto, style.continuation) = (Some(n as u32), false, Continuation::Legacy);
+                style.block_ellipsis = Some(default_block_ellipsis());
+            }
+        }
+        "line-clamp" => {
+            let Some(v) = line_clamp_value(comps) else { return };
+            style.max_lines = v.count;
+            // (`<integer> auto` counts lines: `auto` names the ellipsis.)
+            style.max_lines_auto = v.count.is_none() && v.auto;
+            style.continuation = if v.none {
+                Continuation::Normal
+            } else if v.legacy {
+                Continuation::Legacy
+            } else {
+                Continuation::Collapse
+            };
+            // (A block ellipsis alone has no clamp.)
+            style.block_ellipsis = v.ellipsis.unwrap_or_else(|| Some(default_block_ellipsis()));
+        }
+        "max-lines" => {
+            if let Some((count, auto)) = max_lines_value(comps) {
+                (style.max_lines, style.max_lines_auto) = (count, auto);
+            }
+        }
+        "continue" => {
+            if let Some(v) = continue_value(comps) {
+                style.continuation = v;
+            }
+        }
+        _ => {
+            if let Some(v) = matches!(comps, [_]).then(|| block_ellipsis_value(comps[0])).flatten() {
+                style.block_ellipsis = v;
+            }
+        }
+    }
+}
+
 /// Does the comma-separated list match `<family-name>#`? Each entry is a
 /// single string or a sequence of identifiers; anything else (functions,
 /// blocks, numbers, delimiters, empty entries) invalidates the declaration.
@@ -76,11 +212,12 @@ fn family_names_with(comps: &[&[Token]], keep_generics: bool) -> Vec<String> {
             continue;
         }
         // The interface font is not the sans-serif one on the host.
-        if lower == "system-ui" && rabbithole_gfx::host_text::enabled() {
+        if !quoted && lower == "system-ui" && rabbithole_gfx::host_text::enabled() {
             out.push(lower);
             continue;
         }
-        if matches!(
+        // (A quoted `"inherit"` is a family name.)
+        if !quoted && matches!(
             lower.as_str(),
             "serif" | "sans-serif" | "monospace" | "cursive" | "fantasy" | "system-ui" | "ui-serif" | "ui-sans-serif"
                 | "ui-monospace" | "ui-rounded" | "emoji" | "math" | "fangsong" | "inherit" | "initial" | "unset"
@@ -147,8 +284,16 @@ fn emphasis_style(comps: &[&[Token]]) -> Option<EmphasisStyle> {
 }
 
 pub(crate) fn combine_digits(c: &[Token]) -> Option<u8> {
+    // A calculation must be of integers and come out at 2, 3 or 4.
+    if let [Token::Function(_), ..] = c {
+        if c.iter().any(|t| matches!(t, Token::Number(_, rabbithole_css::NumberType::Number))) {
+            return None;
+        }
+        let n = values::number(c)?;
+        return (n == 2.0 || n == 3.0 || n == 4.0).then(|| n as u8);
+    }
     let n = values::integer_at_least(c, 2.0)?;
-    (n <= 4.0 || matches!(c, [Token::Function(_), ..])).then(|| n.min(4.0) as u8)
+    (n <= 4.0).then(|| n as u8)
 }
 
 /// The shorthand accepts one of each component in either order. Retain
@@ -351,7 +496,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             } else if let Some(l) = super::len_no_auto(c0, ctx) {
                 style.text_decoration_thickness = Some(l.resolve_or_zero(style.font_size));
                 style.text_decoration_thickness_from_font = false;
-                style.text_decoration_thickness_pct = None;
+                // (A calculation of percentages only stays a percentage.)
+                style.text_decoration_thickness_pct = match l {
+                    Length::Percent(p) => Some(p),
+                    Length::Calc(v, p) if v == 0.0 => Some(p),
+                    _ => None,
+                };
             }
         }
         "text-underline-offset" => {
@@ -439,87 +589,22 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             }
         }
         "tab-size" => {
+            // (A negative literal is invalid; a calculation that comes out
+            // negative clamps to zero, CSS Values 4 §10.8.)
+            let calculation = matches!(c0.first(), Some(Token::Function(_)));
             if let Some(n) = values::number(c0) {
-                if n >= 0.0 {
-                    style.tab_size = n;
+                if n >= 0.0 || calculation {
+                    style.tab_size = n.max(0.0);
                     style.tab_size_length = false;
                 }
             } else if let Some(px) = super::px(c0, ctx) {
-                if px >= 0.0 {
-                    style.tab_size = px;
+                if px >= 0.0 || calculation {
+                    style.tab_size = px.max(0.0);
                     style.tab_size_length = true;
                 }
             }
         }
-        "-webkit-line-clamp" => {
-            if values::is_ident(c0, "none") {
-                style.line_clamp = None;
-                style.line_clamp_auto = false;
-            } else if let Some(n) = values::integer_at_least(c0, 1.0).filter(|_| comps.len() == 1) {
-                style.line_clamp = Some(n as u32);
-                style.line_clamp_prefixed = true;
-                style.line_clamp_auto = false;
-                style.block_ellipsis = Some(default_block_ellipsis());
-            }
-        }
-        // `line-clamp: none | auto | [<integer [1,∞]> || <'block-ellipsis'>]`
-        // (CSS Overflow 4 §4.1; `auto` clamps by height).
-        "line-clamp" => {
-            if comps.len() == 1 && values::is_ident(c0, "none") {
-                style.line_clamp = None;
-                style.line_clamp_auto = false;
-                style.block_ellipsis = Some(default_block_ellipsis());
-                return true;
-            }
-            let mut count: Option<u32> = None;
-            let mut auto = false;
-            let mut ellipsis: Option<Option<Rc<str>>> = None;
-            for c in comps {
-                if let Some(n) = values::integer_at_least(c, 1.0) {
-                    if count.is_some() {
-                        return true;
-                    }
-                    count = Some(n as u32);
-                } else if let [Token::String(s)] = c {
-                    if ellipsis.is_some() {
-                        return true;
-                    }
-                    // The empty string is the same as `no-ellipsis`.
-                    ellipsis = Some(if s.is_empty() { None } else { Some(Rc::from(s.as_str())) });
-                } else if values::is_ident(c, "no-ellipsis") {
-                    if ellipsis.is_some() {
-                        return true;
-                    }
-                    ellipsis = Some(None);
-                } else if values::is_ident(c, "auto") {
-                    if !auto && count.is_none() && ellipsis.is_none() {
-                        auto = true;
-                    } else if ellipsis.is_none() {
-                        ellipsis = Some(Some(default_block_ellipsis()));
-                    } else {
-                        return true;
-                    }
-                } else {
-                    return true;
-                }
-            }
-            // `<integer> auto`: the `auto` read first was the ellipsis.
-            if auto && count.is_some() {
-                if ellipsis.is_some() {
-                    return true;
-                }
-                auto = false;
-                ellipsis = Some(Some(default_block_ellipsis()));
-            }
-            if count.is_none() && !auto {
-                // A block ellipsis alone: `line-clamp: "…"` has no clamp.
-                return true;
-            }
-            style.line_clamp = Some(count.unwrap_or(u32::MAX));
-            style.line_clamp_auto = auto;
-            style.line_clamp_prefixed = false;
-            style.block_ellipsis = ellipsis.unwrap_or_else(|| Some(default_block_ellipsis()));
-        }
+        "-webkit-line-clamp" | "line-clamp" | "max-lines" | "continue" | "block-ellipsis" => apply_clamp(name, comps, style),
         "font-family" => {
             if !valid_family_list(comps) {
                 return true;
@@ -610,11 +695,12 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
                         return true;
                     }
                     metric = Some(m);
-                } else if let Some(n) = values::number(c).filter(|n| *n >= 0.0) {
+                } else if let Some(n) = values::number(c).filter(|_| !values::negative_literal(c)).map(|n| n.max(0.0)) {
                     if value.is_some() {
                         return true;
                     }
-                    value = Some(Some(n));
+                    // (A negative calculation clamps; a literal is invalid.)
+                    value = Some(Some(n.max(0.0)));
                 } else {
                     return true;
                 }
@@ -814,18 +900,24 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
         },
         "line-break" | "-webkit-line-break" => {
             style.line_break = match values::ident(c0).as_deref() {
-                Some("auto" | "normal") => 0,
+                Some("auto") => 0,
                 Some("loose") => 1,
                 Some("strict") => 2,
                 Some("anywhere") => 3,
+                // (Breaks like `auto`; only the computed value differs.)
+                Some("normal") => 4,
                 _ => return true,
             }
         }
-        "ruby-position" => match values::ident(c0).as_deref() {
-            Some("over") | Some("alternate") | Some("inter-character") => style.ruby_under = false,
-            Some("under") => style.ruby_under = true,
-            _ => return true,
-        },
+        "ruby-position" => {
+            // (`alternate` may come with either side, in either order.)
+            let has = |k: &str| comps.iter().any(|c| values::is_ident(c, k));
+            if has("under") {
+                style.ruby_under = true;
+            } else if has("over") || has("alternate") || has("inter-character") {
+                style.ruby_under = false;
+            }
+        }
         "white-space-collapse" => {
             if let Some(kw) = values::ident(c0) {
                 let collapse = match kw.as_str() {
@@ -901,7 +993,7 @@ pub fn apply(name: &str, comps: &[&[Token]], value: &[Token], style: &mut Comput
             };
         }
         "font-stretch"
-        | "font-smoothing" | "text-size-adjust" | "word-spacing-x"
+        | "font-smoothing" | "word-spacing-x"
         | "text-spacing"
         | "-webkit-tap-highlight-color" | "-webkit-touch-callout" => {}
         _ => return false,

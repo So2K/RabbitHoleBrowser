@@ -14,6 +14,7 @@
 //! content thread is busy and catch up later.
 
 mod frame;
+pub(in crate::gui) mod hang;
 mod tile_store;
 mod tiled;
 mod tiled_layers;
@@ -43,6 +44,7 @@ pub(super) use frame::MobileLayerBudget;
 #[cfg(test)]
 pub(crate) use frame::MOBILE_LAYER_BYTES;
 
+use rabbithole_js::StopSignal;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -54,6 +56,7 @@ use rabbithole_engine::gfx::{Image, Rect};
 use rabbithole_engine::net::{Request, Url};
 use rabbithole_engine::{LocalStorage, Loader, Modifiers, Viewport};
 use super::browsing_context::{BlankOrigin, WindowBinding};
+use crate::profile::EntrySource;
 
 use crate::gui::loader::{DownloadEvent, LoadResult};
 
@@ -180,6 +183,17 @@ pub struct KeyInput {
 pub enum ToContent {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteLoaded { id: u64, navigation: u64, document: u64 },
+    /// A redirect ended the navigation of a form of this page: report it.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    FormRefused(rabbithole_engine::net::csp::RefusedForm),
+    /// The browser's answer to which policy features this embedded document
+    /// got from the frames above; sent before its response.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    FrameGrant(rabbithole_engine::FeatureSet),
+    /// The document in this remote frame is (or no longer is) fullscreen:
+    /// its element here follows.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    RemoteFullscreen { id: u64, navigation: u64, on: bool },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
     RemoteMessage { message: rabbithole_engine::RemoteMessage, origin: String },
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
@@ -208,6 +222,8 @@ pub enum ToContent {
     TraverseSameDocument(Url),
     /// Cancel the load in progress.
     Stop,
+    /// Browsing data was cleared: drop what this document cached of it.
+    ForgetStorage,
     /// The UI leaves fullscreen (Back, system gesture): the page's
     /// fullscreen elements are unfullscreened and `fullscreenchange` fires.
     ExitFullscreen,
@@ -250,6 +266,10 @@ pub enum ToContent {
     /// and touch events. `seq` numbers the finger's messages; a cancelable
     /// `Start` or `Move` is answered with `FromContent::TouchAck`.
     Touch { seq: u32, phase: TouchPhase, id: u32, x: f32, y: f32, mods: Modifiers, cancelable: bool },
+    /// Something drives the user's scroll (a finger, a grabbed scrollbar, a
+    /// fling, a wheel animation), or no longer does: only then do scrollers
+    /// snap and fire `scrollend`.
+    ScrollHeld(bool),
     /// The browser took the finger's gesture (a pan): the page sees
     /// `pointercancel`; touch events go on without a way to cancel them.
     TouchPointerCancel { id: u32, mods: Modifiers },
@@ -273,7 +293,8 @@ pub enum ToContent {
     /// Read the manifest and icon links ("Add to home screen").
     ShortcutLinks,
     /// Show the reader view (about:reader?url=source) of the page at `source`.
-    ShowReader { source: Url, push_history: bool },
+    /// `client`: who asked, the user only when the browser's own UI did.
+    ShowReader { source: Url, push_history: bool, client: rabbithole_engine::net::Initiator },
     Settings(ContentSettings),
     /// Render the page to a PDF file.
     PrintPdf(PathBuf),
@@ -295,6 +316,12 @@ pub enum ToContent {
     /// compare what the UI shows ahead of a repaint with the repaint.
     #[cfg(test)]
     RepaintEveryScroll,
+    /// Tests: answer `Ok` once everything sent before has been handled and
+    /// nothing that would change the frame is left to do; after every turn
+    /// that is not there yet, answer `Err` with what is left. With `timers`
+    /// false, pending timers and animation frames do not count.
+    #[cfg(test)]
+    TestIdle { reply: std::sync::mpsc::Sender<Result<(), &'static str>>, timers: bool },
     /// Tests: the page takes touch input as on Android (`touch_compat`).
     #[cfg(test)]
     TestTouchCompat,
@@ -354,6 +381,9 @@ pub struct PageState {
     pub media: bool,
     /// The screen orientation the fullscreen page locked.
     pub orientation: OrientationLock,
+    /// The fullscreen page asked for the keyboard (`keyboardLock`): Escape
+    /// goes to it, holding it leaves fullscreen.
+    pub keyboard_lock: bool,
 }
 
 /// `screen.orientation.lock()` keywords.
@@ -417,8 +447,9 @@ pub enum FromContent {
     /// whether a listener cancelled it, and the effective `touch-action`
     /// bits at the touch point (see `touch::TOUCH_ACTION_*`).
     TouchAck { seq: u32, prevented: bool, touch_action: u8 },
-    /// A new document replaced the old one (first paint follows).
-    Committed { url: Url, title: String, push_history: bool },
+    /// A new document replaced the old one (first paint follows). `opaque`:
+    /// its origin is, whatever its address (a sandboxed response).
+    Committed { url: Url, title: String, push_history: bool, source: EntrySource, opaque: bool },
     /// Load progress after the commit (None = finished).
     Loading(Option<&'static str>),
     Title(String),
@@ -441,7 +472,24 @@ pub enum FromContent {
     Navigate { request: Request, push_history: bool },
     /// The browser's forwarder stopped a context navigation before IPC.
     ContextHandoff { site: String, command: ToContent },
-    OpenTab(Url),
+    /// The tab has been busy with one task for `HANG_AFTER`, said once per
+    /// task: the UI may be asleep and has a bar to draw. Browser only.
+    Hanging,
+    OpenTab(Request),
+    /// A service worker answered the navigation the browser sent with a
+    /// redirect to `url`, a site this process is not for. The browser makes
+    /// the request for it (a renderer sends this, and the UI never sees it).
+    Redirected { url: Url, referrer_policy: rabbithole_engine::net::ReferrerPolicy },
+    /// The navigation ended without a document (a download, or a response
+    /// without content): what the tab showed stays.
+    NoDocument,
+    /// A navigation the browser asked for itself has its answer (never sent by
+    /// a renderer).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
+    Arrived(crate::gui::ipc::host::early::Arrived),
+    /// The browser blocked a window (never sent by a renderer): the request of
+    /// a frame, or none when the context registry has the details.
+    PopupBlocked(Option<Request>),
     OpenContext(u64),
     FocusContext(u64),
     CloseContext(u64),
@@ -476,6 +524,9 @@ pub enum FromContent {
     Crashed(String),
     /// Answer to `ToContent::ShortcutLinks`.
     ShortcutLinks(crate::gui::shortcut::PageLinks),
+    /// The history entry the UI is on is another document after all: load
+    /// it as the UI recorded it.
+    ReloadEntry(Url),
 }
 
 /// Callback receiving a tab's messages: (tab id, epoch, message). Called
@@ -492,6 +543,9 @@ pub struct ContentConfig {
     pub loader: Loader,
     pub settings: ContentSettings,
     pub local_storage: Arc<Mutex<LocalStorage>>,
+    /// The tab's `sessionStorage`: the same object for every document thread
+    /// the tab gets, never written to disk.
+    pub session_storage: Arc<Mutex<LocalStorage>>,
     pub indexed_db: rabbithole_engine::script::IndexedDbRegistry,
     pub cache_storage: rabbithole_engine::script::CacheStorage,
     pub next_download_id: Arc<AtomicU64>,
@@ -548,6 +602,9 @@ pub struct ContentHandle {
     tx: Sender<Inbox>,
     /// When the thread started its current task (`now_ms`), 0 when idle.
     busy: Arc<AtomicU64>,
+    /// Stops the scripts of a thread in this process (a renderer process has
+    /// its own, used when it is told to close the tab).
+    stop: StopSignal,
     window_context: Option<WindowBinding>,
     /// Host lookup key. On Android this remains a binding id for the tab's lifetime.
     renderer_pid: Option<u32>,
@@ -556,6 +613,11 @@ pub struct ContentHandle {
     /// The renderer could not start because the site process pool was full.
     admission_rejected: bool,
 }
+
+/// How long the script a tab is running goes on once the tab is closed (or its
+/// page stopped, or replaced by one of another site): as long as the browser
+/// waits for the tab to leave its process. Its handlers have as long again.
+pub(crate) const CLOSE_GRACE: Duration = Duration::from_secs(5);
 
 /// Start the thread of a content worker (a tab's thread in this process, or
 /// in a renderer process).
@@ -567,6 +629,7 @@ pub(crate) fn spawn_worker_thread(
     rx: std::sync::mpsc::Receiver<Inbox>,
     tx: Sender<Inbox>,
     busy: Arc<AtomicU64>,
+    stop: StopSignal,
     on_exit: impl FnOnce() + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
     let _ = clock();
@@ -577,6 +640,7 @@ pub(crate) fn spawn_worker_thread(
         // reservation runs out.
         .stack_size(256 * 1024 * 1024)
         .spawn(move || {
+            stop.install();
             // Media players created here bind browser-side decoders to this tab.
             #[cfg(any(target_os = "android", windows))]
             rabbithole_engine::script::android_avc::set_thread_owner(tab_id, epoch);
@@ -589,6 +653,13 @@ impl ContentHandle {
     /// Start a content thread for a tab in the browser or a renderer process,
     /// according to the renderer mode.
     pub fn spawn(tab_id: u64, epoch: u64, config: ContentConfig, sink: Sink) -> ContentHandle {
+        #[cfg(test)]
+        if STAND_IN_RENDERERS.get() {
+            let (mut handle, _) = Self::detached(tab_id, epoch, config.site);
+            // No such process: only the browser's bookkeeping sees it.
+            handle.renderer_pid = Some(i32::MAX as u32);
+            return handle;
+        }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", windows))]
         if super::ipc::host::enabled() {
             return Self::spawn_remote(tab_id, epoch, config, sink);
@@ -601,13 +672,15 @@ impl ContentHandle {
         let busy = Arc::new(AtomicU64::new(0));
         let worker_tx = tx.clone();
         let worker_busy = busy.clone();
-        let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, || {});
+        hang::watch(tab_id, epoch, Arc::downgrade(&busy), sink.clone());
+        let stop = StopSignal::default();
+        let spawned = spawn_worker_thread(tab_id, epoch, config, sink, rx, worker_tx, worker_busy, stop.clone(), || {});
         if let Err(e) = spawned {
             eprintln!("rabbithole: could not spawn content thread: {e}");
             if let Some(binding) = &window_context { binding.renderer_gone(); }
             failed_sink(tab_id, epoch, FromContent::Crashed(format!("Could not start content thread: {e}")));
         }
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: None, site, admission_rejected: false }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop, window_context, renderer_pid: None, site, admission_rejected: false }
     }
 
     /// The tab's content runs in a renderer process.
@@ -644,7 +717,7 @@ impl ContentHandle {
                 None
             }
         };
-        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, window_context, renderer_pid: pid, site, admission_rejected }
+        ContentHandle { tab_id, epoch, recovery_url: None, tx, busy, stop: StopSignal::default(), window_context, renderer_pid: pid, site, admission_rejected }
     }
 
     pub fn context_id(&self) -> Option<u64> { self.window_context.as_ref().map(|binding| binding.id) }
@@ -714,14 +787,55 @@ impl ContentHandle {
     }
 }
 
+#[cfg(test)]
+rabbithole_tls::thread_local! {
+    static STAND_IN_RENDERERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While this lives, `spawn` on this thread hands out handles that look bound
+/// to a renderer and have none, so tests of the browser's own state run on
+/// every platform.
+#[cfg(test)]
+pub(in crate::gui) struct StandInRenderers;
+
+#[cfg(test)]
+impl StandInRenderers {
+    pub(in crate::gui) fn new() -> Self {
+        STAND_IN_RENDERERS.set(true);
+        StandInRenderers
+    }
+}
+
+#[cfg(test)]
+impl Drop for StandInRenderers {
+    fn drop(&mut self) {
+        STAND_IN_RENDERERS.set(false);
+    }
+}
+
+#[cfg(test)]
+impl ContentHandle {
+    /// Busy since `since`, 0 for idle.
+    pub(in crate::gui) fn set_busy(&self, since: u64) { self.busy.store(since, Ordering::Relaxed); }
+
+    /// A handle nothing serves: the test reads what was sent to it.
+    pub(in crate::gui) fn detached(tab_id: u64, epoch: u64, site: Option<String>) -> (ContentHandle, impl Fn() -> Vec<ToContent>) {
+        let (tx, rx) = channel();
+        let handle = ContentHandle { tab_id, epoch, recovery_url: None, tx, busy: Arc::default(), stop: StopSignal::default(), window_context: None, renderer_pid: None, site, admission_rejected: false };
+        (handle, move || rx.try_iter().filter_map(|m| match m { Inbox::Ui(msg) => Some(msg), _ => None }).collect())
+    }
+}
+
 impl Drop for ContentHandle {
     fn drop(&mut self) {
         // The thread exits when it next looks at its inbox (a busy one
-        // finishes its current task first; its messages are then ignored).
+        // finishes its current task first, its script stopped after
+        // `CLOSE_GRACE`; its messages are then ignored).
         // A renderer process is closed by the host (killed if it hangs).
         if let Some(binding) = &self.window_context {
             if let Some(registry) = binding.registry() { registry.detach(binding.id, self.tab_id, self.epoch); }
         }
+        self.stop.stop_after(CLOSE_GRACE);
         let _ = self.tx.send(Inbox::Ui(ToContent::Shutdown));
     }
 }

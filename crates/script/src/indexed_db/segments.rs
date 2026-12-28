@@ -351,6 +351,7 @@ mod tests {
                 let mut disk = Disk::open(dir.0.clone()).unwrap();
                 disk.segments.enabled = !migrate;
                 disk.save(&key(), &state("old")).unwrap();
+                rabbithole_net::storage_io::flush();
                 disk.segments.enabled = true;
                 let before = fs::read(&path).unwrap();
                 disk.segments.fail.set(Some(failure));
